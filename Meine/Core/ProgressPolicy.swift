@@ -44,6 +44,12 @@ enum ResumePolicy {
         }
     }
 
+    static func musicResumeToast(seconds: Double, duration: Double) -> String? {
+        guard seconds > minResumeSeconds else { return nil }
+        if duration > 0 && seconds / duration >= completionRatio { return nil }
+        return "Đã tiếp tục phát từ \(TimeCodes.format(seconds))"
+    }
+
     static func markCompleted(current: Double, duration: Double) -> Bool {
         guard duration > 0 else { return false }
         return current / duration >= completionRatio
@@ -79,11 +85,14 @@ enum EdgeDeadzone {
     static let tan60: CGFloat = 1.732
 
     static func brightnessZone(width: CGFloat) -> ClosedRange<CGFloat> {
-        margin ... width * 0.35
+        let upper = max(margin, width * 0.35)
+        return margin ... upper
     }
 
     static func volumeZone(width: CGFloat) -> ClosedRange<CGFloat> {
-        (width * 0.65) ... (width - margin)
+        let upper = max(margin, width - margin)
+        let lower = min(upper, width * 0.65)
+        return lower ... upper
     }
 
     static func isVerticalLock(dx: CGFloat, dy: CGFloat) -> Bool {
@@ -105,8 +114,10 @@ protocol AudioSessionCoordinating: AnyObject, Sendable {
 enum PhoneticMiddleware {
     static let bundled: [String: String] = [
         "ko": "không",
-        "dc": "được",
         "k": "không",
+        "kh": "không",
+        "dc": "được",
+        "đc": "được",
         "mk": "mình",
         "mik": "mình",
         "t": "tao",
@@ -115,15 +126,30 @@ enum PhoneticMiddleware {
         "j": "gì",
         "r": "rồi",
         "ntn": "như thế nào",
-        "cx": "cũng"
+        "cx": "cũng",
+        "mn": "mọi người",
+        "ng": "người",
+        "bn": "bạn",
+        "sp": "sư phụ",
+        "đt": "điện thoại"
     ]
 
-    static func rewrite(_ raw: String) -> String {
+    static func rewrite(_ raw: String, customRules: [PhoneticRule] = []) -> String {
+        var text = raw
+        // Apply multi-word / proper noun custom rules first (case-insensitive boundary match)
+        for rule in customRules where !rule.source.isEmpty {
+            let escaped = NSRegularExpression.escapedPattern(for: rule.source)
+            let pattern = "(?i)(?<![\\p{L}\\p{N}])\(escaped)(?![\\p{L}\\p{N}])"
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(location: 0, length: (text as NSString).length)
+                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: NSRegularExpression.escapedTemplate(for: rule.replacement))
+            }
+        }
         let pattern = #"\b[\p{L}\p{N}]+\b"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
-        let ns = raw as NSString
-        var output = raw
-        let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length)).reversed()
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let ns = text as NSString
+        var output = text
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed()
         for match in matches {
             let word = ns.substring(with: match.range)
             let key = word.lowercased()
@@ -134,5 +160,28 @@ enum PhoneticMiddleware {
             }
         }
         return output
+    }
+}
+
+enum ReplayGainDSP {
+    /// Target integrated loudness per EBU R128 (-14 LUFS consumer mobile target).
+    static let targetLUFS: Float = -14.0
+
+    /// Converts an estimated RMS amplitude (0...1) into a clamped linear gain factor
+    /// approximating EBU R128 loudness normalization without clipping.
+    static func linearGain(rms: Float, peak: Float = 0.98) -> Float {
+        guard rms > 0.0001 else { return 1.0 }
+        let estimatedLUFS = 20.0 * log10f(rms) - 0.691
+        let deltaDB = min(12.0, max(-12.0, targetLUFS - estimatedLUFS))
+        var gain = powf(10.0, deltaDB / 20.0)
+        if peak > 0.001, gain * peak > 0.98 {
+            gain = 0.98 / peak
+        }
+        return min(max(gain, 0.2), 2.5)
+    }
+
+    static func dBGain(rms: Float, peak: Float = 0.98) -> Float {
+        let g = linearGain(rms: rms, peak: peak)
+        return 20.0 * log10f(max(g, 0.001))
     }
 }

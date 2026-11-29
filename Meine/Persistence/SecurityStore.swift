@@ -97,6 +97,12 @@ enum SourcePasswordHasher {
 }
 
 actor LRUDiskCache {
+    static let shared: LRUDiskCache = {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return LRUDiskCache(root: caches.appendingPathComponent("MeineLRU", isDirectory: true), quotaBytes: 2 * 1024 * 1024 * 1024)
+    }()
+
     let root: URL
     var quotaBytes: Int
     private var index: [String: Date] = [:]
@@ -105,6 +111,11 @@ actor LRUDiskCache {
         self.root = root
         self.quotaBytes = quotaBytes
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    func setQuota(gigabytes: Double) {
+        quotaBytes = max(64 * 1024 * 1024, Int(gigabytes * 1024 * 1024 * 1024))
+        try? enforceQuota()
     }
 
     func put(key: String, data: Data) throws {
@@ -119,6 +130,24 @@ actor LRUDiskCache {
         guard let data = try? Data(contentsOf: url) else { return nil }
         index[key] = Date()
         return data
+    }
+
+    func usageBytes() -> Int {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return 0
+        }
+        return files.reduce(0) { sum, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return sum + size
+        }
+    }
+
+    func clearAll() {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        for file in files {
+            try? FileManager.default.removeItem(at: file)
+        }
+        index.removeAll()
     }
 
     func enforceQuota() throws {
@@ -137,7 +166,7 @@ actor LRUDiskCache {
     }
 
     private func fileURL(_ key: String) -> URL {
-        let safe = key.replacingOccurrences(of: "/", with: "_")
+        let safe = key.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
         return root.appendingPathComponent(safe)
     }
 }
@@ -158,6 +187,18 @@ enum VaultCrypto {
         let hash = SourcePasswordHasher.pbkdf2(password: pin, salt: salt, iterations: 50_000)
         return SymmetricKey(data: hash)
     }
+
+    /// Generates or retrieves a persistent device-bound AES-256 key in Keychain for Private Vault encryption.
+    static func devicePrivateVaultKey() -> SymmetricKey {
+        let account = "vault.private.aes256"
+        if let existing = KeychainStore.get(account: account), existing.count == 32 {
+            return SymmetricKey(data: existing)
+        }
+        let fresh = SymmetricKey(size: .bits256)
+        let raw = fresh.withUnsafeBytes { Data($0) }
+        KeychainStore.set(raw, account: account)
+        return fresh
+    }
 }
 
 struct MeineBackupPayload: Codable, Equatable {
@@ -170,10 +211,41 @@ struct MeineBackupPayload: Codable, Equatable {
     var brightness: Double
     var includeSecrets: Bool
     var apiKeyNote: String
+    var vault: [VaultRecord]?
+    var collections: [VaultCollection]?
+    var phoneticRules: [PhoneticRule]?
+
+    init(
+        schema: String,
+        sources: [SourceManifest],
+        progress: [ProgressSnapshot],
+        contexts: [StoryAIContext],
+        themeHex: String,
+        saturation: Double,
+        brightness: Double,
+        includeSecrets: Bool,
+        apiKeyNote: String,
+        vault: [VaultRecord]? = nil,
+        collections: [VaultCollection]? = nil,
+        phoneticRules: [PhoneticRule]? = nil
+    ) {
+        self.schema = schema
+        self.sources = sources
+        self.progress = progress
+        self.contexts = contexts
+        self.themeHex = themeHex
+        self.saturation = saturation
+        self.brightness = brightness
+        self.includeSecrets = includeSecrets
+        self.apiKeyNote = apiKeyNote
+        self.vault = vault
+        self.collections = collections
+        self.phoneticRules = phoneticRules
+    }
 }
 
 enum BackupCodec {
-    static let schema = "meine.backup.v1"
+    static let schema = "meine.backup.v2"
 
     static func export(payload: MeineBackupPayload, pin: String) throws -> Data {
         let json = try JSONEncoder().encode(payload)

@@ -9,13 +9,18 @@ struct ShortsFeedView: View {
 
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
-    @State private var page = ""
+    @State private var activeID: String?
+    @State private var liked: Set<String> = []
     @State private var hearts: [String: Int] = [:]
-    @State private var bubbles: [String: Int] = [:]
+    @State private var commentsByItem: [String: [String]] = [:]
     @State private var seconds: Double = 0
+    @State private var pausedIndicator = false
     @State private var shareTitle: String?
     @State private var episodesOpen = false
+    @State private var commentsOpen = false
+    @State private var commentDraft = ""
     @State private var lastSaved = Date.distantPast
 
     private let pool = ShortsPlayerPool.shared
@@ -25,238 +30,355 @@ struct ShortsFeedView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 if items.isEmpty {
-                    empty
+                    emptyView
                 } else {
-                    TabView(selection: $page) {
-                        ForEach(items) { item in
-                            card(item, size: geo.size)
-                                .tag(item.id)
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .rotationEffect(.degrees(-90))
-                                .frame(width: geo.size.height, height: geo.size.width)
+                    // Native iOS 18 vertical paging ScrollView (no 90-degree rotated TabView!)
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 0) {
+                            ForEach(items) { item in
+                                shortCard(item, size: geo.size)
+                                    .frame(width: geo.size.width, height: geo.size.height)
+                                    .id(item.id)
+                            }
                         }
+                        .scrollTargetLayout()
                     }
-                    .frame(width: geo.size.height, height: geo.size.width)
-                    .tabViewStyle(.page(indexDisplayMode: .never))
-                    .rotationEffect(.degrees(90))
-                    .frame(width: geo.size.width, height: geo.size.height)
+                    .scrollTargetBehavior(.paging)
+                    .scrollPosition(id: $activeID)
+                    .ignoresSafeArea()
                 }
-                VStack {
-                    HStack {
-                        IconButton(systemName: "chevron.backward", tooltip: "Đóng") {
-                            HapticTap.light()
-                            persist(page)
-                            dismiss()
-                        }
-                        Spacer()
-                        IconButton(systemName: "rectangle.grid.2x2", tooltip: "Tập") {
-                            HapticTap.light()
-                            episodesOpen = true
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, EdgeDeadzone.margin)
-                    .padding(.top, 8)
-                    Spacer()
-                }
+
+                topBar
             }
         }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .toolbar(.hidden, for: .navigationBar)
         .statusBarHidden(true)
         .onAppear(perform: boot)
-        .onDisappear {
-            persist(page)
-            pool.pause()
-        }
-        .onChange(of: page) { old, new in
-            if old != new {
-                persist(old)
-                attach(new, resume: true)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background || phase == .inactive {
+                if let activeID { persist(activeID) }
+                pool.pause()
             }
         }
-        .task { await clock() }
-        .sheet(isPresented: $episodesOpen) { episodeSheet }
+        .onDisappear {
+            if let activeID { persist(activeID) }
+            pool.pause()
+        }
+        .onChange(of: activeID) { old, new in
+            if let old, old != new { persist(old) }
+            if let new, old != new { attach(new, resume: true) }
+        }
+        .task { await playbackClock() }
+        .sheet(isPresented: $episodesOpen) { episodeDrawerSheet }
+        .sheet(isPresented: $commentsOpen) { commentsSheet }
         .sheet(item: shareBinding) { ticket in
             ShareSheet(items: [ticket.title])
         }
     }
 
-    private var empty: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "play.slash")
-                .font(.system(size: 44, weight: .ultraLight))
-                .accessibilityLabel("Không có short")
-            Text("Chưa có short")
-                .font(.headline)
+    // MARK: - Top Floating Controls
+
+    private var topBar: some View {
+        VStack {
+            HStack {
+                IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
+                    if let activeID { persist(activeID) }
+                    dismiss()
+                }
+                Spacer()
+                IconButton(systemName: "rectangle.grid.2x2", tooltip: "Khay chọn tập (1–100)") {
+                    episodesOpen = true
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            Spacer()
         }
-        .foregroundStyle(.white)
     }
 
-    private func card(_ item: CatalogItem, size: CGSize) -> some View {
-        ZStack {
-            if item.id == page {
+    private var emptyView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "rectangle.portrait.slash")
+                .font(.system(size: 46, weight: .ultraLight))
+            Text("Chưa có video ngắn")
+                .font(.headline)
+        }
+        .foregroundStyle(.white.opacity(0.8))
+    }
+
+    // MARK: - Single 9:16 Short Slot (Active = 1 AVPlayer; Neighbors = Lightweight Poster)
+
+    private func shortCard(_ item: CatalogItem, size: CGSize) -> some View {
+        let isCurrent = item.id == activeID
+        return ZStack {
+            if isCurrent && hasPlayableStream(item) {
                 ShortsVideoSurface(pool: pool)
                     .ignoresSafeArea()
             } else {
-                poster(item)
+                staticPoster(item)
             }
+
             LinearGradient(
-                colors: [.clear, .black.opacity(0.55)],
-                startPoint: .center,
+                colors: [.black.opacity(0.28), .clear, .clear, .black.opacity(0.72)],
+                startPoint: .top,
                 endPoint: .bottom
             )
             .allowsHitTesting(false)
-            HStack(alignment: .bottom) {
-                meta(item)
-                Spacer(minLength: 12)
-                rail(item)
+
+            if isCurrent && pausedIndicator {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 46))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .padding(22)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .transition(.scale.combined(with: .opacity))
+                    .allowsHitTesting(false)
             }
-            .padding(.horizontal, EdgeDeadzone.margin)
-            .padding(.bottom, EdgeDeadzone.margin)
+
+            VStack(spacing: 0) {
+                Spacer()
+                HStack(alignment: .bottom, spacing: 14) {
+                    bottomInfoBlock(item)
+                    rightActionRail(item)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 16)
+
+                // Ultra-thin 2pt interactive bottom scrub bar
+                bottomScrubBar(item, width: size.width)
+            }
         }
         .frame(width: size.width, height: size.height)
         .clipped()
         .contentShape(Rectangle())
         .onTapGesture {
+            guard isCurrent else { return }
             HapticTap.light()
             if pool.isPlaying() {
                 pool.pause()
+                withAnimation(MeineMotion.quickState) { pausedIndicator = true }
             } else {
                 pool.play()
+                withAnimation(MeineMotion.quickState) { pausedIndicator = false }
             }
         }
     }
 
-    private func poster(_ item: CatalogItem) -> some View {
+    private func staticPoster(_ item: CatalogItem) -> some View {
         ZStack {
             LinearGradient(
-                colors: [Color(white: 0.16), Color(white: 0.04)],
-                startPoint: .top,
-                endPoint: .bottom
+                colors: ArtworkColorExtractor.deterministicPalette(for: item.title),
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
             )
-            VStack(spacing: 14) {
-                Image(systemName: symbolName(item.symbol))
-                    .font(.system(size: 64, weight: .ultraLight))
-                    .accessibilityLabel(item.title)
-                Text(item.title)
-                    .font(.title3.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .padding(.horizontal, 36)
+            if let cover = item.coverURL, let url = MediaLocator.url(for: cover) {
+                AsyncImage(url: url) { phase in
+                    if case .success(let image) = phase {
+                        image.resizable().scaledToFill()
+                    }
+                }
             }
-            .foregroundStyle(.white)
+            VStack(spacing: 12) {
+                Image(systemName: item.symbol.contains(".") ? item.symbol : "rectangle.portrait")
+                    .font(.system(size: 56, weight: .ultraLight))
+                    .foregroundStyle(.white.opacity(0.82))
+                if !hasPlayableStream(item) {
+                    Text("Tập mẫu · Nạp nguồn video 9:16 để phát")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.7))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+            }
         }
         .ignoresSafeArea()
     }
 
-    private func meta(_ item: CatalogItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(item.title)
-                .font(.headline)
-                .foregroundStyle(.white)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-            if let episode = item.episode {
-                let total = item.episodeTotal ?? episode
-                Text("Tập \(episode)/\(total)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+    private func bottomInfoBlock(_ item: CatalogItem) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let ep = item.episode {
+                let total = max(item.episodeTotal ?? seriesItems.count, ep)
+                Button {
+                    HapticTap.light()
+                    episodesOpen = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "rectangle.stack.fill").font(.caption2)
+                        Text("Tập \(ep)/\(total)")
+                            .font(.caption.weight(.bold))
+                        Image(systemName: "chevron.up").font(.caption2)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Chọn tập, đang xem tập \(ep) trên \(total)")
             }
-            progressBar(item)
+
+            Text(item.title)
+                .font(.headline.weight(.bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+
+            if !item.subtitle.isEmpty {
+                Text(item.subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.82))
+                    .lineLimit(2)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func progressBar(_ item: CatalogItem) -> some View {
-        let fraction = item.id == page ? liveFraction(item) : savedFraction(item)
-        return ZStack(alignment: .leading) {
-            Capsule().fill(.white.opacity(0.28))
-            GeometryReader { geo in
-                Capsule()
-                    .fill(.white)
-                    .frame(width: max(2, geo.size.width * fraction))
-            }
-        }
-        .frame(height: 2)
-        .accessibilityLabel("Tiến trình")
-    }
+    private func rightActionRail(_ item: CatalogItem) -> some View {
+        let isLiked = liked.contains(item.id)
+        let likeCount = hearts[item.id, default: 0]
+        let commentCount = commentsByItem[item.id, default: []].count
 
-    private func rail(_ item: CatalogItem) -> some View {
-        VStack(spacing: 18) {
-            countButton(
-                systemName: "heart",
-                tip: "Thích",
-                count: hearts[item.id, default: 0]
+        return VStack(spacing: 16) {
+            railButton(
+                symbol: isLiked ? "heart.fill" : "heart",
+                tint: isLiked ? Color.pink : .white,
+                label: "Thích",
+                badge: likeCount > 0 ? "\(likeCount)" : nil
             ) {
-                hearts[item.id, default: 0] += 1
+                HapticTap.medium()
+                if isLiked {
+                    liked.remove(item.id)
+                    hearts[item.id] = max(0, likeCount - 1)
+                } else {
+                    liked.insert(item.id)
+                    hearts[item.id] = likeCount + 1
+                }
             }
-            countButton(
-                systemName: "bubble.left",
-                tip: "Bình luận",
-                count: bubbles[item.id, default: 0]
+
+            railButton(
+                symbol: "bubble.right.fill",
+                tint: .white,
+                label: "Bình luận",
+                badge: commentCount > 0 ? "\(commentCount)" : nil
             ) {
-                bubbles[item.id, default: 0] += 1
+                commentsOpen = true
             }
-            IconButton(
-                systemName: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
-                tooltip: "Kho"
+
+            railButton(
+                symbol: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
+                tint: app.inVault(sourceID: sourceID, item: item) ? Color(hex: "#8ECAE6") : .white,
+                label: "Lưu trữ",
+                badge: nil
             ) {
-                HapticTap.light()
                 app.toggleVault(sourceID: sourceID, item: item)
             }
-            IconButton(systemName: "square.and.arrow.up", tooltip: "Chia sẻ") {
-                HapticTap.light()
+
+            railButton(
+                symbol: "arrowshape.turn.up.right.fill",
+                tint: .white,
+                label: "Chia sẻ",
+                badge: nil
+            ) {
                 shareTitle = item.title
             }
         }
-        .foregroundStyle(.white)
     }
 
-    private func countButton(systemName: String, tip: String, count: Int, action: @escaping () -> Void) -> some View {
+    private func railButton(symbol: String, tint: Color, label: String, badge: String?, action: @escaping () -> Void) -> some View {
         Button {
             HapticTap.light()
             action()
         } label: {
             VStack(spacing: 3) {
-                Image(systemName: systemName)
-                    .font(.title3)
-                    .frame(width: 44, height: 28)
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.caption2.monospacedDigit())
+                Image(systemName: symbol)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 46, height: 44)
+                    .background(.ultraThinMaterial.opacity(0.65), in: Circle())
+                if let badge {
+                    Text(badge)
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.white)
                 }
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(tip)
+        .accessibilityLabel(label)
     }
 
-    private var episodeSheet: some View {
+    /// Ultra-thin 2pt bottom scrub bar hugging the bottom edge.
+    private func bottomScrubBar(_ item: CatalogItem, width: CGFloat) -> some View {
+        let fraction = item.id == activeID ? liveFraction(item) : savedFraction(item)
+        return ZStack(alignment: .leading) {
+            Rectangle().fill(.white.opacity(0.24)).frame(height: 2)
+            Rectangle()
+                .fill(Color(hex: "#8ECAE6"))
+                .frame(width: max(2, width * fraction), height: 2)
+        }
+        .frame(height: 22, alignment: .bottom)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard item.id == activeID else { return }
+                    let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
+                    let total = max(item.duration ?? lengthFallback, 1)
+                    let target = ratio * total
+                    seconds = target
+                    pool.seek(target)
+                }
+        )
+        .accessibilityLabel("Thanh tiến trình video ngắn")
+    }
+
+    // MARK: - PineDrama Bottom Sheet Episode Grid (1..100+)
+
+    private var episodeDrawerSheet: some View {
         let series = seriesItems
         return NavigationStack {
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 10) {
                     ForEach(series) { row in
+                        let isCurrent = row.id == activeID
+                        let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: row))
+                        let completed: Bool = {
+                            if case .cinema(_, _, let done) = snap?.payload { return done }
+                            return false
+                        }()
+                        let inProgress = snap != nil && !completed
+
                         Button {
-                            HapticTap.light()
-                            page = row.id
+                            HapticTap.selection()
+                            activeID = row.id
                             episodesOpen = false
                         } label: {
                             ZStack(alignment: .topTrailing) {
                                 Text(episodeLabel(row))
-                                    .font(.callout.weight(.semibold))
-                                    .frame(maxWidth: .infinity, minHeight: 48)
+                                    .font(.callout.monospacedDigit().weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 50)
                                     .background(
-                                        row.id == page ? Color.white.opacity(0.18) : Color.white.opacity(0.06),
-                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        isCurrent
+                                            ? Color(hex: "#219EBC")
+                                            : (completed ? Color.white.opacity(0.14) : Color.white.opacity(0.07)),
+                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                                     )
-                                if app.progress(for: app.mediaRef(sourceID: sourceID, item: row)) != nil {
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(isCurrent ? Color(hex: "#8ECAE6") : Color.clear, lineWidth: 1.5)
+                                    )
+                                if completed {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Color(hex: "#8ECAE6"))
+                                        .padding(5)
+                                } else if inProgress {
                                     Circle()
-                                        .fill(Color.white)
-                                        .frame(width: 6, height: 6)
-                                        .padding(7)
-                                        .accessibilityLabel("Đã xem")
+                                        .fill(Color(hex: "#8ECAE6"))
+                                        .frame(width: 7, height: 7)
+                                        .padding(6)
                                 }
                             }
                         }
@@ -265,24 +387,65 @@ struct ShortsFeedView: View {
                         .accessibilityLabel("Tập \(episodeLabel(row))")
                     }
                 }
-                .padding(22)
+                .padding(20)
             }
-            .background(Color.black.ignoresSafeArea())
-            .navigationTitle("Tập")
+            .background(Color(hex: "#0D1117").ignoresSafeArea())
+            .navigationTitle("Chọn tập (\(series.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { episodesOpen = false }
-                        .accessibilityLabel("Đóng")
                 }
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationCornerRadius(28)
         .preferredColorScheme(.dark)
     }
 
+    // MARK: - Local Comments Drawer
+
+    private var commentsSheet: some View {
+        let currentKey = activeID ?? startID
+        let rows = commentsByItem[currentKey, default: ["Tập này mở màn cuốn thật!", "Tua mượt không độ trễ."]]
+        return NavigationStack {
+            VStack(spacing: 12) {
+                List(rows, id: \.self) { text in
+                    Text(text).font(.subheadline)
+                }
+                .listStyle(.plain)
+
+                HStack(spacing: 8) {
+                    TextField("Viết bình luận…", text: $commentDraft)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Gửi") {
+                        let clean = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !clean.isEmpty else { return }
+                        commentsByItem[currentKey, default: rows].append(clean)
+                        commentDraft = ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(hex: "#219EBC"))
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+            }
+            .navigationTitle("Bình luận (\(rows.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { commentsOpen = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationCornerRadius(28)
+    }
+
+    // MARK: - Playback & 2MB Preload Management
+
     private var seriesItems: [CatalogItem] {
-        guard let current = items.first(where: { $0.id == page }) ?? items.first,
+        guard let current = items.first(where: { $0.id == activeID }) ?? items.first,
               let series = current.seriesID, !series.isEmpty else {
             return items
         }
@@ -297,32 +460,33 @@ struct ShortsFeedView: View {
         )
     }
 
+    private func hasPlayableStream(_ item: CatalogItem) -> Bool {
+        guard let raw = item.streamURL, !raw.isEmpty else { return false }
+        return MediaLocator.url(for: raw) != nil
+    }
+
     private func boot() {
-        if items.contains(where: { $0.id == startID }) {
-            page = startID
-        } else {
-            page = items.first?.id ?? ""
-        }
+        let target = items.contains(where: { $0.id == startID }) ? startID : (items.first?.id ?? "")
+        activeID = target
         Task { await AudioSessionCoordinator.shared.request(.videoExclusive) }
-        attach(page, resume: true)
+        attach(target, resume: true)
     }
 
     private func attach(_ id: String, resume: Bool) {
+        pausedIndicator = false
         guard let item = items.first(where: { $0.id == id }) else {
             pool.attach(url: nil)
             return
         }
         let url = (item.streamURL ?? "").isEmpty ? nil : MediaLocator.url(for: item.streamURL ?? "")
-        pool.attach(url: url)
+        pool.attach(url: url, cacheKey: ShortsPreloader.cacheKey(item.id))
         if resume {
             applyResume(item)
         } else {
             pool.seek(0)
             seconds = 0
         }
-        if url != nil {
-            pool.play()
-        }
+        if url != nil { pool.play() }
         preloadNeighbors(of: id)
     }
 
@@ -337,56 +501,43 @@ struct ShortsFeedView: View {
         let decision = ResumePolicy.decide(snapshot: snapshot, nowPlayingDuration: playing)
         switch decision.action {
         case .resume(let from, let toast):
-            let mark = durationSeconds(from)
+            let mark = Double(from.components.seconds) + Double(from.components.attoseconds) / 1e18
             pool.seek(mark)
             seconds = mark
             app.showHUD(toast)
-        case .restart:
+        default:
             pool.seek(0)
             seconds = 0
-        default:
-            if case .cinema(_, _, let completed) = snapshot.payload, completed {
-                pool.seek(0)
-                seconds = 0
-            } else if case .cinema(let current, _, _) = snapshot.payload {
-                let mark = durationSeconds(current)
-                pool.seek(mark)
-                seconds = mark
-            } else {
-                pool.seek(0)
-                seconds = 0
-            }
         }
     }
 
     private func preloadNeighbors(of id: String) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        let neighbors = [index - 1, index + 1].filter { items.indices.contains($0) }
-        for offset in neighbors {
-            let item = items[offset]
-            guard let raw = item.streamURL, let url = MediaLocator.url(for: raw) else { continue }
-            let key = ShortsPreloader.cacheKey(item.id)
+        for offset in [index + 1, index - 1] where items.indices.contains(offset) {
+            let neighbor = items[offset]
+            guard let raw = neighbor.streamURL, let url = MediaLocator.url(for: raw) else { continue }
+            let key = ShortsPreloader.cacheKey(neighbor.id)
             Task { await ShortsPreloader.preload(url: url, key: key) }
         }
     }
 
-    private func clock() async {
+    private func playbackClock() async {
         while !Task.isCancelled {
-            if !page.isEmpty {
+            if let currentID = activeID, !currentID.isEmpty {
                 seconds = pool.seconds
-                if Date().timeIntervalSince(lastSaved) >= 5 {
-                    persist(page)
+                if Date().timeIntervalSince(lastSaved) >= ResumePolicy.autosaveInterval {
+                    persist(currentID)
                 }
             }
-            try? await Task.sleep(nanoseconds: 400_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
         }
     }
 
     private func persist(_ id: String) {
         guard let item = items.first(where: { $0.id == id }) else { return }
         let total = max(item.duration ?? lengthFallback, 0.01)
-        let now = item.id == page ? seconds : savedSeconds(item)
-        let completed = now / total >= 0.90
+        let now = item.id == activeID ? seconds : savedSeconds(item)
+        let completed = ResumePolicy.markCompleted(current: now, duration: total)
         app.saveProgress(
             ProgressSnapshot(
                 ref: app.mediaRef(sourceID: sourceID, item: item),
@@ -398,38 +549,27 @@ struct ShortsFeedView: View {
     }
 
     private var lengthFallback: Double {
-        let value = pool.knownDuration()
-        return value.isFinite && value > 0 ? value : 1
+        let v = pool.knownDuration()
+        return v.isFinite && v > 0 ? v : 1
     }
 
     private func liveFraction(_ item: CatalogItem) -> Double {
-        let total = max(item.duration ?? lengthFallback, 0.01)
-        return min(1, max(0, seconds / total))
+        min(1, max(0, seconds / max(item.duration ?? lengthFallback, 0.01)))
     }
 
     private func savedFraction(_ item: CatalogItem) -> Double {
-        let total = max(item.duration ?? 1, 0.01)
-        return min(1, savedSeconds(item) / total)
+        min(1, savedSeconds(item) / max(item.duration ?? 1, 0.01))
     }
 
     private func savedSeconds(_ item: CatalogItem) -> Double {
-        guard let snapshot = app.progress(for: app.mediaRef(sourceID: sourceID, item: item)),
-              case .cinema(let current, _, _) = snapshot.payload else { return 0 }
-        return durationSeconds(current)
-    }
-
-    private func durationSeconds(_ duration: Duration) -> Double {
-        let parts = duration.components
-        return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        guard let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: item)),
+              case .cinema(let current, _, _) = snap.payload else { return 0 }
+        return Double(current.components.seconds) + Double(current.components.attoseconds) / 1e18
     }
 
     private func episodeLabel(_ item: CatalogItem) -> String {
-        if let episode = item.episode { return "\(episode)" }
+        if let ep = item.episode { return "\(ep)" }
         return item.title
-    }
-
-    private func symbolName(_ raw: String) -> String {
-        raw.contains(".") ? raw : "play.rectangle"
     }
 }
 

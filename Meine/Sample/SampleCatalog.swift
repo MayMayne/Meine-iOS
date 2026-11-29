@@ -5,19 +5,25 @@ enum SampleCatalog {
         SourceManifest(
             id: SourceID(rawValue: "meine.demo"),
             name: "Meine",
-            version: "1.0",
+            version: "2.0",
             updateURL: nil,
             passwordProtected: false,
             upstreams: [UpstreamDescriptor(id: "local", kind: .local, config: .object(["path": .string("bundle")]))],
             mirrors: [],
             home: SDUINode.vStack(children: [
-                .text(value: "Meine"),
-                .hero(itemIDs: ["film-song-bien", "novel-gio"]),
+                .hero(itemIDs: ["film-song-bien", "novel-gio", "music-mua-nhe"], aspectRatio: 1.72),
+                .hStack(children: [
+                    .segmentedPills(categories: ["Tất cả", "Truyện chữ", "Truyện tranh", "Nhạc", "Phim", "Shorts"]),
+                    .filterSheetTrigger(label: "Lọc", tags: ["Cổ phong", "Lossless", "Webtoon", "9:16"])
+                ], spacing: 10),
+                .parallaxBanner(itemID: "manga-mua", height: 126),
                 .grid(columns: 2, children: [
+                    .mediaCard(itemID: "novel-gio"),
                     .mediaCard(itemID: "manga-mua"),
                     .mediaCard(itemID: "music-mua-nhe"),
-                    .mediaCard(itemID: "short-01"),
-                    .mediaCard(itemID: "film-short-lantern")
+                    .mediaCard(itemID: "film-song-bien"),
+                    .mediaCard(itemID: "film-short-lantern"),
+                    .mediaCard(itemID: "short-01")
                 ])
             ], spacing: 16),
             catalog: items
@@ -33,12 +39,15 @@ enum SampleCatalog {
     static let novel = CatalogItem(
         id: "novel-gio",
         title: "Gió qua hiên trúc",
-        subtitle: "Một truyện ngắn tự viết cho Meine.",
+        subtitle: "Truyện chữ mẫu kèm hội thoại SSML & từ viết tắt kiểm thử dịch AI 4 lớp.",
         kind: .novel,
         symbol: "text.book.closed",
+        rating: 4.9,
+        badge: "EPUB · AI",
+        tags: ["Cổ phong", "Truyện chữ"],
         chapters: [
-            TextChapter(id: "c1", title: "Chương 1: Hiên vắng", body: novelChapter1),
-            TextChapter(id: "c2", title: "Chương 2: Mưa nhỏ", body: novelChapter2)
+            TextChapter(id: "c1", title: "Chương 1: Hiên vắng", body: novelChapter1, volumeTitle: "Quyển 1: Mùa mưa"),
+            TextChapter(id: "c2", title: "Chương 2: Mưa nhỏ", body: novelChapter2, volumeTitle: "Quyển 1: Mùa mưa")
         ],
         seriesID: "novel-gio",
         episode: 1,
@@ -48,9 +57,12 @@ enum SampleCatalog {
     static let manga = CatalogItem(
         id: "manga-mua",
         title: "Mưa trên mái ngói",
-        subtitle: "Tám trang vẽ trong máy.",
+        subtitle: "8 trang minh họa sẵn cho Webtoon 0px, Smart Invert Metal & Auto-Crop.",
         kind: .manga,
         symbol: "book.pages",
+        rating: 4.8,
+        badge: "WEBTOON",
+        tags: ["Webtoon", "Truyện tranh"],
         pageURLs: [],
         seriesID: "manga-mua",
         episode: 1,
@@ -60,12 +72,15 @@ enum SampleCatalog {
     static let music = CatalogItem(
         id: "music-mua-nhe",
         title: "Mưa nhẹ",
-        subtitle: "Bản nghe thử tổng hợp trong máy.",
+        subtitle: "Âm thanh tổng hợp Lossless WAV kèm lời TTML sáng từng âm tiết.",
         kind: .music,
         symbol: "music.note",
-        lyrics: sampleLRC,
-        duration: 8,
-        artist: "Meine",
+        rating: 4.9,
+        badge: "TTML · EQ",
+        tags: ["Lossless", "Nhạc"],
+        lyrics: sampleTTML,
+        duration: 12,
+        artist: "Meine Acoustic",
         seriesID: "album-hien",
         episode: 1,
         episodeTotal: 1
@@ -74,9 +89,12 @@ enum SampleCatalog {
     static let cinema = CatalogItem(
         id: "film-song-bien",
         title: "Sóng biển",
-        subtitle: "Phim mẫu không có tệp. Mở để xem trình phát.",
+        subtitle: "Phim mẫu sẵn phụ đề ASS/VTT, AirPlay, PiP & VideoToolbox/VLCKit.",
         kind: .cinema,
         symbol: "film",
+        rating: 4.7,
+        badge: "4K · SUB",
+        tags: ["Phim"],
         subtitles: sampleVTT,
         duration: 120,
         seriesID: "film-song",
@@ -86,10 +104,13 @@ enum SampleCatalog {
 
     static let shortFilm = CatalogItem(
         id: "film-short-lantern",
-        title: "Đèn lồng",
-        subtitle: "Phim ngắn cùng danh sách Sóng biển.",
+        title: "Đèn lồng cuối phố",
+        subtitle: "Phim ngắn nối tiếp Sóng biển — hỗ trợ gom Playlist & Album.",
         kind: .shortFilm,
         symbol: "film.stack",
+        rating: 4.6,
+        badge: "SHORT FILM",
+        tags: ["Phim"],
         duration: 90,
         seriesID: "film-song",
         episode: 2,
@@ -99,9 +120,12 @@ enum SampleCatalog {
     static let shorts1 = CatalogItem(
         id: "short-01",
         title: "Hiên chiều",
-        subtitle: "Một khoảnh khắc rất ngắn.",
+        subtitle: "Khoảnh khắc 9:16 mở đầu chuỗi 3 tập theo chuẩn PineDrama.",
         kind: .shorts,
         symbol: "rectangle.portrait",
+        rating: 4.8,
+        badge: "9:16",
+        tags: ["9:16", "Shorts"],
         duration: 15,
         seriesID: "shorts-hien",
         episode: 1,
@@ -109,10 +133,13 @@ enum SampleCatalog {
     )
     static let shorts2 = CatalogItem(
         id: "short-02",
-        title: "Mái ngói",
-        subtitle: "Mưa vừa tạnh.",
+        title: "Mái ngói sau mưa",
+        subtitle: "Mưa vừa tạnh, mặt sân còn soi bóng mây.",
         kind: .shorts,
         symbol: "rectangle.portrait",
+        rating: 4.8,
+        badge: "9:16",
+        tags: ["9:16", "Shorts"],
         duration: 15,
         seriesID: "shorts-hien",
         episode: 2,
@@ -121,9 +148,12 @@ enum SampleCatalog {
     static let shorts3 = CatalogItem(
         id: "short-03",
         title: "Đèn cuối phố",
-        subtitle: "Gió thổi tắt một ngọn.",
+        subtitle: "Gió thổi tắt một ngọn, phố nhỏ chìm vào tĩnh lặng.",
         kind: .shorts,
         symbol: "rectangle.portrait",
+        rating: 4.9,
+        badge: "9:16",
+        tags: ["9:16", "Shorts"],
         duration: 15,
         seriesID: "shorts-hien",
         episode: 3,
@@ -133,37 +163,51 @@ enum SampleCatalog {
     static let novelChapter1 = """
     Hiên trúc vắng người từ lúc chiều. Gió đi qua khe cửa, mang theo mùi mưa còn chưa rơi.
 
-    Chương 1 chỉ là một khoảng lặng. Có người ngồi xếp lại chồng sách, không đọc, chỉ nghe tiếng lá.
+    Chương 1 chỉ là một khoảng lặng. Có người ngồi xếp lại chồng sách, không đọc, chỉ nghe tiếng lá khẽ chạm vào mái ngói cũ.
 
-    "Cậu còn ở lại không?" giọng nói rất nhỏ, như sợ làm vỡ mặt nước trong chén.
+    "Cậu còn ở lại không?" giọng nói rất nhỏ, như sợ làm vỡ mặt nước trong chén trà.
 
-    Cậu gật. Ngoài sân, một con chim vừa đáp xuống thành giếng rồi lại bay đi. Không có gì lớn xảy ra, và đó là điều cậu cần.
+    Cậu gật đầu. Ngoài sân, một con chim vừa đáp xuống thành giếng rồi lại bay đi. Không có gì lớn xảy ra, và đó chính là điều cậu cần.
     """
 
     static let novelChapter2 = """
-    Mưa nhỏ bắt đầu lúc không ai để ý. Từng giọt gõ lên mái, đều, không vội.
+    Mưa nhỏ bắt đầu lúc không ai để ý. Từng giọt gõ lên mái, đều đặn, không vội vã.
 
-    Cậu viết một dòng rồi xóa. Viết lại. Lần này giữ.
+    Cậu viết một dòng rồi xóa. Viết lại. Lần này giữ nguyên.
 
     "Ngày mai mình đi." Người kia nói, không nhìn cậu. "Ko phải vì giận. Chỉ là đường khác."
 
-    Cậu muốn nói dc, nhưng nuốt lại. Mưa vẫn rơi. Trong ngăn kéo có một chiếc khóa cũ, không còn chìa.
+    Cậu muốn nói dc, nhưng nuốt lại. Mưa vẫn rơi ngoài hiên. Trong ngăn kéo có một chiếc khóa cũ, không còn chìa.
     """
 
-    static let sampleLRC = """
-    [00:00.50] Mưa nhẹ trên hiên
-    [00:02.00] Không cần nói thêm
-    [00:04.20] Gió biết đường về
-    [00:06.40] Mình ngồi đây thêm một chút
+    static let sampleTTML = """
+    <tt xmlns="http://www.w3.org/ns/ttml">
+      <body>
+        <div>
+          <p begin="00:00.40" end="00:03.10">
+            <span begin="00:00.40">Mưa</span> <span begin="00:00.95">nhẹ</span> <span begin="00:01.60">rơi</span> <span begin="00:02.20">trên</span> <span begin="00:02.60">hiên</span>
+          </p>
+          <p begin="00:03.20" end="00:06.00">
+            <span begin="00:03.20">Không</span> <span begin="00:03.80">cần</span> <span begin="00:04.40">nói</span> <span begin="00:05.10">thêm</span>
+          </p>
+          <p begin="00:06.20" end="00:09.00">
+            <span begin="00:06.20">Gió</span> <span begin="00:06.90">biết</span> <span begin="00:07.60">đường</span> <span begin="00:08.30">về</span>
+          </p>
+          <p begin="00:09.10" end="00:11.80">
+            <span begin="00:09.10">Mình</span> <span begin="00:09.60">ngồi</span> <span begin="00:10.20">đây</span> <span begin="00:10.80">thêm</span> <span begin="00:11.30">chút</span>
+          </p>
+        </div>
+      </body>
+    </tt>
     """
 
     static let sampleVTT = """
     WEBVTT
 
-    00:00:01.000 --> 00:00:04.000
-    Sóng vừa chạm bờ.
+    00:00:01.000 --> 00:00:04.500
+    Sóng vừa chạm bờ cát trắng.
 
-    00:00:05.000 --> 00:00:08.000
-    Không ai gọi tên mình.
+    00:00:05.000 --> 00:00:08.500
+    Không ai gọi tên mình giữa tiếng gió biển.
     """
 }

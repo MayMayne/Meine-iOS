@@ -1,119 +1,231 @@
 import CryptoKit
 import Foundation
+import UIKit
+
+// MARK: - Heuristic Regex Chapter & Volume Splitter (Section 5.1 Tier 2)
 
 enum HeuristicChapterSplitter {
+    static let volumePattern = #"^(Quyển|Tập|Phần|Book|Volume)\s+([0-9IVXLCDM]+|[一二三四五六七八九十]+)[\s:：\-\.]?(.*)$"#
+    static let chapterPattern = #"^(Chương|Hồi|Tiết|Thứ|Chapter|Chap)\s+([0-9IVXLCDM]+)[\s:：\-\.]?(.*)$"#
+
     static func split(_ text: String) -> [TextChapter] {
-        let patterns = [
-            #"^(Quyển|Tập|Phần|Book|Volume)\s+([0-9IVXLCDM]+|[一二三四五六七八九十]+)[\s:：\-\.](.*)?$"#,
-            #"^(Chương|Hồi|Tiết|Thứ|Chapter|Chap)\s+([0-9IVXLCDM]+)[\s:：\-\.](.*)?$"#
-        ]
-        let regexes: [NSRegularExpression] = patterns.compactMap {
-            try? NSRegularExpression(pattern: $0, options: [.anchorsMatchLines, .caseInsensitive])
-        }
-        guard !regexes.isEmpty else {
+        guard let volRegex = try? NSRegularExpression(pattern: volumePattern, options: [.anchorsMatchLines, .caseInsensitive]),
+              let chapRegex = try? NSRegularExpression(pattern: chapterPattern, options: [.anchorsMatchLines, .caseInsensitive]) else {
             return [TextChapter(id: "toan-van", title: "Toàn văn", body: text)]
         }
+
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
-        var hits: [(range: NSRange, title: String)] = []
-        for regex in regexes {
-            regex.enumerateMatches(in: text, options: [], range: full) { match, _, _ in
-                guard let match else { return }
-                let line = ns.substring(with: match.range).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !line.isEmpty else { return }
-                hits.append((match.range, line))
-            }
+
+        enum MarkerKind { case volume, chapter }
+        var hits: [(range: NSRange, title: String, kind: MarkerKind)] = []
+
+        volRegex.enumerateMatches(in: text, range: full) { match, _, _ in
+            guard let match else { return }
+            let line = ns.substring(with: match.range).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty { hits.append((match.range, line, .volume)) }
         }
+        chapRegex.enumerateMatches(in: text, range: full) { match, _, _ in
+            guard let match else { return }
+            let line = ns.substring(with: match.range).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty { hits.append((match.range, line, .chapter)) }
+        }
+
         hits.sort { $0.range.location < $1.range.location }
-        var unique: [(range: NSRange, title: String)] = []
+        var unique: [(range: NSRange, title: String, kind: MarkerKind)] = []
         var seen = Set<Int>()
         for hit in hits where seen.insert(hit.range.location).inserted {
             unique.append(hit)
         }
+
         guard !unique.isEmpty else {
             let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return [TextChapter(id: "toan-van", title: "Toàn văn", body: body.isEmpty ? text : body)]
         }
+
         var chapters: [TextChapter] = []
+        var activeVolume: String?
+
         for (index, hit) in unique.enumerated() {
             let bodyStart = hit.range.location + hit.range.length
             let bodyEnd = index + 1 < unique.count ? unique[index + 1].range.location : ns.length
             let length = max(0, bodyEnd - bodyStart)
             let body = ns.substring(with: NSRange(location: bodyStart, length: length))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let slug = NovelSlug.make(hit.title, index: index)
-            chapters.append(TextChapter(id: slug, title: hit.title, body: body))
+
+            if hit.kind == .volume {
+                activeVolume = hit.title
+                // If volume has introductory prose directly underneath, keep it as a chapter
+                if !body.isEmpty || unique.allSatisfy({ $0.kind == .volume }) {
+                    chapters.append(TextChapter(
+                        id: NovelSlug.make(hit.title, index: index),
+                        title: hit.title,
+                        body: body,
+                        volumeTitle: activeVolume
+                    ))
+                }
+            } else {
+                chapters.append(TextChapter(
+                    id: NovelSlug.make(hit.title, index: index),
+                    title: hit.title,
+                    body: body,
+                    volumeTitle: activeVolume
+                ))
+            }
         }
-        return chapters
+
+        return chapters.isEmpty ? [TextChapter(id: "toan-van", title: "Toàn văn", body: text)] : chapters
+    }
+
+    static func groupVolumes(_ chapters: [TextChapter]) -> [NovelVolume] {
+        var result: [NovelVolume] = []
+        for chapter in chapters {
+            let volName = chapter.volumeTitle ?? "Mục lục chính"
+            if let idx = result.firstIndex(where: { $0.title == volName }) {
+                result[idx].chapters.append(chapter)
+            } else {
+                result.append(NovelVolume(id: "vol-\(result.count)-\(volName)", title: volName, chapters: [chapter]))
+            }
+        }
+        return result
     }
 }
 
+// MARK: - EPUB 2 & EPUB 3 Hierarchical TOC Parser + Lazy Extraction (Section 5.1)
+
 enum EPUBTOCParser {
+    /// Parses an in-memory EPUB archive (supporting BOTH Store & Deflate entries via Apple Compression).
     static func chapters(fromEPUB data: Data) -> [TextChapter] {
-        guard let files = NovelStoredZIP.extract(data) else { return [] }
-        let opfPath = containerOPFPath(files: files)
-        let opf = opfPath.flatMap { files[$0] }.flatMap { String(data: $0, encoding: .utf8) }
+        guard let entries = try? ZIPStreamArchive.indexEntries(in: data) else { return [] }
+        let entryMap = Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0) })
+
+        func read(_ path: String) -> Data? {
+            if let e = entryMap[path] { return try? ZIPStreamArchive.readEntry(e, from: data) }
+            let clean = NovelPath.dropFragment(path).lowercased()
+            if let match = entries.first(where: { $0.name.lowercased() == clean || $0.name.lowercased().hasSuffix("/" + clean) }) {
+                return try? ZIPStreamArchive.readEntry(match, from: data)
+            }
+            return nil
+        }
+
+        let opfPath = containerOPFPath(entries: entries, read: read)
+        let opf = opfPath.flatMap(read).flatMap { String(data: $0, encoding: .utf8) }
         let base = opfPath.map { NovelPath.parent($0) } ?? ""
         let manifest = opf.map { parseManifest($0) } ?? [:]
         let spine = opf.map { parseSpine($0, manifest: manifest) } ?? []
-        let tocBytes = locateTOC(files: files, opf: opf, base: base)
-        let titles: [(href: String, title: String)] = tocBytes.flatMap { bytes in
-            guard let xml = String(data: bytes, encoding: .utf8) else { return [] }
-            if xml.contains("<navPoint") || xml.contains("navPoint") {
-                return parseNCX(xml)
-            }
-            return parseNav(xml)
-        } ?? []
-        if titles.isEmpty && spine.isEmpty { return [] }
+        let tocBytes = locateTOC(entries: entries, opf: opf, base: base, read: read)
+        let tocEntries = tocBytes.flatMap { parseTOCEntries($0) } ?? []
+
+        if tocEntries.isEmpty && spine.isEmpty { return [] }
+        let items: [(href: String, title: String, volume: String?)] = tocEntries.isEmpty
+            ? spine.enumerated().map { ($0.element, "Chương \($0.offset + 1)", nil) }
+            : tocEntries
+
         var chapters: [TextChapter] = []
-        let entries: [(href: String, title: String)] = titles.isEmpty
-            ? spine.enumerated().map { ("\($0.element)", "Chương \($0.offset + 1)") }
-            : titles
-        for (index, entry) in entries.enumerated() {
-            let resolved = NovelPath.resolve(entry.href, base: base)
-            let html = lookup(files: files, href: resolved) ?? lookup(files: files, href: entry.href)
+        for (index, item) in items.enumerated() {
+            let resolved = NovelPath.resolve(item.href, base: base)
+            let html = read(resolved) ?? read(item.href)
             let body = html.flatMap { String(data: $0, encoding: .utf8) }.map(NovelHTMLText.strip) ?? ""
-            let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let safeTitle = title.isEmpty ? "Chương \(index + 1)" : title
-            chapters.append(TextChapter(id: NovelSlug.make(safeTitle, index: index), title: safeTitle, body: body))
+            chapters.append(TextChapter(
+                id: NovelSlug.make(safeTitle, index: index),
+                title: safeTitle,
+                body: body,
+                volumeTitle: item.volume,
+                archiveEntryPath: resolved
+            ))
         }
         return chapters
     }
 
-    private static func containerOPFPath(files: [String: Data]) -> String? {
-        let key = files.keys.first { $0.lowercased().hasSuffix("meta-inf/container.xml") || $0.lowercased() == "meta-inf/container.xml" }
-        guard let key, let xml = String(data: files[key] ?? Data(), encoding: .utf8) else { return nil }
+    /// Lazy TOC indexing directly from an EPUB file on disk:
+    /// reads ONLY container.xml, OPF, and TOC without inflating any chapter XHTML into RAM.
+    static func lazyIndexChapters(at url: URL) throws -> [TextChapter] {
+        let entries = try ZIPStreamArchive.indexEntries(at: url)
+        let entryMap = Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0) })
+
+        func read(_ path: String) -> Data? {
+            if let e = entryMap[path] { return try? ZIPStreamArchive.readEntry(e, from: url) }
+            let clean = NovelPath.dropFragment(path).lowercased()
+            if let match = entries.first(where: { $0.name.lowercased() == clean || $0.name.lowercased().hasSuffix("/" + clean) }) {
+                return try? ZIPStreamArchive.readEntry(match, from: url)
+            }
+            return nil
+        }
+
+        let opfPath = containerOPFPath(entries: entries, read: read)
+        let opf = opfPath.flatMap(read).flatMap { String(data: $0, encoding: .utf8) }
+        let base = opfPath.map { NovelPath.parent($0) } ?? ""
+        let manifest = opf.map { parseManifest($0) } ?? [:]
+        let spine = opf.map { parseSpine($0, manifest: manifest) } ?? []
+        let tocBytes = locateTOC(entries: entries, opf: opf, base: base, read: read)
+        let tocEntries = tocBytes.flatMap { parseTOCEntries($0) } ?? []
+
+        let items: [(href: String, title: String, volume: String?)] = tocEntries.isEmpty
+            ? spine.enumerated().map { ($0.element, "Chương \($0.offset + 1)", nil) }
+            : tocEntries
+
+        return items.enumerated().map { index, item in
+            let resolved = NovelPath.resolve(item.href, base: base)
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeTitle = title.isEmpty ? "Chương \(index + 1)" : title
+            return TextChapter(
+                id: NovelSlug.make(safeTitle, index: index),
+                title: safeTitle,
+                body: "",
+                volumeTitle: item.volume,
+                archiveEntryPath: resolved
+            )
+        }
+    }
+
+    /// On-demand single-chapter inflation from an EPUB archive on disk.
+    static func loadChapterBody(entryPath: String, from epubURL: URL) -> String? {
+        guard let entries = try? ZIPStreamArchive.indexEntries(at: epubURL) else { return nil }
+        let clean = NovelPath.dropFragment(entryPath).lowercased()
+        guard let match = entries.first(where: {
+            $0.name.lowercased() == clean || $0.name.lowercased().hasSuffix("/" + clean)
+        }) else { return nil }
+        guard let data = try? ZIPStreamArchive.readEntry(match, from: epubURL),
+              let html = String(data: data, encoding: .utf8) else { return nil }
+        return NovelHTMLText.strip(html)
+    }
+
+    private static func containerOPFPath(entries: [ZIPEntry], read: (String) -> Data?) -> String? {
+        guard let match = entries.first(where: { $0.name.lowercased().hasSuffix("meta-inf/container.xml") }),
+              let data = read(match.name),
+              let xml = String(data: data, encoding: .utf8) else { return nil }
         return NovelXML.attr("full-path", in: xml)
     }
 
-    private static func locateTOC(files: [String: Data], opf: String?, base: String) -> Data? {
+    private static func locateTOC(entries: [ZIPEntry], opf: String?, base: String, read: (String) -> Data?) -> Data? {
         if let opf {
             if let href = NovelXML.attr("href", near: "application/x-dtbncx+xml", in: opf)
+                ?? NovelXML.attr("href", near: "properties=\"nav\"", in: opf)
                 ?? NovelXML.attr("href", near: "nav", in: opf) {
                 let path = NovelPath.resolve(href, base: base)
-                if let data = lookup(files: files, href: path) ?? lookup(files: files, href: href) {
-                    return data
-                }
+                if let data = read(path) ?? read(href) { return data }
             }
         }
-        let preferred = files.keys.first { key in
-            let lower = key.lowercased()
+        let preferred = entries.first {
+            let lower = $0.name.lowercased()
             return lower.hasSuffix("toc.ncx") || lower.hasSuffix("nav.xhtml") || lower.hasSuffix("nav.html")
         }
-        return preferred.flatMap { files[$0] }
+        return preferred.flatMap { read($0.name) }
     }
 
-    private static func lookup(files: [String: Data], href: String) -> Data? {
-        let clean = NovelPath.dropFragment(href)
-        if let hit = files[clean] { return hit }
-        let lower = clean.lowercased()
-        return files.first { $0.key.lowercased() == lower || $0.key.lowercased().hasSuffix("/" + lower) }?.value
+    private static func parseTOCEntries(_ data: Data) -> [(href: String, title: String, volume: String?)] {
+        guard let xml = String(data: data, encoding: .utf8) else { return [] }
+        if xml.contains("<navPoint") || xml.contains("navPoint") {
+            return parseNestedNCX(xml)
+        }
+        return parseNestedNav(xml)
     }
 
     private static func parseManifest(_ opf: String) -> [String: String] {
         var map: [String: String] = [:]
-        let pattern = #"<item\b[^>]*>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return map }
+        guard let regex = try? NSRegularExpression(pattern: #"<item\b[^>]*>"#, options: [.caseInsensitive]) else { return map }
         let ns = opf as NSString
         regex.enumerateMatches(in: opf, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
             guard let match else { return }
@@ -125,8 +237,7 @@ enum EPUBTOCParser {
     }
 
     private static func parseSpine(_ opf: String, manifest: [String: String]) -> [String] {
-        let pattern = #"<itemref\b[^>]*>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        guard let regex = try? NSRegularExpression(pattern: #"<itemref\b[^>]*>"#, options: [.caseInsensitive]) else { return [] }
         let ns = opf as NSString
         var hrefs: [String] = []
         regex.enumerateMatches(in: opf, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
@@ -138,38 +249,74 @@ enum EPUBTOCParser {
         return hrefs
     }
 
-    private static func parseNCX(_ xml: String) -> [(href: String, title: String)] {
-        let pattern = #"<navPoint\b[^>]*>[\s\S]*?</navPoint>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+    /// Parses nested EPUB 2 `<navPoint>` hierarchy, promoting parent nodes to `volume` titles.
+    private static func parseNestedNCX(_ xml: String) -> [(href: String, title: String, volume: String?)] {
+        let tokenPattern = #"(<navPoint\b[^>]*>|</navPoint>|<text\b[^>]*>[\s\S]*?</text>|<content\b[^>]*>)"#
+        guard let regex = try? NSRegularExpression(pattern: tokenPattern, options: [.caseInsensitive]) else { return [] }
         let ns = xml as NSString
-        var rows: [(href: String, title: String)] = []
-        regex.enumerateMatches(in: xml, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
-            guard let match else { return }
-            let block = ns.substring(with: match.range)
-            let title = NovelXML.text("text", in: block) ?? ""
-            let href = NovelXML.attr("src", in: block) ?? ""
-            guard !href.isEmpty else { return }
-            rows.append((href, title))
+        let matches = regex.matches(in: xml, range: NSRange(location: 0, length: ns.length))
+
+        struct Frame {
+            var title: String = ""
+            var href: String = ""
+            var hasChildren: Bool = false
         }
-        return rows
+
+        var stack: [Frame] = []
+        var results: [(href: String, title: String, volume: String?)] = []
+
+        for match in matches {
+            let token = ns.substring(with: match.range)
+            let lower = token.lowercased()
+            if lower.hasPrefix("<navpoint") {
+                if !stack.isEmpty { stack[stack.count - 1].hasChildren = true }
+                stack.append(Frame())
+            } else if lower.hasPrefix("<text") {
+                if !stack.isEmpty, stack[stack.count - 1].title.isEmpty {
+                    stack[stack.count - 1].title = NovelHTMLText.strip(token)
+                }
+            } else if lower.hasPrefix("<content") {
+                if !stack.isEmpty, stack[stack.count - 1].href.isEmpty {
+                    stack[stack.count - 1].href = NovelXML.attr("src", in: token) ?? ""
+                }
+            } else if lower.hasPrefix("</navpoint") {
+                guard let finished = stack.popLast() else { continue }
+                let parentVolume = stack.first?.title.isEmpty == false ? stack.first?.title : nil
+                if !finished.hasChildren, !finished.href.isEmpty {
+                    results.append((finished.href, finished.title, parentVolume))
+                } else if finished.hasChildren && !finished.href.isEmpty && results.last?.href != finished.href {
+                    // Container volume had children already emitted
+                }
+            }
+        }
+        return results
     }
 
-    private static func parseNav(_ xml: String) -> [(href: String, title: String)] {
+    /// Parses nested EPUB 3 `<ol>/<li>` navigation trees, capturing parent `<li>` labels as volume titles.
+    private static func parseNestedNav(_ xml: String) -> [(href: String, title: String, volume: String?)] {
         let pattern = #"<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)</a>"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
         let ns = xml as NSString
-        var rows: [(href: String, title: String)] = []
+        var rows: [(href: String, title: String, volume: String?)] = []
+        var activeVolume: String?
+        let volRegex = try? NSRegularExpression(pattern: HeuristicChapterSplitter.volumePattern, options: [.caseInsensitive])
+
         regex.enumerateMatches(in: xml, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
             guard let match, match.numberOfRanges >= 3 else { return }
             let href = ns.substring(with: match.range(at: 1))
-            let raw = ns.substring(with: match.range(at: 2))
-            let title = NovelHTMLText.strip(raw)
+            let title = NovelHTMLText.strip(ns.substring(with: match.range(at: 2)))
             guard !href.isEmpty else { return }
-            rows.append((href, title))
+            if let volRegex,
+               volRegex.firstMatch(in: title, range: NSRange(location: 0, length: (title as NSString).length)) != nil {
+                activeVolume = title
+            }
+            rows.append((href, title, activeVolume))
         }
         return rows
     }
 }
+
+// MARK: - Translation Cache Key (Section 5.2C)
 
 enum TranslationContinue {
     static func cacheKey(chapterID: String, original: String) -> String {
@@ -186,6 +333,8 @@ enum TranslationContinue {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 }
+
+// MARK: - TextKit 2 Character Anchor Lock (Section 5.3)
 
 enum CharacterAnchorLock {
     static func paragraphIndex(offset: Int, in paragraphs: [String]) -> Int {
@@ -209,14 +358,108 @@ enum CharacterAnchorLock {
         }
         return cursor
     }
+
+    /// Uses TextKit 2 (`NSTextContentStorage` + `NSTextLayoutManager`) to calculate exact
+    /// page index containing `anchorCharacterOffset` after text expansion from translation.
+    @MainActor
+    static func resolvedPageIndex(
+        anchorOffset: Int,
+        fullText: String,
+        pageSize: CGSize,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat
+    ) -> Int {
+        guard pageSize.width > 40, pageSize.height > 40, !fullText.isEmpty else { return 0 }
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = lineSpacing
+        let attributed = NSAttributedString(
+            string: fullText,
+            attributes: [
+                .font: UIFont.systemFont(ofSize: fontSize),
+                .paragraphStyle: style
+            ]
+        )
+        let contentStorage = NSTextContentStorage()
+        contentStorage.attributedString = attributed
+        let layoutManager = NSTextLayoutManager()
+        contentStorage.addTextLayoutManager(layoutManager)
+        let container = NSTextContainer(size: CGSize(width: pageSize.width, height: .greatestFiniteMagnitude))
+        layoutManager.textContainer = container
+
+        let clamped = min(max(anchorOffset, 0), max(attributed.length - 1, 0))
+        guard let location = contentStorage.location(contentStorage.documentRange.location, offsetBy: clamped) else {
+            return 0
+        }
+        layoutManager.ensureLayout(for: NSTextRange(location: contentStorage.documentRange.location, end: location) ?? contentStorage.documentRange)
+        if let fragment = layoutManager.textLayoutFragment(for: location) {
+            return max(0, Int(fragment.layoutFragmentFrame.minY / pageSize.height))
+        }
+        return 0
+    }
+}
+
+// MARK: - SSML Dialogue Parser for TTS Voice Modulation (Section 5.4)
+
+struct TTSSegment: Equatable, Sendable {
+    var text: String
+    var isDialogue: Bool
+    var pitchMultiplier: Float
+    var rateMultiplier: Float
+    var postDelay: TimeInterval
+}
+
+enum SSMLDialogueParser {
+    static func parse(_ paragraph: String, phoneticRules: [PhoneticRule] = []) -> [TTSSegment] {
+        let rewritten = PhoneticMiddleware.rewrite(paragraph, customRules: phoneticRules)
+        let pattern = #"([“"«「][^”"»」]+[”"»」])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.25)]
+        }
+
+        let ns = rewritten as NSString
+        let matches = regex.matches(in: rewritten, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else {
+            return [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.28)]
+        }
+
+        var segments: [TTSSegment] = []
+        var cursor = 0
+        for match in matches {
+            if match.range.location > cursor {
+                let narration = ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !narration.isEmpty {
+                    segments.append(TTSSegment(text: narration, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.22))
+                }
+            }
+            let quote = ns.substring(with: match.range)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "“”\"«»「」 ").union(.whitespacesAndNewlines))
+            if !quote.isEmpty {
+                segments.append(TTSSegment(text: quote, isDialogue: true, pitchMultiplier: 1.12, rateMultiplier: 0.90, postDelay: 0.32))
+            }
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < ns.length {
+            let tail = ns.substring(from: cursor).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                segments.append(TTSSegment(text: tail, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.28))
+            }
+        }
+        return segments.isEmpty ? [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.25)] : segments
+    }
 }
 
 enum NovelGenrePresets {
     static let genrePresets: [String] = [
         "Tiên Hiệp Cổ Phong",
-        "Đô Thị Hiện Đại"
+        "Đô Thị Hiện Đại",
+        "Cổ Trang Cung Đấu",
+        "Kỳ Ảo Tây Phương",
+        "Khoa Huyễn"
     ]
 }
+
+// MARK: - Private Helpers
 
 private enum NovelSlug {
     static func make(_ title: String, index: Int) -> String {
@@ -270,21 +513,13 @@ private enum NovelXML {
         let end = xml.index(range.upperBound, offsetBy: 240, limitedBy: xml.endIndex) ?? xml.endIndex
         return attr(name, in: String(xml[start..<end])) ?? attr(name, in: xml)
     }
-
-    static func text(_ tag: String, in xml: String) -> String? {
-        let pattern = "<\(tag)\\b[^>]*>([\\s\\S]*?)</\(tag)>"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-        let ns = xml as NSString
-        guard let match = regex.firstMatch(in: xml, range: NSRange(location: 0, length: ns.length)),
-              match.numberOfRanges >= 2 else { return nil }
-        return NovelHTMLText.strip(ns.substring(with: match.range(at: 1)))
-    }
 }
 
 private enum NovelHTMLText {
     static func strip(_ raw: String) -> String {
         var text = raw.replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
-        text = text.replacingOccurrences(of: "(?i)</p>", with: "\n", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?i)</p>", with: "\n\n", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?i)</(div|h[1-6]|li)>", with: "\n", options: .regularExpression)
         text = text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
         let named: [String: String] = [
             "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
@@ -292,67 +527,5 @@ private enum NovelHTMLText {
         ]
         for (key, value) in named { text = text.replacingOccurrences(of: key, with: value) }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
-private enum NovelStoredZIP {
-    static func extract(_ data: Data) -> [String: Data]? {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 22 else { return nil }
-        guard let eocd = findEOCD(bytes) else { return nil }
-        let count = intAt(bytes, eocd + 10, 2)
-        let centralOffset = intAt(bytes, eocd + 16, 4)
-        guard count >= 0, centralOffset >= 0, centralOffset < bytes.count else { return nil }
-        var files: [String: Data] = [:]
-        var cursor = centralOffset
-        for _ in 0..<count {
-            guard cursor + 46 <= bytes.count else { return files.isEmpty ? nil : files }
-            guard bytes[cursor] == 0x50, bytes[cursor + 1] == 0x4b, bytes[cursor + 2] == 0x01, bytes[cursor + 3] == 0x02 else {
-                return files.isEmpty ? nil : files
-            }
-            let method = intAt(bytes, cursor + 10, 2)
-            let compSize = intAt(bytes, cursor + 20, 4)
-            let nameLen = intAt(bytes, cursor + 28, 2)
-            let extraLen = intAt(bytes, cursor + 30, 2)
-            let commentLen = intAt(bytes, cursor + 32, 2)
-            let localOffset = intAt(bytes, cursor + 42, 4)
-            let nameStart = cursor + 46
-            let nameEnd = nameStart + nameLen
-            guard nameLen >= 0, nameEnd <= bytes.count else { return files.isEmpty ? nil : files }
-            let name = String(bytes: bytes[nameStart..<nameEnd], encoding: .utf8) ?? ""
-            cursor = nameEnd + extraLen + commentLen
-            guard method == 0 else { continue }
-            guard localOffset >= 0, localOffset + 30 <= bytes.count else { continue }
-            guard bytes[localOffset] == 0x50, bytes[localOffset + 1] == 0x4b else { continue }
-            let localName = intAt(bytes, localOffset + 26, 2)
-            let localExtra = intAt(bytes, localOffset + 28, 2)
-            let dataStart = localOffset + 30 + localName + localExtra
-            let dataEnd = dataStart + compSize
-            guard dataStart >= 0, dataEnd <= bytes.count, dataEnd >= dataStart else { continue }
-            if name.hasSuffix("/") || name.isEmpty { continue }
-            files[name] = Data(bytes[dataStart..<dataEnd])
-        }
-        return files
-    }
-
-    private static func findEOCD(_ bytes: [UInt8]) -> Int? {
-        let minStart = max(0, bytes.count - 22 - 65535)
-        var index = bytes.count - 22
-        while index >= minStart {
-            if bytes[index] == 0x50, bytes[index + 1] == 0x4b, bytes[index + 2] == 0x05, bytes[index + 3] == 0x06 {
-                return index
-            }
-            index -= 1
-        }
-        return nil
-    }
-
-    private static func intAt(_ bytes: [UInt8], _ offset: Int, _ length: Int) -> Int {
-        guard offset >= 0, offset + length <= bytes.count else { return -1 }
-        var value = 0
-        for shift in 0..<length {
-            value |= Int(bytes[offset + shift]) << (8 * shift)
-        }
-        return value
     }
 }

@@ -22,17 +22,24 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Meine dùng camera để đọc mã QR nguồn do bạn đưa.</string>
+	<string>Meine dùng camera để quét mã QR nguồn và danh sách phát công khai.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Meine dùng Face ID để mở nguồn đã khóa trên máy này.</string>
+	<string>Meine dùng Face ID để mở khóa nguồn riêng tư và kho danh sách mã hóa trên thiết bị này.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Meine kết nối máy TTS trong mạng cục bộ khi bạn tự nhập địa chỉ.</string>
+	<string>Meine kết nối máy chủ AI và TTS trong mạng LAN nội bộ khi bạn tự cấu hình địa chỉ IP.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Meine dùng thư viện ảnh khi bạn chọn ảnh cá nhân làm nền trình phát nhạc.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Meine lưu thẻ lời bài hát vào Ảnh khi bạn chia sẻ.</string>
+	<string>Meine lưu thiệp trích dẫn lời bài hát vào Ảnh khi bạn chia sẻ.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>processing</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>

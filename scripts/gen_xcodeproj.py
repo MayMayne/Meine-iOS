@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Text-first Xcode project for Meine. File-system synchronized (Xcode 16+)."""
+"""Text-first Xcode project for Meine v2. File-system synchronized (Xcode 16+) with VLCKitSPM."""
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,12 +14,8 @@ PRODUCT, TEST_PRODUCT, G_ROOT, G_PROD = (hid(i) for i in range(8, 12))
 CL_PROJ, CL_TGT, CL_TEST = hid(12), hid(13), hid(14)
 CFG_PD, CFG_PR, CFG_TD, CFG_TR, CFG_TED, CFG_TER = (hid(i) for i in range(15, 21))
 TEST_TARGET, TEST_DEP, TEST_PROXY, EXCEPTIONS = hid(21), hid(22), hid(23), hid(24)
-
-APP_EXC = """
-				exceptions = (
-					{EXCEPTIONS} /* Exceptions for "Meine" folder in "Synchronize Root Group" */,
-				);
-""".replace("{EXCEPTIONS}", EXCEPTIONS)
+TEST_SOURCES, TEST_FRAMEWORKS, TEST_RESOURCES = hid(25), hid(26), hid(27)
+PKG_REF, PKG_PROD, PKG_BF = hid(28), hid(29), hid(30)
 
 pbx = f"""// !$*UTF8*$!
 {{
@@ -28,6 +24,10 @@ pbx = f"""// !$*UTF8*$!
 	}};
 	objectVersion = 70;
 	objects = {{
+
+/* Begin PBXBuildFile section */
+		{PKG_BF} /* VLCKitSPM in Frameworks */ = {{isa = PBXBuildFile; productRef = {PKG_PROD} /* VLCKitSPM */; }};
+/* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
 		{TEST_PROXY} /* PBXContainerItemProxy */ = {{
@@ -66,13 +66,16 @@ pbx = f"""// !$*UTF8*$!
 		}};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
-/* Begin PBXFileReference section */
-		{PRODUCT} /* Meine.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Meine.app; sourceTree = BUILT_PRODUCTS_DIR; }};
-		{TEST_PRODUCT} /* MeineTests.xctest */ = {{isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MeineTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; }};
-/* End PBXFileReference section */
-
 /* Begin PBXFrameworksBuildPhase section */
 		{FRAMEWORKS} /* Frameworks */ = {{
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				{PKG_BF} /* VLCKitSPM in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		}};
+		{TEST_FRAMEWORKS} /* Frameworks */ = {{
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -80,6 +83,11 @@ pbx = f"""// !$*UTF8*$!
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
 /* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXFileReference section */
+		{PRODUCT} /* Meine.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Meine.app; sourceTree = BUILT_PRODUCTS_DIR; }};
+		{TEST_PRODUCT} /* MeineTests.xctest */ = {{isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MeineTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; }};
+/* End PBXFileReference section */
 
 /* Begin PBXGroup section */
 		{G_ROOT} = {{
@@ -120,6 +128,7 @@ pbx = f"""// !$*UTF8*$!
 			);
 			name = Meine;
 			packageProductDependencies = (
+				{PKG_PROD} /* VLCKitSPM */,
 			);
 			productName = Meine;
 			productReference = {PRODUCT} /* Meine.app */;
@@ -129,9 +138,9 @@ pbx = f"""// !$*UTF8*$!
 			isa = PBXNativeTarget;
 			buildConfigurationList = {CL_TEST} /* Build configuration list for PBXNativeTarget "MeineTests" */;
 			buildPhases = (
-				{hid(25)} /* Sources */,
-				{hid(26)} /* Frameworks */,
-				{hid(27)} /* Resources */,
+				{TEST_SOURCES} /* Sources */,
+				{TEST_FRAMEWORKS} /* Frameworks */,
+				{TEST_RESOURCES} /* Resources */,
 			);
 			buildRules = (
 			);
@@ -177,6 +186,9 @@ pbx = f"""// !$*UTF8*$!
 				vi,
 			);
 			mainGroup = {G_ROOT};
+			packageReferences = (
+				{PKG_REF} /* XCRemoteSwiftPackageReference "vlckit-spm" */,
+			);
 			productRefGroup = {G_PROD} /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -195,7 +207,7 @@ pbx = f"""// !$*UTF8*$!
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
-		{hid(27)} /* Resources */ = {{
+		{TEST_RESOURCES} /* Resources */ = {{
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -212,7 +224,7 @@ pbx = f"""// !$*UTF8*$!
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
-		{hid(25)} /* Sources */ = {{
+		{TEST_SOURCES} /* Sources */ = {{
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -228,16 +240,6 @@ pbx = f"""// !$*UTF8*$!
 			targetProxy = {TEST_PROXY} /* PBXContainerItemProxy */;
 		}};
 /* End PBXTargetDependency section */
-
-/* Begin PBXFrameworksBuildPhase test */
-		{hid(26)} /* Frameworks */ = {{
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		}};
-/* End extra */
 
 /* Begin XCBuildConfiguration section */
 		{CFG_PD} /* Debug */ = {{
@@ -289,28 +291,16 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Meine/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Meine;
-				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Meine dùng camera để đọc mã QR nguồn do bạn đưa.";
-				INFOPLIST_KEY_NSFaceIDUsageDescription = "Meine dùng Face ID để mở nguồn đã khóa trên máy này.";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Meine kết nối máy TTS trong mạng cục bộ khi bạn tự nhập địa chỉ.";
-				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Meine lưu thẻ lời bài hát vào Ảnh khi bạn chia sẻ.";
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
-				INFOPLIST_KEY_UIBackgroundModes = "audio";
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -332,28 +322,16 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Meine/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Meine;
-				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Meine dùng camera để đọc mã QR nguồn do bạn đưa.";
-				INFOPLIST_KEY_NSFaceIDUsageDescription = "Meine dùng Face ID để mở nguồn đã khóa trên máy này.";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Meine kết nối máy TTS trong mạng cục bộ khi bạn tự nhập địa chỉ.";
-				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Meine lưu thẻ lời bài hát vào Ảnh khi bạn chia sẻ.";
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
-				INFOPLIST_KEY_UIBackgroundModes = "audio";
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -374,9 +352,15 @@ pbx = f"""// !$*UTF8*$!
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Meine.app/Meine";
@@ -393,9 +377,15 @@ pbx = f"""// !$*UTF8*$!
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Meine.app/Meine";
@@ -433,6 +423,25 @@ pbx = f"""// !$*UTF8*$!
 			defaultConfigurationName = Release;
 		}};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		{PKG_REF} /* XCRemoteSwiftPackageReference "vlckit-spm" */ = {{
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/virtualox/vlckit-spm";
+			requirement = {{
+				kind = exactVersion;
+				version = "4.0.0-alpha.21";
+			}};
+		}};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		{PKG_PROD} /* VLCKitSPM */ = {{
+			isa = XCSwiftPackageProductDependency;
+			package = {PKG_REF} /* XCRemoteSwiftPackageReference "vlckit-spm" */;
+			productName = VLCKitSPM;
+		}};
+/* End XCSwiftPackageProductDependency section */
 	}};
 	rootObject = {PROJECT} /* Project object */;
 }}
@@ -534,3 +543,4 @@ SCHEME.mkdir(parents=True, exist_ok=True)
 print("wrote", PROJ / "project.pbxproj")
 print("TARGET", TARGET)
 print("TEST", TEST_TARGET)
+print("VLCKIT_PKG", PKG_REF)

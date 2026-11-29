@@ -1,8 +1,10 @@
 import XCTest
+@testable import Meine
 
 final class MeineLogicTests: XCTestCase {
     func testPaletteHasTwelveAndIndigo() {
         XCTAssertEqual(Palette12.allHex.count, 12)
+        XCTAssertEqual(Palette12.swatches.count, 12)
         XCTAssertTrue(Palette12.allHex.contains("#4B0082"))
     }
 
@@ -20,6 +22,16 @@ final class MeineLogicTests: XCTestCase {
         let rgb = color.resolvedRGB()
         XCTAssertEqual(rgb.r, rgb.g, accuracy: 0.02)
         XCTAssertEqual(rgb.g, rgb.b, accuracy: 0.02)
+    }
+
+    func testAchromaticColorsNeverTintRed() {
+        for hex in ["#FFFFFF", "#000000", "#808080"] {
+            let color = HSBColor(baseHex: hex, saturation: 1.0, brightness: 0.5)
+            let rgb = color.resolvedRGB()
+            XCTAssertEqual(rgb.r, 0.5, accuracy: 0.001)
+            XCTAssertEqual(rgb.g, 0.5, accuracy: 0.001)
+            XCTAssertEqual(rgb.b, 0.5, accuracy: 0.001)
+        }
     }
 
     func testBrightnessZeroOnRedIsLightInk() {
@@ -64,10 +76,13 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(TimeCodes.format(5), "00:05")
     }
 
-    func testChapterSplitAndAnchor() {
-        let text = "Mở đầu\n\nChương 1: Hiên\nMột dòng.\n\nChương 2: Mưa\nHai dòng."
+    func testChapterSplitHierarchyAndAnchor() {
+        let text = "Quyển 1: Khởi đầu\n\nChương 1: Hiên\nMột dòng.\n\nChương 2: Mưa\nHai dòng."
         let chapters = HeuristicChapterSplitter.split(text)
         XCTAssertGreaterThanOrEqual(chapters.count, 2)
+        XCTAssertEqual(chapters.first?.volumeTitle, "Quyển 1: Khởi đầu")
+        let volumes = HeuristicChapterSplitter.groupVolumes(chapters)
+        XCTAssertEqual(volumes.first?.title, "Quyển 1: Khởi đầu")
         let paragraphs = ["aaaa", "bbbb"]
         XCTAssertEqual(CharacterAnchorLock.paragraphIndex(offset: 0, in: paragraphs), 0)
         XCTAssertEqual(CharacterAnchorLock.offsetFor(paragraphIndex: 1, in: paragraphs), 5)
@@ -79,8 +94,15 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(TranslationContinue.shouldSkip(storyID: "s", chapterID: "c1", original: "other", cacheKeys: [key]))
     }
 
-    func testPhoneticRewrite() {
+    func testPhoneticRewriteAndSSMLDialogue() {
         XCTAssertEqual(PhoneticMiddleware.rewrite("mình ko dc đi"), "mình không được đi")
+        let custom = [PhoneticRule(source: "Tần Trần", replacement: "Tần Chần")]
+        XCTAssertEqual(PhoneticMiddleware.rewrite("Tần Trần ko sợ", customRules: custom), "Tần Chần không sợ")
+        let segs = SSMLDialogueParser.parse("Cậu nói: \"Ngày mai mình đi.\" rồi im lặng.")
+        XCTAssertEqual(segs.count, 3)
+        XCTAssertFalse(segs[0].isDialogue)
+        XCTAssertTrue(segs[1].isDialogue)
+        XCTAssertGreaterThan(segs[1].pitchMultiplier, 1.0)
     }
 
     func testTapZones() {
@@ -97,20 +119,28 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertLessThan(rect.width, 10)
     }
 
-    func testLyricParserAndSleepFade() {
+    func testLyricParserTTMLAndSleepFade() {
         let lines = LyricParser.parse("[00:01.00] Xin chào\n[00:03.50] Meine")
         XCTAssertEqual(lines.count, 2)
         XCTAssertEqual(lines[0].text, "Xin chào")
+
+        let ttmlLines = LyricParser.parse(SampleCatalog.sampleTTML)
+        XCTAssertEqual(ttmlLines.count, 4)
+        XCTAssertGreaterThanOrEqual(ttmlLines[0].words.count, 4)
+        XCTAssertEqual(ttmlLines[0].words[0].text, "Mưa")
+
         let start = Date(timeIntervalSince1970: 0)
         XCTAssertEqual(SleepFade.gain(now: start, fadeStarted: nil), 1, accuracy: 0.001)
         XCTAssertEqual(SleepFade.gain(now: start.addingTimeInterval(30), fadeStarted: start), 0.5, accuracy: 0.02)
         XCTAssertEqual(SleepFade.gain(now: start.addingTimeInterval(60), fadeStarted: start), 0, accuracy: 0.02)
     }
 
-    func testSourceImportQRAndDrive() {
-        let json = #"{"id":"demo","name":"Demo","version":"1","passwordProtected":false,"upstreams":[{"id":"a","kind":"rest","config":{"url":"https://example.com"}}],"mirrors":[],"catalog":[]}"#
-        let manifest = try? SourceImporter.importRawJSON(json)
-        XCTAssertEqual(manifest?.id.rawValue, "demo")
+    func testSourceImportQRDriveAndSDUIv2() throws {
+        let json = #"{"id":"demo","name":"Demo","version":"2","passwordProtected":false,"upstreams":[{"id":"a","kind":"rest","config":{"url":"https://example.com"}}],"mirrors":[],"home":{"type":"vStack","children":[{"type":"segmentedPills","categories":["Tất cả","Phim"]},{"type":"filterSheetTrigger","label":"Lọc","tags":["4K"]},{"type":"parallaxBanner","itemID":"x","height":120},{"type":"glassCard","children":[{"type":"text","value":"Xin chào"}]}]},"catalog":[]}"#
+        let manifest = try SourceImporter.importRawJSON(json)
+        XCTAssertEqual(manifest.id.rawValue, "demo")
+        XCTAssertNotNil(manifest.home)
+
         let b64 = Data(json.utf8).base64EncodedString()
         XCTAssertEqual(try SourceImporter.importQRPayload(b64).name, "Demo")
         XCTAssertThrowsError(try SourceImporter.importRawJSON("{"))
@@ -134,18 +164,45 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertThrowsError(try BackupCodec.restore(data: data, pin: "9999"))
     }
 
-    func testAspectFitAndSubtitles() {
+    func testAspectFitSubtitlesAndASS() {
         let rect = AspectFitCalculator.fittedRect(video: CGSize(width: 16, height: 9), container: CGSize(width: 19.5, height: 9))
         XCTAssertEqual(rect.height, 9, accuracy: 0.01)
         XCTAssertLessThan(rect.width, 19.5)
+
         let cues = SubtitleParser.parse("WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nSóng vừa chạm bờ.\n")
         XCTAssertEqual(cues.first?.text, "Sóng vừa chạm bờ.")
+
+        let ass = """
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:02.50,0:00:05.00,Default,,0,0,0,,{\\i1}Xin chào\\NMeine{\\i0}
+        """
+        let assCues = SubtitleParser.parse(ass)
+        XCTAssertEqual(assCues.count, 1)
+        XCTAssertEqual(assCues[0].text, "Xin chào\nMeine")
+        XCTAssertEqual(assCues[0].start, 2.5, accuracy: 0.01)
+
         XCTAssertTrue(IntroOutroHint.showIntroSkip(current: 12))
         XCTAssertFalse(IntroOutroHint.showIntroSkip(current: 0.2))
         XCTAssertTrue(IntroOutroHint.inCredits(current: 96, duration: 100))
     }
 
-    func testAI429DoesNotCallSecondHost() async throws {
+    func testAI429DoesNotCallSecondHostAndBuildsNativeGeminiClaude() async throws {
+        let ctx = StoryAIContext(
+            storyID: "s1",
+            glossary: [:],
+            glossaryEntries: [GlossaryEntry(original: "林风", translated: "Lâm Phong", pronoun: "Ta/Ngươi")],
+            genrePrompt: "Tiên hiệp",
+            customPrompt: "Giữ âm Hán-Việt",
+            negative: ["tiếng lóng"]
+        )
+        let geminiBody = AIRequestBuilder.geminiBody(segments: ["Hello"], context: ctx)
+        XCTAssertNotNil(geminiBody["systemInstruction"])
+        XCTAssertNotNil(geminiBody["contents"])
+        let claudeBody = AIRequestBuilder.claudeBody(segments: ["Hello"], context: ctx, model: "claude-sonnet-4-20250514")
+        XCTAssertNotNil(claudeBody["system"])
+        XCTAssertNotNil(claudeBody["messages"])
+
         let client = AIGatewayClient.shared
         await client.resetTrace()
         await client.setConfig(AIGatewayConfig(provider: .openAICompatible, baseURL: "https://primary.example", model: "m", apiKey: "k"))
@@ -153,13 +210,33 @@ final class MeineLogicTests: XCTestCase {
             (429, Data("nope".utf8))
         }
         do {
-            _ = try await client.translate(segments: ["hello"], context: .empty(storyID: "s"))
+            _ = try await client.translate(segments: ["hello"], context: ctx)
             XCTFail("should throw")
         } catch let error as AIGatewayError {
             XCTAssertEqual(error, .rateLimited(http: 429))
         }
         let hosts = await client.hostsTouched()
         XCTAssertEqual(hosts, ["primary.example"])
+    }
+
+    func testDeflateStreamCompressionRoundTrip() throws {
+        let sample = Data(String(repeating: "Meine zero-extraction Tachimanga CBZ stream test! ", count: 40).utf8)
+        guard let deflated = ZIPStreamArchive.deflateRaw(sample) else {
+            return XCTFail("deflateRaw failed")
+        }
+        XCTAssertLessThan(deflated.count, sample.count)
+        let inflated = try ZIPStreamArchive.inflateRawDeflate(deflated, expectedSize: sample.count)
+        XCTAssertEqual(inflated, sample)
+    }
+
+    func testLocalFolderFilenameConventions() {
+        let movie = LocalFolderScanner.parseFilename("Dao_Kinh_Hoang (2024).mkv")
+        XCTAssertEqual(movie.title, "Dao Kinh Hoang")
+        XCTAssertEqual(movie.year, 2024)
+
+        let ep = LocalFolderScanner.parseFilename("S02E14.mp4")
+        XCTAssertEqual(ep.season, 2)
+        XCTAssertEqual(ep.episode, 14)
     }
 
     func testShortsPoolCountIsOne() {

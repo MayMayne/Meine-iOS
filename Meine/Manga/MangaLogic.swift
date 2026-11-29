@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import UIKit
 
 enum ReadingMode: String, Codable, CaseIterable {
     case webtoon
@@ -21,13 +22,23 @@ enum ReadingMode: String, Codable, CaseIterable {
         self == .singleHorizontalRTL
     }
 
+    var symbol: String {
+        switch self {
+        case .webtoon: return "arrow.up.and.down.text.horizontal"
+        case .singleVertical: return "rectangle.portrait.on.rectangle.portrait"
+        case .singleHorizontalLTR: return "arrow.right.doc.on.clipboard"
+        case .singleHorizontalRTL: return "book.pages"
+        case .dualPage: return "rectangle.split.2x1"
+        }
+    }
+
     var accessibilityName: String {
         switch self {
-        case .webtoon: return "Webtoon"
-        case .singleVertical: return "Một trang dọc"
-        case .singleHorizontalLTR: return "Lật ngang trái sang phải"
-        case .singleHorizontalRTL: return "Lật ngang phải sang trái"
-        case .dualPage: return "Hai trang"
+        case .webtoon: return "Webtoon dọc (0px)"
+        case .singleVertical: return "Trang đơn dọc (Snap)"
+        case .singleHorizontalLTR: return "Trang đơn ngang (Trái → Phải)"
+        case .singleHorizontalRTL: return "Trang đơn ngang (Phải → Trái)"
+        case .dualPage: return "Trang đôi (Ngang / iPad)"
         }
     }
 }
@@ -40,10 +51,10 @@ enum TapZonePreset: String, Codable, CaseIterable {
 
     var accessibilityName: String {
         switch self {
-        case .leftRight: return "Trái phải"
-        case .outerEdges: return "Hai mép"
-        case .lShape: return "Hình chữ L"
-        case .kindle: return "Kindle"
+        case .leftRight: return "Trái / Phải"
+        case .outerEdges: return "Viền ngoài"
+        case .lShape: return "Chữ L"
+        case .kindle: return "Kindle (80% Next)"
         }
     }
 }
@@ -67,9 +78,9 @@ enum TapZoneMap {
         let clampedY = min(max(y, 0), height)
         switch preset {
         case .kindle:
-            if clampedX > width * 0.8 { return .next }
             if clampedX < width * 0.2 { return .previous }
-            return .menu
+            if clampedY < height * 0.18 && clampedX <= width * 0.8 { return .menu }
+            return .next
         case .leftRight:
             if clampedX < width * 0.35 { return .previous }
             if clampedX > width * 0.65 { return .next }
@@ -167,6 +178,186 @@ enum MangaAutoCrop {
         let cropHeight = max(1, maxY - minY + 1)
         return CGRect(x: minX, y: minY, width: cropWidth, height: cropHeight)
     }
+
+    /// Crops white margins from an actual UIImage scan using a fast downsampled luminance pass.
+    static func cropWhitespace(from image: UIImage, threshold: UInt8 = 242) -> UIImage {
+        guard let cgImage = image.cgImage else { return image }
+        let origW = cgImage.width
+        let origH = cgImage.height
+        guard origW > 32, origH > 32 else { return image }
+
+        let sampleW = min(origW, 200)
+        let sampleH = max(1, Int(Double(origH) * Double(sampleW) / Double(origW)))
+        var pixels = [UInt8](repeating: 255, count: sampleW * sampleH)
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW,
+            space: graySpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return image }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+
+        let box = contentRect(width: sampleW, height: sampleH) { x, y in
+            pixels[y * sampleW + x] >= threshold
+        }
+        guard box.width >= CGFloat(sampleW) * 0.25, box.height >= CGFloat(sampleH) * 0.25 else {
+            return image
+        }
+        let scaleX = CGFloat(origW) / CGFloat(sampleW)
+        let scaleY = CGFloat(origH) / CGFloat(sampleH)
+        let cropRect = CGRect(
+            x: max(0, floor(box.origin.x * scaleX)),
+            y: max(0, floor(box.origin.y * scaleY)),
+            width: min(CGFloat(origW), ceil(box.width * scaleX)),
+            height: min(CGFloat(origH), ceil(box.height * scaleY))
+        ).intersection(CGRect(x: 0, y: 0, width: origW, height: origH))
+
+        guard let cropped = cgImage.cropping(to: cropRect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+    }
+}
+
+/// 5-page-ahead Ring-Buffer asynchronous image loader & decoder for zero-extraction CBZ/ZIP,
+/// local image folders, and remote page URLs. Evicts distant pages automatically to stay <60 MB RAM.
+actor MangaRingBufferCache {
+    static let prefetchAhead = 5
+    static let retainBehind = 2
+
+    private var archiveURL: URL?
+    private var archiveEntries: [ZIPEntry] = []
+    private var pageURLs: [String] = []
+    private var decoded: [Int: UIImage] = [:]
+    private var croppedDecoded: [Int: UIImage] = [:]
+    private var inFlight: [Int: Task<UIImage?, Never>] = [:]
+
+    func configure(archivePath: String?, pageURLs: [String]) -> Int {
+        decoded.removeAll()
+        croppedDecoded.removeAll()
+        for task in inFlight.values { task.cancel() }
+        inFlight.removeAll()
+        self.pageURLs = pageURLs
+
+        if let archivePath, !archivePath.isEmpty {
+            let url = URL(fileURLWithPath: archivePath)
+            if let entries = try? ZIPStreamArchive.sortedImageEntries(at: url), !entries.isEmpty {
+                self.archiveURL = url
+                self.archiveEntries = entries
+                return entries.count
+            }
+        }
+        self.archiveURL = nil
+        self.archiveEntries = []
+        return pageURLs.count
+    }
+
+    func totalPages() -> Int {
+        if !archiveEntries.isEmpty { return archiveEntries.count }
+        return pageURLs.count
+    }
+
+    func image(at index: Int, autoCrop: Bool) async -> UIImage? {
+        if autoCrop, let cached = croppedDecoded[index] {
+            return cached
+        }
+        if !autoCrop, let cached = decoded[index] {
+            return cached
+        }
+
+        let baseImage: UIImage?
+        if let existing = decoded[index] {
+            baseImage = existing
+        } else if let running = inFlight[index] {
+            baseImage = await running.value
+        } else {
+            let task = makeDecodeTask(for: index)
+            inFlight[index] = task
+            baseImage = await task.value
+            inFlight[index] = nil
+            if let baseImage {
+                decoded[index] = baseImage
+            }
+        }
+
+        guard let baseImage else { return nil }
+        if autoCrop {
+            let cropped = MangaAutoCrop.cropWhitespace(from: baseImage)
+            croppedDecoded[index] = cropped
+            return cropped
+        }
+        return baseImage
+    }
+
+    /// Prefetches the next 5 pages in background and evicts pages outside the ring window.
+    func updateWindow(around current: Int, autoCrop: Bool) {
+        let count = totalPages()
+        guard count > 0 else { return }
+        let low = max(0, current - Self.retainBehind)
+        let high = min(count - 1, current + Self.prefetchAhead)
+        let validRange = low...high
+
+        // Evict distant pages immediately to keep RAM low
+        for key in decoded.keys where !validRange.contains(key) {
+            decoded.removeValue(forKey: key)
+            croppedDecoded.removeValue(forKey: key)
+        }
+        for (key, task) in inFlight where !validRange.contains(key) {
+            task.cancel()
+            inFlight.removeValue(forKey: key)
+        }
+
+        // Schedule prefetch for next 5 pages
+        for idx in (current + 1)...high where idx < count {
+            if decoded[idx] == nil && inFlight[idx] == nil {
+                let task = makeDecodeTask(for: idx)
+                inFlight[idx] = task
+                Task { [weak self] in
+                    let img = await task.value
+                    await self?.storePrefetched(img, at: idx, autoCrop: autoCrop)
+                }
+            }
+        }
+    }
+
+    private func storePrefetched(_ img: UIImage?, at index: Int, autoCrop: Bool) {
+        inFlight[index] = nil
+        guard let img else { return }
+        decoded[index] = img
+        if autoCrop {
+            croppedDecoded[index] = MangaAutoCrop.cropWhitespace(from: img)
+        }
+    }
+
+    private func makeDecodeTask(for index: Int) -> Task<UIImage?, Never> {
+        let archURL = archiveURL
+        let entry = archiveEntries.indices.contains(index) ? archiveEntries[index] : nil
+        let rawURL = pageURLs.indices.contains(index) ? pageURLs[index] : nil
+
+        return Task.detached(priority: .userInitiated) {
+            if let archURL, let entry {
+                guard let data = try? ZIPStreamArchive.readEntry(entry, from: archURL) else { return nil }
+                return UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
+            }
+            guard let rawURL, let url = MediaLocator.url(for: rawURL) else { return nil }
+            if url.isFileURL {
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
+            }
+            let cacheKey = "manga:\(rawURL.hashValue)"
+            if let cached = await LRUDiskCache.shared.get(key: cacheKey),
+               let img = UIImage(data: cached) {
+                return img.preparingForDisplay() ?? img
+            }
+            guard let (data, response) = try? await URLSession.shared.data(from: url),
+                  (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
+                  let img = UIImage(data: data) else { return nil }
+            try? await LRUDiskCache.shared.put(key: cacheKey, data: data)
+            return img.preparingForDisplay() ?? img
+        }
+    }
 }
 
 enum MangaPageSynth {
@@ -174,17 +365,16 @@ enum MangaPageSynth {
 
     static func ink(for index: Int) -> (red: Double, green: Double, blue: Double) {
         let palette: [(Double, Double, Double)] = [
-            (0.16, 0.18, 0.24),
-            (0.22, 0.16, 0.20),
-            (0.14, 0.20, 0.22),
-            (0.24, 0.20, 0.14),
-            (0.18, 0.16, 0.26),
-            (0.12, 0.18, 0.16),
-            (0.26, 0.14, 0.16),
-            (0.18, 0.22, 0.16)
+            (0.95, 0.96, 0.98),
+            (0.93, 0.95, 0.97),
+            (0.96, 0.94, 0.92),
+            (0.92, 0.95, 0.96),
+            (0.95, 0.93, 0.96),
+            (0.93, 0.96, 0.94),
+            (0.97, 0.94, 0.94),
+            (0.94, 0.96, 0.93)
         ]
-        let safe = palette.isEmpty ? (0.2, 0.2, 0.2) : palette[index % palette.count]
-        return safe
+        return palette[index % palette.count]
     }
 }
 
@@ -207,7 +397,7 @@ enum MangaOrientationLock: String, CaseIterable, Identifiable {
         switch self {
         case .portrait: return "Khóa dọc"
         case .landscape: return "Khóa ngang"
-        case .sensor: return "Theo cảm biến"
+        case .sensor: return "Xoay theo cảm biến"
         }
     }
 }

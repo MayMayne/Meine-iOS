@@ -4,41 +4,48 @@ import UIKit
 struct MangaReaderView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     let sourceID: SourceID
     let item: CatalogItem
 
+    @State private var ringCache = MangaRingBufferCache()
+    @State private var resolvedPageCount = 0
     @State private var mode: ReadingMode = .webtoon
     @State private var zonePreset: TapZonePreset = .kindle
     @State private var pageIndex = 0
     @State private var webtoonOffset: CGFloat = 0
-    @State private var gap: Double = 0
+    @State private var scrollPosition = ScrollPosition(edge: .top)
+    @State private var webtoonGap: Double = 0
+    @State private var horizontalPadding: Double = 0
     @State private var chromeVisible = true
+
+    // Contextual drawers
     @State private var modeDrawer = false
     @State private var zoneDrawer = false
     @State private var filterDrawer = false
     @State private var scrollDrawer = false
+
+    // Metal GPU Filters & Auto-Crop
     @State private var smartInvert = false
-    @State private var unsharp = false
+    @State private var enhanceUnsharp = false
     @State private var autoCrop = false
     @State private var orientation: MangaOrientationLock = .sensor
+
+    // Auto-scroll & Timer & Hold-to-fast-scroll
     @State private var autoscroll = false
-    @State private var scrollSpeed: Double = 48
+    @State private var fastScrollHeld = false
+    @State private var scrollSpeed: Double = 56
     @State private var stopMinutes: Int?
     @State private var remainingSeconds: Int = 0
-    @State private var tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     @State private var didRestore = false
 
-    private var pages: [String] {
-        item.pageURLs
-    }
-
     private var pageCount: Int {
-        pages.isEmpty ? MangaPageSynth.placeholderCount : pages.count
+        resolvedPageCount > 0 ? resolvedPageCount : MangaPageSynth.placeholderCount
     }
 
-    private var usesWebtoonProgress: Bool {
-        mode == .webtoon
+    private var hasExternalMedia: Bool {
+        resolvedPageCount > 0
     }
 
     var body: some View {
@@ -46,21 +53,19 @@ struct MangaReaderView: View {
             let size = proxy.size
             ZStack {
                 app.theme.backgroundColor.ignoresSafeArea()
-                content(in: size)
-                    .ignoresSafeArea()
-                tapCatcher(in: size)
-                    .padding(.horizontal, chromeVisible ? 24 : 0)
-                    .padding(.vertical, chromeVisible ? 56 : 0)
+                stage(in: size)
+                tapAndHoldOverlay(in: size)
                     .allowsHitTesting(!modeDrawer && !zoneDrawer && !filterDrawer && !scrollDrawer)
                 if chromeVisible {
                     chrome
+                        .transition(.opacity)
                 }
                 if let stopMinutes, autoscroll {
                     timerBadge(minutes: stopMinutes)
                 }
             }
         }
-        .background(app.theme.backgroundColor)
+        .background(app.theme.backgroundColor.ignoresSafeArea())
         .background(MangaOrientationHost(lock: orientation))
         .statusBarHidden(!chromeVisible)
         .toolbar(.hidden, for: .navigationBar)
@@ -68,174 +73,204 @@ struct MangaReaderView: View {
         .contextualDrawer(isPresented: $zoneDrawer) { zoneDrawerContent }
         .contextualDrawer(isPresented: $filterDrawer) { filterDrawerContent }
         .contextualDrawer(isPresented: $scrollDrawer) { scrollDrawerContent }
-        .onAppear(perform: restore)
-        .onDisappear(perform: persist)
-        .onChange(of: pageIndex) { _, _ in persist() }
-        .onChange(of: webtoonOffset) { _, _ in persist() }
+        .task { await bootstrap() }
+        .task { await periodicAutosave() }
+        .task(id: autoscroll || fastScrollHeld) { await runAutoScrollLoop() }
+        .task(id: autoscroll && stopMinutes != nil) { await runCountdownTimer() }
+        .onChange(of: pageIndex) { _, newIdx in
+            Task { await ringCache.updateWindow(around: newIdx, autoCrop: autoCrop) }
+            persist()
+        }
         .onChange(of: mode) { _, newMode in
-            HapticTap.light()
+            HapticTap.selection()
             if newMode != .webtoon {
                 autoscroll = false
             }
             persist()
         }
-        .onReceive(tick) { _ in
-            advanceAutoscroll()
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background || phase == .inactive { persist() }
+        }
+        .onDisappear {
+            autoscroll = false
+            fastScrollHeld = false
+            persist()
         }
     }
+
+    // MARK: - Reading Stages
 
     @ViewBuilder
-    private func content(in size: CGSize) -> some View {
-        let dual = mode == .dualPage && size.width > 700
+    private func stage(in size: CGSize) -> some View {
+        let dual = mode == .dualPage && size.width > 640
         Group {
             if mode == .webtoon {
-                webtoonStack(width: size.width)
+                webtoonStage(size: size)
             } else if dual {
-                dualPager(size: size)
-            } else if mode.isHorizontal {
-                horizontalPager(size: size)
+                dualSpreadStage(size: size)
+            } else if mode == .singleVertical {
+                singleVerticalStage(size: size)
             } else {
-                verticalPager(size: size)
+                horizontalPagerStage(size: size)
             }
         }
-        .modifier(MangaFilterStyle(invert: smartInvert, unsharp: unsharp))
+        .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhanceUnsharp))
     }
 
-    private func webtoonStack(width: CGFloat) -> some View {
-        MangaWebtoonScroll(
-            pageCount: pageCount,
-            width: width,
-            spacing: gap,
-            offset: $webtoonOffset,
-            autoscroll: autoscroll,
-            speed: scrollSpeed
-        ) { index in
-            pageView(index: index, fill: false)
-                .frame(width: width)
+    private func webtoonStage(size: CGSize) -> some View {
+        let contentWidth = max(120, size.width - CGFloat(horizontalPadding * 2))
+        return ScrollView(.vertical, showsIndicators: false) {
+            LazyVStack(spacing: webtoonGap) {
+                ForEach(0..<pageCount, id: \.self) { index in
+                    pageSlot(index: index, width: contentWidth, height: nil)
+                        .onAppear {
+                            pageIndex = index
+                            Task { await ringCache.updateWindow(around: index, autoCrop: autoCrop) }
+                        }
+                }
+            }
+            .padding(.horizontal, horizontalPadding)
+            .frame(maxWidth: .infinity)
         }
+        .scrollPosition($scrollPosition)
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentOffset.y
+        } action: { _, newY in
+            webtoonOffset = max(0, newY)
+        }
+        .ignoresSafeArea()
     }
 
-    private func horizontalPager(size: CGSize) -> some View {
+    /// Native iOS 18 vertical page-snapping reader (replaces broken 90-degree rotated TabView).
+    private func singleVerticalStage(size: CGSize) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            LazyVStack(spacing: 0) {
+                ForEach(0..<pageCount, id: \.self) { index in
+                    pageSlot(index: index, width: max(120, size.width - CGFloat(horizontalPadding * 2)), height: size.height)
+                        .frame(width: size.width, height: size.height)
+                        .id(index)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollTargetBehavior(.paging)
+        .scrollPosition(id: Binding<Int?>(
+            get: { pageIndex },
+            set: { if let val = $0 { pageIndex = min(max(val, 0), max(pageCount - 1, 0)) } }
+        ))
+        .ignoresSafeArea()
+    }
+
+    private func horizontalPagerStage(size: CGSize) -> some View {
         let indices = mode.reversesDirection ? Array((0..<pageCount).reversed()) : Array(0..<pageCount)
-        return TabView(selection: horizontalSelection) {
+        return TabView(selection: Binding(
+            get: { min(max(pageIndex, 0), max(pageCount - 1, 0)) },
+            set: { pageIndex = min(max($0, 0), max(pageCount - 1, 0)) }
+        )) {
             ForEach(indices, id: \.self) { index in
-                pageView(index: index, fill: autoCrop)
+                pageSlot(index: index, width: max(120, size.width - CGFloat(horizontalPadding * 2)), height: size.height)
                     .frame(width: size.width, height: size.height)
                     .tag(index)
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
         .environment(\.layoutDirection, mode.reversesDirection ? .rightToLeft : .leftToRight)
+        .ignoresSafeArea()
     }
 
-    private var horizontalSelection: Binding<Int> {
-        Binding(
-            get: { min(max(pageIndex, 0), max(pageCount - 1, 0)) },
-            set: { pageIndex = min(max($0, 0), max(pageCount - 1, 0)) }
-        )
-    }
-
-    private func verticalPager(size: CGSize) -> some View {
-        TabView(selection: horizontalSelection) {
-            ForEach(0..<pageCount, id: \.self) { index in
-                pageView(index: index, fill: autoCrop)
-                    .frame(width: size.width, height: size.height)
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: size.height, height: size.width)
-                    .tag(index)
-            }
-        }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        .frame(width: size.height, height: size.width)
-        .rotationEffect(.degrees(90))
-        .frame(width: size.width, height: size.height)
-    }
-
-    private func dualPager(size: CGSize) -> some View {
+    private func dualSpreadStage(size: CGSize) -> some View {
         let spreads = stride(from: 0, to: pageCount, by: 2).map { $0 }
-        return TabView(selection: spreadSelection) {
+        let halfW = max(100, (size.width - CGFloat(horizontalPadding * 2)) / 2)
+        return TabView(selection: Binding(
+            get: { min((pageIndex / 2) * 2, max(pageCount - 1, 0)) },
+            set: { pageIndex = min(max($0, 0), max(pageCount - 1, 0)) }
+        )) {
             ForEach(spreads, id: \.self) { start in
                 HStack(spacing: 0) {
                     let left = mode.reversesDirection ? start + 1 : start
                     let right = mode.reversesDirection ? start : start + 1
-                    dualSlot(index: left, width: size.width / 2, height: size.height)
-                    dualSlot(index: right, width: size.width / 2, height: size.height)
+                    dualSlot(index: left, width: halfW, height: size.height)
+                    dualSlot(index: right, width: halfW, height: size.height)
                 }
                 .environment(\.layoutDirection, .leftToRight)
                 .tag(start)
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
-    }
-
-    private var spreadSelection: Binding<Int> {
-        Binding(
-            get: {
-                let start = (pageIndex / 2) * 2
-                return min(start, max(pageCount - 1, 0))
-            },
-            set: { pageIndex = min(max($0, 0), max(pageCount - 1, 0)) }
-        )
+        .ignoresSafeArea()
     }
 
     @ViewBuilder
     private func dualSlot(index: Int, width: CGFloat, height: CGFloat) -> some View {
-        if index >= 0, index < pageCount {
-            pageView(index: index, fill: autoCrop)
+        if index >= 0 && index < pageCount {
+            pageSlot(index: index, width: width, height: height)
                 .frame(width: width, height: height)
         } else {
-            app.theme.backgroundColor
-                .frame(width: width, height: height)
+            app.theme.backgroundColor.frame(width: width, height: height)
         }
     }
 
     @ViewBuilder
-    private func pageView(index: Int, fill: Bool) -> some View {
-        let fit: ContentMode = fill ? .fill : .fit
-        if pages.isEmpty {
-            MangaSynthPage(index: index, total: pageCount, crop: autoCrop)
-                .aspectRatio(2.0 / 3.0, contentMode: fit)
-                .clipped()
+    private func pageSlot(index: Int, width: CGFloat, height: CGFloat?) -> some View {
+        if hasExternalMedia {
+            MangaCachedPageView(
+                cache: ringCache,
+                index: index,
+                autoCrop: autoCrop,
+                width: width,
+                height: height
+            )
         } else {
-            MangaRemotePage(reference: pages[index], fill: fill)
+            MangaSynthPage(index: index, total: pageCount, crop: autoCrop)
+                .frame(width: width, height: height ?? (width * 1.48))
+                .clipped()
         }
     }
 
-    private func tapCatcher(in size: CGSize) -> some View {
+    // MARK: - Tap Zones & Hold-to-Fast-Scroll
+
+    private func tapAndHoldOverlay(in size: CGSize) -> some View {
         Color.clear
             .contentShape(Rectangle())
-            .gesture(
-                LongPressGesture(minimumDuration: 0.45)
+            .padding(.horizontal, chromeVisible ? 20 : 0)
+            .padding(.vertical, chromeVisible ? 72 : 0)
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.35)
                     .onEnded { _ in
-                        HapticTap.light()
-                        autoscroll = true
-                        scrollDrawer = true
-                        if stopMinutes == nil {
-                            armTimer(minutes: 15)
-                        }
+                        HapticTap.medium()
+                        fastScrollHeld = true
                     }
             )
             .simultaneousGesture(
-                SpatialTapGesture(coordinateSpace: .global)
+                DragGesture(minimumDistance: 0)
+                    .onEnded { _ in
+                        if fastScrollHeld { fastScrollHeld = false }
+                    }
+            )
+            .simultaneousGesture(
+                SpatialTapGesture(coordinateSpace: .local)
                     .onEnded { value in
-                        let origin = value.location
+                        if fastScrollHeld {
+                            fastScrollHeld = false
+                            return
+                        }
                         let action = TapZoneMap.action(
                             preset: zonePreset,
-                            x: origin.x,
-                            y: origin.y,
+                            x: value.location.x,
+                            y: value.location.y,
                             width: size.width,
                             height: size.height
                         )
                         HapticTap.light()
-                        apply(action)
+                        handleTap(action)
                     }
             )
     }
 
-    private func apply(_ action: TapZoneAction) {
+    private func handleTap(_ action: TapZoneAction) {
         switch action {
         case .menu:
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(MeineMotion.quickState) {
                 chromeVisible.toggle()
             }
         case .next:
@@ -246,421 +281,533 @@ struct MangaReaderView: View {
     }
 
     private func step(forward: Bool) {
+        if mode == .webtoon {
+            let delta: CGFloat = forward ? 520 : -520
+            scrollPosition.scrollTo(y: max(0, webtoonOffset + delta))
+            return
+        }
         let delta = forward ? 1 : -1
-        let stride = (mode == .dualPage) ? 2 : 1
-        let next = pageIndex + (delta * stride)
-        pageIndex = min(max(next, 0), max(pageCount - 1, 0))
+        let strideStep = (mode == .dualPage) ? 2 : 1
+        pageIndex = min(max(pageIndex + delta * strideStep, 0), max(pageCount - 1, 0))
     }
+
+    // MARK: - Floating Liquid Glass Chrome (Icon-First)
 
     private var chrome: some View {
         VStack {
-            HStack(spacing: 10) {
-                IconButton(systemName: "xmark", tooltip: "Đóng") {
-                    HapticTap.light()
-                    persist()
-                    dismiss()
-                }
+            HStack(spacing: 4) {
                 IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
-                    HapticTap.light()
                     persist()
                     dismiss()
                 }
-                Spacer(minLength: 0)
-                pageCapsule
-                IconButton(systemName: "rectangle.split.2x1", tooltip: "Chế độ đọc") {
-                    HapticTap.light()
+                Spacer(minLength: 4)
+                Text("\(min(pageIndex + 1, pageCount)) / \(pageCount)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(app.theme.inkColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(app.theme.primaryColor.opacity(0.24), in: Capsule())
+                    .accessibilityLabel("Trang \(min(pageIndex + 1, pageCount)) trên \(pageCount)")
+                Spacer(minLength: 4)
+                IconButton(systemName: "rectangle.split.2x1", tooltip: "Chế độ đọc & Màu HSB") {
                     modeDrawer = true
                 }
-                IconButton(systemName: "hand.tap", tooltip: "Vùng chạm") {
-                    HapticTap.light()
+                IconButton(systemName: "hand.tap", tooltip: "Bản đồ vùng chạm") {
                     zoneDrawer = true
                 }
             }
-            Spacer(minLength: 0)
-            HStack(spacing: 10) {
-                IconButton(systemName: "crop", tooltip: "Bộ lọc") {
-                    HapticTap.light()
-                    filterDrawer = true
-                }
-                IconButton(systemName: autoscroll ? "timer" : "timer", tooltip: "Tự cuộn") {
-                    HapticTap.light()
-                    scrollDrawer = true
-                }
-                IconButton(
-                    systemName: vaulted ? "bookmark.fill" : "bookmark",
-                    tooltip: vaulted ? "Bỏ khỏi kho" : "Lưu vào kho"
-                ) {
-                    HapticTap.light()
-                    app.toggleVault(sourceID: sourceID, item: item)
-                    app.showHUD(vaulted ? "Đã lưu vào kho" : "Đã bỏ khỏi kho")
-                }
-                Spacer(minLength: 0)
-                IconButton(systemName: "circle.lefthalf.filled", tooltip: "Nền chủ đề") {
-                    HapticTap.light()
-                    app.showHUD("Đang dùng nền chủ đề")
-                }
-            }
-        }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 12)
-    }
-
-    private var pageCapsule: some View {
-        Text("\(min(pageIndex + 1, pageCount))/\(pageCount)")
-            .font(.caption.monospacedDigit().weight(.semibold))
             .foregroundStyle(app.theme.inkColor)
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(app.theme.backgroundColor.opacity(0.82), in: Capsule())
-            .accessibilityLabel("Trang \(min(pageIndex + 1, pageCount)) trên \(pageCount)")
+            .padding(.vertical, 4)
+            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                IconButton(
+                    systemName: "crop",
+                    tooltip: "Bộ lọc Metal & Cắt viền",
+                    isActive: smartInvert || enhanceUnsharp || autoCrop
+                ) {
+                    filterDrawer = true
+                }
+                IconButton(
+                    systemName: "timer",
+                    tooltip: "Tự cuộn & Hẹn giờ tắt",
+                    isActive: autoscroll
+                ) {
+                    scrollDrawer = true
+                }
+                Spacer()
+                if item.localArchivePath != nil {
+                    Image(systemName: "doc.zipper")
+                        .font(.caption)
+                        .foregroundStyle(app.theme.activeColor)
+                        .accessibilityLabel("Đọc stream không giải nén")
+                }
+                IconButton(
+                    systemName: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
+                    tooltip: "Thư viện riêng",
+                    isActive: app.inVault(sourceID: sourceID, item: item)
+                ) {
+                    app.toggleVault(sourceID: sourceID, item: item)
+                }
+            }
+            .foregroundStyle(app.theme.inkColor)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+        }
     }
 
     private func timerBadge(minutes: Int) -> some View {
         VStack {
             HStack {
-                Spacer(minLength: 0)
-                HStack(spacing: 4) {
+                Spacer()
+                HStack(spacing: 5) {
                     Image(systemName: "timer")
-                    Text("\(max(remainingSeconds, 0))")
+                    Text(TimeCodes.format(Double(remainingSeconds)))
                         .monospacedDigit()
                 }
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(app.theme.inkColor)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(app.theme.primaryColor.opacity(0.9), in: Capsule())
-                .accessibilityLabel("Còn \(max(remainingSeconds, 0)) giây, hẹn \(minutes) phút")
-                .padding(.trailing, 28)
-                .padding(.top, 56)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(app.theme.activeColor, in: Capsule())
+                .padding(.trailing, 20)
+                .padding(.top, chromeVisible ? 68 : 16)
+                .accessibilityLabel("Tự dừng sau \(TimeCodes.format(Double(remainingSeconds))), hẹn \(minutes) phút")
             }
-            Spacer(minLength: 0)
+            Spacer()
         }
         .allowsHitTesting(false)
     }
 
+    // MARK: - In-Context Drawers
+
     private var modeDrawerContent: some View {
-        MangaDrawerShell(title: "Chế độ") {
+        @Bindable var theme = app.theme
+        return VStack(alignment: .leading, spacing: 18) {
+            Text("Chế độ đọc & Hiển thị")
+                .font(.headline)
+
             ForEach(ReadingMode.allCases, id: \.self) { reading in
+                let active = reading == mode
                 Button {
-                    HapticTap.light()
+                    HapticTap.selection()
                     mode = reading
                 } label: {
-                    Label(reading.accessibilityName, systemImage: reading == mode ? "checkmark.circle.fill" : "circle")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 12) {
+                        Image(systemName: reading.symbol)
+                            .frame(width: 24)
+                            .foregroundStyle(active ? app.theme.activeColor : app.theme.inkColor)
+                        Text(reading.accessibilityName)
+                            .font(.subheadline.weight(active ? .semibold : .regular))
+                            .foregroundStyle(app.theme.inkColor)
+                        Spacer()
+                        Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(active ? app.theme.activeColor : app.theme.secondaryInkColor)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .background(
+                        active ? app.theme.primaryColor.opacity(0.22) : app.theme.elevatedSurfaceColor.opacity(0.5),
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    )
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(app.theme.inkColor)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Đệm lề ngang (Padding)")
+                    Spacer()
+                    Text("\(Int(horizontalPadding)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $horizontalPadding, in: 0...48, step: 2)
+                    .tint(app.theme.activeColor)
+
+                if mode == .webtoon {
+                    HStack {
+                        Text("Khoảng cách giữa mảnh ảnh")
+                        Spacer()
+                        Text("\(Int(webtoonGap)) px").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Slider(value: $webtoonGap, in: 0...24, step: 1)
+                        .tint(app.theme.activeColor)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Khóa hướng màn hình")
+                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
+                    ForEach(MangaOrientationLock.allCases) { lock in
+                        let selected = orientation == lock
+                        Button {
+                            HapticTap.selection()
+                            orientation = lock
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: lock.symbol)
+                                Text(lock.accessibilityName)
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .background(
+                                selected ? app.theme.primaryColor.opacity(0.28) : app.theme.elevatedSurfaceColor.opacity(0.55),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider()
+
+            Text("Màu nền (12 màu HSB)")
+                .font(.subheadline.weight(.semibold))
+            HSBColorMatrixView(color: $theme.background) {
+                app.persistSoon()
             }
         }
     }
 
     private var zoneDrawerContent: some View {
-        MangaDrawerShell(title: "Vùng chạm") {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Bản đồ vùng chạm")
+                .font(.headline)
+
+            // Live visual preview of the selected tap-zone layout
+            TapZonePreviewCard(preset: zonePreset, accent: app.theme.activeColor, primary: app.theme.primaryColor)
+                .frame(height: 150)
+
             ForEach(TapZonePreset.allCases, id: \.self) { preset in
+                let selected = preset == zonePreset
                 Button {
-                    HapticTap.light()
+                    HapticTap.selection()
                     zonePreset = preset
                 } label: {
-                    Label(preset.accessibilityName, systemImage: preset == zonePreset ? "checkmark.circle.fill" : "circle")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack {
+                        Text(preset.accessibilityName)
+                            .font(.subheadline.weight(selected ? .semibold : .regular))
+                        Spacer()
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(selected ? app.theme.activeColor : app.theme.secondaryInkColor)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .background(
+                        selected ? app.theme.primaryColor.opacity(0.22) : app.theme.elevatedSurfaceColor.opacity(0.5),
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    )
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(app.theme.inkColor)
             }
         }
     }
 
     private var filterDrawerContent: some View {
-        MangaDrawerShell(title: "Bộ lọc") {
-            Toggle("Đảo màu thông minh", isOn: $smartInvert)
-            Text("Đảo màu áp dụng ColorInvert cho nền ít sắc.")
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Tăng tốc đồ họa Metal")
+                .font(.headline)
+
+            Toggle("Smart Invert Shader (Đọc đêm giữ màu da)", isOn: $smartInvert)
+                .tint(app.theme.activeColor)
+            Text("Shader GPU đảo nền giấy trắng sang đen OLED nhưng bảo toàn tông màu da và tranh màu.")
                 .font(.caption)
-                .foregroundStyle(app.theme.inkColor.opacity(0.7))
-            Toggle("Làm nét", isOn: $unsharp)
-            Toggle("Tự cắt viền", isOn: $autoCrop)
-            Text("Khoảng cách webtoon")
+                .foregroundStyle(.secondary)
+
+            Toggle("Enhance Filter (Unsharp Mask tăng nét)", isOn: $enhanceUnsharp)
+                .tint(app.theme.activeColor)
+
+            Toggle("Tự động cắt viền trắng (Auto-Crop)", isOn: $autoCrop)
+                .tint(app.theme.activeColor)
+            Text("Quét biên ảnh để loại bỏ viền trắng thừa, mở rộng khung tranh sát chiều ngang màn hình.")
                 .font(.caption)
-                .foregroundStyle(app.theme.inkColor)
-            Slider(value: $gap, in: 0...24, step: 1) {
-                Text("Khoảng cách")
-            }
-            HStack {
-                ForEach(MangaOrientationLock.allCases) { lock in
-                    Button {
-                        HapticTap.light()
-                        orientation = lock
-                    } label: {
-                        Image(systemName: lock.symbol)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(
-                                orientation == lock ? app.theme.primaryColor.opacity(0.35) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: app.theme.corner, style: .continuous)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(lock.accessibilityName)
-                    .foregroundStyle(app.theme.inkColor)
-                }
-            }
+                .foregroundStyle(.secondary)
         }
-        .tint(app.theme.primaryColor)
     }
 
     private var scrollDrawerContent: some View {
-        MangaDrawerShell(title: "Tự cuộn") {
-            Toggle("Đang cuộn", isOn: $autoscroll)
-            Text("Tốc độ")
-                .font(.caption)
-                .foregroundStyle(app.theme.inkColor)
-            Slider(value: $scrollSpeed, in: 12...180, step: 4) {
-                Text("Tốc độ")
-            }
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Tự động cuộn & Hẹn giờ tắt")
+                .font(.headline)
+
+            Toggle("Bật tự cuộn", isOn: $autoscroll)
+                .tint(app.theme.activeColor)
+
             HStack {
+                Text("Tốc độ cuộn")
+                Spacer()
+                Text("\(Int(scrollSpeed)) pt/s").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Slider(value: $scrollSpeed, in: 16...200, step: 4)
+                .tint(app.theme.activeColor)
+
+            Text("Hẹn giờ dừng tự cuộn (tránh ngủ quên)")
+                .font(.subheadline.weight(.semibold))
+
+            HStack(spacing: 8) {
                 ForEach(MangaAutoscrollStop.allCases) { chip in
+                    let active = stopMinutes == chip.minutes
                     Button {
-                        HapticTap.light()
-                        armTimer(minutes: chip.minutes)
+                        HapticTap.selection()
+                        stopMinutes = chip.minutes
+                        remainingSeconds = chip.minutes * 60
                         autoscroll = true
                     } label: {
-                        Text("\(chip.minutes)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
+                        Text("\(chip.minutes)p")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .background(
-                                stopMinutes == chip.minutes ? app.theme.primaryColor : app.theme.inkColor.opacity(0.12),
+                                active ? app.theme.activeColor : app.theme.primaryColor.opacity(0.22),
                                 in: Capsule()
                             )
+                            .foregroundStyle(active ? .white : app.theme.inkColor)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Dừng sau \(chip.minutes) phút")
-                    .foregroundStyle(app.theme.inkColor)
+                    .accessibilityLabel("Dừng tự cuộn sau \(chip.minutes) phút")
                 }
             }
-        }
-        .tint(app.theme.primaryColor)
-    }
 
-    private var vaulted: Bool {
-        app.inVault(sourceID: sourceID, item: item)
-    }
-
-    private func armTimer(minutes: Int) {
-        stopMinutes = minutes
-        remainingSeconds = minutes * 60
-    }
-
-    private func advanceAutoscroll() {
-        guard autoscroll else { return }
-        if mode != .webtoon {
-            let interval = max(1, Int(90 / max(scrollSpeed, 12)))
-            if remainingSeconds % interval == 0 {
-                step(forward: true)
+            if stopMinutes != nil {
+                Button("Hủy hẹn giờ") {
+                    stopMinutes = nil
+                    remainingSeconds = 0
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(app.theme.activeColor)
             }
-        }
-        guard stopMinutes != nil else { return }
-        remainingSeconds = max(0, remainingSeconds - 1)
-        if remainingSeconds == 0 {
-            autoscroll = false
-            stopMinutes = nil
-            app.showHUD("Đã dừng tự cuộn")
+
+            Text("Mẹo: Nhấn giữ lên trang truyện bất kỳ lúc nào để cuộn nhanh liên tục.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
-    private var mediaRef: MediaRef {
-        app.mediaRef(sourceID: sourceID, item: item)
+    // MARK: - Lifecycle, Loops & Progress
+
+    private func bootstrap() async {
+        let count = await ringCache.configure(archivePath: item.localArchivePath, pageURLs: item.pageURLs)
+        resolvedPageCount = count
+        restore()
+        await ringCache.updateWindow(around: pageIndex, autoCrop: autoCrop)
     }
 
     private func restore() {
         guard !didRestore else { return }
         didRestore = true
-        guard let snapshot = app.progress(for: mediaRef) else { return }
+        let ref = app.mediaRef(sourceID: sourceID, item: item)
+        guard let snapshot = app.progress(for: ref) else { return }
         switch snapshot.payload {
-        case .mangaPaged(let page, let total):
-            let clampedTotal = max(total, 1)
-            let resolved = min(max(page, 0), pageCount - 1)
-            if clampedTotal == pageCount || page < pageCount {
-                pageIndex = resolved
-            }
+        case .mangaPaged(let page, _):
+            pageIndex = min(max(page, 0), max(pageCount - 1, 0))
         case .mangaWebtoon(let yOffset):
-            webtoonOffset = CGFloat(yOffset)
             mode = .webtoon
-            let estimated = Int(yOffset / 900)
-            pageIndex = min(max(estimated, 0), max(pageCount - 1, 0))
+            webtoonOffset = CGFloat(yOffset)
+            Task {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                scrollPosition.scrollTo(y: CGFloat(yOffset))
+            }
         default:
             break
         }
     }
 
-    private func persist() {
-        let payload: ProgressPayload
-        if usesWebtoonProgress {
-            payload = .mangaWebtoon(yOffset: Double(webtoonOffset))
-        } else {
-            payload = .mangaPaged(page: pageIndex, total: pageCount)
-        }
-        app.saveProgress(
-            ProgressSnapshot(ref: mediaRef, updatedAt: Date(), payload: payload)
-        )
-    }
-}
-
-private struct MangaWebtoonScroll<Page: View>: View {
-    var pageCount: Int
-    var width: CGFloat
-    var spacing: Double
-    @Binding var offset: CGFloat
-    var autoscroll: Bool
-    var speed: Double
-    @ViewBuilder var page: (Int) -> Page
-
-    var body: some View {
-        MangaOffsetScroll(
-            offset: $offset,
-            autoscroll: autoscroll,
-            pointsPerSecond: speed
-        ) {
-            LazyVStack(spacing: spacing) {
-                ForEach(0..<pageCount, id: \.self) { index in
-                    page(index)
-                }
-            }
-            .frame(width: width)
+    private func periodicAutosave() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            persist()
         }
     }
-}
 
-private struct MangaOffsetScroll<Content: View>: UIViewRepresentable {
-    @Binding var offset: CGFloat
-    var autoscroll: Bool
-    var pointsPerSecond: Double
-    @ViewBuilder var content: () -> Content
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(offset: $offset)
-    }
-
-    func makeUIView(context: Context) -> UIScrollView {
-        let scroll = UIScrollView()
-        scroll.showsVerticalScrollIndicator = false
-        scroll.backgroundColor = .clear
-        scroll.contentInsetAdjustmentBehavior = .never
-        scroll.delegate = context.coordinator
-        let host = UIHostingController(rootView: AnyView(content()))
-        host.view.backgroundColor = .clear
-        host.view.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(host.view)
-        NSLayoutConstraint.activate([
-            host.view.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            host.view.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            host.view.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            host.view.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            host.view.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor)
-        ])
-        context.coordinator.host = host
-        context.coordinator.scrollView = scroll
-        return scroll
-    }
-
-    func updateUIView(_ scroll: UIScrollView, context: Context) {
-        context.coordinator.host?.rootView = AnyView(content())
-        context.coordinator.pointsPerSecond = pointsPerSecond
-        context.coordinator.autoscroll = autoscroll
-        if !context.coordinator.didRestore, offset > 0 {
-            context.coordinator.didRestore = true
-            scroll.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
-        }
-        context.coordinator.syncTimer()
-    }
-
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        var offset: Binding<CGFloat>
-        var host: UIHostingController<AnyView>?
-        weak var scrollView: UIScrollView?
-        var autoscroll = false
-        var pointsPerSecond: Double = 48
-        var didRestore = false
-        private var timer: Timer?
-
-        init(offset: Binding<CGFloat>) {
-            self.offset = offset
-        }
-
-        func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            let y = max(0, scrollView.contentOffset.y)
-            if abs(offset.wrappedValue - y) > 0.5 {
-                offset.wrappedValue = y
-            }
-        }
-
-        func syncTimer() {
-            if autoscroll {
-                guard timer == nil else { return }
-                let next = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-                    self?.tick()
-                }
-                timer = next
-                RunLoop.main.add(next, forMode: .common)
+    private func runAutoScrollLoop() async {
+        while (autoscroll || fastScrollHeld) && !Task.isCancelled {
+            let speed = fastScrollHeld ? max(scrollSpeed * 2.6, 180) : scrollSpeed
+            if mode == .webtoon {
+                scrollPosition.scrollTo(y: webtoonOffset + CGFloat(speed / 30.0))
+                try? await Task.sleep(nanoseconds: 33_333_333)
             } else {
-                timer?.invalidate()
-                timer = nil
-            }
-        }
-
-        private func tick() {
-            guard let scrollView, autoscroll else { return }
-            let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-            let next = min(maxY, scrollView.contentOffset.y + CGFloat(pointsPerSecond / 30.0))
-            scrollView.setContentOffset(CGPoint(x: 0, y: next), animated: false)
-            if next >= maxY {
-                autoscroll = false
-                syncTimer()
+                let secPerPage = max(1.0, 90.0 / max(speed, 16))
+                try? await Task.sleep(nanoseconds: UInt64(secPerPage * 1_000_000_000))
+                if autoscroll || fastScrollHeld {
+                    step(forward: true)
+                }
             }
         }
     }
+
+    private func runCountdownTimer() async {
+        while autoscroll, stopMinutes != nil, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            remainingSeconds = max(0, remainingSeconds - 1)
+            if remainingSeconds == 0 {
+                autoscroll = false
+                stopMinutes = nil
+                app.showHUD("Đã dừng tự động cuộn theo hẹn giờ")
+                return
+            }
+        }
+    }
+
+    private func persist() {
+        let payload: ProgressPayload = (mode == .webtoon)
+            ? .mangaWebtoon(yOffset: Double(webtoonOffset))
+            : .mangaPaged(page: pageIndex, total: pageCount)
+        app.saveProgress(ProgressSnapshot(ref: app.mediaRef(sourceID: sourceID, item: item), updatedAt: Date(), payload: payload))
+    }
 }
 
-private struct MangaFilterStyle: ViewModifier {
-    var invert: Bool
-    var unsharp: Bool
+// MARK: - GPU Metal Filters Modifier
+
+private struct MangaMetalFilterModifier: ViewModifier {
+    var smartInvert: Bool
+    var enhance: Bool
 
     func body(content: Content) -> some View {
         content
-            .contrast(unsharp ? 1.18 : 1)
-            .brightness(unsharp ? -0.02 : 0)
-            .colorInvert(invert)
+            .modifier(OptionalSmartInvert(enabled: smartInvert))
+            .modifier(OptionalSharpen(enabled: enhance))
     }
 }
 
-private extension View {
-    @ViewBuilder
-    func colorInvert(_ enabled: Bool) -> some View {
+private struct OptionalSmartInvert: ViewModifier {
+    var enabled: Bool
+    func body(content: Content) -> some View {
         if enabled {
-            self.colorInvert()
+            content.colorEffect(ShaderLibrary.meineSmartInvert(.float(1.0)))
         } else {
-            self
-        }
-    }
-}
-
-private struct MangaDrawerShell<Content: View>: View {
-    @Environment(AppModel.self) private var app
-    var title: String
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(title)
-                .font(.headline)
-                .foregroundStyle(app.theme.inkColor)
             content
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(app.theme.backgroundColor)
-        .foregroundStyle(app.theme.inkColor)
     }
 }
+
+private struct OptionalSharpen: ViewModifier {
+    var enabled: Bool
+    func body(content: Content) -> some View {
+        if enabled {
+            content.layerEffect(ShaderLibrary.meineEnhanceSharpen(.float(1.25)), maxSampleOffset: CGSize(width: 1, height: 1))
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Async Ring-Buffer Page View
+
+private struct MangaCachedPageView: View {
+    var cache: MangaRingBufferCache
+    var index: Int
+    var autoCrop: Bool
+    var width: CGFloat
+    var height: CGFloat?
+
+    @State private var uiImage: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let uiImage {
+                let aspect = uiImage.size.width > 0 ? (uiImage.size.height / uiImage.size.width) : 1.45
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .aspectRatio(contentMode: height == nil ? .fit : .fit)
+                    .frame(width: width, height: height ?? (width * aspect))
+            } else if failed {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo").font(.title2)
+                    Text("Không tải được trang \(index + 1)").font(.caption)
+                }
+                .foregroundStyle(.secondary)
+                .frame(width: width, height: height ?? (width * 1.35))
+            } else {
+                ProgressView()
+                    .frame(width: width, height: height ?? (width * 1.35))
+            }
+        }
+        .task(id: "\(index)-\(autoCrop)") {
+            failed = false
+            let img = await cache.image(at: index, autoCrop: autoCrop)
+            uiImage = img
+            if img == nil { failed = true }
+        }
+    }
+}
+
+// MARK: - Tap Zone Visual Preview
+
+private struct TapZonePreviewCard: View {
+    var preset: TapZonePreset
+    var accent: Color
+    var primary: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(primary.opacity(0.14))
+                switch preset {
+                case .leftRight:
+                    HStack(spacing: 2) {
+                        zoneCell("Trước", color: primary.opacity(0.35)).frame(width: w * 0.35)
+                        zoneCell("Menu", color: Color.gray.opacity(0.18)).frame(width: w * 0.30)
+                        zoneCell("Tiếp", color: accent.opacity(0.35)).frame(width: w * 0.35)
+                    }
+                case .outerEdges:
+                    HStack(spacing: 2) {
+                        zoneCell("Trước", color: primary.opacity(0.35)).frame(width: w * 0.20)
+                        zoneCell("Menu", color: Color.gray.opacity(0.18)).frame(width: w * 0.60)
+                        zoneCell("Tiếp", color: accent.opacity(0.35)).frame(width: w * 0.20)
+                    }
+                case .kindle:
+                    HStack(spacing: 2) {
+                        zoneCell("Trước", color: primary.opacity(0.35)).frame(width: w * 0.20)
+                        zoneCell("Menu", color: Color.gray.opacity(0.18)).frame(width: w * 0.60)
+                        zoneCell("Tiếp", color: accent.opacity(0.45)).frame(width: w * 0.20)
+                    }
+                case .lShape:
+                    VStack(spacing: 2) {
+                        HStack(spacing: 2) {
+                            zoneCell("Trước", color: primary.opacity(0.35)).frame(width: w * 0.30)
+                            zoneCell("Menu", color: Color.gray.opacity(0.18)).frame(width: w * 0.40)
+                            zoneCell("Tiếp", color: accent.opacity(0.35)).frame(width: w * 0.30)
+                        }
+                        .frame(height: h * 0.75)
+                        zoneCell("Tiếp (Chữ L)", color: accent.opacity(0.42))
+                            .frame(height: h * 0.25)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+    }
+
+    private func zoneCell(_ title: String, color: Color) -> some View {
+        ZStack {
+            Rectangle().fill(color)
+            Text(title).font(.caption2.weight(.semibold))
+        }
+    }
+}
+
+// MARK: - Authored Sample Illustrated Manga Page
 
 private struct MangaSynthPage: View {
     var index: Int
@@ -668,96 +815,56 @@ private struct MangaSynthPage: View {
     var crop: Bool
 
     var body: some View {
-        let ink = MangaPageSynth.ink(for: index)
+        let paper = MangaPageSynth.ink(for: index)
         Canvas { context, size in
             let rect = CGRect(origin: .zero, size: size)
-            context.fill(Path(rect), with: .color(Color(red: ink.red, green: ink.green, blue: ink.blue)))
-            let margin = crop ? size.width * 0.04 : size.width * 0.08
-            var panel = rect.insetBy(dx: margin, dy: margin * 1.2)
-            context.stroke(Path(roundedRect: panel, cornerRadius: 8), with: .color(.white.opacity(0.55)), lineWidth: 1.5)
-            panel = panel.insetBy(dx: 18, dy: 28)
-            let rows = 5
-            for row in 0..<rows {
-                let y = panel.minY + panel.height * CGFloat(row) / CGFloat(rows)
-                var bar = CGRect(x: panel.minX, y: y, width: panel.width * (0.55 + 0.08 * CGFloat(row % 3)), height: 8)
-                context.fill(Path(roundedRect: bar, cornerRadius: 3), with: .color(.white.opacity(0.78)))
+            context.fill(Path(rect), with: .color(Color(red: paper.red, green: paper.green, blue: paper.blue)))
+
+            let margin = crop ? size.width * 0.025 : size.width * 0.085
+            let gutter: CGFloat = 10
+            let inner = rect.insetBy(dx: margin, dy: margin * 1.15)
+            let topH = inner.height * 0.44
+            let topPanel = CGRect(x: inner.minX, y: inner.minY, width: inner.width, height: topH)
+            let leftBot = CGRect(x: inner.minX, y: topPanel.maxY + gutter, width: inner.width * 0.48 - gutter / 2, height: inner.height - topH - gutter)
+            let rightBot = CGRect(x: leftBot.maxX + gutter, y: topPanel.maxY + gutter, width: inner.width * 0.52 - gutter / 2, height: inner.height - topH - gutter)
+
+            // Soft sky tone in top panel (tests Smart Invert color preservation!)
+            context.fill(Path(roundedRect: topPanel, cornerRadius: 4), with: .color(Color(red: 0.56, green: 0.79, blue: 0.90).opacity(0.45)))
+            // Warm peach portrait silhouette in bottom-left panel (skin-tone preservation test)
+            let face = CGRect(x: leftBot.midX - 30, y: leftBot.midY - 38, width: 60, height: 72)
+            context.fill(Path(ellipseIn: face), with: .color(Color(red: 0.93, green: 0.75, blue: 0.64)))
+
+            // Crisp manga ink panel borders
+            for frame in [topPanel, leftBot, rightBot] {
+                context.stroke(Path(roundedRect: frame, cornerRadius: 4), with: .color(Color(white: 0.12)), lineWidth: 2.0)
             }
-            let bubble = CGRect(x: panel.minX, y: panel.minY, width: panel.width * 0.46, height: 54)
-            context.fill(Path(ellipseIn: bubble), with: .color(.white.opacity(0.16)))
+
+            // Rain diagonal lines in top panel
+            var rain = Path()
+            for i in 0..<14 {
+                let x = topPanel.minX + topPanel.width * CGFloat(i + 1) / 15.0
+                rain.move(to: CGPoint(x: x, y: topPanel.minY + 12))
+                rain.addLine(to: CGPoint(x: x - 18, y: topPanel.maxY - 12))
+            }
+            context.stroke(rain, with: .color(Color(white: 0.18).opacity(0.32)), lineWidth: 1)
+
+            // Speech bubble in right-bottom panel
+            let bubble = CGRect(x: rightBot.minX + 14, y: rightBot.minY + 18, width: rightBot.width - 28, height: 64)
+            context.fill(Path(ellipseIn: bubble), with: .color(.white))
+            context.stroke(Path(ellipseIn: bubble), with: .color(Color(white: 0.12)), lineWidth: 1.5)
         }
         .overlay(alignment: .bottomTrailing) {
             Text("\(index + 1)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.8))
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(Color(white: 0.22))
                 .padding(10)
                 .accessibilityHidden(true)
         }
-        .accessibilityLabel("Trang minh họa \(index + 1) trên \(total)")
+        .accessibilityLabel("Trang truyện \(index + 1) trên \(total)")
     }
 }
 
-private struct MangaRemotePage: View {
-    var reference: String
-    var fill: Bool
-
-    var body: some View {
-        let fit: ContentMode = fill ? .fill : .fit
-        Group {
-            if let url = MangaPageLocator.resolve(reference) {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: fit)
-                    case .failure:
-                        MangaMissingPage()
-                    default:
-                        ProgressView()
-                            .tint(.white)
-                    }
-                }
-            } else {
-                MangaMissingPage()
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
-    }
-}
-
-private enum MangaPageLocator {
-    static func resolve(_ string: String) -> URL? {
-        if let located = MediaLocator.url(for: string) {
-            return located
-        }
-        if string.hasPrefix("http://") || string.hasPrefix("https://") {
-            return URL(string: string)
-        }
-        if string.hasPrefix("file://") {
-            return URL(string: string)
-        }
-        if string.hasPrefix("/") {
-            return URL(fileURLWithPath: string)
-        }
-        return URL(string: string)
-    }
-}
-
-private struct MangaMissingPage: View {
-    var body: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "photo")
-                .font(.title2)
-            Text("Không mở được trang")
-                .font(.caption)
-        }
-        .foregroundStyle(.white.opacity(0.8))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.35))
-        .accessibilityLabel("Không mở được trang")
-    }
-}
+// MARK: - Orientation Controller
 
 private struct MangaOrientationHost: UIViewControllerRepresentable {
     var lock: MangaOrientationLock
@@ -785,31 +892,20 @@ private final class MangaOrientationController: UIViewController {
         }
     }
 
-    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
-        switch lock {
-        case .portrait: return .portrait
-        case .landscape: return .landscapeRight
-        case .sensor: return .portrait
-        }
-    }
-
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         applyLock()
     }
 
     func applyLock() {
-        let value: Int
+        setNeedsUpdateOfSupportedInterfaceOrientations()
+        guard let scene = view.window?.windowScene else { return }
+        let mask: UIInterfaceOrientationMask
         switch lock {
-        case .portrait:
-            value = UIInterfaceOrientation.portrait.rawValue
-        case .landscape:
-            value = UIInterfaceOrientation.landscapeRight.rawValue
-        case .sensor:
-            UIViewController.attemptRotationToDeviceOrientation()
-            return
+        case .portrait: mask = .portrait
+        case .landscape: mask = .landscapeRight
+        case .sensor: mask = .all
         }
-        UIDevice.current.setValue(value, forKey: "orientation")
-        UIViewController.attemptRotationToDeviceOrientation()
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }
 }

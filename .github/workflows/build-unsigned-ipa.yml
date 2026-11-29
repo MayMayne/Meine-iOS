@@ -5,6 +5,8 @@ on:
     branches: [main, master]
     paths-ignore:
       - "README.md"
+      - "PRODUCT.md"
+      - "DESIGN.md"
       - "**/*.md"
   workflow_dispatch:
 
@@ -17,9 +19,9 @@ permissions:
 
 jobs:
   build:
-    name: Build Unsigned IPA
+    name: Test & Build Meine v2 Unsigned IPA
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
 
     steps:
       - name: Checkout
@@ -29,6 +31,8 @@ jobs:
         run: |
           if [ -d "/Applications/Xcode_26.app" ]; then
             sudo xcode-select -s /Applications/Xcode_26.app/Contents/Developer
+          elif [ -d "/Applications/Xcode_26.0.1.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_26.0.1.app/Contents/Developer
           elif [ -d "/Applications/Xcode_26.0.app" ]; then
             sudo xcode-select -s /Applications/Xcode_26.0.app/Contents/Developer
           elif [ -d "/Applications/Xcode.app" ]; then
@@ -38,48 +42,92 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks || true
 
-      - name: Generate project
+      - name: Generate Xcode project
         run: python3 scripts/gen_xcodeproj.py
 
-      - name: Install iOS platform
+      - name: Resolve Swift Package Dependencies (VLCKitSPM)
         run: |
           set -euo pipefail
-          # macos-latest ships the SDK but not the device platform. Archive needs it.
+          xcodebuild -resolvePackageDependencies \
+            -project Meine.xcodeproj \
+            -scheme Meine \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
+
+      - name: Run Unit Tests on iOS Simulator
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          for runtime, devs in sorted(data.items(), reverse=True):
+              if 'iOS' in runtime:
+                  for d in devs:
+                      if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                          print(d['udid'])
+                          sys.exit(0)
+          ")
+          echo "Selected Simulator UDID: $SIM_UDID"
+          if [ -n "$SIM_UDID" ]; then
+            xcodebuild test \
+              -project Meine.xcodeproj \
+              -scheme Meine \
+              -configuration Debug \
+              -destination "id=$SIM_UDID" \
+              -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              ENABLE_USER_SCRIPT_SANDBOXING=NO
+          else
+            echo "No iPhone simulator available; skipping unit test step."
+          fi
+
+      - name: Install iOS device platform
+        run: |
+          set -euo pipefail
           xcodebuild -downloadPlatform iOS || true
           xcodebuild -showdestinations -project Meine.xcodeproj -scheme Meine || true
 
-      - name: Archive unsigned
+      - name: Archive unsigned Release (iphoneos)
         run: |
           set -euo pipefail
-          PROJECT_OR_WORKSPACE="-project Meine.xcodeproj"
-          SCHEME="Meine"
           SIGNING="CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= CODE_SIGN_ENTITLEMENTS= EXPANDED_CODE_SIGN_IDENTITY="
           EXTRA="ENABLE_PREVIEWS=NO ENABLE_ON_DEMAND_RESOURCES=NO ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOLS=NO ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS=NO SUPPORTED_PLATFORMS=iphoneos IPHONEOS_DEPLOYMENT_TARGET=18.0 COMPILER_INDEX_STORE_ENABLE=NO ENABLE_USER_SCRIPT_SANDBOXING=NO"
 
           xcodebuild archive \
-            $PROJECT_OR_WORKSPACE \
-            -scheme "$SCHEME" \
+            -project Meine.xcodeproj \
+            -scheme Meine \
             -configuration Release \
-            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -archivePath "$RUNNER_TEMP/Meine.xcarchive" \
             -destination "generic/platform=iOS" \
             -sdk iphoneos \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
             $SIGNING \
             $EXTRA
 
-      - name: Package unsigned IPA
+      - name: Verify & Package Unsigned IPA
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/export/Payload"
-          cp -R "$RUNNER_TEMP/App.xcarchive/Products/Applications/"*.app "$RUNNER_TEMP/export/Payload/"
+          cp -R "$RUNNER_TEMP/Meine.xcarchive/Products/Applications/"*.app "$RUNNER_TEMP/export/Payload/"
+          APP_DIR=$(find "$RUNNER_TEMP/export/Payload" -maxdepth 1 -name "*.app" | head -n 1)
+          echo "App bundle: $APP_DIR"
+          ls -la "$APP_DIR"
+          if [ -d "$APP_DIR/Frameworks" ]; then
+            echo "Embedded Frameworks:"
+            ls -lh "$APP_DIR/Frameworks"
+          fi
+          if [ -f "$APP_DIR/default.metallib" ]; then
+            echo "Metal shader library verified: $APP_DIR/default.metallib"
+          fi
           cd "$RUNNER_TEMP/export"
-          zip -qry App-unsigned.ipa Payload
-          ls -lh App-unsigned.ipa
-          unzip -l App-unsigned.ipa | head
+          zip -qry Meine-v2-unsigned.ipa Payload
+          ls -lh Meine-v2-unsigned.ipa
+          unzip -l Meine-v2-unsigned.ipa | head -30
 
-      - name: Upload IPA Artifact
+      - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: unsigned-ipa
-          path: ${{ runner.temp }}/export/*.ipa
+          name: Meine-v2-unsigned-ipa
+          path: ${{ runner.temp }}/export/Meine-v2-unsigned.ipa
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30

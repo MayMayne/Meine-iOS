@@ -3,6 +3,10 @@ import AVKit
 import MediaPlayer
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+#if canImport(VLCKitSPM)
+import VLCKitSPM
+#endif
 
 struct CinemaPlayerView: View {
     var sourceID: SourceID
@@ -10,215 +14,341 @@ struct CinemaPlayerView: View {
 
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
+    @State private var activeItem: CatalogItem
     @State private var host = CinemaPlaybackHost()
+    @State private var engineMode: CinemaEngineMode = .auto
     @State private var chrome = true
-    @State private var fitMode = true
+    @State private var aspectMode: CinemaAspectMode = .fit
     @State private var landscapeLocked = false
+    @State private var playbackRate: Float = 1.0
+    @State private var smartSkipEnabled = true
+
+    // Subtitles & Danmaku
     @State private var cues: [SubtitleCue] = []
     @State private var importedCues: [SubtitleCue] = []
-    @State private var cueFont: Double = 17
+    @State private var cueFontSize: Double = 18
+    @State private var cueFontChoice: String = "system-sans"
     @State private var cueInk = Color.white
+    @State private var cueInkOpacity: Double = 1.0
     @State private var cueBox = Color.black
-    @State private var cueOpacity: Double = 0.62
+    @State private var cueBoxOpacity: Double = 0.62
     @State private var danmakuOn = false
     @State private var danmakuOpacity: Double = 0.85
-    @State private var danmakuSpeed: Double = 1
-    @State private var volume: Double = 1
+    @State private var danmakuSpeed: Double = 1.0
+    @State private var danmakuLines = ["Cảnh này đẹp quá", "Âm thanh nổi thật", "Đoạn chuyển cảnh mượt", "Xem lại lần hai vẫn cuốn"]
+    @State private var danmakuDraft = ""
+
+    // Telemetry & Gestures
+    @State private var volume: Double = 0.85
+    @State private var brightnessLevel: Double = 0.7
+    @State private var gestureMeter: (symbol: String, value: Double)?
     @State private var seconds: Double = 0
     @State private var length: Double = 0
     @State private var videoSize = CGSize(width: 16, height: 9)
     @State private var scrubLabel: String?
     @State private var scrubTarget: Double?
+    @State private var scrubThumbnail: UIImage?
+    @State private var lastThumbRequestSecond: Double = -10
+
+    // Drawers & Sheets
     @State private var captionsOpen = false
-    @State private var importOpen = false
-    @State private var importQuery = ""
-    @State private var shareOpen = false
+    @State private var optionsOpen = false
+    @State private var openSubSheet = false
+    @State private var openSubQuery = ""
+    @State private var openSubResults: [OpenSubtitleHit] = []
+    @State private var openSubSearching = false
+    @State private var showSubFilePicker = false
     @State private var pipWanted = false
+    @State private var sleepEndOfEpisode = false
     @State private var hideWork: Task<Void, Never>?
 
-    private let demoDanmaku = ["Ê đẹp quá", "Xem lại lần hai", "Im lặng nào", "Mưa rồi", "Cảnh này hay"]
+    init(sourceID: SourceID, item: CatalogItem) {
+        self.sourceID = sourceID
+        self.item = item
+        self._activeItem = State(initialValue: item)
+    }
 
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
             ZStack {
                 Color.black.ignoresSafeArea()
-                stage(in: size)
+                videoStage(in: size)
                 if danmakuOn {
-                    CinemaDanmakuLayer(lines: demoDanmaku, speed: danmakuSpeed, opacity: danmakuOpacity)
+                    CinemaDanmakuLayer(lines: danmakuLines, speed: danmakuSpeed, opacity: danmakuOpacity)
                 }
                 captionOverlay
-                if let scrubLabel {
-                    Text(scrubLabel)
-                        .font(.title2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .accessibilityLabel("Xem trước \(scrubLabel)")
-                }
-                if chrome { controls(in: size) }
                 gestureCatcher(in: size)
+                if let scrubLabel {
+                    scrubPreviewPill(label: scrubLabel)
+                }
+                if let gestureMeter {
+                    meterPill(symbol: gestureMeter.symbol, value: gestureMeter.value)
+                }
+                if chrome {
+                    controlsOverlay(in: size)
+                        .transition(.opacity)
+                }
             }
         }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .statusBarHidden(!chrome)
+        .toolbar(.hidden, for: .navigationBar)
         .persistentSystemOverlays(chrome ? .automatic : .hidden)
-        .onAppear(perform: boot)
+        .onAppear { boot(for: activeItem) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background || phase == .inactive { persist() }
+        }
         .onDisappear {
             persist()
-            host.pause()
-            host.pip?.stopPictureInPicture()
+            host.stopAll()
+            if landscapeLocked { unlockOrientation() }
         }
-        .task { await tick() }
+        .task { await playbackTickLoop() }
         .contextualDrawer(isPresented: $captionsOpen) { captionDrawer }
-        .sheet(isPresented: $importOpen) { importSheet }
-        .sheet(isPresented: $shareOpen) { ShareSheet(items: [item.title]) }
+        .contextualDrawer(isPresented: $optionsOpen) { optionsDrawer }
+        .sheet(isPresented: $openSubSheet) { openSubtitlesSheet }
+        .sheet(isPresented: $showSubFilePicker) {
+            DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
+                loadSubtitleFile(url)
+            }
+        }
     }
 
+    // MARK: - Video Stage (Hybrid VideoToolbox AVPlayer + VLCKit FFmpeg)
+
     @ViewBuilder
-    private func stage(in size: CGSize) -> some View {
+    private func videoStage(in size: CGSize) -> some View {
         if playURL == nil {
             VStack(spacing: 14) {
-                Image(systemName: "play.slash")
+                Image(systemName: "film.stack")
                     .font(.system(size: 52, weight: .ultraLight))
-                    .accessibilityLabel("Không phát được")
-                Text(item.title)
+                    .foregroundStyle(.white.opacity(0.6))
+                Text(activeItem.title)
                     .font(.headline)
-                    .lineLimit(2)
                     .multilineTextAlignment(.center)
-                Text("Không có nguồn phát")
+                Text("Chưa gắn luồng phát video. Nạp nguồn JSON hoặc thư mục cục bộ để xem.")
                     .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.65))
+                    .foregroundStyle(.white.opacity(0.62))
+                    .multilineTextAlignment(.center)
             }
             .foregroundStyle(.white)
             .padding(32)
         } else {
-            CinemaVideoSurface(
-                host: host,
-                fit: fitMode,
-                videoSize: videoSize,
-                container: size
-            )
-            .ignoresSafeArea()
+            ZStack {
+                if host.usingVLC {
+                    #if canImport(VLCKitSPM)
+                    CinemaVLCSurface(host: host, aspectMode: aspectMode)
+                        .ignoresSafeArea()
+                    #endif
+                } else {
+                    CinemaVideoSurface(
+                        host: host,
+                        aspectMode: aspectMode,
+                        videoSize: videoSize,
+                        container: size
+                    )
+                    .ignoresSafeArea()
+                }
+            }
         }
     }
+
+    // MARK: - Subtitles, Scrub Thumbnail & Gesture Meter Overlays
 
     private var captionOverlay: some View {
         VStack {
             Spacer()
             if let cue = activeCues.last(where: { seconds >= $0.start && seconds <= $0.end }) {
                 Text(cue.text)
-                    .font(.system(size: cueFont, weight: .semibold))
-                    .foregroundStyle(cueInk)
+                    .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: cueFontSize, fallbackDesign: .default).weight(.semibold))
+                    .foregroundStyle(cueInk.opacity(cueInkOpacity))
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(cueBox.opacity(cueOpacity), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(
+                        cueBox.opacity(cueBoxOpacity),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
                     .padding(.horizontal, 36)
-                    .padding(.bottom, chrome ? 118 : 40)
+                    .padding(.bottom, chrome ? 124 : 38)
                     .accessibilityLabel(cue.text)
             }
         }
         .allowsHitTesting(false)
     }
 
-    private func controls(in size: CGSize) -> some View {
+    private func scrubPreviewPill(label: String) -> some View {
+        VStack(spacing: 8) {
+            if let scrubThumbnail {
+                Image(uiImage: scrubThumbnail)
+                    .resizable()
+                    .aspectRatio(16 / 9, contentMode: .fill)
+                    .frame(width: 176, height: 100)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.25), lineWidth: 1))
+            }
+            Text(label)
+                .font(.title3.monospacedDigit().weight(.bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+        }
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        .allowsHitTesting(false)
+    }
+
+    private func meterPill(symbol: String, value: Double) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.24))
+                    Capsule().fill(Color(hex: "#8ECAE6")).frame(width: g.size.width * min(max(value, 0), 1))
+                }
+            }
+            .frame(width: 112, height: 5)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .allowsHitTesting(false)
+    }
+
+    // MARK: - Floating Liquid Glass Cinema Chrome
+
+    private func controlsOverlay(in size: CGSize) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
-                IconButton(systemName: "chevron.backward", tooltip: "Đóng") {
-                    HapticTap.light()
+                IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
                     persist()
                     dismiss()
                 }
-                Spacer(minLength: 8)
-                IconButton(systemName: "captions.bubble", tooltip: "Phụ đề") {
-                    HapticTap.light()
+                Text(activeItem.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                if host.usingVLC {
+                    Text("FFmpeg")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color(hex: "#219EBC").opacity(0.8), in: Capsule())
+                }
+                Spacer(minLength: 6)
+                IconButton(systemName: "captions.bubble", tooltip: "Phụ đề & Đạn mạc") {
                     captionsOpen = true
                 }
-                IconButton(systemName: fitMode ? "aspectratio" : "rectangle.arrowtriangle.2.inward", tooltip: fitMode ? "Vừa khung" : "Phủ đầy") {
-                    HapticTap.light()
-                    fitMode.toggle()
+                IconButton(systemName: aspectMode.symbol, tooltip: aspectMode.title) {
+                    cycleAspectMode()
                 }
-                IconButton(systemName: "rotate.right", tooltip: landscapeLocked ? "Đang xoay ngang" : "Xoay ngang") {
-                    HapticTap.light()
-                    forceLandscape()
+                IconButton(systemName: "rotate.right", tooltip: landscapeLocked ? "Mở khóa hướng xoay" : "Khóa xoay ngang", isActive: landscapeLocked) {
+                    toggleLandscapeLock()
                 }
                 CinemaAirPlayButton()
                     .frame(width: 44, height: 44)
-                    .accessibilityLabel("AirPlay")
-                IconButton(systemName: pipWanted ? "pip.exit" : "pip.enter", tooltip: "Hình trong hình") {
-                    HapticTap.light()
+                    .accessibilityLabel("AirPlay xuất TV")
+                IconButton(systemName: pipWanted ? "pip.exit" : "pip.enter", tooltip: "Hình trong hình (PiP)", isActive: pipWanted) {
                     togglePiP()
                 }
-                IconButton(
-                    systemName: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
-                    tooltip: "Kho"
-                ) {
-                    HapticTap.light()
-                    app.toggleVault(sourceID: sourceID, item: item)
-                }
-                if nextEpisode != nil {
-                    IconButton(systemName: "forward.end", tooltip: "Tập sau") {
-                        HapticTap.light()
-                        jumpNext()
-                    }
+                IconButton(systemName: "ellipsis.circle", tooltip: "Động cơ giải mã & Hẹn giờ") {
+                    optionsOpen = true
                 }
             }
+            .foregroundStyle(.white)
             .padding(.horizontal, EdgeDeadzone.margin)
             .padding(.top, 8)
+
             Spacer()
+
+            // Center Play/Pause + ±10s Seek cluster
+            HStack(spacing: 36) {
+                IconButton(systemName: "gobackward.10", tooltip: "Tua lùi 10 giây") {
+                    let t = max(0, seconds - 10)
+                    host.seek(to: t)
+                    seconds = t
+                    armHide()
+                }
+                Button {
+                    HapticTap.medium()
+                    host.togglePlayPause()
+                    armHide()
+                } label: {
+                    Image(systemName: host.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.title.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 64, height: 64)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .accessibilityLabel(host.isPlaying ? "Tạm dừng" : "Phát")
+                IconButton(systemName: "goforward.10", tooltip: "Tua tới 10 giây") {
+                    let t = min(max(length, 1), seconds + 10)
+                    host.seek(to: t)
+                    seconds = t
+                    armHide()
+                }
+            }
+            .foregroundStyle(.white)
+
+            Spacer()
+
             bottomTransport
                 .padding(.horizontal, EdgeDeadzone.margin)
                 .padding(.bottom, EdgeDeadzone.margin)
         }
-        .foregroundStyle(.white)
     }
 
     private var bottomTransport: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                if IntroOutroHint.showIntroSkip(current: seconds) {
+                if smartSkipEnabled && IntroOutroHint.showIntroSkip(current: seconds) {
                     Button {
-                        HapticTap.light()
+                        HapticTap.medium()
                         host.seek(to: 90)
                         seconds = 90
+                        app.showHUD("Đã bỏ qua phần mở đầu")
                     } label: {
-                        Image(systemName: "forward.fill")
-                            .font(.body.weight(.semibold))
+                        Label("Bỏ qua Intro", systemImage: "forward.fill")
+                            .font(.caption.weight(.semibold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
                             .background(.ultraThinMaterial, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Bỏ qua phần mở đầu")
                 }
-                if IntroOutroHint.inCredits(current: seconds, duration: length), nextEpisode != nil {
+                if smartSkipEnabled && IntroOutroHint.inCredits(current: seconds, duration: length), let next = nextEpisode {
                     Button {
-                        HapticTap.light()
-                        jumpNext()
+                        HapticTap.medium()
+                        switchToEpisode(next)
                     } label: {
-                        Image(systemName: "forward.end.fill")
-                            .font(.body.weight(.semibold))
+                        Label("Tập tiếp theo", systemImage: "forward.end.fill")
+                            .font(.caption.weight(.semibold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
+                            .background(Color(hex: "#219EBC"), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Tập tiếp theo")
                 }
                 Spacer()
-                Text(item.title)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                    .foregroundStyle(.white.opacity(0.8))
+                IconButton(
+                    systemName: app.inVault(sourceID: sourceID, item: activeItem) ? "bookmark.fill" : "bookmark",
+                    tooltip: "Thư viện riêng",
+                    isActive: app.inVault(sourceID: sourceID, item: activeItem)
+                ) {
+                    app.toggleVault(sourceID: sourceID, item: activeItem)
+                }
             }
+
             HStack(spacing: 10) {
                 Text(TimeCodes.format(seconds))
                     .font(.caption2.monospacedDigit())
-                    .frame(width: 52, alignment: .leading)
+                    .frame(width: 54, alignment: .leading)
                 Slider(
                     value: Binding(
                         get: { min(seconds, max(length, 1)) },
@@ -226,195 +356,385 @@ struct CinemaPlayerView: View {
                     ),
                     in: 0...max(length, 1)
                 )
-                .tint(.white)
-                .accessibilityLabel("Tiến trình")
+                .tint(Color(hex: "#8ECAE6"))
+                .accessibilityLabel("Tiến trình phát")
                 Text(TimeCodes.format(length))
                     .font(.caption2.monospacedDigit())
-                    .frame(width: 52, alignment: .trailing)
+                    .frame(width: 54, alignment: .trailing)
             }
             .foregroundStyle(.white)
         }
     }
 
-    private var captionDrawer: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Phụ đề")
-                .font(.headline)
-            labeledSlider("Cỡ chữ", value: $cueFont, range: 12...34)
-            labeledSlider("Độ đục hộp", value: $cueOpacity, range: 0...1)
-            HStack(spacing: 12) {
-                Text("Màu chữ").font(.caption)
-                ColorPicker("Màu chữ", selection: $cueInk, supportsOpacity: false)
-                    .labelsHidden()
-                    .accessibilityLabel("Màu chữ phụ đề")
-                Text("Màu hộp").font(.caption)
-                ColorPicker("Màu hộp", selection: $cueBox, supportsOpacity: false)
-                    .labelsHidden()
-                    .accessibilityLabel("Màu hộp phụ đề")
-            }
-            Toggle(isOn: $danmakuOn) {
-                Text("Danmaku")
-            }
-            .accessibilityLabel("Bật danmaku")
-            labeledSlider("Tốc độ danmaku", value: $danmakuSpeed, range: 0.35...2.4)
-            labeledSlider("Độ đục danmaku", value: $danmakuOpacity, range: 0.15...1)
-            Button {
-                HapticTap.light()
-                importOpen = true
-            } label: {
-                Label("Tìm phụ đề", systemImage: "text.magnifyingglass")
-            }
-            .accessibilityLabel("Tìm phụ đề")
-            Button {
-                HapticTap.light()
-                pasteSubtitles()
-            } label: {
-                Label("Dán phụ đề", systemImage: "doc.on.clipboard")
-            }
-            .accessibilityLabel("Dán phụ đề")
-        }
-        .padding(20)
-    }
+    // MARK: - In-Context Drawer 1: Subtitles, Box Styling, OpenSubtitles & Danmaku
 
-    private var importSheet: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Dán SRT hoặc VTT. Meine không gọi máy chủ phụ đề.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                TextField("Tìm trong tệp đã dán", text: $importQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Tìm phụ đề")
-                ScrollView {
-                    Text(importPreview)
-                        .font(.caption.monospaced())
-                        .frame(maxWidth: .infinity, alignment: .leading)
+    private var captionDrawer: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Phụ đề mềm & Đạn mạc")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Cỡ chữ phụ đề")
+                    Spacer()
+                    Text("\(Int(cueFontSize)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
+                Slider(value: $cueFontSize, in: 12...36, step: 1).tint(app.theme.activeColor)
+
+                HStack {
+                    Text("Độ đậm nhạt chữ phụ đề")
+                    Spacer()
+                    Text("\(Int(cueInkOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $cueInkOpacity, in: 0.3...1.0).tint(app.theme.activeColor)
+
+                HStack {
+                    Text("Độ mờ hộp nền phụ đề (Box Opacity)")
+                    Spacer()
+                    Text("\(Int(cueBoxOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $cueBoxOpacity, in: 0...1.0).tint(app.theme.activeColor)
+            }
+
+            HStack(spacing: 16) {
+                ColorPicker("Màu chữ", selection: $cueInk, supportsOpacity: false)
+                ColorPicker("Màu hộp nền", selection: $cueBox, supportsOpacity: false)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    subFontChip("system-sans", "SF Pro")
+                    subFontChip("system-rounded", "Rounded")
+                    subFontChip("system-serif", "Serif")
+                    ForEach(app.customFonts) { rec in
+                        subFontChip(rec.postScriptName, rec.displayName)
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
                 Button {
-                    HapticTap.light()
-                    pasteSubtitles()
+                    openSubQuery = activeItem.title
+                    openSubSheet = true
                 } label: {
-                    Text("Dán phụ đề")
-                        .frame(maxWidth: .infinity)
+                    Label("Tìm OpenSubtitles", systemImage: "text.magnifyingglass")
+                        .frame(maxWidth: .infinity, minHeight: 40)
                 }
                 .buttonStyle(.borderedProminent)
-                .accessibilityLabel("Dán phụ đề")
+                .tint(app.theme.activeColor)
+
+                Button {
+                    showSubFilePicker = true
+                } label: {
+                    Label("Nạp .srt/.ass", systemImage: "doc")
+                        .frame(minHeight: 40)
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Divider()
+
+            Toggle("Bình luận bay (Đạn mạc / Danmaku)", isOn: $danmakuOn)
+                .tint(app.theme.activeColor)
+            if danmakuOn {
+                HStack(spacing: 8) {
+                    TextField("Gửi bình luận bay…", text: $danmakuDraft)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Gửi") {
+                        let clean = danmakuDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty {
+                            danmakuLines.append(clean)
+                            danmakuDraft = ""
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(app.theme.activeColor)
+                }
+                HStack {
+                    Text("Tốc độ bay")
+                    Spacer()
+                    Text(String(format: "%.1fx", danmakuSpeed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $danmakuSpeed, in: 0.4...2.4).tint(app.theme.activeColor)
+                HStack {
+                    Text("Độ mờ đạn mạc")
+                    Spacer()
+                    Text("\(Int(danmakuOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $danmakuOpacity, in: 0.15...1.0).tint(app.theme.activeColor)
+            }
+        }
+    }
+
+    private func subFontChip(_ id: String, _ title: String) -> some View {
+        let selected = cueFontChoice == id
+        return Button {
+            HapticTap.selection()
+            cueFontChoice = id
+        } label: {
+            Text(title)
+                .font(.caption.weight(selected ? .semibold : .regular))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(selected ? app.theme.primaryColor.opacity(0.30) : Color.secondary.opacity(0.18), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - In-Context Drawer 2: Decoder Engine, Playback Speed, Intro/Outro & Sleep Timer
+
+    private var optionsDrawer: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Giải mã & Tùy chọn phát")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Bộ giải mã VideoToolbox / FFmpeg (VLCKit 4)")
+                    .font(.subheadline.weight(.semibold))
+                Picker("Động cơ", selection: $engineMode) {
+                    ForEach(CinemaEngineMode.allCases) { m in
+                        Text(m.title).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: engineMode) { _, _ in
+                    boot(for: activeItem)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Tốc độ phát")
+                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
+                    ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                        Button(String(format: "%.2gx", rate)) {
+                            HapticTap.selection()
+                            playbackRate = rate
+                            host.setRate(rate)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(playbackRate == rate ? app.theme.activeColor : .secondary)
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+
+            Toggle("Tự động gợi ý bỏ qua Intro / chuyển tập Outro", isOn: $smartSkipEnabled)
+                .tint(app.theme.activeColor)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Hẹn giờ tắt phim (Smart Sleep Timer)")
+                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
+                    ForEach([15, 30, 45, 60], id: \.self) { mins in
+                        Button("\(mins)p") {
+                            app.sleepTimer = SleepTimerState(
+                                deadline: Date().addingTimeInterval(TimeInterval(mins * 60)),
+                                endOfTrack: false,
+                                fadeStarted: nil
+                            )
+                            optionsOpen = false
+                            app.showHUD("Hẹn tắt sau \(mins) phút (fade-out 60s)")
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                    }
+                }
+                Toggle("Tự dừng khi hết tập phim này", isOn: $sleepEndOfEpisode)
+                    .tint(app.theme.activeColor)
+            }
+        }
+    }
+
+    // MARK: - OpenSubtitles Live Search Sheet
+
+    private var openSubtitlesSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    TextField("Tên phim tiếng Anh / tiếng Việt…", text: $openSubQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { Task { await runOpenSubSearch() } }
+                    Button("Tìm") {
+                        Task { await runOpenSubSearch() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(app.theme.activeColor)
+                    .disabled(openSubSearching)
+                }
+
+                if openSubSearching {
+                    ProgressView("Đang tìm phụ đề tiếng Việt…")
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding()
+                } else if !openSubResults.isEmpty {
+                    List(openSubResults) { hit in
+                        Button {
+                            Task { await downloadSubtitle(hit) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(hit.fileName).font(.subheadline.weight(.medium))
+                                Text(hit.language).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                } else {
+                    Text("Tìm trực tuyến từ OpenSubtitles hoặc dán nhanh nội dung .srt / .ass / .vtt từ bảng tạm.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+
+                Button {
+                    pasteSubtitles()
+                } label: {
+                    Label("Dán phụ đề từ Clipboard", systemImage: "doc.on.clipboard")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
             }
             .padding(20)
-            .navigationTitle("OpenSubtitles")
+            .navigationTitle("Tìm phụ đề rời")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { importOpen = false }
-                        .accessibilityLabel("Đóng")
+                    Button("Đóng") { openSubSheet = false }
                 }
             }
         }
         .presentationDetents([.medium, .large])
     }
 
-    private func labeledSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.caption)
-            Slider(value: value, in: range)
-                .accessibilityLabel(title)
-        }
-    }
+    // MARK: - Gestures (24pt Deadzones + >60° Vertical Lock + Thumbnail Scrub)
 
     private func gestureCatcher(in size: CGSize) -> some View {
         Color.clear
             .contentShape(Rectangle())
-            .gesture(drag(in: size))
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        let startX = value.startLocation.x
+                        guard startX >= EdgeDeadzone.margin, startX <= size.width - EdgeDeadzone.margin else { return }
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if EdgeDeadzone.isVerticalLock(dx: dx, dy: dy) {
+                            if EdgeDeadzone.brightnessZone(width: size.width).contains(startX) {
+                                adjustBrightness(dy: dy, height: size.height)
+                            } else if EdgeDeadzone.volumeZone(width: size.width).contains(startX) {
+                                adjustVolume(dy: dy, height: size.height)
+                            }
+                        } else if abs(dx) >= abs(dy) {
+                            let span = max(length, 30)
+                            let preview = min(max(seconds + Double(dx / max(size.width, 1)) * span * 0.4, 0), max(length, 0))
+                            scrubTarget = preview
+                            scrubLabel = TimeCodes.format(preview)
+                            requestThumbnail(at: preview)
+                        }
+                    }
+                    .onEnded { value in
+                        gestureMeter = nil
+                        let startX = value.startLocation.x
+                        guard startX >= EdgeDeadzone.margin, startX <= size.width - EdgeDeadzone.margin else {
+                            clearScrub()
+                            return
+                        }
+                        if let target = scrubTarget {
+                            host.seek(to: target)
+                            seconds = target
+                        }
+                        clearScrub()
+                    }
+            )
             .onTapGesture {
                 HapticTap.light()
-                withAnimation(.easeInOut(duration: 0.22)) { chrome.toggle() }
+                withAnimation(MeineMotion.quickState) { chrome.toggle() }
                 if chrome { armHide() }
             }
             .allowsHitTesting(playURL != nil)
     }
 
-    private func drag(in size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 12)
-            .onChanged { value in
-                guard value.startLocation.x >= EdgeDeadzone.margin else { return }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                let vertical = EdgeDeadzone.isVerticalLock(dx: dx, dy: dy)
-                if vertical, EdgeDeadzone.brightnessZone(width: size.width).contains(value.startLocation.x) {
-                    nudgeBrightness(dy: dy, height: size.height)
-                } else if vertical, EdgeDeadzone.volumeZone(width: size.width).contains(value.startLocation.x) {
-                    let next = min(1, max(0, volume - Double(dy / max(size.height, 1))))
-                    volume = next
-                    host.setVolume(Float(next))
-                    CinemaVolumeBridge.apply(next)
-                } else if value.startLocation.y < size.height * 0.72, abs(dx) > abs(dy) {
-                    let span = max(length, 30)
-                    let preview = min(max(seconds + Double(dx / max(size.width, 1)) * span * 0.45, 0), max(length, 0))
-                    scrubTarget = preview
-                    scrubLabel = TimeCodes.format(preview)
-                }
-            }
-            .onEnded { value in
-                guard value.startLocation.x >= EdgeDeadzone.margin else {
-                    scrubLabel = nil
-                    scrubTarget = nil
-                    return
-                }
-                if let target = scrubTarget {
-                    host.seek(to: target)
-                    seconds = target
-                }
-                scrubLabel = nil
-                scrubTarget = nil
-            }
+    private func clearScrub() {
+        scrubLabel = nil
+        scrubTarget = nil
+        scrubThumbnail = nil
     }
 
+    private func requestThumbnail(at targetSeconds: Double) {
+        guard !host.usingVLC, abs(targetSeconds - lastThumbRequestSecond) >= 2.0 else { return }
+        lastThumbRequestSecond = targetSeconds
+        Task {
+            if let img = await host.generateThumbnail(at: targetSeconds) {
+                scrubThumbnail = img
+            }
+        }
+    }
+
+    // MARK: - Playback Lifecycle & Failover
+
     private var playURL: URL? {
-        MediaLocator.url(for: item.streamURL ?? "")
+        MediaLocator.url(for: activeItem.streamURL ?? "")
     }
 
     private var activeCues: [SubtitleCue] {
         importedCues.isEmpty ? cues : importedCues
     }
 
-    private var importPreview: String {
-        let rows = activeCues.filter { cue in
-            importQuery.isEmpty || cue.text.localizedCaseInsensitiveContains(importQuery)
-        }
-        if rows.isEmpty { return "Chưa có cue." }
-        return rows.prefix(12).map { "\(TimeCodes.format($0.start))  \($0.text)" }.joined(separator: "\n")
-    }
-
     private var nextEpisode: CatalogItem? {
-        guard let series = item.seriesID, !series.isEmpty else { return nil }
+        guard let series = activeItem.seriesID, !series.isEmpty else { return nil }
         let rows = app.itemsForSeries(series, sourceID: sourceID)
-        guard let index = rows.firstIndex(where: { $0.id == item.id }) else { return nil }
-        let next = index + 1
-        guard rows.indices.contains(next) else { return nil }
-        return rows[next]
+        guard let idx = rows.firstIndex(where: { $0.id == activeItem.id }) else { return nil }
+        let next = idx + 1
+        return rows.indices.contains(next) ? rows[next] : nil
     }
 
-    private func boot() {
-        cues = SubtitleParser.parse(item.subtitles ?? "")
-        length = item.duration ?? 0
-        Task { await AudioSessionCoordinator.shared.request(.videoExclusive) }
-        guard let url = playURL else { return }
-        host.load(url: url)
-        host.setVolume(Float(volume))
-        restore()
-        host.play()
-        armHide()
-        Task { await readNaturalSize() }
+    private func boot(for target: CatalogItem) {
+        cues = SubtitleParser.parse(target.subtitles ?? "")
+        importedCues = []
+        length = target.duration ?? 0
+        Task {
+            await AudioSessionCoordinator.shared.request(.videoExclusive)
+            guard let raw = target.streamURL, let preferred = MediaLocator.url(for: raw) else { return }
+            let mirrors = target.mirrors.compactMap(MediaLocator.url)
+            let playable = await StreamResolver.resolvePlayable(preferred: preferred, mirrors: mirrors)
+
+            let preferVLC: Bool
+            switch engineMode {
+            case .ffmpegVLC: preferVLC = true
+            case .videoToolbox: preferVLC = false
+            case .auto: preferVLC = CinemaFormatSupport.requiresExtendedDecoder(playable)
+            }
+
+            host.load(url: playable, preferVLC: preferVLC)
+            host.setVolume(Float(volume))
+            host.setRate(playbackRate)
+            restore(for: target)
+            host.play()
+            armHide()
+            if !host.usingVLC {
+                await readNaturalSize()
+            }
+        }
     }
 
-    private func restore() {
-        let ref = app.mediaRef(sourceID: sourceID, item: item)
+    private func switchToEpisode(_ next: CatalogItem) {
+        persist()
+        activeItem = next
+        seconds = 0
+        app.showHUD("Đang chuyển: \(next.title)")
+        boot(for: next)
+    }
+
+    private func restore(for target: CatalogItem) {
+        let ref = app.mediaRef(sourceID: sourceID, item: target)
         guard let snapshot = app.progress(for: ref) else { return }
         let playing = length > 0 ? Duration.seconds(length) : nil
         let decision = ResumePolicy.decide(snapshot: snapshot, nowPlayingDuration: playing)
         switch decision.action {
         case .resume(let from, let toast):
-            let mark = durationSeconds(from)
+            let mark = Double(from.components.seconds) + Double(from.components.attoseconds) / 1e18
             host.seek(to: mark)
             seconds = mark
             app.showHUD(toast)
@@ -424,11 +744,6 @@ struct CinemaPlayerView: View {
         default:
             break
         }
-    }
-
-    private func durationSeconds(_ duration: Duration) -> Double {
-        let parts = duration.components
-        return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
     }
 
     private func readNaturalSize() async {
@@ -442,17 +757,54 @@ struct CinemaPlayerView: View {
         }
     }
 
-    private func tick() async {
+    private func playbackTickLoop() async {
         var lastSave = Date.distantPast
         while !Task.isCancelled {
-            let time = host.player.currentTime().seconds
-            if time.isFinite, time >= 0, scrubLabel == nil { seconds = time }
-            if let total = host.player.currentItem?.duration.seconds, total.isFinite, total > 0 {
-                length = total
+            let now = Date()
+            if scrubLabel == nil {
+                let t = host.currentSeconds()
+                if t.isFinite && t >= 0 { seconds = t }
             }
-            if Date().timeIntervalSince(lastSave) >= 5 {
+            let total = host.durationSeconds()
+            if total.isFinite && total > 0 { length = total }
+
+            // Automatic AVPlayer -> VLCKit fallback if AVPlayerItem fails on unsupported codec
+            if engineMode == .auto, !host.usingVLC, host.player.currentItem?.status == .failed, let url = playURL {
+                host.load(url: url, preferVLC: true)
+                host.seek(to: seconds)
+                host.play()
+                app.showHUD("Chuyển sang giải mã FFmpeg/VLCKit")
+            }
+
+            // Smart Sleep Timer fade-out
+            if let deadline = app.sleepTimer.deadline {
+                let rem = deadline.timeIntervalSince(now)
+                if rem <= 0 {
+                    host.pause()
+                    app.sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
+                } else if rem <= 60 {
+                    if app.sleepTimer.fadeStarted == nil {
+                        app.sleepTimer.fadeStarted = now
+                    }
+                    let gain = SleepFade.gain(now: now, fadeStarted: app.sleepTimer.fadeStarted)
+                    host.setVolume(Float(volume) * gain)
+                }
+            }
+
+            // End-of-episode handling
+            if length > 2 && seconds >= length - 0.5 && host.isPlaying {
+                if sleepEndOfEpisode {
+                    host.pause()
+                    sleepEndOfEpisode = false
+                    app.showHUD("Đã dừng theo hẹn giờ hết tập")
+                } else if smartSkipEnabled, let next = nextEpisode {
+                    switchToEpisode(next)
+                }
+            }
+
+            if now.timeIntervalSince(lastSave) >= ResumePolicy.autosaveInterval {
                 persist()
-                lastSave = Date()
+                lastSave = now
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
@@ -460,65 +812,59 @@ struct CinemaPlayerView: View {
 
     private func persist() {
         let total = max(length, 0.01)
-        let completed = seconds / total >= 0.90
-        let snapshot = ProgressSnapshot(
-            ref: app.mediaRef(sourceID: sourceID, item: item),
-            updatedAt: Date(),
-            payload: .cinema(
-                current: .seconds(seconds),
-                duration: .seconds(total),
-                completed: completed
+        let completed = ResumePolicy.markCompleted(current: seconds, duration: total)
+        app.saveProgress(
+            ProgressSnapshot(
+                ref: app.mediaRef(sourceID: sourceID, item: activeItem),
+                updatedAt: Date(),
+                payload: .cinema(current: .seconds(seconds), duration: .seconds(total), completed: completed)
             )
         )
-        app.saveProgress(snapshot)
     }
 
-    private func jumpNext() {
-        guard let next = nextEpisode else { return }
-        persist()
-        app.showHUD(next.title)
+    // MARK: - Actions
+
+    private func cycleAspectMode() {
+        let all = CinemaAspectMode.allCases
+        let nextIdx = ((all.firstIndex(of: aspectMode) ?? 0) + 1) % all.count
+        aspectMode = all[nextIdx]
+        app.showHUD(aspectMode.title)
     }
 
-    private func pasteSubtitles() {
-        guard let text = UIPasteboard.general.string, !text.isEmpty else {
-            app.showHUD("Bảng tạm trống")
-            return
+    private func toggleLandscapeLock() {
+        if landscapeLocked {
+            unlockOrientation()
+            app.showHUD("Đã mở khóa xoay màn hình")
+        } else {
+            lockLandscape()
+            app.showHUD("Đã khóa chế độ xoay ngang")
         }
-        let parsed = SubtitleParser.parse(text)
-        if parsed.isEmpty {
-            app.showHUD("Không đọc được phụ đề")
-            return
-        }
-        importedCues = parsed
-        app.showHUD("Đã nạp \(parsed.count) cue")
     }
 
-    private func nudgeBrightness(dy: CGFloat, height: CGFloat) {
-        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
-        let screen = scene.screen
-        let next = min(1, max(0.01, screen.brightness - dy / max(height, 1)))
-        screen.brightness = next
-    }
-
-    private func forceLandscape() {
+    private func lockLandscape() {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
         landscapeLocked = true
-        let preferences = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: .landscapeRight)
-        scene.requestGeometryUpdate(preferences) { _ in
-            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-            UIDevice.current.setValue(UIInterfaceOrientation.landscapeRight.rawValue, forKey: "orientation")
-            UIViewController.attemptRotationToDeviceOrientation()
-        }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+    }
+
+    private func unlockOrientation() {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        landscapeLocked = false
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .all)) { _ in }
     }
 
     private func togglePiP() {
+        guard !host.usingVLC else {
+            app.showHUD("Chuyển sang VideoToolbox để dùng PiP")
+            return
+        }
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             app.showHUD("Thiết bị không hỗ trợ PiP")
             return
         }
         host.ensurePiP()
         guard let pip = host.pip, pip.isPictureInPicturePossible else {
-            app.showHUD("Chưa thể thu nhỏ")
+            app.showHUD("Đang chuẩn bị luồng PiP…")
             return
         }
         if pip.isPictureInPictureActive {
@@ -530,41 +876,220 @@ struct CinemaPlayerView: View {
         }
     }
 
+    private func adjustBrightness(dy: CGFloat, height: CGFloat) {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let next = min(1, max(0.02, Double(scene.screen.brightness) - Double(dy / max(height * 3.5, 1))))
+        scene.screen.brightness = CGFloat(next)
+        brightnessLevel = next
+        gestureMeter = ("sun.max.fill", next)
+    }
+
+    private func adjustVolume(dy: CGFloat, height: CGFloat) {
+        let next = min(1, max(0, volume - Double(dy / max(height * 3.5, 1))))
+        volume = next
+        host.setVolume(Float(next))
+        CinemaVolumeBridge.shared.apply(next)
+        gestureMeter = (next < 0.05 ? "speaker.slash.fill" : "speaker.wave.2.fill", next)
+    }
+
+    private func runOpenSubSearch() async {
+        openSubSearching = true
+        defer { openSubSearching = false }
+        openSubResults = await OpenSubtitlesService.search(query: openSubQuery)
+    }
+
+    private func downloadSubtitle(_ hit: OpenSubtitleHit) async {
+        guard let url = hit.downloadURL,
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let raw = String(data: data, encoding: .utf8) else {
+            app.showHUD("Không tải được phụ đề trực tiếp; thử dán hoặc nạp tệp .srt")
+            return
+        }
+        let parsed = SubtitleParser.parse(raw)
+        if !parsed.isEmpty {
+            importedCues = parsed
+            openSubSheet = false
+            app.showHUD("Đã nạp \(parsed.count) dòng phụ đề")
+        }
+    }
+
+    private func loadSubtitleFile(_ url: URL) {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            app.showHUD("Không đọc được tệp phụ đề")
+            return
+        }
+        let parsed = SubtitleParser.parse(text)
+        guard !parsed.isEmpty else {
+            app.showHUD("Định dạng phụ đề chưa hợp lệ")
+            return
+        }
+        importedCues = parsed
+        app.showHUD("Đã nạp \(parsed.count) dòng phụ đề")
+    }
+
+    private func pasteSubtitles() {
+        guard let text = UIPasteboard.general.string, !text.isEmpty else {
+            app.showHUD("Clipboard đang trống")
+            return
+        }
+        let parsed = SubtitleParser.parse(text)
+        guard !parsed.isEmpty else {
+            app.showHUD("Không nhận diện được SRT / ASS / VTT")
+            return
+        }
+        importedCues = parsed
+        openSubSheet = false
+        app.showHUD("Đã nạp \(parsed.count) dòng phụ đề")
+    }
+
     private func armHide() {
         hideWork?.cancel()
         hideWork = Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.25)) { chrome = false }
+                withAnimation(MeineMotion.quickState) { chrome = false }
             }
         }
     }
 }
 
+// MARK: - Hybrid VideoToolbox + VLCKit Playback Host
+
 @MainActor
-final class CinemaPlaybackHost: ObservableObject {
+@Observable
+final class CinemaPlaybackHost {
     let player = AVPlayer()
+    var usingVLC = false
+    var isPlaying = false
     private(set) var pip: AVPictureInPictureController?
     private weak var boundLayer: AVPlayerLayer?
+    private var imageGenerator: AVAssetImageGenerator?
+    #if canImport(VLCKitSPM)
+    let vlcPlayer = VLCMediaPlayer()
+    #endif
 
-    func load(url: URL) {
-        let item = AVPlayerItem(url: url)
+    func load(url: URL, preferVLC: Bool) {
+        stopAll()
+        #if canImport(VLCKitSPM)
+        if preferVLC {
+            usingVLC = true
+            vlcPlayer.media = VLCMedia(url: url)
+            return
+        }
+        #endif
+        usingVLC = false
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 320, height: 180)
+        imageGenerator = gen
+        let item = AVPlayerItem(asset: asset)
         player.replaceCurrentItem(with: item)
         player.actionAtItemEnd = .pause
     }
 
-    func play() { player.play() }
-    func pause() { player.pause() }
+    func play() {
+        #if canImport(VLCKitSPM)
+        if usingVLC {
+            vlcPlayer.play()
+            isPlaying = true
+            return
+        }
+        #endif
+        player.play()
+        isPlaying = true
+    }
+
+    func pause() {
+        #if canImport(VLCKitSPM)
+        if usingVLC {
+            vlcPlayer.pause()
+            isPlaying = false
+            return
+        }
+        #endif
+        player.pause()
+        isPlaying = false
+    }
+
+    func togglePlayPause() {
+        if isPlaying { pause() } else { play() }
+    }
+
+    func stopAll() {
+        player.pause()
+        pip?.stopPictureInPicture()
+        #if canImport(VLCKitSPM)
+        vlcPlayer.stop()
+        #endif
+        isPlaying = false
+    }
 
     func seek(to seconds: Double) {
         let safe = seconds.isFinite ? max(0, seconds) : 0
-        let time = CMTime(seconds: safe, preferredTimescale: 600)
-        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        #if canImport(VLCKitSPM)
+        if usingVLC {
+            vlcPlayer.time = VLCTime(int: Int32(safe * 1000))
+            return
+        }
+        #endif
+        player.seek(to: CMTime(seconds: safe, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
     func setVolume(_ value: Float) {
-        player.volume = min(1, max(0, value))
+        let clamped = min(1, max(0, value))
+        #if canImport(VLCKitSPM)
+        if usingVLC {
+            vlcPlayer.audio?.volume = Int32(clamped * 100)
+            return
+        }
+        #endif
+        player.volume = clamped
+    }
+
+    func setRate(_ rate: Float) {
+        #if canImport(VLCKitSPM)
+        if usingVLC {
+            vlcPlayer.rate = rate
+            return
+        }
+        #endif
+        if isPlaying { player.rate = rate }
+    }
+
+    func currentSeconds() -> Double {
+        #if canImport(VLCKitSPM)
+        if usingVLC {
+            let ms = Double(vlcPlayer.time.intValue)
+            return ms >= 0 ? ms / 1000.0 : 0
+        }
+        #endif
+        let s = player.currentTime().seconds
+        return s.isFinite ? max(0, s) : 0
+    }
+
+    func durationSeconds() -> Double {
+        #if canImport(VLCKitSPM)
+        if usingVLC {
+            let ms = Double(vlcPlayer.media?.length.intValue ?? 0)
+            return ms > 0 ? ms / 1000.0 : 0
+        }
+        #endif
+        let d = player.currentItem?.duration.seconds ?? 0
+        return d.isFinite && d > 0 ? d : 0
+    }
+
+    func generateThumbnail(at seconds: Double) async -> UIImage? {
+        guard let imageGenerator else { return nil }
+        let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        return await withCheckedContinuation { cont in
+            imageGenerator.generateCGImageAsynchronously(for: time) { cgImage, _, _ in
+                cont.resume(returning: cgImage.map { UIImage(cgImage: $0) })
+            }
+        }
     }
 
     func bind(layer: AVPlayerLayer) {
@@ -577,14 +1102,16 @@ final class CinemaPlaybackHost: ObservableObject {
         guard AVPictureInPictureController.isPictureInPictureSupported(), let layer = boundLayer else { return }
         if pip == nil {
             pip = AVPictureInPictureController(playerLayer: layer)
-            pip?.canStartPictureInPictureAutomaticallyFromInline = false
+            pip?.canStartPictureInPictureAutomaticallyFromInline = true
         }
     }
 }
 
+// MARK: - Video Surfaces & Cached Volume Bridge
+
 struct CinemaVideoSurface: UIViewRepresentable {
     var host: CinemaPlaybackHost
-    var fit: Bool
+    var aspectMode: CinemaAspectMode
     var videoSize: CGSize
     var container: CGSize
 
@@ -597,9 +1124,17 @@ struct CinemaVideoSurface: UIViewRepresentable {
 
     func updateUIView(_ view: CinemaPlayerCanvas, context: Context) {
         host.bind(layer: view.playerLayer)
-        view.playerLayer.videoGravity = fit ? .resizeAspect : .resizeAspectFill
-        view.fitFrame = AspectFitCalculator.fittedRect(video: videoSize, container: container)
-        view.usesFit = fit
+        switch aspectMode {
+        case .fit:
+            view.playerLayer.videoGravity = .resizeAspect
+            view.targetFrame = AspectFitCalculator.fittedRect(video: videoSize, container: container)
+        case .smartCrop:
+            view.playerLayer.videoGravity = .resizeAspectFill
+            view.targetFrame = AspectFitCalculator.smartCropRect(video: videoSize, container: container)
+        case .fill:
+            view.playerLayer.videoGravity = .resizeAspectFill
+            view.targetFrame = CGRect(origin: .zero, size: container)
+        }
         view.setNeedsLayout()
     }
 }
@@ -607,42 +1142,65 @@ struct CinemaVideoSurface: UIViewRepresentable {
 final class CinemaPlayerCanvas: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer {
-        guard let layer = layer as? AVPlayerLayer else {
-            return AVPlayerLayer()
-        }
-        return layer
+        (layer as? AVPlayerLayer) ?? AVPlayerLayer()
     }
-    var fitFrame: CGRect = .zero
-    var usesFit = true
+    var targetFrame: CGRect = .zero
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if usesFit, fitFrame.width > 1, fitFrame.height > 1 {
-            playerLayer.frame = fitFrame
-        } else {
-            playerLayer.frame = bounds
+        clipsToBounds = true
+        playerLayer.frame = (targetFrame.width > 1 && targetFrame.height > 1) ? targetFrame : bounds
+    }
+}
+
+#if canImport(VLCKitSPM)
+struct CinemaVLCSurface: UIViewRepresentable {
+    var host: CinemaPlaybackHost
+    var aspectMode: CinemaAspectMode
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .black
+        host.vlcPlayer.drawable = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        host.vlcPlayer.drawable = uiView
+        switch aspectMode {
+        case .fit:
+            host.vlcPlayer.videoFitMode = .smaller
+        case .smartCrop:
+            host.vlcPlayer.videoFitMode = .width
+        case .fill:
+            host.vlcPlayer.videoFitMode = .larger
         }
     }
 }
+#endif
 
 struct CinemaAirPlayButton: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = true
         picker.tintColor = .white
-        picker.activeTintColor = .white
+        picker.activeTintColor = UIColor(Color(hex: "#8ECAE6"))
         return picker
     }
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
-enum CinemaVolumeBridge {
-    static func apply(_ value: Double) {
-        let clamped = min(1, max(0, value))
-        let holder = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
-        guard let slider = holder.subviews.compactMap({ $0 as? UISlider }).first else { return }
-        slider.value = Float(clamped)
+@MainActor
+final class CinemaVolumeBridge {
+    static let shared = CinemaVolumeBridge()
+    private let volumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
+
+    func apply(_ value: Double) {
+        let clamped = Float(min(1, max(0, value)))
+        if let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first {
+            slider.value = clamped
+        }
     }
 }
 
@@ -657,13 +1215,13 @@ struct CinemaDanmakuLayer: View {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                        let span = geo.size.width + 220
-                        let phase = (t * 70 * speed + Double(index) * 140).truncatingRemainder(dividingBy: span)
+                        let span = geo.size.width + 260
+                        let phase = (t * 72 * speed + Double(index) * 155).truncatingRemainder(dividingBy: span)
                         Text(line)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white.opacity(opacity))
-                            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
-                            .position(x: span - phase - 40, y: 72 + CGFloat(index) * 28)
+                            .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                            .position(x: span - phase - 50, y: 74 + CGFloat(index % 6) * 30)
                     }
                 }
             }

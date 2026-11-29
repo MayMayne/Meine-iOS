@@ -32,23 +32,62 @@ final class AppModel {
     var sources: [SourceManifest] = []
     var progressByKey: [String: ProgressSnapshot] = [:]
     var vault: [VaultRecord] = []
+    var publicCollections: [VaultCollection] = []
+    var privateCollections: [VaultCollection] = []
+    var privateVaultUnlocked = false
+    var privateVaultPINHash: PasswordHash?
+
     var contexts: [String: StoryAIContext] = [:]
+    var translatedChapters: [String: String] = [:]
     var presets: [AIPresetTemplate] = []
+    var phoneticRules: [PhoneticRule] = []
+    var customFonts: [CustomFontRecord] = []
+    var localBookmarks: [LocalFolderBookmark] = []
+
     var passwords: [String: PasswordHash] = [:]
     var unlocked: Set<String> = []
     var sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
     var cacheQuotaGB: Double = 2
     var allowBackgroundTranslate = false
     var hudMessage: String?
+    var activeBackgroundStatus: String?
     var pendingClipboard: SourceManifest?
     var aiConfig = AIGatewayConfig.empty
     var includeSecretsInBackup = false
 
+    private var didCheckETags = false
+
     init() {
         sources = [SampleCatalog.bundledManifest()]
         presets = [
-            AIPresetTemplate(id: "tien-hiep", name: "Tiên Hiệp Cổ Phong", genrePrompt: "Tiên hiệp cổ phong, văn phong trang trọng, giữ tên kiếm và cảnh giới.", customPrompt: "", negative: ["giọng hiện đại", "tiếng lóng"]),
-            AIPresetTemplate(id: "do-thi", name: "Đô Thị Hiện Đại", genrePrompt: "Đô thị hiện đại, đối thoại tự nhiên, giữ tên riêng.", customPrompt: "", negative: ["văn cổ", "sáo ngữ"])
+            AIPresetTemplate(
+                id: "tien-hiep",
+                name: "Tiên Hiệp Cổ Phong",
+                genrePrompt: "Tiên hiệp cổ phong, văn phong trang trọng, giữ nguyên tên chiêu thức và cảnh giới theo âm Hán-Việt.",
+                customPrompt: "Xưng hô ngôi thứ nhất là Ta/Tại hạ, giọng văn hào sảng.",
+                negative: ["giọng hiện đại", "tiếng lóng", "từ tiếng Anh"]
+            ),
+            AIPresetTemplate(
+                id: "do-thi",
+                name: "Đô Thị Hiện Đại",
+                genrePrompt: "Đô thị hiện đại, đối thoại tự nhiên, ngắn gọn, giữ tên riêng.",
+                customPrompt: "",
+                negative: ["văn cổ", "sáo ngữ"]
+            ),
+            AIPresetTemplate(
+                id: "co-trang",
+                name: "Cổ Trang Cung Đấu",
+                genrePrompt: "Cổ trang trang nhã, giữ tôn ti thứ bậc và danh xưng triều đình chuẩn mực.",
+                customPrompt: "",
+                negative: ["khẩu ngữ hiện đại", "dịch máy cứng nhắc"]
+            ),
+            AIPresetTemplate(
+                id: "ky-ao",
+                name: "Kỳ Ảo Tây Phương",
+                genrePrompt: "Kỳ ảo phương Tây giàu hình ảnh, giữ tên phép thuật và địa danh nhất quán.",
+                customPrompt: "",
+                negative: ["thuật ngữ tiên hiệp"]
+            )
         ]
     }
 
@@ -56,6 +95,10 @@ final class AppModel {
         sources.filter { source in
             !source.passwordProtected || unlocked.contains(source.id.rawValue)
         }
+    }
+
+    var visibleCollections: [VaultCollection] {
+        privateVaultUnlocked ? (publicCollections + privateCollections) : publicCollections
     }
 
     func mediaRef(sourceID: SourceID, item: CatalogItem) -> MediaRef {
@@ -77,11 +120,22 @@ final class AppModel {
         persistSoon()
     }
 
+    func removeProgress(for ref: MediaRef) {
+        progressByKey.removeValue(forKey: progressKey(ref))
+        persistSoon()
+    }
+
     func showHUD(_ message: String) {
-        hudMessage = message
+        withAnimation(MeineMotion.quickState) {
+            hudMessage = message
+        }
         Task {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if hudMessage == message { hudMessage = nil }
+            if hudMessage == message {
+                withAnimation(MeineMotion.quickState) {
+                    hudMessage = nil
+                }
+            }
         }
     }
 
@@ -101,8 +155,10 @@ final class AppModel {
     func toggleVault(sourceID: SourceID, item: CatalogItem) {
         if let index = vault.firstIndex(where: { $0.sourceID == sourceID && $0.itemID == item.id }) {
             vault.remove(at: index)
+            showHUD("Đã bỏ khỏi Thư viện riêng")
         } else {
             vault.insert(VaultRecord(sourceID: sourceID, itemID: item.id, title: item.title, kind: item.kind, symbol: item.symbol), at: 0)
+            showHUD("Đã thêm vào Thư viện riêng")
         }
         persistSoon()
     }
@@ -116,18 +172,90 @@ final class AppModel {
         sources.first { $0.id == sourceID }?.catalog.first { $0.id == itemID }
     }
 
+    // MARK: - Sources, ETag Refresh, Local Bookmarks & Biometric Lock
+
     func importManifest(_ manifest: SourceManifest) {
         if let index = sources.firstIndex(where: { $0.id == manifest.id }) {
-            sources[index] = manifest
+            var merged = manifest
+            merged.passwordProtected = sources[index].passwordProtected || manifest.passwordProtected
+            sources[index] = merged
         } else {
             sources.append(manifest)
         }
         persistSoon()
-        showHUD("Đã nạp \(manifest.name)")
+        showHUD("Đã nạp nguồn \(manifest.name)")
+
+        // Hydrate any dynamic upstreams (Google Drive Public, REST, Scraper) in background
+        if !manifest.upstreams.isEmpty {
+            Task {
+                let hydrated = await UpstreamRunner.hydrate(manifest)
+                if hydrated.catalog.count > manifest.catalog.count,
+                   let idx = sources.firstIndex(where: { $0.id == hydrated.id }) {
+                    sources[idx] = hydrated
+                    persistSoon()
+                }
+            }
+        }
+    }
+
+    func importLocalFolder(_ folderURL: URL) {
+        let accessing = folderURL.startAccessingSecurityScopedResource()
+        defer { if accessing { folderURL.stopAccessingSecurityScopedResource() } }
+
+        if let bookmark = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            let record = LocalFolderBookmark(
+                id: UUID().uuidString,
+                name: folderURL.lastPathComponent,
+                bookmarkData: bookmark,
+                addedAt: Date()
+            )
+            localBookmarks.removeAll { $0.name == record.name }
+            localBookmarks.append(record)
+        }
+        let manifest = LocalFolderScanner.scanFolder(folderURL)
+        importManifest(manifest)
+    }
+
+    func rescanLocalBookmarks() {
+        for bookmark in localBookmarks {
+            var stale = false
+            guard let url = try? URL(resolvingBookmarkData: bookmark.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+                continue
+            }
+            let manifest = LocalFolderScanner.scanFolder(url)
+            if let idx = sources.firstIndex(where: { $0.id == manifest.id }) {
+                sources[idx] = manifest
+            } else {
+                sources.append(manifest)
+            }
+        }
+    }
+
+    func refreshSourceETags(force: Bool = false) async {
+        if didCheckETags && !force { return }
+        didCheckETags = true
+        let candidates = sources.filter { $0.updateURL != nil }
+        guard !candidates.isEmpty else { return }
+        activeBackgroundStatus = "Kiểm tra cập nhật nguồn (ETag)…"
+        defer { activeBackgroundStatus = nil }
+
+        var updatedCount = 0
+        for source in candidates {
+            if let fresh = await SourceAutoUpdater.checkForUpdate(source: source),
+               let idx = sources.firstIndex(where: { $0.id == source.id }) {
+                sources[idx] = fresh
+                updatedCount += 1
+            }
+        }
+        if updatedCount > 0 {
+            persistSoon()
+            showHUD("Đã cập nhật ngầm \(updatedCount) nguồn mới")
+        }
     }
 
     func removeSource(_ id: SourceID) {
         sources.removeAll { $0.id == id }
+        unlocked.remove(id.rawValue)
         persistSoon()
     }
 
@@ -150,9 +278,140 @@ final class AppModel {
         return ok
     }
 
+    func unlockWithBiometrics(sourceID: SourceID) async -> Bool {
+        let ok = await BiometricAuth.authenticate(reason: "Mở khóa nguồn riêng tư trong Meine")
+        if ok {
+            unlocked.insert(sourceID.rawValue)
+            showHUD("Đã mở khóa bằng sinh trắc học")
+        }
+        return ok
+    }
+
     func lock(_ sourceID: SourceID) {
         unlocked.remove(sourceID.rawValue)
     }
+
+    // MARK: - Personal Vault Collections (Public JSON/QR & Private AES-GCM-256)
+
+    func createCollection(
+        title: String,
+        kind: MediaKind,
+        collectionKind: VaultCollectionKind,
+        items: [MediaRef],
+        childCollectionIDs: [String] = [],
+        isPrivate: Bool
+    ) {
+        let col = VaultCollection(
+            title: title,
+            kind: kind,
+            collectionKind: collectionKind,
+            items: items,
+            childCollectionIDs: childCollectionIDs,
+            isPrivate: isPrivate
+        )
+        if isPrivate {
+            privateCollections.insert(col, at: 0)
+            privateVaultUnlocked = true
+        } else {
+            publicCollections.insert(col, at: 0)
+        }
+        persistSoon()
+        showHUD(isPrivate ? "Đã mã hóa AES-256 danh sách riêng tư" : "Đã tạo danh sách công khai")
+    }
+
+    func deleteCollection(_ col: VaultCollection) {
+        publicCollections.removeAll { $0.id == col.id }
+        privateCollections.removeAll { $0.id == col.id }
+        persistSoon()
+    }
+
+    func unlockPrivateVault(pin: String?) async -> Bool {
+        if let pin, let hash = privateVaultPINHash {
+            let ok = SourcePasswordHasher.verify(password: pin, stored: hash)
+            if ok {
+                privateVaultUnlocked = true
+                loadSealedPrivateCollections()
+                showHUD("Đã mở khóa Kho Riêng Tư")
+            }
+            return ok
+        }
+        let ok = await BiometricAuth.authenticate(reason: "Mở khóa Danh sách & Album Riêng tư trong Meine")
+        if ok {
+            privateVaultUnlocked = true
+            loadSealedPrivateCollections()
+            showHUD("Đã mở khóa Kho Riêng Tư")
+        }
+        return ok
+    }
+
+    func setPrivateVaultPIN(_ pin: String) {
+        privateVaultPINHash = SourcePasswordHasher.make(password: pin)
+        privateVaultUnlocked = true
+        persistSoon()
+    }
+
+    func lockPrivateVault() {
+        privateVaultUnlocked = false
+    }
+
+    func exportPublicPlaylistJSON(_ collection: VaultCollection) -> String? {
+        let nested = collection.childCollectionIDs.compactMap { cid -> MeinePlaylistDocument? in
+            guard let child = publicCollections.first(where: { $0.id == cid }) else { return nil }
+            return MeinePlaylistDocument(title: child.title, kind: child.kind, collectionKind: child.collectionKind, items: child.items)
+        }
+        let doc = MeinePlaylistDocument(
+            title: collection.title,
+            kind: collection.kind,
+            collectionKind: collection.collectionKind,
+            items: collection.items,
+            nestedPlaylists: nested.isEmpty ? nil : nested
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(doc) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func importPublicPlaylistPayload(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data: Data?
+        if trimmed.hasPrefix("{") {
+            data = trimmed.data(using: .utf8)
+        } else {
+            data = Data(base64Encoded: trimmed)
+        }
+        guard let data, let doc = try? JSONDecoder().decode(MeinePlaylistDocument.self, from: data) else {
+            return false
+        }
+        var childIDs: [String] = []
+        if let nested = doc.nestedPlaylists {
+            for sub in nested {
+                let col = VaultCollection(
+                    title: sub.title,
+                    kind: sub.kind,
+                    collectionKind: sub.collectionKind ?? .playlist,
+                    items: sub.items,
+                    isPrivate: false
+                )
+                publicCollections.insert(col, at: 0)
+                childIDs.append(col.id)
+            }
+        }
+        let main = VaultCollection(
+            title: doc.title,
+            kind: doc.kind,
+            collectionKind: doc.collectionKind ?? (doc.kind == .novel ? .readingList : .playlist),
+            items: doc.items,
+            childCollectionIDs: childIDs,
+            isPrivate: false
+        )
+        publicCollections.insert(main, at: 0)
+        persistSoon()
+        showHUD("Đã nạp danh sách \(doc.title)")
+        return true
+    }
+
+    // MARK: - Search
 
     func search(_ query: String) -> [(SourceID, CatalogItem)] {
         let needle = query.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
@@ -160,7 +419,8 @@ final class AppModel {
         var rows: [(SourceID, CatalogItem)] = []
         for source in visibleSources {
             for item in source.catalog {
-                let hay = "\(item.title) \(item.subtitle) \(item.artist ?? "")".folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
+                let hay = "\(item.title) \(item.subtitle) \(item.artist ?? "") \(item.tags.joined(separator: " "))"
+                    .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
                 if hay.contains(needle) { rows.append((source.id, item)) }
             }
         }
@@ -175,19 +435,37 @@ final class AppModel {
         }
     }
 
+    // MARK: - Persistence & Encrypted Private Vault
+
     func loadPersisted() {
         let dir = supportDir()
         if let data = try? Data(contentsOf: dir.appendingPathComponent("library.json")),
            let blob = try? JSONDecoder().decode(LibraryBlob.self, from: data) {
-            if !blob.sources.isEmpty { sources = blob.sources }
+            if !blob.sources.isEmpty {
+                sources = blob.sources
+                // Keep bundled sample upgraded to v2 if user only has v1 demo
+                if let demoIdx = sources.firstIndex(where: { $0.id.rawValue == "meine.demo" && $0.version == "1.0" }) {
+                    sources[demoIdx] = SampleCatalog.bundledManifest()
+                }
+            }
             progressByKey = Dictionary(uniqueKeysWithValues: blob.progress.map { (progressKey($0.ref), $0) })
             vault = blob.vault
+            publicCollections = blob.publicCollections ?? []
             contexts = Dictionary(uniqueKeysWithValues: blob.contexts.map { ($0.storyID, $0) })
+            translatedChapters = blob.translatedChapters ?? [:]
             if !blob.presets.isEmpty { presets = blob.presets }
+            phoneticRules = blob.phoneticRules ?? []
+            customFonts = blob.customFonts ?? []
             theme.background = blob.background
+            if let fName = blob.customFontName { theme.customFontName = fName }
+            if let lName = blob.lyricFontName { theme.lyricFontName = lName }
             cacheQuotaGB = blob.cacheQuotaGB
             allowBackgroundTranslate = blob.allowBackgroundTranslate
         }
+
+        CustomFontManager.registerAllSaved(customFonts)
+        Task { await LRUDiskCache.shared.setQuota(gigabytes: cacheQuotaGB) }
+
         if let data = KeychainStore.get(account: "ai.gateway"),
            let config = try? JSONDecoder().decode(AIGatewayConfig.self, from: data) {
             aiConfig = config
@@ -197,6 +475,25 @@ final class AppModel {
            let map = try? JSONDecoder().decode([String: PasswordHash].self, from: data) {
             passwords = map
         }
+        if let data = KeychainStore.get(account: "vault.pin"),
+           let hash = try? JSONDecoder().decode(PasswordHash.self, from: data) {
+            privateVaultPINHash = hash
+        }
+        if let data = KeychainStore.get(account: "local.bookmarks"),
+           let saved = try? JSONDecoder().decode([LocalFolderBookmark].self, from: data) {
+            localBookmarks = saved
+            rescanLocalBookmarks()
+        }
+    }
+
+    private func loadSealedPrivateCollections() {
+        let sealedURL = supportDir().appendingPathComponent("private_vault.sealed")
+        guard let sealed = try? Data(contentsOf: sealedURL),
+              let plain = try? VaultCrypto.open(combined: sealed, key: VaultCrypto.devicePrivateVaultKey()),
+              let decoded = try? JSONDecoder().decode([VaultCollection].self, from: plain) else {
+            return
+        }
+        privateCollections = decoded
     }
 
     func persistSoon() {
@@ -204,9 +501,15 @@ final class AppModel {
             sources: sources,
             progress: Array(progressByKey.values),
             vault: vault,
+            publicCollections: publicCollections,
             contexts: Array(contexts.values),
+            translatedChapters: translatedChapters,
             presets: presets,
+            phoneticRules: phoneticRules,
+            customFonts: customFonts,
             background: theme.background,
+            customFontName: theme.customFontName,
+            lyricFontName: theme.lyricFontName,
             cacheQuotaGB: cacheQuotaGB,
             allowBackgroundTranslate: allowBackgroundTranslate
         )
@@ -214,8 +517,20 @@ final class AppModel {
         if let data = try? JSONEncoder().encode(blob) {
             try? data.write(to: dir.appendingPathComponent("library.json"), options: .atomic)
         }
+        if privateVaultUnlocked || !privateCollections.isEmpty {
+            if let plain = try? JSONEncoder().encode(privateCollections),
+               let sealed = try? VaultCrypto.seal(plaintext: plain, key: VaultCrypto.devicePrivateVaultKey()) {
+                try? sealed.write(to: dir.appendingPathComponent("private_vault.sealed"), options: .atomic)
+            }
+        }
         if let data = try? JSONEncoder().encode(passwords) {
             KeychainStore.set(data, account: "source.passwords")
+        }
+        if let hash = privateVaultPINHash, let data = try? JSONEncoder().encode(hash) {
+            KeychainStore.set(data, account: "vault.pin")
+        }
+        if let data = try? JSONEncoder().encode(localBookmarks) {
+            KeychainStore.set(data, account: "local.bookmarks")
         }
     }
 
@@ -229,7 +544,10 @@ final class AppModel {
             saturation: theme.background.saturation,
             brightness: theme.background.brightness,
             includeSecrets: includeSecretsInBackup,
-            apiKeyNote: includeSecretsInBackup ? aiConfig.apiKey : ""
+            apiKeyNote: includeSecretsInBackup ? aiConfig.apiKey : "",
+            vault: vault,
+            collections: publicCollections + privateCollections,
+            phoneticRules: phoneticRules
         )
         return try BackupCodec.export(payload: payload, pin: pin)
     }
@@ -239,11 +557,27 @@ final class AppModel {
         if merge {
             for source in payload.sources { importManifest(source) }
             for snapshot in payload.progress { progressByKey[progressKey(snapshot.ref)] = snapshot }
+            if let v = payload.vault {
+                for rec in v where !vault.contains(where: { $0.id == rec.id }) { vault.append(rec) }
+            }
+            if let cols = payload.collections {
+                for c in cols {
+                    if c.isPrivate {
+                        if !privateCollections.contains(where: { $0.id == c.id }) { privateCollections.append(c) }
+                    } else if !publicCollections.contains(where: { $0.id == c.id }) {
+                        publicCollections.append(c)
+                    }
+                }
+            }
         } else {
             sources = payload.sources
             progressByKey = Dictionary(uniqueKeysWithValues: payload.progress.map { (progressKey($0.ref), $0) })
             contexts = Dictionary(uniqueKeysWithValues: payload.contexts.map { ($0.storyID, $0) })
+            vault = payload.vault ?? []
+            publicCollections = (payload.collections ?? []).filter { !$0.isPrivate }
+            privateCollections = (payload.collections ?? []).filter { $0.isPrivate }
         }
+        if let rules = payload.phoneticRules { phoneticRules = rules }
         theme.background = HSBColor(baseHex: payload.themeHex, saturation: payload.saturation, brightness: payload.brightness)
         if payload.includeSecrets, !payload.apiKeyNote.isEmpty {
             aiConfig.apiKey = payload.apiKeyNote
@@ -265,9 +599,15 @@ struct LibraryBlob: Codable {
     var sources: [SourceManifest]
     var progress: [ProgressSnapshot]
     var vault: [VaultRecord]
+    var publicCollections: [VaultCollection]?
     var contexts: [StoryAIContext]
+    var translatedChapters: [String: String]?
     var presets: [AIPresetTemplate]
+    var phoneticRules: [PhoneticRule]?
+    var customFonts: [CustomFontRecord]?
     var background: HSBColor
+    var customFontName: String?
+    var lyricFontName: String?
     var cacheQuotaGB: Double
     var allowBackgroundTranslate: Bool
 }
@@ -279,7 +619,11 @@ final class AudioSessionCoordinator: AudioSessionCoordinating {
 
     func request(_ policy: AudioSessionPolicy) async {
         self.policy = policy
-        NotificationCenter.default.post(name: Notification.Name("meine.audio.policy"), object: nil, userInfo: ["policy": Self.token(policy)])
+        NotificationCenter.default.post(
+            name: Notification.Name("meine.audio.policy"),
+            object: nil,
+            userInfo: ["policy": Self.token(policy)]
+        )
     }
 
     static func token(_ policy: AudioSessionPolicy) -> String {

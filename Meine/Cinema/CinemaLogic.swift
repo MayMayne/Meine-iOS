@@ -1,6 +1,54 @@
 import CoreGraphics
 import Foundation
 
+enum CinemaAspectMode: String, CaseIterable, Identifiable {
+    case fit
+    case smartCrop
+    case fill
+
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .fit: return "aspectratio"
+        case .smartCrop: return "viewfinder"
+        case .fill: return "rectangle.arrowtriangle.2.outward"
+        }
+    }
+    var title: String {
+        switch self {
+        case .fit: return "Vừa khung"
+        case .smartCrop: return "Khử viền đen thông minh"
+        case .fill: return "Phủ đầy màn hình"
+        }
+    }
+}
+
+enum CinemaEngineMode: String, CaseIterable, Identifiable {
+    case auto
+    case videoToolbox
+    case ffmpegVLC
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "Tự động"
+        case .videoToolbox: return "VideoToolbox"
+        case .ffmpegVLC: return "VLC / FFmpeg"
+        }
+    }
+}
+
+enum CinemaFormatSupport {
+    static let extendedVideoExtensions: Set<String> = [
+        "mkv", "avi", "flv", "wmv", "webm", "ts", "m2ts", "rmvb", "3gp", "ogv", "iso"
+    ]
+
+    static func requiresExtendedDecoder(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return extendedVideoExtensions.contains(url.pathExtension.lowercased())
+    }
+}
+
 enum AspectFitCalculator {
     static func fittedRect(video: CGSize, container: CGSize) -> CGRect {
         guard video.width > 0, video.height > 0, container.width > 0, container.height > 0 else {
@@ -14,9 +62,25 @@ enum AspectFitCalculator {
         )
         return CGRect(origin: origin, size: size)
     }
+
+    /// Gently expands letterboxed/pillarboxed video up to 1.18x (smart black-bar removal)
+    /// without distorting face aspect ratio or excessively clipping actors.
+    static func smartCropRect(video: CGSize, container: CGSize) -> CGRect {
+        let fit = fittedRect(video: video, container: container)
+        guard fit.width > 0, fit.height > 0 else { return CGRect(origin: .zero, size: container) }
+        let fillScale = max(container.width / video.width, container.height / video.height)
+        let fitScale = min(container.width / video.width, container.height / video.height)
+        let smartScale = min(fillScale, fitScale * 1.18)
+        let size = CGSize(width: video.width * smartScale, height: video.height * smartScale)
+        let origin = CGPoint(
+            x: (container.width - size.width) / 2,
+            y: (container.height - size.height) / 2
+        )
+        return CGRect(origin: origin, size: size)
+    }
 }
 
-struct SubtitleCue: Identifiable, Hashable {
+struct SubtitleCue: Identifiable, Hashable, Sendable {
     var id: Int
     var start: Double
     var end: Double
@@ -29,6 +93,15 @@ enum SubtitleParser {
             .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+
+        if normalized.contains("[Events]") || normalized.contains("Dialogue:") {
+            let ass = parseASS(normalized)
+            if !ass.isEmpty { return ass }
+        }
+        return parseSRTAndVTT(normalized)
+    }
+
+    private static func parseSRTAndVTT(_ normalized: String) -> [SubtitleCue] {
         let blocks = normalized.components(separatedBy: "\n\n")
         var cues: [SubtitleCue] = []
         cues.reserveCapacity(blocks.count)
@@ -48,6 +121,28 @@ enum SubtitleParser {
             cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: cleaned))
         }
         return cues
+    }
+
+    /// Parses SubStation Alpha (.ass / .ssa) dialogue lines while stripping `{...}` style overrides.
+    private static func parseASS(_ normalized: String) -> [SubtitleCue] {
+        var cues: [SubtitleCue] = []
+        for rawLine in normalized.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("Dialogue:") else { continue }
+            let payload = String(line.dropFirst("Dialogue:".count)).trimmingCharacters(in: .whitespaces)
+            let fields = payload.split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 10 else { continue }
+            guard let start = stamp(fields[1]), let end = stamp(fields[2]), end > start else { continue }
+            var text = fields[9]
+            text = text.replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
+            text = text.replacingOccurrences(of: "\\N", with: "\n")
+            text = text.replacingOccurrences(of: "\\n", with: "\n")
+            text = text.replacingOccurrences(of: "\\h", with: " ")
+            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: cleaned))
+        }
+        return cues.sorted { $0.start < $1.start }
     }
 
     static func stamp(_ raw: String) -> Double? {
@@ -76,6 +171,41 @@ enum SubtitleParser {
 
     private static func stripTags(_ text: String) -> String {
         text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+    }
+}
+
+struct OpenSubtitleHit: Identifiable, Hashable, Sendable {
+    var id: String
+    var fileName: String
+    var language: String
+    var downloadURL: URL?
+}
+
+/// Searches public OpenSubtitles metadata (SubDL / OpenSubtitles REST mirror) for Vietnamese subtitles.
+enum OpenSubtitlesService {
+    static func search(query: String, language: String = "vie") async -> [OpenSubtitleHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://rest.opensubtitles.org/search/query-\(encoded)/sublanguageid-\(language)") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue("MeineiOS v2.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
+              let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+              case .array(let rows) = json else {
+            return []
+        }
+        return rows.prefix(15).compactMap { row -> OpenSubtitleHit? in
+            guard let id = row["IDSubtitleFile"]?.string,
+                  let name = row["SubFileName"]?.string else { return nil }
+            let lang = row["LanguageName"]?.string ?? "Tiếng Việt"
+            let dl = row["SubDownloadLink"]?.string.flatMap(URL.init(string:))
+            return OpenSubtitleHit(id: id, fileName: name, language: lang, downloadURL: dl)
+        }
     }
 }
 

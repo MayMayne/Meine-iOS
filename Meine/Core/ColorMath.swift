@@ -6,11 +6,45 @@ enum ContrastInk: Equatable, Sendable {
     var hex: String { self == .dark ? "1E1E1E" : "F5F5F7" }
 }
 
+struct PaletteSwatch: Equatable, Hashable, Sendable, Identifiable {
+    var id: String { hex }
+    var hex: String
+    var name: String
+    var defaultSaturation: Double
+    var defaultBrightness: Double
+    var isAchromatic: Bool
+}
+
 enum Palette12 {
     static let allHex: [String] = [
         "#FF0000", "#FF8000", "#FFFF00", "#00FF00", "#0000FF", "#4B0082",
         "#800080", "#FFC0CB", "#8B4513", "#000000", "#FFFFFF", "#808080"
     ]
+
+    static let swatches: [PaletteSwatch] = [
+        PaletteSwatch(hex: "#FF0000", name: "Đỏ", defaultSaturation: 0.14, defaultBrightness: 0.98, isAchromatic: false),
+        PaletteSwatch(hex: "#FF8000", name: "Cam", defaultSaturation: 0.16, defaultBrightness: 0.98, isAchromatic: false),
+        PaletteSwatch(hex: "#FFFF00", name: "Vàng", defaultSaturation: 0.14, defaultBrightness: 0.98, isAchromatic: false),
+        PaletteSwatch(hex: "#00FF00", name: "Xanh lá", defaultSaturation: 0.14, defaultBrightness: 0.97, isAchromatic: false),
+        PaletteSwatch(hex: "#0000FF", name: "Xanh dương", defaultSaturation: 0.16, defaultBrightness: 0.98, isAchromatic: false),
+        PaletteSwatch(hex: "#4B0082", name: "Chàm", defaultSaturation: 0.35, defaultBrightness: 0.22, isAchromatic: false),
+        PaletteSwatch(hex: "#800080", name: "Tím", defaultSaturation: 0.18, defaultBrightness: 0.96, isAchromatic: false),
+        PaletteSwatch(hex: "#FFC0CB", name: "Hồng", defaultSaturation: 0.16, defaultBrightness: 0.99, isAchromatic: false),
+        PaletteSwatch(hex: "#8B4513", name: "Nâu", defaultSaturation: 0.22, defaultBrightness: 0.94, isAchromatic: false),
+        PaletteSwatch(hex: "#000000", name: "Đen", defaultSaturation: 0.0, defaultBrightness: 0.0, isAchromatic: true),
+        PaletteSwatch(hex: "#FFFFFF", name: "Trắng", defaultSaturation: 0.0, defaultBrightness: 1.0, isAchromatic: true),
+        PaletteSwatch(hex: "#808080", name: "Xám", defaultSaturation: 0.0, defaultBrightness: 0.52, isAchromatic: true)
+    ]
+
+    static func swatch(for hex: String) -> PaletteSwatch? {
+        let normalized = hex.uppercased()
+        return swatches.first { $0.hex.uppercased() == normalized }
+    }
+
+    static func isAchromatic(_ hex: String) -> Bool {
+        let rgb = HexColor.parse(hex)
+        return abs(rgb.r - rgb.g) < 0.0005 && abs(rgb.g - rgb.b) < 0.0005
+    }
 }
 
 struct HSBColor: Equatable, Codable, Sendable {
@@ -18,12 +52,34 @@ struct HSBColor: Equatable, Codable, Sendable {
     var saturation: Double
     var brightness: Double
 
+    static let snowWhite = HSBColor(baseHex: "#FFFFFF", saturation: 0, brightness: 1)
+    static let oledBlack = HSBColor(baseHex: "#000000", saturation: 0, brightness: 0)
+    static let warmPaper = HSBColor(baseHex: "#8B4513", saturation: 0.09, brightness: 0.97)
+    static let pastelSky = HSBColor(baseHex: "#0000FF", saturation: 0.10, brightness: 0.99)
+
     func resolvedRGB() -> (r: Double, g: Double, b: Double) {
+        let bri = min(max(brightness, 0), 1)
+        if Palette12.isAchromatic(baseHex) {
+            return (bri, bri, bri)
+        }
         let rgb = HexColor.parse(baseHex)
         let hsv = RGBHSB.rgbToHSV(r: rgb.r, g: rgb.g, b: rgb.b)
         let sat = min(max(saturation, 0), 1)
-        let bri = min(max(brightness, 0), 1)
         return RGBHSB.hsvToRGB(h: hsv.h, s: sat, v: bri)
+    }
+
+    func elevatedSurfaceRGB() -> (r: Double, g: Double, b: Double) {
+        let base = resolvedRGB()
+        let lum = RelativeLuminance.value(r: base.r, g: base.g, b: base.b)
+        if baseHex.uppercased() == "#FFFFFF" && brightness > 0.98 {
+            // Default Ivory Pearl (#FAFCFE) paired with Snow White (#FFFFFF)
+            return (0xFA / 255.0, 0xFC / 255.0, 0xFE / 255.0)
+        }
+        if lum > 0.5 {
+            return (max(0, base.r - 0.03), max(0, base.g - 0.025), max(0, base.b - 0.015))
+        } else {
+            return (min(1, base.r + 0.07), min(1, base.g + 0.075), min(1, base.b + 0.085))
+        }
     }
 }
 
@@ -107,5 +163,10 @@ enum RelativeLuminance {
     static func ink(for color: HSBColor) -> ContrastInk {
         let rgb = color.resolvedRGB()
         return ink(luminance: value(r: rgb.r, g: rgb.g, b: rgb.b))
+    }
+
+    static func luminance(for color: HSBColor) -> Double {
+        let rgb = color.resolvedRGB()
+        return value(r: rgb.r, g: rgb.g, b: rgb.b)
     }
 }

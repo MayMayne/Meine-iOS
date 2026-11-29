@@ -1,18 +1,35 @@
+import AVFoundation
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import LocalAuthentication
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+
+// MARK: - Theme Store
 
 @MainActor
 @Observable
 final class ThemeStore {
     var background: HSBColor
     var fontScale: Double
+    var customFontName: String
+    var lyricFontName: String
 
-    init(background: HSBColor = HSBColor(baseHex: "#FFFFFF", saturation: 0, brightness: 1), fontScale: Double = 18) {
+    init(
+        background: HSBColor = .snowWhite,
+        fontScale: Double = 18,
+        customFontName: String = "system-serif",
+        lyricFontName: String = "system-sans"
+    ) {
         self.background = background
         self.fontScale = fontScale
+        self.customFontName = customFontName
+        self.lyricFontName = lyricFontName
     }
 
     var ink: ContrastInk { RelativeLuminance.ink(for: background) }
+    var luminance: Double { RelativeLuminance.luminance(for: background) }
     var cornerSmall: CGFloat { 18 }
     var cornerLarge: CGFloat { 28 }
     var corner: CGFloat { 22 }
@@ -24,8 +41,23 @@ final class ThemeStore {
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
+    var elevatedSurfaceColor: Color {
+        let rgb = background.elevatedSurfaceRGB()
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
     var inkColor: Color {
-        ink == .dark ? Color(red: 0x1E/255, green: 0x1E/255, blue: 0x1E/255) : Color(red: 0xF5/255, green: 0xF5/255, blue: 0xF7/255)
+        ink == .dark
+            ? Color(red: 0x1E / 255.0, green: 0x1E / 255.0, blue: 0x1E / 255.0)
+            : Color(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0)
+    }
+
+    var secondaryInkColor: Color {
+        inkColor.opacity(0.62)
+    }
+
+    var hairlineBorderColor: Color {
+        inkColor.opacity(ink == .dark ? 0.08 : 0.14)
     }
 
     var primaryColor: Color {
@@ -37,20 +69,121 @@ final class ThemeStore {
         let rgb = HexColor.parse(defaultActiveHex)
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
+
+    func selectPaletteHex(_ hex: String) {
+        if let swatch = Palette12.swatch(for: hex) {
+            background = HSBColor(
+                baseHex: swatch.hex,
+                saturation: swatch.defaultSaturation,
+                brightness: swatch.defaultBrightness
+            )
+        } else {
+            background.baseHex = hex
+        }
+    }
 }
+
+// MARK: - Haptics
 
 enum HapticTap {
     static func light() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
+
+    static func selection() {
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    static func medium() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    static func success() {
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    static func warning() {
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+    }
 }
+
+// MARK: - Progressive Reveal ("UI Hiện Dần") Motion System
+
+enum MeineMotion {
+    /// Confident exponential ease-out curve modeled for calm progressive reveal.
+    static let revealCurve = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.48)
+    static let quickState = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.22)
+    static let drawerSpring = Animation.spring(response: 0.38, dampingFraction: 0.86)
+    static let reducedFade = Animation.easeOut(duration: 0.18)
+
+    static func staggerDelay(for index: Int) -> Double {
+        min(Double(max(0, index)) * 0.045, 0.24)
+    }
+}
+
+struct ProgressiveRevealModifier: ViewModifier {
+    var index: Int
+    var active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var revealed = false
+
+    func body(content: Content) -> some View {
+        let shown = active && revealed
+        content
+            .opacity(shown ? 1 : 0)
+            .offset(y: (shown || reduceMotion) ? 0 : 10)
+            .blur(radius: (shown || reduceMotion) ? 0 : 4.5)
+            .onAppear {
+                guard !revealed else { return }
+                let delay = reduceMotion ? 0 : MeineMotion.staggerDelay(for: index)
+                let anim = reduceMotion ? MeineMotion.reducedFade : MeineMotion.revealCurve.delay(delay)
+                withAnimation(anim) {
+                    revealed = true
+                }
+            }
+            .onChange(of: active) { _, isActive in
+                let anim = reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState
+                withAnimation(anim) {
+                    revealed = isActive
+                }
+            }
+    }
+}
+
+extension View {
+    /// Applies Meine's signature calm progressive blur-fade-rise entrance,
+    /// degrading gracefully to opacity crossfade under iOS Reduce Motion.
+    func progressiveReveal(index: Int = 0, active: Bool = true) -> some View {
+        modifier(ProgressiveRevealModifier(index: index, active: active))
+    }
+
+    func liquidGlassCard(cornerRadius: CGFloat = 22, border: Color = .primary.opacity(0.08)) -> some View {
+        background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(border, lineWidth: 0.75)
+            )
+    }
+
+    func liquidGlassCapsule(border: Color = .primary.opacity(0.08)) -> some View {
+        background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(border, lineWidth: 0.75))
+    }
+}
+
+// MARK: - Icon-First Button with Liquid Glass Tooltip (HIG 44x44pt)
 
 struct IconButton: View {
     var systemName: String
     var tooltip: String
+    var isActive: Bool = false
     var hierarchical: Bool = true
+    var activeColor: Color? = nil
     var action: () -> Void
+
     @State private var showTip = false
+    @State private var tipDismissTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button {
@@ -58,35 +191,57 @@ struct IconButton: View {
             action()
         } label: {
             Image(systemName: systemName)
-                .symbolRenderingMode(hierarchical ? .hierarchical : .monochrome)
-                .font(.system(size: 20, weight: .semibold))
-                .frame(width: 44, height: 44)
+                .symbolRenderingMode(isActive ? .palette : (hierarchical ? .hierarchical : .monochrome))
+                .foregroundStyle(isActive ? AnyShapeStyle(activeColor ?? Color(hex: "#219EBC")) : AnyShapeStyle(.primary))
+                .font(.system(size: 19, weight: .semibold))
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileIconButtonStyle())
         .accessibilityLabel(tooltip)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
         .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
-                showTip = true
-                Task {
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                    showTip = false
-                }
+            LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                HapticTap.selection()
+                presentTooltip()
             }
         )
-        .overlay(alignment: .top) {
-            if showTip {
-                Text(tooltip)
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .offset(y: -36)
-                    .transition(.opacity)
+        .popover(isPresented: $showTip, arrowEdge: .bottom) {
+            Text(tooltip)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func presentTooltip() {
+        tipDismissTask?.cancel()
+        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+            showTip = true
+        }
+        tipDismissTask = Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(MeineMotion.quickState) {
+                    showTip = false
+                }
             }
         }
     }
 }
+
+private struct TactileIconButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.90 : 1.0)
+            .opacity(configuration.isPressed ? 0.72 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
+// MARK: - Contextual Liquid Glass Drawer
 
 struct GlassBackground: ViewModifier {
     func body(content: Content) -> some View {
@@ -95,11 +250,16 @@ struct GlassBackground: ViewModifier {
 }
 
 extension View {
-    func contextualDrawer<C: View>(isPresented: Binding<Bool>, @ViewBuilder content: @escaping () -> C) -> some View {
+    func contextualDrawer<C: View>(
+        isPresented: Binding<Bool>,
+        detents: Set<PresentationDetent> = [.medium, .large],
+        @ViewBuilder content: @escaping () -> C
+    ) -> some View {
         sheet(isPresented: isPresented) {
             DrawerChrome(content: content)
-                .presentationDetents([.medium, .large])
+                .presentationDetents(detents)
                 .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
                 .presentationBackground(.ultraThinMaterial)
         }
     }
@@ -110,11 +270,406 @@ private struct DrawerChrome<C: View>: View {
     var body: some View {
         ScrollView {
             content()
-                .padding(22)
+                .padding(.horizontal, 20)
+                .padding(.top, 20)
+                .padding(.bottom, 28)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
+
+// MARK: - In-Context 12-Color HSB Matrix Picker
+
+struct HSBColorMatrixView: View {
+    @Binding var color: HSBColor
+    var onChange: (() -> Void)? = nil
+
+    var body: some View {
+        let currentInk = RelativeLuminance.ink(for: color)
+        let lum = RelativeLuminance.luminance(for: color)
+        let achromatic = Palette12.isAchromatic(color.baseHex)
+
+        VStack(alignment: .leading, spacing: 16) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 6), spacing: 10) {
+                ForEach(Palette12.swatches) { swatch in
+                    let selected = color.baseHex.uppercased() == swatch.hex.uppercased()
+                    let swatchLum = RelativeLuminance.value(
+                        r: HexColor.parse(swatch.hex).r,
+                        g: HexColor.parse(swatch.hex).g,
+                        b: HexColor.parse(swatch.hex).b
+                    )
+                    Button {
+                        HapticTap.selection()
+                        color = HSBColor(
+                            baseHex: swatch.hex,
+                            saturation: swatch.defaultSaturation,
+                            brightness: swatch.defaultBrightness
+                        )
+                        onChange?()
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(Color(hex: swatch.hex))
+                                .frame(width: 34, height: 34)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            selected ? Color(hex: "#219EBC") : Color.primary.opacity(0.18),
+                                            lineWidth: selected ? 2.5 : 0.8
+                                        )
+                                )
+                            if selected {
+                                Image(systemName: "checkmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(swatchLum > 0.5 ? Color(hex: "#1E1E1E") : Color(hex: "#F5F5F7"))
+                            }
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(swatch.name)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: "drop.halffull")
+                        .font(.caption.weight(.semibold))
+                    Text("Bão hòa")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Text("\(Int((achromatic ? 0 : color.saturation) * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { achromatic ? 0 : color.saturation },
+                        set: {
+                            color.saturation = $0
+                            onChange?()
+                        }
+                    ),
+                    in: 0...1
+                )
+                .disabled(achromatic)
+                .tint(Color(hex: "#219EBC"))
+                .accessibilityLabel("Độ bão hòa")
+
+                HStack {
+                    Image(systemName: "sun.max")
+                        .font(.caption.weight(.semibold))
+                    Text("Độ sáng")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Text("\(Int(color.brightness * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { color.brightness },
+                        set: {
+                            color.brightness = $0
+                            onChange?()
+                        }
+                    ),
+                    in: 0...1
+                )
+                .tint(Color(hex: "#219EBC"))
+                .accessibilityLabel("Độ sáng")
+            }
+
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(Color(red: color.resolvedRGB().r, green: color.resolvedRGB().g, blue: color.resolvedRGB().b))
+                    .frame(width: 22, height: 22)
+                    .overlay(Circle().strokeBorder(.primary.opacity(0.18), lineWidth: 0.8))
+                Text(currentInk == .dark ? "Tương phản sáng · Chữ #1E1E1E" : "Tương phản tối · Chữ #F5F5F7")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format: "L=%.2f", lum))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: - Biometric Authentication (Face ID / Touch ID)
+
+enum BiometricAuth {
+    static var symbolName: String {
+        let ctx = LAContext()
+        var error: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
+            return "lock.shield"
+        }
+        return ctx.biometryType == .faceID ? "faceid" : "touchid"
+    }
+
+    static var isAvailable: Bool {
+        let ctx = LAContext()
+        var error: NSError?
+        return ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+    }
+
+    static func authenticate(reason: String) async -> Bool {
+        let ctx = LAContext()
+        var error: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
+            return false
+        }
+        return await withCheckedContinuation { continuation in
+            ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+    }
+}
+
+// MARK: - QR Code Generator & Real AVCaptureSession Scanner
+
+enum QRCodeRenderer {
+    static func image(from string: String, scale: CGFloat = 8) -> UIImage? {
+        guard let data = string.data(using: .utf8) else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = data
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let transformed = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(transformed, from: transformed.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
+    static func detectQRCode(in image: UIImage) -> String? {
+        guard let ciImage = CIImage(image: image) else { return nil }
+        let detector = CIDetector(
+            ofType: CIDetectorTypeQRCode,
+            context: nil,
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+        )
+        let features = detector?.features(in: ciImage) as? [CIQRCodeFeature]
+        return features?.first?.messageString
+    }
+}
+
+struct QRScannerSheet: View {
+    var onCode: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var manualText = ""
+    @State private var cameraAvailable = AVCaptureDevice.default(for: .video) != nil
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                if cameraAvailable {
+                    LiveQRCameraView { code in
+                        HapticTap.success()
+                        onCode(code)
+                        dismiss()
+                    }
+                    .ignoresSafeArea()
+
+                    VStack {
+                        Spacer()
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .strokeBorder(Color(hex: "#8ECAE6"), lineWidth: 2.5)
+                            .frame(width: 240, height: 240)
+                            .background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        Spacer()
+                        Text("Đưa mã QR nguồn hoặc playlist vào khung")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.bottom, 32)
+                    }
+                } else {
+                    VStack(spacing: 16) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 52, weight: .light))
+                            .foregroundStyle(Color(hex: "#219EBC"))
+                        Text("Camera không khả dụng")
+                            .font(.headline)
+                        TextField("Dán chuỗi QR / Base64 / URL", text: $manualText)
+                            .textFieldStyle(.roundedBorder)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("Áp dụng") {
+                            guard !manualText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                            onCode(manualText)
+                            dismiss()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(hex: "#219EBC"))
+                    }
+                    .padding(24)
+                }
+            }
+            .navigationTitle("Quét mã QR")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct LiveQRCameraView: UIViewControllerRepresentable {
+    var onCode: (String) -> Void
+
+    func makeUIViewController(context: Context) -> QRCameraController {
+        let controller = QRCameraController()
+        controller.onCode = onCode
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: QRCameraController, context: Context) {}
+}
+
+final class QRCameraController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    var onCode: ((String) -> Void)?
+    private let session = AVCaptureSession()
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var didEmit = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        configureSession()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        didEmit = false
+        let captureSession = session
+        DispatchQueue.global(qos: .userInitiated).async {
+            if !captureSession.isRunning {
+                captureSession.startRunning()
+            }
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        let captureSession = session
+        DispatchQueue.global(qos: .userInitiated).async {
+            if captureSession.isRunning {
+                captureSession.stopRunning()
+            }
+        }
+    }
+
+    private func configureSession() {
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else { return }
+        session.addInput(input)
+
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else { return }
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: .main)
+        if output.availableMetadataObjectTypes.contains(.qr) {
+            output.metadataObjectTypes = [.qr]
+        }
+
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = view.bounds
+        view.layer.addSublayer(layer)
+        previewLayer = layer
+    }
+
+    nonisolated func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let value = obj.stringValue, !value.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self, !self.didEmit else { return }
+            self.didEmit = true
+            let captureSession = self.session
+            DispatchQueue.global(qos: .userInitiated).async {
+                captureSession.stopRunning()
+            }
+            self.onCode?(value)
+        }
+    }
+}
+
+// MARK: - Artwork Color Extractor (for Fluid Mesh Shader)
+
+enum ArtworkColorExtractor {
+    static func palette(from image: UIImage?, fallbackSeed: String) -> [Color] {
+        if let cgImage = image?.cgImage, let colors = sample4Colors(cgImage: cgImage) {
+            return colors
+        }
+        return deterministicPalette(for: fallbackSeed)
+    }
+
+    private static func sample4Colors(cgImage: CGImage) -> [Color]? {
+        let width = 16
+        let height = 16
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let quadrants: [(Int, Int)] = [(3, 3), (12, 3), (3, 12), (12, 12)]
+        return quadrants.map { x, y in
+            let offset = (y * width + x) * 4
+            let r = Double(pixels[offset]) / 255.0
+            let g = Double(pixels[offset + 1]) / 255.0
+            let b = Double(pixels[offset + 2]) / 255.0
+            // Enrich slightly for deep ambient legibility behind white lyrics
+            return Color(red: max(0.06, r * 0.72), green: max(0.08, g * 0.72), blue: max(0.12, b * 0.78))
+        }
+    }
+
+    static func deterministicPalette(for seed: String) -> [Color] {
+        var h: UInt64 = 5381
+        for byte in seed.utf8 { h = ((h << 5) &+ h) &+ UInt64(byte) }
+        let baseHue = Double(h % 360) / 360.0
+        let hues = [
+            baseHue,
+            (baseHue + 0.08).truncatingRemainder(dividingBy: 1.0),
+            (baseHue + 0.52).truncatingRemainder(dividingBy: 1.0),
+            (baseHue + 0.16).truncatingRemainder(dividingBy: 1.0)
+        ]
+        let sats = [0.62, 0.54, 0.48, 0.70]
+        let bris = [0.28, 0.42, 0.22, 0.34]
+        return (0..<4).map { idx in
+            let rgb = RGBHSB.hsvToRGB(h: hues[idx], s: sats[idx], v: bris[idx])
+            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        }
+    }
+}
+
+// MARK: - System Pickers & Share Sheet
 
 struct ShareSheet: UIViewControllerRepresentable {
     var items: [Any]
@@ -125,14 +680,19 @@ struct ShareSheet: UIViewControllerRepresentable {
 }
 
 struct DocumentPicker: UIViewControllerRepresentable {
+    var contentTypes: [UTType] = [.json, .data, .item]
+    var asCopy: Bool = true
     var onPick: (URL) -> Void
+
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json, .data, .item], asCopy: true)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: asCopy)
         picker.delegate = context.coordinator
         return picker
     }
+
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
         let onPick: (URL) -> Void
         init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
@@ -142,35 +702,29 @@ struct DocumentPicker: UIViewControllerRepresentable {
     }
 }
 
-struct QRScannerSheet: UIViewControllerRepresentable {
-    var onCode: (String) -> Void
-    func makeUIViewController(context: Context) -> ScannerController {
-        let controller = ScannerController()
-        controller.onCode = onCode
-        return controller
-    }
-    func updateUIViewController(_ controller: ScannerController, context: Context) {}
-}
+struct FolderPicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
 
-final class ScannerController: UIViewController, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-    var onCode: ((String) -> Void)?
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .black
-        let picker = UIImagePickerController()
-        picker.sourceType = .camera
-        picker.delegate = self
-        if UIImagePickerController.isSourceTypeAvailable(.camera) {
-            addChild(picker)
-            picker.view.frame = view.bounds
-            view.addSubview(picker.view)
-            picker.didMove(toParent: self)
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first { onPick(url) }
         }
     }
-    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-        dismiss(animated: true)
-    }
 }
+
+// MARK: - Media Locator & Color Hex Extension
 
 enum MediaLocator {
     static func url(for string: String) -> URL? {
@@ -189,17 +743,31 @@ enum MediaLocator {
     }
 }
 
+extension Color {
+    init(hex: String) {
+        let rgb = HexColor.parse(hex)
+        self.init(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+}
+
+// MARK: - Ambient Offline Preview Audio Synth
+
 enum ToneSynth {
     static func writePreviewWAV(to url: URL) throws {
         let sampleRate = 22_050
-        let seconds = 8
+        let seconds = 12
         let count = sampleRate * seconds
         var samples = [Int16](repeating: 0, count: count)
         for index in 0..<count {
             let t = Double(index) / Double(sampleRate)
-            let envelope = min(1, t * 8) * (t > 7.2 ? max(0, (8 - t) / 0.8) : 1)
-            let tone = sin(2 * .pi * 220 * t) * 0.35 + sin(2 * .pi * 330 * t) * 0.18 + sin(2 * .pi * 440 * t) * 0.08
-            samples[index] = Int16(max(-1, min(1, tone * envelope)) * 32000)
+            let envelope = min(1, t * 4) * (t > 11.0 ? max(0, (12.0 - t) / 1.0) : 1)
+            let chordShift = t > 6.0 ? 1.12246 : 1.0
+            let f1 = 220.0 * chordShift
+            let f2 = 277.18 * chordShift
+            let f3 = 329.63 * chordShift
+            let pulse = 0.85 + 0.15 * sin(2 * .pi * 0.5 * t)
+            let tone = (sin(2 * .pi * f1 * t) * 0.28 + sin(2 * .pi * f2 * t) * 0.16 + sin(2 * .pi * f3 * t) * 0.12) * pulse
+            samples[index] = Int16(max(-1, min(1, tone * envelope)) * 28000)
         }
         let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
         try writeWAV(samples: data, sampleRate: sampleRate, to: url)
