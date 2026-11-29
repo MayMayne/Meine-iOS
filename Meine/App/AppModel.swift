@@ -111,6 +111,7 @@ final class AppModel {
     private var didCheckETags = false
     private var privateVaultLoaded = false
     private var activeScopedURLs: [String: URL] = [:]
+    private var backgroundAdvanceTask: Task<Void, Never>?
 
     func tickBackgroundAudio(now: Date) {
         guard activeAudioItem != nil, audioEngine.playing else { return }
@@ -151,8 +152,7 @@ final class AppModel {
             return
         }
         if activeAudioRepeatMode == .one, let track = activeAudioItem {
-            audioEngine.play(item: track, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
-            publishBackgroundNowPlaying()
+            playBackgroundTrack(track)
             return
         }
         guard !activeAudioQueue.isEmpty else {
@@ -182,8 +182,30 @@ final class AppModel {
         activeAudioQueueIndex = idx
         let nextTrack = activeAudioQueue[idx]
         activeAudioItem = nextTrack
-        audioEngine.play(item: nextTrack, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
-        publishBackgroundNowPlaying()
+        playBackgroundTrack(nextTrack)
+    }
+
+    private func playBackgroundTrack(_ track: CatalogItem) {
+        backgroundAdvanceTask?.cancel()
+        let trackID = track.id
+        backgroundAdvanceTask = Task {
+            let cachedLocal = await AudioStreamCache.shared.cachedURL(for: track)
+            guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
+            var playable = track
+            if let cachedLocal {
+                playable.streamURL = cachedLocal.absoluteString
+            }
+            audioEngine.play(item: playable, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
+            publishBackgroundNowPlaying()
+            let followingIdx = activeAudioQueueIndex + 1
+            let following = activeAudioQueue.indices.contains(followingIdx) ? activeAudioQueue[followingIdx] : nil
+            Task.detached(priority: .utility) {
+                _ = await AudioStreamCache.shared.cacheInBackground(item: track)
+                if let following, following.id != track.id {
+                    await AudioStreamCache.shared.prefetchNext(item: following)
+                }
+            }
+        }
     }
 
     private func publishBackgroundNowPlaying() {
@@ -473,6 +495,7 @@ final class AppModel {
                 if let idx = sources.firstIndex(where: { $0.id == manifest.id }) {
                     var merged = manifest
                     merged.passwordProtected = sources[idx].passwordProtected
+                    if merged.design == nil { merged.design = sources[idx].design }
                     sources[idx] = merged
                 } else {
                     sources.append(manifest)
@@ -491,8 +514,10 @@ final class AppModel {
 
         var updatedCount = 0
         for source in candidates {
-            if let fresh = await SourceAutoUpdater.checkForUpdate(source: source),
+            if var fresh = await SourceAutoUpdater.checkForUpdate(source: source),
                let idx = sources.firstIndex(where: { $0.id == source.id }) {
+                if fresh.design == nil { fresh.design = sources[idx].design }
+                fresh.catalog = MediaFolderGrouper.repairLegacyCatalog(fresh.catalog, sourceID: fresh.id.rawValue)
                 sources[idx] = fresh
                 updatedCount += 1
             }
@@ -744,24 +769,47 @@ final class AppModel {
         persistSoon()
     }
 
+    func gatewayConfig(for instance: AIProviderInstance) -> AIGatewayConfig {
+        let secret = AIProviderSecretVault.load(instanceID: instance.id)
+        let cred = secret.effectiveCredential(for: instance.authMode)
+        let useBearer = (instance.authMode == .oauthPKCE || instance.authMode == .oauthDeviceCode || instance.authMode == .manualBearer)
+            && !(instance.vendor == .openRouter && secret.accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let resolvedKind: ProviderKind = {
+            guard instance.vendor == .localTTS else { return instance.vendor.gatewayKind }
+            let lower = instance.baseURL.lowercased()
+            if lower.contains(":5000") || lower.contains("piper") || lower.contains("/api/tts") {
+                return .localPiper
+            }
+            if lower.contains(":8020") || lower.contains("xtts") || lower.contains("tts_to_audio") {
+                return .localXTTS
+            }
+            return .localKokoro
+        }()
+        return AIGatewayConfig(
+            provider: resolvedKind,
+            baseURL: instance.baseURL,
+            model: instance.selectedModel,
+            apiKey: cred,
+            deepLApiKey: aiConfig.deepLApiKey,
+            ttsVoiceID: instance.ttsVoiceID,
+            useBearerAuth: useBearer,
+            appendV1Suffix: instance.appendV1Suffix,
+            azureHeaderMode: instance.azureHeaderMode,
+            customUserAgent: instance.customUserAgent
+        )
+    }
+
+    func activeTTSGatewayConfig() -> AIGatewayConfig {
+        if let ttsID = activeTTSProviderID,
+           let inst = aiProviders.first(where: { $0.id == ttsID && $0.isEnabled }) {
+            return gatewayConfig(for: inst)
+        }
+        return aiConfig
+    }
+
     func syncActiveAIProviderToGateway() {
         if let active = aiProviders.first(where: { $0.id == activeAIProviderID }) {
-            let secret = AIProviderSecretVault.load(instanceID: active.id)
-            let cred = active.authMode == .keyless ? "" : secret.effectiveCredential
-            let useBearer = (active.authMode == .oauthPKCE || active.authMode == .oauthDeviceCode || active.authMode == .manualBearer)
-                && !(active.vendor == .openRouter && !secret.apiKey.isEmpty)
-            aiConfig = AIGatewayConfig(
-                provider: active.vendor.gatewayKind,
-                baseURL: active.baseURL,
-                model: active.selectedModel,
-                apiKey: cred,
-                deepLApiKey: aiConfig.deepLApiKey,
-                ttsVoiceID: active.ttsVoiceID,
-                useBearerAuth: useBearer,
-                appendV1Suffix: active.appendV1Suffix,
-                azureHeaderMode: active.azureHeaderMode,
-                customUserAgent: active.customUserAgent
-            )
+            aiConfig = gatewayConfig(for: active)
             applyAIConfig()
         }
     }

@@ -219,6 +219,13 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         supportedAuthModes.first ?? .apiKey
     }
 
+    var defaultAppendV1Suffix: Bool {
+        switch self {
+        case .githubCopilot: return false
+        default: return true
+        }
+    }
+
     var oauthPreset: OAuthEndpointPreset? {
         switch self {
         case .openRouter:
@@ -300,7 +307,7 @@ struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
         authMode: AIAuthMode? = nil,
         isEnabled: Bool = true,
         baseURL: String? = nil,
-        appendV1Suffix: Bool = true,
+        appendV1Suffix: Bool? = nil,
         selectedModel: String? = nil,
         discoveredModels: [String] = [],
         customModels: [String] = [],
@@ -323,7 +330,7 @@ struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
         self.authMode = authMode ?? vendor.defaultAuthMode
         self.isEnabled = isEnabled
         self.baseURL = baseURL ?? vendor.defaultBaseURL
-        self.appendV1Suffix = appendV1Suffix
+        self.appendV1Suffix = appendV1Suffix ?? vendor.defaultAppendV1Suffix
         self.selectedModel = selectedModel ?? vendor.defaultModel
         self.discoveredModels = discoveredModels
         self.customModels = customModels
@@ -361,14 +368,29 @@ struct AIProviderSecret: Codable, Equatable, Sendable {
         self.refreshToken = refreshToken
     }
 
+    func effectiveCredential(for authMode: AIAuthMode) -> String {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch authMode {
+        case .apiKey:
+            return key
+        case .manualBearer, .oauthDeviceCode:
+            return token
+        case .oauthPKCE:
+            return !token.isEmpty ? token : key
+        case .keyless:
+            return ""
+        }
+    }
+
     var effectiveCredential: String {
         let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         if !token.isEmpty { return token }
         return apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    var maskedPreview: String {
-        let raw = effectiveCredential
+    func maskedPreview(for authMode: AIAuthMode) -> String {
+        let raw = effectiveCredential(for: authMode)
         guard !raw.isEmpty else { return "Chưa cấu hình" }
         if raw.count <= 10 { return "••••••••" }
         return "\(raw.prefix(4))••••••\(raw.suffix(4))"
@@ -539,10 +561,17 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
     private var activeSession: ASWebAuthenticationSession?
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow) ?? ASPresentationAnchor()
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let keyWin = scenes.flatMap(\.windows).first(where: \.isKeyWindow) {
+            return keyWin
+        }
+        if let anyWin = scenes.flatMap(\.windows).first {
+            return anyWin
+        }
+        if let scene = scenes.first {
+            return ASPresentationAnchor(windowScene: scene)
+        }
+        return ASPresentationAnchor()
     }
 
     func signInPKCE(for instance: AIProviderInstance) async throws -> (secret: AIProviderSecret, expiresAt: Date?) {
@@ -557,7 +586,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         }
 
         let (verifier, challenge) = PKCEHelper.generatePair()
-        let state = PKCEHelper.generatePair().verifier.prefix(24)
+        let expectedState = String(PKCEHelper.generatePair().verifier.prefix(24))
 
         if isOpenRouter {
             comps.queryItems = [
@@ -571,7 +600,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
                 URLQueryItem(name: "client_id", value: instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)),
                 URLQueryItem(name: "redirect_uri", value: Self.callbackURL),
                 URLQueryItem(name: "scope", value: instance.oauthScope),
-                URLQueryItem(name: "state", value: String(state)),
+                URLQueryItem(name: "state", value: expectedState),
                 URLQueryItem(name: "code_challenge", value: challenge),
                 URLQueryItem(name: "code_challenge_method", value: "S256")
             ]
@@ -596,12 +625,21 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
             session.presentationContextProvider = self
             session.prefersEphemeralWebBrowserSession = false
             self.activeSession = session
-            session.start()
+            if !session.start() {
+                self.activeSession = nil
+                cont.resume(throwing: AIGatewayError.transport("Không thể mở phiên xác thực trình duyệt OAuth."))
+            }
         }
 
-        guard let queryItems = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems,
-              let code = queryItems.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
-            let errMsg = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "error_description" || $0.name == "error" })?.value
+        let queryItems = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        if !isOpenRouter {
+            let returnedState = queryItems.first(where: { $0.name == "state" })?.value
+            guard returnedState == expectedState else {
+                throw AIGatewayError.transport("Trạng thái bảo mật OAuth (state) không khớp — đã hủy để chống giả mạo CSRF.")
+            }
+        }
+        guard let code = queryItems.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
+            let errMsg = queryItems.first(where: { $0.name == "error_description" || $0.name == "error" })?.value
             throw AIGatewayError.transport(errMsg ?? "Callback OAuth không chứa mã ủy quyền `code`.")
         }
 
@@ -662,7 +700,7 @@ enum AIModelDiscovery {
         let base = instance.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !base.isEmpty else { throw AIGatewayError.transport("Chưa nhập Base URL.") }
 
-        let credential = secret.effectiveCredential
+        let credential = secret.effectiveCredential(for: instance.authMode)
         let endpointString: String
         switch instance.vendor {
         case .gemini:
@@ -812,6 +850,13 @@ struct ManageProvidersView: View {
                             }
                             .tint(.purple)
                         }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                app.deleteAIProvider(instance.id)
+                            } label: {
+                                Label("Xóa", systemImage: "trash")
+                            }
+                        }
                     }
                 }
             }
@@ -834,7 +879,7 @@ struct ManageProvidersView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("Manage Providers")
+        .navigationTitle("AI & Providers")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -868,7 +913,7 @@ private struct ProviderInstanceRow: View {
 
     var body: some View {
         let secret = AIProviderSecretVault.load(instanceID: instance.id)
-        let configured = instance.authMode == .keyless || !secret.effectiveCredential.isEmpty
+        let configured = instance.authMode == .keyless || !secret.effectiveCredential(for: instance.authMode).isEmpty
 
         HStack(spacing: 12) {
             ZStack {
@@ -1072,12 +1117,12 @@ struct AIProviderDetailView: View {
                             .autocorrectionDisabled()
                     }
                     let secret = AIProviderSecretVault.load(instanceID: draft.id)
-                    if !secret.effectiveCredential.isEmpty {
+                    if !secret.effectiveCredential(for: draft.authMode).isEmpty {
                         HStack {
                             Label("Đã xác thực OAuth", systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                             Spacer()
-                            Text(secret.maskedPreview)
+                            Text(secret.maskedPreview(for: draft.authMode))
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
@@ -1105,12 +1150,12 @@ struct AIProviderDetailView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     let secret = AIProviderSecretVault.load(instanceID: draft.id)
-                    if !secret.effectiveCredential.isEmpty {
+                    if !secret.effectiveCredential(for: draft.authMode).isEmpty {
                         HStack {
                             Label("Đã liên kết thiết bị", systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                             Spacer()
-                            Text(secret.maskedPreview)
+                            Text(secret.maskedPreview(for: draft.authMode))
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
@@ -1225,6 +1270,7 @@ struct AIProviderDetailView: View {
         .sheet(isPresented: $showDeviceSheet) {
             DeviceCodeLoginSheet(instance: draft) { secret, expiresAt in
                 AIProviderSecretVault.save(secret, instanceID: draft.id)
+                bearerDraft = secret.accessToken
                 draft.tokenExpiresAt = expiresAt
                 saveChanges()
                 statusError = false
@@ -1293,19 +1339,13 @@ struct AIProviderDetailView: View {
 
     private func runLiveTest() async {
         saveChanges()
-        let prevActive = app.activeAIProviderID
-        app.selectActiveAIProvider(draft.id)
         testing = true
         statusError = false
         let t0 = Date()
-        defer {
-            testing = false
-            if let prevActive, prevActive != draft.id, draft.vendor.isTTSOnly {
-                app.selectActiveAIProvider(prevActive)
-            }
-        }
+        defer { testing = false }
+        let testConfig = app.gatewayConfig(for: draft)
         do {
-            let reply = try await AIGatewayClient.shared.testConnection()
+            let reply = try await AIGatewayClient.shared.testConnection(using: testConfig)
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             statusBanner = "\(reply) (\(ms) ms)"
             statusError = false
@@ -1340,8 +1380,10 @@ private struct DeviceCodeLoginSheet: View {
                         .foregroundStyle(.secondary)
 
                     Text(auth.userCode)
-                        .font(.system(size: 34, weight: .bold, design: .monospaced))
+                        .font(.system(.largeTitle, design: .monospaced).weight(.bold))
                         .tracking(4)
+                        .minimumScaleFactor(0.75)
+                        .lineLimit(1)
                         .padding(.horizontal, 24)
                         .padding(.vertical, 14)
                         .liquidGlassCard(cornerRadius: 20)
@@ -1443,6 +1485,10 @@ private struct DeviceCodeLoginSheet: View {
                         auth = nil
                         return
                     }
+                }
+                if !Task.isCancelled {
+                    errorText = "Mã xác thực thiết bị đã hết hạn. Vui lòng thử lại."
+                    auth = nil
                 }
             }
         } catch let err as AIGatewayError {

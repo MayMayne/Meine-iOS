@@ -282,6 +282,7 @@ struct HomeView: View {
     @State private var showMergedConfig = false
     @State private var mergedKindFilter: MediaKind? = nil
     @State private var refreshingSourceID: SourceID?
+    @State private var homePath = NavigationPath()
 
     private var navTitleText: String {
         if app.isMergedHome {
@@ -291,7 +292,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $homePath) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     sourceSwitcherStrip
@@ -368,6 +369,7 @@ struct HomeView: View {
                 ForEach(app.visibleSources, id: \.id) { src in
                     let isSelected = !app.isMergedHome && app.selectedHomeSource?.id == src.id
                     let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+                    let selectedInk = Color.contrastingInk(forHex: src.design?.accentHex)
                     let sym = src.design?.iconSymbol ?? (src.catalog.first?.symbol ?? "antenna.radiowaves.left.and.right")
                     Button {
                         HapticTap.selection()
@@ -382,7 +384,7 @@ struct HomeView: View {
                         HStack(spacing: 7) {
                             Image(systemName: sym)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(isSelected ? .white : accent)
+                                .foregroundStyle(isSelected ? selectedInk : accent)
                             Text(src.name)
                                 .font(.caption.weight(isSelected ? .semibold : .medium))
                                 .lineLimit(1)
@@ -390,15 +392,16 @@ struct HomeView: View {
                                 .font(.system(.caption2, design: .monospaced).weight(.semibold))
                                 .opacity(isSelected ? 0.85 : 0.60)
                         }
-                        .foregroundStyle(isSelected ? .white : app.theme.inkColor)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 9)
-                        .frame(minHeight: 40)
+                        .foregroundStyle(isSelected ? selectedInk : app.theme.inkColor)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
                         .background(isSelected ? accent : app.theme.elevatedSurfaceColor, in: Capsule())
                         .overlay(Capsule().strokeBorder(isSelected ? Color.clear : app.theme.hairlineBorderColor, lineWidth: 0.75))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Mở không gian riêng của nguồn \(src.name)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
 
                 // Opt-in Merged Hub pill (fixed templates for easy cross-source discovery)
@@ -418,9 +421,9 @@ struct HomeView: View {
                                 .font(.caption.weight(on ? .semibold : .medium))
                         }
                         .foregroundStyle(on ? .white : app.theme.filledAccentColor)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 9)
-                        .frame(minHeight: 40)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
                         .background(
                             on ? app.theme.filledAccentColor : app.theme.primaryColor.opacity(0.18),
                             in: Capsule()
@@ -429,6 +432,7 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Chế độ gộp nhiều nguồn theo template cố định")
+                    .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }
             .padding(.vertical, 2)
@@ -534,9 +538,10 @@ struct HomeView: View {
             default: return .system(.title2, design: .serif).weight(.medium)
             }
         }()
+        let accentInk = Color.contrastingInk(forHex: source.design?.accentHex)
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center) {
+            HStack(alignment: .center, spacing: 6) {
                 XyrisEyebrowPill(text: eyebrowText, isLive: true, accent: accent)
                 Spacer()
                 if !source.upstreams.isEmpty {
@@ -549,16 +554,19 @@ struct HomeView: View {
                             app.showHUD("Đã làm mới \(source.name)")
                         }
                     } label: {
-                        if refreshingSourceID == source.id {
-                            ProgressView().controlSize(.small)
-                                .frame(width: 36, height: 36)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(accent)
-                                .frame(width: 36, height: 36)
-                                .background(accent.opacity(0.14), in: Circle())
+                        Group {
+                            if refreshingSourceID == source.id {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(accent)
+                            }
                         }
+                        .frame(width: 36, height: 36)
+                        .background(accent.opacity(0.14), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Làm mới dữ liệu nguồn")
@@ -572,6 +580,8 @@ struct HomeView: View {
                         .foregroundStyle(accent)
                         .frame(width: 36, height: 36)
                         .background(accent.opacity(0.14), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Tùy biến thiết kế nguồn")
@@ -585,36 +595,41 @@ struct HomeView: View {
 
             if let firstSong = musicItems.first {
                 HStack(spacing: 10) {
-                    NavigationLink(value: Route.item(source.id.rawValue, firstSong.id)) {
+                    Button {
+                        HapticTap.light()
+                        app.activeAudioShuffle = false
+                        homePath.append(Route.item(source.id.rawValue, firstSong.id))
+                    } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "play.fill")
                             Text("Phát tất cả")
                                 .fontWeight(.semibold)
                         }
                         .font(.footnote)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .foregroundStyle(accentInk)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                         .background(accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
 
-                    if let randomSong = musicItems.randomElement() {
-                        NavigationLink(value: Route.item(source.id.rawValue, randomSong.id)) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "shuffle")
-                                Text("Phát ngẫu nhiên")
-                                    .fontWeight(.semibold)
-                            }
-                            .font(.footnote)
-                            .foregroundStyle(app.theme.inkColor)
-                            .frame(maxWidth: .infinity, minHeight: 42)
-                            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+                    Button {
+                        HapticTap.light()
+                        app.activeAudioShuffle = true
+                        if let pick = musicItems.randomElement() {
+                            homePath.append(Route.item(source.id.rawValue, pick.id))
                         }
-                        .buttonStyle(.plain)
-                        .simultaneousGesture(TapGesture().onEnded {
-                            app.activeAudioShuffle = true
-                        })
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "shuffle")
+                            Text("Phát ngẫu nhiên")
+                                .fontWeight(.semibold)
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(app.theme.inkColor)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
                     }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -662,8 +677,9 @@ struct HomeView: View {
                         Label("Nguồn gộp", systemImage: "checklist")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 44)
                             .background(app.theme.primaryColor.opacity(0.18), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -687,13 +703,14 @@ struct HomeView: View {
                                         .font(.caption.weight(picked ? .semibold : .medium))
                                 }
                                 .foregroundStyle(picked ? .white : app.theme.inkColor)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .frame(minHeight: 38)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .frame(minHeight: 44)
                                 .background(picked ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
                                 .overlay(Capsule().strokeBorder(picked ? Color.clear : app.theme.hairlineBorderColor, lineWidth: 0.75))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(picked ? .isSelected : [])
                         }
                     }
                 }
@@ -737,7 +754,7 @@ struct HomeView: View {
                                 }
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(accent)
-                                .frame(minHeight: 36)
+                                .frame(minHeight: 44)
                             }
 
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -849,11 +866,13 @@ struct HomeView: View {
             Text(title)
                 .font(.caption2.weight(on ? .semibold : .medium))
                 .foregroundStyle(on ? .white : app.theme.secondaryInkColor)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
                 .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 
     private var emptyHomeState: some View {
@@ -1685,7 +1704,7 @@ private struct SDUIBlock: View {
                         } label: {
                             Text(cat)
                                 .font(.caption.weight(selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? .white : app.theme.inkColor)
+                                .foregroundStyle(selected ? Color.contrastingInk(forHex: source.design?.accentHex) : app.theme.inkColor)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .frame(minHeight: 44)
@@ -1696,6 +1715,7 @@ private struct SDUIBlock: View {
                                 .overlay(Capsule().strokeBorder(app.theme.hairlineBorderColor, lineWidth: selected ? 0 : 0.75))
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
             }
@@ -1932,7 +1952,7 @@ struct VaultView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
-                .padding(.bottom, app.activeAudioItem != nil ? 96 : 32)
+                .padding(.bottom, 24)
                 .frame(maxWidth: sizeClass == .regular ? 820 : .infinity)
                 .frame(maxWidth: .infinity)
             }

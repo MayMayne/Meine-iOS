@@ -461,4 +461,49 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertNotNil(decoded.home)
         XCTAssertEqual(decoded.id, demo.id)
     }
+
+    func testProviderSecretCredentialRespectsAuthModeAndCopilotDefaultV1() {
+        let secret = AIProviderSecret(apiKey: "sk-key-123", accessToken: "oauth-tok-999", refreshToken: "ref")
+        XCTAssertEqual(secret.effectiveCredential(for: .apiKey), "sk-key-123")
+        XCTAssertEqual(secret.effectiveCredential(for: .manualBearer), "oauth-tok-999")
+        XCTAssertEqual(secret.effectiveCredential(for: .oauthDeviceCode), "oauth-tok-999")
+        XCTAssertEqual(secret.effectiveCredential(for: .oauthPKCE), "oauth-tok-999")
+        XCTAssertEqual(secret.effectiveCredential(for: .keyless), "")
+
+        let openRouterPKCE = AIProviderSecret(apiKey: "sk-or-v1-permanent", accessToken: "")
+        XCTAssertEqual(openRouterPKCE.effectiveCredential(for: .oauthPKCE), "sk-or-v1-permanent")
+
+        let copilot = AIProviderInstance(vendor: .githubCopilot)
+        XCTAssertFalse(copilot.appendV1Suffix)
+        let openAI = AIProviderInstance(vendor: .openAI)
+        XCTAssertTrue(openAI.appendV1Suffix)
+    }
+
+    func testMediaFolderGrouperPairsSRTFallbackOnMusicAndUpgradesLegacyURLs() {
+        let entries: [MediaFolderGrouper.RemoteFileEntry] = [
+            .init(id: "gdrive-10", filename: "Night Rain.m4a", url: "https://drive.usercontent.google.com/download?id=10&export=download&confirm=t", mirrorURL: nil),
+            .init(id: "gdrive-11", filename: "Night Rain.srt", url: "https://drive.usercontent.google.com/download?id=11&export=download&confirm=t", mirrorURL: nil)
+        ]
+        let grouped = MediaFolderGrouper.group(entries: entries, seriesID: "gdrive-folder-srt", sourceLabel: "Google Drive")
+        XCTAssertEqual(grouped.count, 1)
+        XCTAssertEqual(grouped[0].kind, .music)
+        XCTAssertEqual(grouped[0].lyricsURL, "https://drive.usercontent.google.com/download?id=11&export=download&confirm=t")
+
+        let legacy = [
+            CatalogItem(
+                id: "m1",
+                title: "Film One",
+                subtitle: "Drive",
+                kind: .cinema,
+                symbol: "film",
+                streamURL: "https://drive.google.com/uc?export=download&id=VID1",
+                coverURL: "https://drive.google.com/uc?export=download&id=COV1",
+                badge: "MP4",
+                subtitleURL: "https://drive.google.com/uc?export=download&id=SUB1"
+            )
+        ]
+        let repaired = MediaFolderGrouper.repairLegacyCatalog(legacy, sourceID: "gdrive.f1")
+        XCTAssertEqual(repaired[0].coverURL, "https://drive.usercontent.google.com/download?id=COV1&export=download&confirm=t")
+        XCTAssertEqual(repaired[0].subtitleURL, "https://drive.usercontent.google.com/download?id=SUB1&export=download&confirm=t")
+    }
 }

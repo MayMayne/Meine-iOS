@@ -78,11 +78,13 @@ struct SourceDesignStudioSheet: View {
                                 } label: {
                                     Image(systemName: sym)
                                         .font(.body.weight(.semibold))
-                                        .foregroundStyle(picked ? .white : .primary)
-                                        .frame(width: 40, height: 40)
+                                        .foregroundStyle(picked ? Color.contrastingInk(forHex: accentHex) : .primary)
+                                        .frame(width: 44, height: 44)
                                         .background(picked ? Color(hex: accentHex) : Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("Biểu tượng nguồn \(sym)")
+                                .accessibilityAddTraits(picked ? .isSelected : [])
                             }
                         }
                         .padding(.vertical, 4)
@@ -108,9 +110,11 @@ struct SourceDesignStudioSheet: View {
                                                 .strokeBorder(Color(hex: hex), lineWidth: picked ? 1.5 : 0)
                                                 .padding(-3)
                                         )
-                                        .frame(width: 40, height: 40)
+                                        .frame(width: 44, height: 44)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("Màu nhấn \(hex)")
+                                .accessibilityAddTraits(picked ? .isSelected : [])
                             }
                         }
                         .padding(.vertical, 4)

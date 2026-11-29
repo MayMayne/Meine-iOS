@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct LyricLine: Identifiable, Hashable, Sendable {
@@ -150,15 +151,20 @@ actor AudioStreamCache {
         return dir
     }
 
-    private func fileURL(itemID: String, ext: String) -> URL {
-        let safe = itemID.replacingOccurrences(of: #"[^A-Za-z0-9._-]"#, with: "_", options: .regularExpression)
-        return directoryURL.appendingPathComponent("\(safe).\(ext)")
+    private func cacheKey(for item: CatalogItem) -> String {
+        let raw = "\(item.id)|\(item.streamURL ?? "")"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func fileURL(cacheKey: String, ext: String) -> URL {
+        directoryURL.appendingPathComponent("\(cacheKey).\(ext)")
     }
 
     func cachedURL(for item: CatalogItem) -> URL? {
         let remote = item.streamURL.flatMap(MediaLocator.url)
         let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: remote)
-        let candidate = fileURL(itemID: item.id, ext: ext)
+        let candidate = fileURL(cacheKey: cacheKey(for: item), ext: ext)
         guard FileManager.default.fileExists(atPath: candidate.path),
               let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
               let size = attrs[.size] as? Int64, size > 4096 else {
@@ -174,11 +180,12 @@ actor AudioStreamCache {
     func cacheInBackground(item: CatalogItem) async -> URL? {
         if let existing = cachedURL(for: item) { return existing }
         guard let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL else { return nil }
-        guard inFlight.insert(item.id).inserted else { return nil }
-        defer { inFlight.remove(item.id) }
+        let key = cacheKey(for: item)
+        guard inFlight.insert(key).inserted else { return nil }
+        defer { inFlight.remove(key) }
 
         let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: url)
-        let destination = fileURL(itemID: item.id, ext: ext)
+        let destination = fileURL(cacheKey: key, ext: ext)
         var req = URLRequest(url: url)
         req.timeoutInterval = 120
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -221,6 +228,24 @@ actor AudioStreamCache {
             }
         }
         _ = await cacheInBackground(item: item)
+    }
+
+    func usageBytes() -> Int {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return 0
+        }
+        return urls.reduce(0) { acc, u in
+            acc + ((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    func clearAll() {
+        let fm = FileManager.default
+        if let urls = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) {
+            for u in urls { try? fm.removeItem(at: u) }
+        }
+        inFlight.removeAll()
     }
 
     private func evictIfNeeded() {

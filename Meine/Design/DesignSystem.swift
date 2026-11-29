@@ -254,12 +254,18 @@ struct ScrollRevealModifier: ViewModifier {
             } else if let bounds = proxy.bounds(of: .scrollView) {
                 let frame = proxy.frame(in: .scrollView)
                 let viewportH = max(bounds.height, 1)
-                let enterProgress = (viewportH - frame.minY) / (viewportH * 0.24)
-                let clamped = min(max(enterProgress, 0.0), 1.0)
-                let eased = 1.0 - pow(1.0 - clamped, 3.0)
-                opacity = 0.18 + 0.82 * eased
-                scale = CGFloat(0.965 + 0.035 * eased)
-                offsetY = CGFloat((1.0 - eased) * 14.0)
+                if frame.maxY <= viewportH + 40 {
+                    opacity = 1.0
+                    scale = 1.0
+                    offsetY = 0.0
+                } else {
+                    let enterProgress = (viewportH - frame.minY) / (viewportH * 0.24)
+                    let clamped = min(max(enterProgress, 0.0), 1.0)
+                    let eased = 1.0 - pow(1.0 - clamped, 3.0)
+                    opacity = 0.25 + 0.75 * eased
+                    scale = CGFloat(0.965 + 0.035 * eased)
+                    offsetY = CGFloat((1.0 - eased) * 12.0)
+                }
             } else {
                 opacity = 1.0
                 scale = 1.0
@@ -1003,6 +1009,15 @@ extension Color {
     init(hex: String) {
         let rgb = HexColor.parse(hex)
         self.init(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
+    static func contrastingInk(forHex hex: String?) -> Color {
+        guard let hex, !hex.isEmpty else { return .white }
+        let rgb = HexColor.parse(hex)
+        let lum = RelativeLuminance.value(r: rgb.r, g: rgb.g, b: rgb.b)
+        return RelativeLuminance.ink(luminance: lum) == .dark
+            ? Color(red: 0x1E / 255.0, green: 0x1E / 255.0, blue: 0x1E / 255.0)
+            : .white
     }
 }
 

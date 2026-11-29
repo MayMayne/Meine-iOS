@@ -28,6 +28,8 @@ struct AudioPlayerView: View {
     @State private var embeddedTitle: String?
     @State private var metadataTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
+    @State private var playTask: Task<Void, Never>?
+    @State private var artworkTask: Task<Void, Never>?
     @State private var scrubPreview: Double?
     @State private var tickDate = Date()
 
@@ -131,9 +133,6 @@ struct AudioPlayerView: View {
             boot()
         }
         .task { await playbackPollLoop() }
-        .onChange(of: current.id) { _, _ in
-            loadLyricsAndMetadata(for: current)
-        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive { persist() }
         }
@@ -148,6 +147,8 @@ struct AudioPlayerView: View {
         }
         .onDisappear {
             // Keep shared audioEngine alive in background so Novel TTS 20% ducking and Now Playing mini-bar work!
+            playTask?.cancel()
+            artworkTask?.cancel()
             metadataTask?.cancel()
             prefetchTask?.cancel()
             app.isAudioPlayerVisible = false
@@ -1045,7 +1046,7 @@ struct AudioPlayerView: View {
         if app.activeAudioSourceID == sourceID && app.activeAudioItem?.id == current.id && (engine.playing || engine.seconds > 0.5) {
             restored = true
             Task { await AudioSessionCoordinator.shared.request(.music) }
-            loadArtworkAndColors()
+            loadArtworkAndColors(for: current)
             loadLyricsAndMetadata(for: current)
             updateNowPlaying()
             return
@@ -1073,25 +1074,29 @@ struct AudioPlayerView: View {
         return sec > ResumePolicy.minResumeSeconds ? sec : 0
     }
 
-    private func loadArtworkAndColors() {
-        meshColors = ArtworkColorExtractor.deterministicPalette(for: current.title + (current.artist ?? ""))
-        guard let rawCover = current.coverURL, let url = MediaLocator.url(for: rawCover) else {
+    private func loadArtworkAndColors(for track: CatalogItem) {
+        artworkTask?.cancel()
+        meshColors = ArtworkColorExtractor.deterministicPalette(for: track.title + (track.artist ?? ""))
+        guard let rawCover = track.coverURL, let url = MediaLocator.url(for: rawCover) else {
             artworkImage = nil
             return
         }
-        Task {
+        let trackID = track.id
+        artworkTask = Task {
             let key = "cover:\(url.absoluteString.hashValue)"
             if let cached = await LRUDiskCache.shared.get(key: key), let img = UIImage(data: cached) {
+                guard !Task.isCancelled, current.id == trackID else { return }
                 artworkImage = img
-                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: current.title)
+                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: track.title)
                 updateNowPlaying()
                 return
             }
             if let (data, _) = try? await URLSession.shared.data(from: url),
                let img = UIImage(data: data) {
                 try? await LRUDiskCache.shared.put(key: key, data: data)
+                guard !Task.isCancelled, current.id == trackID else { return }
                 artworkImage = img
-                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: current.title)
+                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: track.title)
                 updateNowPlaying()
             }
         }
@@ -1148,7 +1153,7 @@ struct AudioPlayerView: View {
             } else if let raw = track.streamURL, let url = MediaLocator.url(for: raw) {
                 var opts: [String: Any] = [:]
                 if let mime = AudioFormatSupport.mimeType(forBadge: track.badge, url: url) {
-                    opts["AVURLAssetOverrideMIMETypeKey"] = mime
+                    opts[AVURLAssetOverrideMIMETypeKey] = mime
                 }
                 asset = AVURLAsset(url: url, options: opts.isEmpty ? nil : opts)
             } else {
@@ -1274,17 +1279,20 @@ struct AudioPlayerView: View {
     }
 
     private func playCurrent(seek: Double) {
+        playTask?.cancel()
         let track = current
+        let trackID = track.id
         app.activeAudioSourceID = sourceID
         app.activeAudioItem = track
         app.activeAudioQueue = queue
         app.activeAudioQueueIndex = queueIndex
 
-        loadArtworkAndColors()
+        loadArtworkAndColors(for: track)
         // Instant start without blocking HEAD requests; AudioPlaybackEngine checks local disk cache first
         // and streams immediately via MIME-hinted AVURLAsset with automatic mirror failover!
-        Task {
+        playTask = Task {
             let cachedLocal = await AudioStreamCache.shared.cachedURL(for: track)
+            guard !Task.isCancelled, current.id == trackID else { return }
             var playableItem = track
             if let cachedLocal {
                 playableItem.streamURL = cachedLocal.absoluteString
@@ -1340,8 +1348,8 @@ struct AudioPlayerView: View {
 
     private func updateNowPlaying() {
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: current.title,
-            MPMediaItemPropertyArtist: current.artist ?? current.subtitle,
+            MPMediaItemPropertyTitle: embeddedTitle ?? current.title,
+            MPMediaItemPropertyArtist: embeddedArtist ?? current.artist ?? current.subtitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: engine.seconds,
             MPMediaItemPropertyPlaybackDuration: engine.duration,
             MPNowPlayingInfoPropertyPlaybackRate: engine.playing ? 1.0 : 0.0
@@ -1626,6 +1634,8 @@ final class AudioPlaybackEngine {
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var remainingMirrors: [URL] = []
+    private var originalStreamURL: URL?
+    private var streamGeneration: UInt64 = 0
     private var lastBands: [Float] = []
     private var lastBass: Float = 0
     private var lastBadge: String?
@@ -1706,6 +1716,7 @@ final class AudioPlaybackEngine {
         try? AVAudioSession.sharedInstance().setActive(true)
 
         let url = item.streamURL.flatMap(MediaLocator.url)
+        self.originalStreamURL = url
 
         // Route exotic lossless formats (.dsf, .dff, .ape, .ogg, .opus, .wma, .mpc, .tta) to VLCKit 4.0!
         #if canImport(VLCKitSPM)
@@ -1734,21 +1745,22 @@ final class AudioPlaybackEngine {
         }
     }
 
-    /// Fast-start streaming with MIME-type hints (skips extensionless Drive probing), low buffer threshold,
-    /// live buffering indicator, and automatic mirror / VLCKit failover on stream error.
+    /// Fast-start streaming with public MIME-type hints (skips extensionless Drive probing), low buffer threshold,
+    /// live buffering indicator, and leak-free mirror / VLCKit failover on stream error.
     private func startFastStreaming(url: URL, badge: String?, seek: Double) {
+        streamGeneration &+= 1
+        let gen = streamGeneration
+        clearStreamPlayerAndObservers()
+
         usingEngine = false
         usingVLC = false
         isBuffering = true
 
         var options: [String: Any] = [
-            "AVURLAssetHTTPHeaderFieldsKey": [
-                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
-                "Accept": "*/*"
-            ]
+            AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
         ]
         if let mime = AudioFormatSupport.mimeType(forBadge: badge, url: url) {
-            options["AVURLAssetOverrideMIMETypeKey"] = mime
+            options[AVURLAssetOverrideMIMETypeKey] = mime
         }
         let asset = AVURLAsset(url: url, options: options)
         self.activeURLAsset = asset
@@ -1760,21 +1772,23 @@ final class AudioPlaybackEngine {
         self.player = player
         playing = true
         applyVolume()
-        observeEnd(player)
+        observeEnd(player, generation: gen)
 
         statusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] item, _ in
             let st = item.status
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.streamGeneration == gen else { return }
                 switch st {
                 case .readyToPlay:
                     self.isBuffering = false
                     if seek > 0 {
                         self.player?.seek(to: CMTime(seconds: seek, preferredTimescale: 600))
                     }
-                    self.player?.playImmediately(atRate: 1.0)
+                    if self.playing {
+                        self.player?.playImmediately(atRate: 1.0)
+                    }
                 case .failed:
-                    self.handleStreamFailure(failedURL: url)
+                    self.handleStreamFailure(failedURL: url, generation: gen)
                 default:
                     break
                 }
@@ -1782,26 +1796,45 @@ final class AudioPlaybackEngine {
         }
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] pl, _ in
             let st = pl.timeControlStatus
+            let itemStatus = pl.currentItem?.status
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isBuffering = (st == .waitingToPlayAtSpecifiedRate && self.playing)
+                guard let self, self.streamGeneration == gen else { return }
+                if !self.playing {
+                    self.isBuffering = false
+                } else if st == .playing {
+                    self.isBuffering = false
+                } else {
+                    self.isBuffering = (st == .waitingToPlayAtSpecifiedRate || itemStatus == .unknown)
+                }
             }
         }
 
         player.playImmediately(atRate: 1.0)
-        Task { await loadDuration(player) }
+        Task { await loadDuration(player, generation: gen) }
     }
 
-    private func handleStreamFailure(failedURL: URL) {
+    private func clearStreamPlayerAndObservers() {
         statusObservation?.invalidate()
         statusObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+        player?.pause()
+        player = nil
+        activeURLAsset = nil
+    }
+
+    private func handleStreamFailure(failedURL: URL, generation: UInt64) {
+        guard streamGeneration == generation else { return }
+        clearStreamPlayerAndObservers()
         if let nextMirror = remainingMirrors.first {
             remainingMirrors.removeFirst()
             startFastStreaming(url: nextMirror, badge: lastBadge, seek: lastSeek)
             return
         }
         #if canImport(VLCKitSPM)
-        startVLC(url: failedURL, seek: lastSeek, bands: lastBands, bass: lastBass)
+        startVLC(url: originalStreamURL ?? failedURL, seek: lastSeek, bands: lastBands, bass: lastBass)
         #else
         isBuffering = false
         playing = false
@@ -1878,25 +1911,19 @@ final class AudioPlaybackEngine {
 
     func stop() {
         scheduleGeneration &+= 1
-        statusObservation?.invalidate()
-        statusObservation = nil
-        timeControlObservation?.invalidate()
-        timeControlObservation = nil
-        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
-        endObserver = nil
+        streamGeneration &+= 1
+        clearStreamPlayerAndObservers()
         #if canImport(VLCKitSPM)
         vlcPlayer?.stop()
         vlcPlayer = nil
         #endif
-        player?.pause()
-        player = nil
-        activeURLAsset = nil
         node?.stop()
         engine?.stop()
         engine = nil
         node = nil
         eq = nil
         file = nil
+        originalStreamURL = nil
         playing = false
         isBuffering = false
         shouldAdvance = false
@@ -2113,6 +2140,9 @@ final class AudioPlaybackEngine {
     }
 
     private func fallbackPlayer(seek: Double) {
+        streamGeneration &+= 1
+        let gen = streamGeneration
+        clearStreamPlayerAndObservers()
         usingEngine = false
         let player = AVPlayer()
         self.player = player
@@ -2120,27 +2150,29 @@ final class AudioPlaybackEngine {
         playing = true
         duration = 30
         seconds = seek
-        observeEnd(player)
+        observeEnd(player, generation: gen)
     }
 
-    private func observeEnd(_ player: AVPlayer) {
+    private func observeEnd(_ player: AVPlayer, generation gen: UInt64) {
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: player.currentItem,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.shouldAdvance = true
-                self?.playing = false
+            Task { @MainActor [weak self] in
+                guard let self, self.streamGeneration == gen else { return }
+                self.shouldAdvance = true
+                self.playing = false
             }
         }
     }
 
-    private func loadDuration(_ player: AVPlayer) async {
+    private func loadDuration(_ player: AVPlayer, generation gen: UInt64) async {
         guard let item = player.currentItem else { return }
         let time = try? await item.asset.load(.duration)
         let value = time?.seconds ?? 0
-        if value.isFinite, value > 0 { duration = value }
+        if self.streamGeneration == gen, value.isFinite, value > 0 { duration = value }
     }
 
     private func applyVolume() {

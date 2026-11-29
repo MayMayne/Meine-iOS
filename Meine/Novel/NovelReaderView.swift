@@ -514,7 +514,7 @@ struct NovelReaderView: View {
                     } label: {
                         Label("Tải .ttf/.otf", systemImage: "plus.circle")
                             .font(.caption.weight(.semibold))
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                     .tint(app.theme.filledAccentColor)
@@ -644,13 +644,14 @@ struct NovelReaderView: View {
                                             Text(prov.label)
                                                 .font(.caption.weight(on ? .semibold : .medium))
                                         }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .frame(minHeight: 38)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .frame(minHeight: 44)
                                         .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
                                         .foregroundStyle(on ? .white : app.theme.inkColor)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityAddTraits(on ? .isSelected : [])
                                 }
                             }
                         }
@@ -879,8 +880,39 @@ struct NovelReaderView: View {
                 .tint(app.theme.filledAccentColor)
             Toggle("Hòa âm thư giãn (hạ nhạc nền còn 20%)", isOn: $ttsMixMusic)
                 .tint(app.theme.filledAccentColor)
-            Toggle("Dùng Localhost / Cloud TTS từ AI Gateway", isOn: $ttsUseGateway)
+            Toggle("Dùng Localhost / Cloud TTS từ AI & Providers", isOn: $ttsUseGateway)
                 .tint(app.theme.filledAccentColor)
+
+            if ttsUseGateway {
+                let ttsProviders = app.aiProviders.filter { $0.vendor.isTTSOnly && $0.isEnabled }
+                if !ttsProviders.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(ttsProviders) { prov in
+                                let on = app.activeTTSProviderID == prov.id
+                                Button {
+                                    HapticTap.selection()
+                                    app.selectActiveTTSProvider(prov.id)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "waveform")
+                                            .font(.caption2)
+                                        Text(prov.label)
+                                            .font(.caption.weight(on ? .semibold : .medium))
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .frame(minHeight: 44)
+                                    .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
+                                    .foregroundStyle(on ? .white : app.theme.inkColor)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(on ? .isSelected : [])
+                            }
+                        }
+                    }
+                }
+            }
 
             Divider()
 
@@ -1335,6 +1367,7 @@ struct NovelReaderView: View {
             pitch: ttsPitch,
             dialogueModulation: ttsDialogueModulation,
             useGateway: ttsUseGateway,
+            gatewayConfig: app.activeTTSGatewayConfig(),
             duckBackground: ttsMixMusic,
             phoneticRules: app.phoneticRules,
             onParagraphChanged: { idx in
@@ -1396,6 +1429,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     private var pitch: Double = 1.0
     private var dialogueModulation = true
     private var useGateway = false
+    private var gatewayConfig: AIGatewayConfig = .empty
     private var phoneticRules: [PhoneticRule] = []
     private var onParagraphChanged: ((Int) -> Void)?
     private var onError: ((String) -> Void)?
@@ -1415,6 +1449,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         pitch: Double,
         dialogueModulation: Bool,
         useGateway: Bool,
+        gatewayConfig: AIGatewayConfig = .empty,
         duckBackground: Bool,
         phoneticRules: [PhoneticRule],
         onParagraphChanged: @escaping (Int) -> Void,
@@ -1428,6 +1463,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         self.pitch = pitch
         self.dialogueModulation = dialogueModulation
         self.useGateway = useGateway
+        self.gatewayConfig = gatewayConfig
         self.phoneticRules = phoneticRules
         self.onParagraphChanged = onParagraphChanged
         self.onError = onError
@@ -1461,9 +1497,10 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
 
         if useGateway {
             let spoken = PhoneticMiddleware.rewrite(raw, customRules: phoneticRules)
+            let cfg = gatewayConfig
             gatewayTask = Task {
                 do {
-                    let data = try await AIGatewayClient.shared.synthesizeSpeech(text: spoken, speed: speed, pitch: pitch)
+                    let data = try await AIGatewayClient.shared.synthesizeSpeech(text: spoken, speed: speed, pitch: pitch, using: cfg)
                     guard !Task.isCancelled else { return }
                     let player = try AVAudioPlayer(data: data)
                     player.delegate = self

@@ -289,82 +289,87 @@ actor AIGatewayClient {
     func hostsTouched() -> [String] { hostsCalled }
     func resetTrace() { hostsCalled = [] }
 
-    func translate(segments: [String], context: StoryAIContext) async throws -> [String] {
+    func translate(segments: [String], context: StoryAIContext, using overrideConfig: AIGatewayConfig? = nil) async throws -> [String] {
         if segments.isEmpty { return [] }
-        let url = try translateEndpoint()
+        let cfg = overrideConfig ?? config
+        let url = try translateEndpoint(for: cfg)
         hostsCalled.append(url.host ?? url.absoluteString)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 90
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let ua = config.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+        if let ua = cfg.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
             request.setValue(ua, forHTTPHeaderField: "User-Agent")
         }
 
         let payload: [String: JSONValue]
-        switch config.provider {
+        switch cfg.provider {
         case .gemini:
-            if config.useBearerAuth, !config.apiKey.isEmpty {
-                request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+            if cfg.useBearerAuth, !cfg.apiKey.isEmpty {
+                request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
             }
             payload = AIRequestBuilder.geminiBody(segments: segments, context: context)
         case .claude:
-            if !config.apiKey.isEmpty {
-                if config.useBearerAuth {
-                    request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+            if !cfg.apiKey.isEmpty {
+                if cfg.useBearerAuth {
+                    request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
                 } else {
-                    request.setValue(config.apiKey, forHTTPHeaderField: "x-api-key")
+                    request.setValue(cfg.apiKey, forHTTPHeaderField: "x-api-key")
                 }
             }
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            payload = AIRequestBuilder.claudeBody(segments: segments, context: context, model: config.model)
+            payload = AIRequestBuilder.claudeBody(segments: segments, context: context, model: cfg.model)
         default:
-            if !config.apiKey.isEmpty {
-                if config.azureHeaderMode {
-                    request.setValue(config.apiKey, forHTTPHeaderField: "api-key")
+            if !cfg.apiKey.isEmpty {
+                if cfg.azureHeaderMode {
+                    request.setValue(cfg.apiKey, forHTTPHeaderField: "api-key")
                 } else {
-                    request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+                    request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
                 }
             }
-            payload = AIRequestBuilder.translateBody(segments: segments, context: context, model: config.model)
+            payload = AIRequestBuilder.translateBody(segments: segments, context: context, model: cfg.model)
         }
 
         request.httpBody = try JSONEncoder().encode(payload)
-        let (code, data) = try await perform(request: request, url: url)
+        let (_, data) = try await perform(request: request, url: url, config: cfg)
         let text = extractText(data) ?? String(data: data, encoding: .utf8) ?? ""
         return AIRequestBuilder.splitTranslated(text, expected: segments.count)
     }
 
     /// Synthesizes speech via OpenAI-compatible `/v1/audio/speech`, ElevenLabs, Azure Speech, or LAN Localhost TTS (Piper/Kokoro/XTTS).
-    func synthesizeSpeech(text: String, speed: Double = 1.0, pitch: Double = 1.0) async throws -> Data {
-        let url = try speechEndpoint()
+    func synthesizeSpeech(text: String, speed: Double = 1.0, pitch: Double = 1.0, using overrideConfig: AIGatewayConfig? = nil) async throws -> Data {
+        let cfg = overrideConfig ?? config
+        let url = try speechEndpoint(for: cfg)
         hostsCalled.append(url.host ?? url.absoluteString)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 45
+        if let ua = cfg.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+            request.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
 
-        switch config.provider {
+        switch cfg.provider {
         case .elevenLabs:
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
-            if !config.apiKey.isEmpty {
-                request.setValue(config.apiKey, forHTTPHeaderField: "xi-api-key")
+            if !cfg.apiKey.isEmpty {
+                request.setValue(cfg.apiKey, forHTTPHeaderField: "xi-api-key")
             }
             let body: [String: JSONValue] = [
                 "text": .string(text),
-                "model_id": .string(config.model.isEmpty ? "eleven_multilingual_v2" : config.model)
+                "model_id": .string(cfg.model.isEmpty ? "eleven_multilingual_v2" : cfg.model)
             ]
             request.httpBody = try JSONEncoder().encode(body)
 
         case .azureSpeech:
             request.setValue("application/ssml+xml", forHTTPHeaderField: "Content-Type")
             request.setValue("audio-24khz-96kbitrate-mono-mp3", forHTTPHeaderField: "X-Microsoft-OutputFormat")
-            if !config.apiKey.isEmpty {
-                request.setValue(config.apiKey, forHTTPHeaderField: "Ocp-Apim-Subscription-Key")
+            if !cfg.apiKey.isEmpty {
+                request.setValue(cfg.apiKey, forHTTPHeaderField: "Ocp-Apim-Subscription-Key")
             }
-            let voice = config.model.isEmpty ? "vi-VN-HoaiMyNeural" : config.model
+            let voice = cfg.model.isEmpty ? "vi-VN-HoaiMyNeural" : cfg.model
             let ratePct = Int((speed - 1.0) * 100)
             let pitchPct = Int((pitch - 1.0) * 50)
             let escaped = text
@@ -381,46 +386,47 @@ actor AIGatewayClient {
             let body: [String: JSONValue] = [
                 "text": .string(text),
                 "input": .string(text),
-                "voice": .string(config.ttsVoiceID.isEmpty ? config.model : config.ttsVoiceID),
+                "voice": .string(cfg.ttsVoiceID.isEmpty ? cfg.model : cfg.ttsVoiceID),
                 "speed": .number(speed)
             ]
             request.httpBody = try JSONEncoder().encode(body)
 
         default:
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            if !config.apiKey.isEmpty {
-                request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+            if !cfg.apiKey.isEmpty {
+                request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
             }
             let body: [String: JSONValue] = [
-                "model": .string(config.model.isEmpty ? "tts-1" : config.model),
-                "voice": .string(config.ttsVoiceID.isEmpty ? "alloy" : config.ttsVoiceID),
+                "model": .string(cfg.model.isEmpty ? "tts-1" : cfg.model),
+                "voice": .string(cfg.ttsVoiceID.isEmpty ? "alloy" : cfg.ttsVoiceID),
                 "input": .string(text),
                 "speed": .number(min(max(speed, 0.25), 4.0))
             ]
             request.httpBody = try JSONEncoder().encode(body)
         }
 
-        let (_, data) = try await perform(request: request, url: url)
+        let (_, data) = try await perform(request: request, url: url, config: cfg)
         return data
     }
 
-    func testConnection() async throws -> String {
-        if config.provider.isTTSOnly {
-            let audio = try await synthesizeSpeech(text: "Xin chào Meine.", speed: 1.0, pitch: 1.0)
+    func testConnection(using overrideConfig: AIGatewayConfig? = nil) async throws -> String {
+        let cfg = overrideConfig ?? config
+        if cfg.provider.isTTSOnly {
+            let audio = try await synthesizeSpeech(text: "Xin chào Meine.", speed: 1.0, pitch: 1.0, using: cfg)
             return "Kết nối TTS thành công (\(audio.count) bytes)."
         }
-        let result = try await translate(segments: ["Hello"], context: .empty(storyID: "ping"))
+        let result = try await translate(segments: ["Hello"], context: .empty(storyID: "ping"), using: cfg)
         let sample = result.first ?? "OK"
         return "Kết nối thành công: \(sample)"
     }
 
-    private func perform(request: URLRequest, url: URL) async throws -> (Int, Data) {
+    private func perform(request: URLRequest, url: URL, config cfg: AIGatewayConfig) async throws -> (Int, Data) {
         let code: Int
         let data: Data
         do {
             (code, data) = try await transport(request)
         } catch {
-            if config.provider.isLocal || isLocalHost(url) {
+            if cfg.provider.isLocal || isLocalHost(url) {
                 throw AIGatewayError.localhostUnreachable(url: url)
             }
             throw AIGatewayError.transport("Không gửi được yêu cầu tới \(url.host ?? "máy chủ").")
@@ -438,23 +444,23 @@ actor AIGatewayClient {
         return host == "localhost" || host == "127.0.0.1" || host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasSuffix(".local")
     }
 
-    private func translateEndpoint() throws -> URL {
-        let raw = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func translateEndpoint(for cfg: AIGatewayConfig) throws -> URL {
+        let raw = cfg.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var components = URLComponents(string: raw), components.scheme != nil else {
             throw AIGatewayError.transport("URL AI không hợp lệ.")
         }
         var path = components.path
         if path.hasSuffix("/") { path.removeLast() }
-        switch config.provider {
+        switch cfg.provider {
         case .gemini:
-            let model = config.model.isEmpty ? ProviderKind.gemini.defaultModel : config.model
+            let model = cfg.model.isEmpty ? ProviderKind.gemini.defaultModel : cfg.model
             if !path.contains(":generateContent") {
                 path += "/v1beta/models/\(model):generateContent"
             }
-            if !config.useBearerAuth, !config.apiKey.isEmpty {
+            if !cfg.useBearerAuth, !cfg.apiKey.isEmpty {
                 var items = components.queryItems ?? []
                 if !items.contains(where: { $0.name == "key" }) {
-                    items.append(URLQueryItem(name: "key", value: config.apiKey))
+                    items.append(URLQueryItem(name: "key", value: cfg.apiKey))
                 }
                 components.queryItems = items
             }
@@ -464,7 +470,7 @@ actor AIGatewayClient {
             }
         default:
             if !path.hasSuffix("/chat/completions") {
-                if config.appendV1Suffix && !path.hasSuffix("/v1") {
+                if cfg.appendV1Suffix && !path.hasSuffix("/v1") {
                     path += "/v1/chat/completions"
                 } else {
                     path += "/chat/completions"
@@ -476,16 +482,16 @@ actor AIGatewayClient {
         return url
     }
 
-    private func speechEndpoint() throws -> URL {
-        let raw = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func speechEndpoint(for cfg: AIGatewayConfig) throws -> URL {
+        let raw = cfg.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var components = URLComponents(string: raw), components.scheme != nil else {
             throw AIGatewayError.transport("URL TTS không hợp lệ.")
         }
         var path = components.path
         if path.hasSuffix("/") { path.removeLast() }
-        switch config.provider {
+        switch cfg.provider {
         case .elevenLabs:
-            let voice = config.ttsVoiceID.isEmpty ? "21m00Tcm4TlvDq8ikWAM" : config.ttsVoiceID
+            let voice = cfg.ttsVoiceID.isEmpty ? "21m00Tcm4TlvDq8ikWAM" : cfg.ttsVoiceID
             if !path.contains("/text-to-speech/") {
                 path += "/v1/text-to-speech/\(voice)"
             }

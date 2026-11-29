@@ -547,7 +547,9 @@ enum MediaFolderGrouper {
             let stem = normalizedStem(row.entry.filename)
             let stripped = strippedTrackPrefixStem(stem)
 
-            let matchedLyric = row.kind == .music ? (lyricByStem[stem] ?? lyricByStripped[stripped]) : nil
+            let matchedLyric = row.kind == .music
+                ? (lyricByStem[stem] ?? lyricByStripped[stripped] ?? subByStem[stem] ?? subByStripped[stripped])
+                : nil
             let matchedSub = row.kind == .cinema ? (subByStem[stem] ?? subByStripped[stripped]) : nil
             let matchedCover = coverByStem[stem] ?? folderCover
 
@@ -608,13 +610,17 @@ enum MediaFolderGrouper {
             let badgeLower = (item.badge ?? "").lowercased()
             let stem = normalizedStem(item.title + "." + (badgeLower.isEmpty ? "bin" : badgeLower))
             if lyricSidecarExts.contains(badgeLower), let url = item.streamURL {
-                lyricByStem[stem] = upgradeDriveURL(url)
+                let upgraded = upgradeDriveURL(url)
+                lyricByStem[stem] = upgraded
                 let stripped = strippedTrackPrefixStem(stem)
-                if !stripped.isEmpty { lyricByStem[stripped] = upgradeDriveURL(url) }
+                if !stripped.isEmpty { lyricByStem[stripped] = upgraded }
                 continue
             }
             if subtitleSidecarExts.contains(badgeLower), let url = item.streamURL {
-                subByStem[stem] = upgradeDriveURL(url)
+                let upgraded = upgradeDriveURL(url)
+                subByStem[stem] = upgraded
+                let stripped = strippedTrackPrefixStem(stem)
+                if !stripped.isEmpty { subByStem[stripped] = upgraded }
                 continue
             }
             primaries.append(item)
@@ -635,11 +641,18 @@ enum MediaFolderGrouper {
             if let lu = item.lyricsURL {
                 item.lyricsURL = upgradeDriveURL(lu)
             }
+            if let su = item.subtitleURL {
+                item.subtitleURL = upgradeDriveURL(su)
+            }
+            if let cu = item.coverURL {
+                item.coverURL = upgradeDriveURL(cu)
+            }
             let stem = normalizedStem(item.title + ".m4a")
             let stripped = strippedTrackPrefixStem(stem)
             if item.kind == .music {
                 mIdx += 1
-                if item.lyricsURL == nil, let matched = lyricByStem[stem] ?? lyricByStem[stripped] {
+                if item.lyricsURL == nil,
+                   let matched = lyricByStem[stem] ?? lyricByStem[stripped] ?? subByStem[stem] ?? subByStem[stripped] {
                     item.lyricsURL = matched
                     if !item.tags.contains("LRC") { item.tags.append("LRC") }
                 }
@@ -658,7 +671,8 @@ enum MediaFolderGrouper {
                         item.subtitle = item.lyricsURL != nil ? "Có lời đồng bộ · \(item.badge ?? "AUDIO")" : (item.badge ?? "AUDIO")
                     }
                 }
-            } else if item.kind == .cinema, item.subtitleURL == nil, let matched = subByStem[stem] {
+            } else if item.kind == .cinema, item.subtitleURL == nil,
+                      let matched = subByStem[stem] ?? subByStem[stripped] {
                 item.subtitleURL = matched
             }
             return item
@@ -859,8 +873,14 @@ enum UpstreamRunner {
                     let id = DrivePublicResolver.folderID(from: rawFolder) ?? rawFolder
                     let driveItems = await DrivePublicResolver.fetchPublicFolderItems(folderID: id)
                     if !driveItems.isEmpty {
-                        // Replace previous gdrive-* items cleanly so old unpaired LRC entries are removed
-                        updated.catalog.removeAll { $0.id.hasPrefix("gdrive-") }
+                        // Replace only items belonging to this Drive folder (plus legacy unpaired entries)
+                        let folderPrefix = "gdrive-folder-\(id)"
+                        let musicSeries = "\(folderPrefix)-music"
+                        updated.catalog.removeAll { item in
+                            item.seriesID == folderPrefix
+                                || item.seriesID == musicSeries
+                                || (item.seriesID == nil && item.id.hasPrefix("gdrive-"))
+                        }
                         existingIDs = Set(updated.catalog.map(\.id))
                         for item in driveItems where existingIDs.insert(item.id).inserted {
                             updated.catalog.append(item)

@@ -801,9 +801,7 @@ struct CinemaPlayerView: View {
         if cues.isEmpty, let subRaw = target.subtitleURL, let subURL = MediaLocator.url(for: subRaw) {
             let targetID = target.id
             Task {
-                if let (data, resp) = try? await URLSession.shared.data(from: subURL),
-                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                   let decoded = TextEncodingDecoder.decode(data) {
+                if let decoded = await Self.fetchSubtitleText(from: subURL) {
                     let parsed = SubtitleParser.parse(decoded)
                     if !parsed.isEmpty && activeItem.id == targetID {
                         cues = parsed
@@ -834,6 +832,42 @@ struct CinemaPlayerView: View {
                 await readNaturalSize()
             }
         }
+    }
+
+    private static func fetchSubtitleText(from url: URL) async -> String? {
+        if url.isFileURL {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return TextEncodingDecoder.decode(data)
+        }
+        let cacheKey = "sub:\(url.absoluteString)"
+        if let cached = await LRUDiskCache.shared.get(key: cacheKey),
+           let decoded = TextEncodingDecoder.decode(cached),
+           !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return decoded
+        }
+        var candidates: [URL] = [url]
+        if url.absoluteString.contains("drive.usercontent.google.com"),
+           let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
+           let fallback = DrivePublicResolver.legacyFallbackDownload(fileID: id) {
+            candidates.append(fallback)
+        }
+        for candidate in candidates {
+            var req = URLRequest(url: candidate)
+            req.timeoutInterval = 18
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               !(http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false),
+               let decoded = TextEncodingDecoder.decode(data) {
+                let lower = decoded.prefix(200).lowercased()
+                if !lower.contains("<!doctype html") && !lower.contains("<html") {
+                    try? await LRUDiskCache.shared.put(key: cacheKey, data: data)
+                    return decoded
+                }
+            }
+        }
+        return nil
     }
 
     private func switchToEpisode(_ next: CatalogItem) {

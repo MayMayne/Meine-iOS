@@ -19,7 +19,7 @@ struct SettingsRootView: View {
 
                     settingsRow(
                         symbol: "sparkles",
-                        title: "Manage Providers",
+                        title: "AI & Providers",
                         detail: app.activeAIProviderLabel
                     ) { ManageProvidersView() }
 
@@ -465,123 +465,7 @@ struct SourceImportSheet: View {
     }
 }
 
-// MARK: - 2. Universal AI Gateway (BYOK & LAN Localhost + Live Test)
-
-struct AIGatewaySettingsView: View {
-    @Environment(AppModel.self) private var app
-    @State private var testing = false
-    @State private var testResult: String?
-    @State private var testFailed = false
-
-    var body: some View {
-        @Bindable var app = app
-        Form {
-            Section("Mẫu nhanh (OpenAI / DeepSeek / Groq / Ollama LAN / Gemini / Claude)") {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        quickPreset("OpenAI", .openAICompatible, "https://api.openai.com", "gpt-4o-mini")
-                        quickPreset("DeepSeek", .openAICompatible, "https://api.deepseek.com", "deepseek-chat")
-                        quickPreset("Groq", .openAICompatible, "https://api.groq.com/openai", "llama-3.3-70b-versatile")
-                        quickPreset("Ollama LAN", .openAICompatible, "http://192.168.1.10:11434", "qwen2.5:14b")
-                        quickPreset("Gemini", .gemini, "https://generativelanguage.googleapis.com", "gemini-2.5-flash")
-                        quickPreset("Claude", .claude, "https://api.anthropic.com", "claude-sonnet-4-20250514")
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-
-            Section("Cấu hình chính (Keychain bảo mật)") {
-                Picker("Nhà cung cấp", selection: $app.aiConfig.provider) {
-                    ForEach(ProviderKind.allCases) { kind in
-                        Text(kind.title).tag(kind)
-                    }
-                }
-                .onChange(of: app.aiConfig.provider) { _, next in
-                    app.aiConfig.baseURL = next.defaultBaseURL
-                    app.aiConfig.model = next.defaultModel
-                }
-
-                TextField("Base URL hoặc IP LAN Localhost", text: $app.aiConfig.baseURL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("Model ID", text: $app.aiConfig.model)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                SecureField("API Key (để trống nếu dùng Localhost LAN)", text: $app.aiConfig.apiKey)
-                TextField("Voice ID (cho TTS Cloud / Local)", text: $app.aiConfig.ttsVoiceID)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-            }
-
-            Section("Dịch thường không cần AI (Tùy chọn)") {
-                SecureField("DeepL Free API Key (tùy chọn)", text: $app.aiConfig.deepLApiKey)
-            }
-
-            Section {
-                Text("Minh bạch lỗi tuyệt đối: khi gặp HTTP 429 (Hết hạn ngạch), HTTP 401/403 (Sai API Key) hoặc mất kết nối Localhost, Meine dừng ngay và báo lỗi chi tiết — KHÔNG tự ý chuyển ngầm sang provider khác.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
-                Button {
-                    app.applyAIConfig()
-                    app.showHUD("Đã lưu AI Gateway vào Keychain")
-                } label: {
-                    Label("Lưu vào Keychain", systemImage: "key.fill")
-                }
-
-                Button {
-                    Task { await runConnectionTest() }
-                } label: {
-                    Label(testing ? "Đang kiểm tra kết nối…" : "Kiểm tra kết nối ngay", systemImage: "bolt.horizontal.circle")
-                }
-                .disabled(testing)
-
-                if let testResult {
-                    Text(testResult)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(testFailed ? Color.orange : app.theme.filledAccentColor)
-                }
-            }
-        }
-        .navigationTitle("AI Gateway")
-    }
-
-    private func quickPreset(_ label: String, _ kind: ProviderKind, _ url: String, _ model: String) -> some View {
-        Button {
-            HapticTap.selection()
-            app.aiConfig.provider = kind
-            app.aiConfig.baseURL = url
-            app.aiConfig.model = model
-        } label: {
-            Text(label)
-                .font(.caption.weight(.medium))
-                .frame(minHeight: 36)
-        }
-        .buttonStyle(.bordered)
-    }
-
-    private func runConnectionTest() async {
-        app.applyAIConfig()
-        testing = true
-        testFailed = false
-        defer { testing = false }
-        do {
-            let msg = try await AIGatewayClient.shared.testConnection()
-            testResult = msg
-            testFailed = false
-        } catch let err as AIGatewayError {
-            testResult = err.hudText
-            testFailed = true
-            app.showError(err.hudText)
-        } catch {
-            testResult = "Lỗi: \(error.localizedDescription)"
-            testFailed = true
-            app.showError(error.localizedDescription)
-        }
-    }
-}
-
-// MARK: - 3. LRU Storage Quota & Background Batch Translate Switch
+// MARK: - 2. LRU Storage Quota & Background Batch Translate Switch
 
 struct CacheQuotaView: View {
     @Environment(AppModel.self) private var app
@@ -610,7 +494,8 @@ struct CacheQuotaView: View {
                 Button("Dọn sạch bộ nhớ đệm", role: .destructive) {
                     Task {
                         await LRUDiskCache.shared.clearAll()
-                        usedBytes = await LRUDiskCache.shared.usageBytes()
+                        await AudioStreamCache.shared.clearAll()
+                        usedBytes = await totalCacheUsageBytes()
                         app.showHUD("Đã giải phóng bộ nhớ đệm")
                     }
                 }
@@ -631,8 +516,14 @@ struct CacheQuotaView: View {
         }
         .navigationTitle("Bộ nhớ đệm")
         .task {
-            usedBytes = await LRUDiskCache.shared.usageBytes()
+            usedBytes = await totalCacheUsageBytes()
         }
+    }
+
+    private func totalCacheUsageBytes() async -> Int {
+        let lru = await LRUDiskCache.shared.usageBytes()
+        let audio = await AudioStreamCache.shared.usageBytes()
+        return lru + audio
     }
 }
 
