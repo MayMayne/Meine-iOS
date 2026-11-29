@@ -118,7 +118,10 @@ struct AudioPlayerView: View {
         .preferredColorScheme(backdropMode == .solidHSB ? (app.theme.ink == .light ? .dark : .light) : .dark)
         .toolbar(.hidden, for: .navigationBar)
         .enableInteractivePopBack()
-        .onAppear(perform: boot)
+        .onAppear {
+            app.isAudioPlayerVisible = true
+            boot()
+        }
         .task { await playbackPollLoop() }
         .onChange(of: current.id) { _, _ in
             parsedLines = LyricParser.parse(current.lyrics ?? "")
@@ -137,6 +140,7 @@ struct AudioPlayerView: View {
         }
         .onDisappear {
             // Keep shared audioEngine alive in background so Novel TTS 20% ducking and Now Playing mini-bar work!
+            app.isAudioPlayerVisible = false
             persist()
         }
         .contextualDrawer(isPresented: $eqOpen) { eqDrawer }

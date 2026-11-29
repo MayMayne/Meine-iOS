@@ -90,9 +90,9 @@ struct RootTabView: View {
         }
         .overlay(alignment: .top) { topBanners }
         .overlay(alignment: .bottom) { nowPlayingMiniBar }
-        .task(id: app.audioEngine.playing && !app.isInMediaPlayer && !showMiniPlayer) {
-            guard app.audioEngine.playing && !app.isInMediaPlayer && !showMiniPlayer else { return }
-            while !Task.isCancelled && app.audioEngine.playing && !app.isInMediaPlayer && !showMiniPlayer {
+        .task(id: app.audioEngine.playing && !app.isAudioPlayerVisible) {
+            guard app.audioEngine.playing && !app.isAudioPlayerVisible else { return }
+            while !Task.isCancelled && app.audioEngine.playing && !app.isAudioPlayerVisible {
                 app.tickBackgroundAudio(now: Date())
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }

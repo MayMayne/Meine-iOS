@@ -73,8 +73,10 @@ enum CustomFontManager {
         let clamped = max(11, size)
         let scaledSystem = UIFontMetrics(forTextStyle: .body).scaledValue(for: clamped)
         switch choice {
-        case "", "system-serif":
+        case "":
             return .system(size: scaledSystem, weight: .regular, design: fallbackDesign)
+        case "system-serif":
+            return .system(size: scaledSystem, weight: .regular, design: .serif)
         case "system-sans":
             return .system(size: scaledSystem, weight: .regular, design: .default)
         case "system-rounded":

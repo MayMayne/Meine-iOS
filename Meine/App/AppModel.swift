@@ -1,4 +1,5 @@
 import Foundation
+import MediaPlayer
 import Observation
 import SwiftUI
 
@@ -61,6 +62,7 @@ final class AppModel {
     // Shared background audio playback engine (survives navigating away from AudioPlayerView so Novel TTS ducking works)
     let audioEngine = AudioPlaybackEngine()
     var isInMediaPlayer = false
+    var isAudioPlayerVisible = false
     var activeAudioSourceID: SourceID?
     var activeAudioItem: CatalogItem?
     var activeAudioQueue: [CatalogItem] = []
@@ -89,6 +91,7 @@ final class AppModel {
                 audioEngine.pause()
                 sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
                 audioEngine.setSleepGain(1.0)
+                publishBackgroundNowPlaying()
                 return
             }
             if remaining <= 60, sleepTimer.fadeStarted == nil {
@@ -99,6 +102,7 @@ final class AppModel {
         audioEngine.setSleepGain(gain)
         if gain <= 0 {
             audioEngine.pause()
+            publishBackgroundNowPlaying()
             return
         }
 
@@ -112,33 +116,55 @@ final class AppModel {
         if sleepTimer.endOfTrack {
             audioEngine.pause()
             sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
+            publishBackgroundNowPlaying()
             return
         }
         if activeAudioRepeatMode == .one, let track = activeAudioItem {
             audioEngine.play(item: track, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
+            publishBackgroundNowPlaying()
             return
         }
         guard !activeAudioQueue.isEmpty else {
             audioEngine.pause()
+            publishBackgroundNowPlaying()
             return
         }
-        let nextIdx = activeAudioQueueIndex + 1
         let resolvedIdx: Int?
-        if activeAudioQueue.indices.contains(nextIdx) {
-            resolvedIdx = nextIdx
-        } else if activeAudioRepeatMode == .all {
-            resolvedIdx = 0
+        if activeAudioShuffle && activeAudioQueue.count > 1 {
+            let candidates = activeAudioQueue.indices.filter { $0 != activeAudioQueueIndex }
+            resolvedIdx = candidates.randomElement() ?? ((activeAudioQueueIndex + 1) % activeAudioQueue.count)
         } else {
-            resolvedIdx = nil
+            let nextIdx = activeAudioQueueIndex + 1
+            if activeAudioQueue.indices.contains(nextIdx) {
+                resolvedIdx = nextIdx
+            } else if activeAudioRepeatMode == .all {
+                resolvedIdx = 0
+            } else {
+                resolvedIdx = nil
+            }
         }
         guard let idx = resolvedIdx else {
             audioEngine.pause()
+            publishBackgroundNowPlaying()
             return
         }
         activeAudioQueueIndex = idx
         let nextTrack = activeAudioQueue[idx]
         activeAudioItem = nextTrack
         audioEngine.play(item: nextTrack, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
+        publishBackgroundNowPlaying()
+    }
+
+    private func publishBackgroundNowPlaying() {
+        guard let track = activeAudioItem else { return }
+        let info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist ?? track.subtitle,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: audioEngine.seconds,
+            MPMediaItemPropertyPlaybackDuration: audioEngine.duration,
+            MPNowPlayingInfoPropertyPlaybackRate: audioEngine.playing ? 1.0 : 0.0
+        ]
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     init() {
