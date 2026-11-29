@@ -35,6 +35,8 @@ final class ThemeStore {
     var corner: CGFloat { 22 }
     var defaultPrimaryHex: String { "8ECAE6" }
     var defaultActiveHex: String { "219EBC" }
+    /// High-contrast Deep Cyan (#177A94) achieving >= 5.0:1 WCAG AA contrast behind white pill labels.
+    var defaultFilledAccentHex: String { "177A94" }
 
     var backgroundColor: Color {
         let rgb = background.resolvedRGB()
@@ -52,12 +54,13 @@ final class ThemeStore {
             : Color(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0)
     }
 
+    /// Secondary ink raised to 0.74 opacity so it remains legible even on mid-gray HSB canvases.
     var secondaryInkColor: Color {
-        inkColor.opacity(0.62)
+        inkColor.opacity(0.74)
     }
 
     var hairlineBorderColor: Color {
-        inkColor.opacity(ink == .dark ? 0.08 : 0.14)
+        inkColor.opacity(ink == .dark ? 0.10 : 0.16)
     }
 
     var primaryColor: Color {
@@ -67,6 +70,11 @@ final class ThemeStore {
 
     var activeColor: Color {
         let rgb = HexColor.parse(defaultActiveHex)
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
+    var filledAccentColor: Color {
+        let rgb = HexColor.parse(defaultFilledAccentHex)
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
@@ -86,31 +94,54 @@ final class ThemeStore {
 // MARK: - Haptics
 
 enum HapticTap {
-    static func light() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    static func light() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+    static func selection() { UISelectionFeedbackGenerator().selectionChanged() }
+    static func medium() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+    static func warning() { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+}
+
+// MARK: - Native iOS Interactive Pop Gesture Enabler (Restores Left-Edge Swipe Back)
+
+struct InteractivePopEnabler: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> PopEnablerController {
+        PopEnablerController()
+    }
+    func updateUIViewController(_ uiViewController: PopEnablerController, context: Context) {}
+}
+
+final class PopEnablerController: UIViewController, UIGestureRecognizerDelegate {
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        enablePop()
     }
 
-    static func selection() {
-        UISelectionFeedbackGenerator().selectionChanged()
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        enablePop()
     }
 
-    static func medium() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    private func enablePop() {
+        guard let nav = navigationController else { return }
+        nav.interactivePopGestureRecognizer?.isEnabled = true
+        nav.interactivePopGestureRecognizer?.delegate = self
     }
 
-    static func success() {
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        (navigationController?.viewControllers.count ?? 0) > 1
     }
+}
 
-    static func warning() {
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+extension View {
+    /// Preserves iOS's native left-edge Interactive Pop Back gesture even when the system navigation bar is hidden.
+    func enableInteractivePopBack() -> some View {
+        background(InteractivePopEnabler().frame(width: 0, height: 0))
     }
 }
 
 // MARK: - Progressive Reveal ("UI Hiện Dần") Motion System
 
 enum MeineMotion {
-    /// Confident exponential ease-out curve modeled for calm progressive reveal.
     static let revealCurve = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.48)
     static let quickState = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.22)
     static let drawerSpring = Animation.spring(response: 0.38, dampingFraction: 0.86)
@@ -137,22 +168,16 @@ struct ProgressiveRevealModifier: ViewModifier {
                 guard !revealed else { return }
                 let delay = reduceMotion ? 0 : MeineMotion.staggerDelay(for: index)
                 let anim = reduceMotion ? MeineMotion.reducedFade : MeineMotion.revealCurve.delay(delay)
-                withAnimation(anim) {
-                    revealed = true
-                }
+                withAnimation(anim) { revealed = true }
             }
             .onChange(of: active) { _, isActive in
                 let anim = reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState
-                withAnimation(anim) {
-                    revealed = isActive
-                }
+                withAnimation(anim) { revealed = isActive }
             }
     }
 }
 
 extension View {
-    /// Applies Meine's signature calm progressive blur-fade-rise entrance,
-    /// degrading gracefully to opacity crossfade under iOS Reduce Motion.
     func progressiveReveal(index: Int = 0, active: Bool = true) -> some View {
         modifier(ProgressiveRevealModifier(index: index, active: active))
     }
@@ -171,7 +196,7 @@ extension View {
     }
 }
 
-// MARK: - Icon-First Button with Liquid Glass Tooltip (HIG 44x44pt)
+// MARK: - Icon-First Button with Liquid Glass Tooltip (HIG 44x44pt, No Tap-After-LongPress Leak)
 
 struct IconButton: View {
     var systemName: String
@@ -182,18 +207,23 @@ struct IconButton: View {
     var action: () -> Void
 
     @State private var showTip = false
+    @State private var suppressNextTap = false
     @State private var tipDismissTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button {
+            if suppressNextTap {
+                suppressNextTap = false
+                return
+            }
             HapticTap.light()
             action()
         } label: {
             Image(systemName: systemName)
                 .symbolRenderingMode(isActive ? .palette : (hierarchical ? .hierarchical : .monochrome))
                 .foregroundStyle(isActive ? AnyShapeStyle(activeColor ?? Color(hex: "#219EBC")) : AnyShapeStyle(.primary))
-                .font(.system(size: 19, weight: .semibold))
+                .font(.title3.weight(.semibold))
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
@@ -202,6 +232,7 @@ struct IconButton: View {
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                suppressNextTap = true
                 HapticTap.selection()
                 presentTooltip()
             }
@@ -209,9 +240,10 @@ struct IconButton: View {
         .popover(isPresented: $showTip, arrowEdge: .bottom) {
             Text(tooltip)
                 .font(.caption.weight(.semibold))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
                 .presentationCompactAdaptation(.popover)
+                .presentationBackground(.ultraThinMaterial)
         }
     }
 
@@ -221,12 +253,10 @@ struct IconButton: View {
             showTip = true
         }
         tipDismissTask = Task {
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(MeineMotion.quickState) {
-                    showTip = false
-                }
+                withAnimation(MeineMotion.quickState) { showTip = false }
             }
         }
     }
@@ -241,7 +271,7 @@ private struct TactileIconButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Contextual Liquid Glass Drawer
+// MARK: - Contextual Liquid Glass Drawer (Mirrors HUD & Persistent Error Banners Inside Sheet)
 
 struct GlassBackground: ViewModifier {
     func body(content: Content) -> some View {
@@ -266,14 +296,103 @@ extension View {
 }
 
 private struct DrawerChrome<C: View>: View {
+    @Environment(AppModel.self) private var app
     @ViewBuilder var content: () -> C
+
     var body: some View {
-        ScrollView {
-            content()
-                .padding(.horizontal, 20)
-                .padding(.top, 20)
-                .padding(.bottom, 28)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 0) {
+            if let errorText = app.persistentErrorBanner {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(errorText)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    Button {
+                        app.persistentErrorBanner = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Đóng thông báo lỗi")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+            } else if let hud = app.hudMessage {
+                Text(hud)
+                    .font(.footnote.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
+                    .padding(.top, 12)
+            }
+
+            ScrollView {
+                content()
+                    .padding(.horizontal, 20)
+                    .padding(.top, 18)
+                    .padding(.bottom, 28)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+// MARK: - Cached Cover Artwork Loader (Backed by LRUDiskCache)
+
+struct CachedCoverImage: View {
+    var urlString: String?
+    var fallbackSymbol: String = "photo"
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: fallbackSymbol)
+                    .font(.system(size: 30, weight: .light))
+                    .foregroundStyle(.white.opacity(0.90))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: urlString) {
+            await load()
+        }
+    }
+
+    private func load() async {
+        guard let urlString, let url = MediaLocator.url(for: urlString) else {
+            image = nil
+            return
+        }
+        if url.isFileURL {
+            if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
+                image = img
+            }
+            return
+        }
+        let key = "cover:\(url.absoluteString.hashValue)"
+        if let cached = await LRUDiskCache.shared.get(key: key), let img = UIImage(data: cached) {
+            image = img
+            return
+        }
+        if let (data, resp) = try? await URLSession.shared.data(from: url),
+           (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+           let img = UIImage(data: data) {
+            try? await LRUDiskCache.shared.put(key: key, data: data)
+            image = img
         }
     }
 }
@@ -290,7 +409,7 @@ struct HSBColorMatrixView: View {
         let achromatic = Palette12.isAchromatic(color.baseHex)
 
         VStack(alignment: .leading, spacing: 16) {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 6), spacing: 10) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
                 ForEach(Palette12.swatches) { swatch in
                     let selected = color.baseHex.uppercased() == swatch.hex.uppercased()
                     let swatchLum = RelativeLuminance.value(
@@ -314,7 +433,7 @@ struct HSBColorMatrixView: View {
                                 .overlay(
                                     Circle()
                                         .strokeBorder(
-                                            selected ? Color(hex: "#219EBC") : Color.primary.opacity(0.18),
+                                            selected ? Color(hex: "#177A94") : Color.primary.opacity(0.20),
                                             lineWidth: selected ? 2.5 : 0.8
                                         )
                                 )
@@ -335,10 +454,8 @@ struct HSBColorMatrixView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Image(systemName: "drop.halffull")
-                        .font(.caption.weight(.semibold))
-                    Text("Bão hòa")
-                        .font(.caption.weight(.medium))
+                    Image(systemName: "drop.halffull").font(.caption.weight(.semibold))
+                    Text("Bão hòa").font(.caption.weight(.medium))
                     Spacer()
                     Text("\(Int((achromatic ? 0 : color.saturation) * 100))%")
                         .font(.caption.monospacedDigit())
@@ -347,22 +464,17 @@ struct HSBColorMatrixView: View {
                 Slider(
                     value: Binding(
                         get: { achromatic ? 0 : color.saturation },
-                        set: {
-                            color.saturation = $0
-                            onChange?()
-                        }
+                        set: { color.saturation = $0; onChange?() }
                     ),
                     in: 0...1
                 )
                 .disabled(achromatic)
-                .tint(Color(hex: "#219EBC"))
+                .tint(Color(hex: "#177A94"))
                 .accessibilityLabel("Độ bão hòa")
 
                 HStack {
-                    Image(systemName: "sun.max")
-                        .font(.caption.weight(.semibold))
-                    Text("Độ sáng")
-                        .font(.caption.weight(.medium))
+                    Image(systemName: "sun.max").font(.caption.weight(.semibold))
+                    Text("Độ sáng").font(.caption.weight(.medium))
                     Spacer()
                     Text("\(Int(color.brightness * 100))%")
                         .font(.caption.monospacedDigit())
@@ -371,14 +483,11 @@ struct HSBColorMatrixView: View {
                 Slider(
                     value: Binding(
                         get: { color.brightness },
-                        set: {
-                            color.brightness = $0
-                            onChange?()
-                        }
+                        set: { color.brightness = $0; onChange?() }
                     ),
                     in: 0...1
                 )
-                .tint(Color(hex: "#219EBC"))
+                .tint(Color(hex: "#177A94"))
                 .accessibilityLabel("Độ sáng")
             }
 
@@ -386,7 +495,7 @@ struct HSBColorMatrixView: View {
                 Circle()
                     .fill(Color(red: color.resolvedRGB().r, green: color.resolvedRGB().g, blue: color.resolvedRGB().b))
                     .frame(width: 22, height: 22)
-                    .overlay(Circle().strokeBorder(.primary.opacity(0.18), lineWidth: 0.8))
+                    .overlay(Circle().strokeBorder(.primary.opacity(0.20), lineWidth: 0.8))
                 Text(currentInk == .dark ? "Tương phản sáng · Chữ #1E1E1E" : "Tương phản tối · Chữ #F5F5F7")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -494,7 +603,7 @@ struct QRScannerSheet: View {
                     VStack(spacing: 16) {
                         Image(systemName: "qrcode.viewfinder")
                             .font(.system(size: 52, weight: .light))
-                            .foregroundStyle(Color(hex: "#219EBC"))
+                            .foregroundStyle(Color(hex: "#177A94"))
                         Text("Camera không khả dụng")
                             .font(.headline)
                         TextField("Dán chuỗi QR / Base64 / URL", text: $manualText)
@@ -507,7 +616,7 @@ struct QRScannerSheet: View {
                             dismiss()
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(Color(hex: "#219EBC"))
+                        .tint(Color(hex: "#177A94"))
                     }
                     .padding(24)
                 }
@@ -525,13 +634,11 @@ struct QRScannerSheet: View {
 
 private struct LiveQRCameraView: UIViewControllerRepresentable {
     var onCode: (String) -> Void
-
     func makeUIViewController(context: Context) -> QRCameraController {
         let controller = QRCameraController()
         controller.onCode = onCode
         return controller
     }
-
     func updateUIViewController(_ uiViewController: QRCameraController, context: Context) {}
 }
 
@@ -557,9 +664,7 @@ final class QRCameraController: UIViewController, AVCaptureMetadataOutputObjects
         didEmit = false
         let captureSession = session
         DispatchQueue.global(qos: .userInitiated).async {
-            if !captureSession.isRunning {
-                captureSession.startRunning()
-            }
+            if !captureSession.isRunning { captureSession.startRunning() }
         }
     }
 
@@ -567,9 +672,7 @@ final class QRCameraController: UIViewController, AVCaptureMetadataOutputObjects
         super.viewWillDisappear(animated)
         let captureSession = session
         DispatchQueue.global(qos: .userInitiated).async {
-            if captureSession.isRunning {
-                captureSession.stopRunning()
-            }
+            if captureSession.isRunning { captureSession.stopRunning() }
         }
     }
 
@@ -645,7 +748,6 @@ enum ArtworkColorExtractor {
             let r = Double(pixels[offset]) / 255.0
             let g = Double(pixels[offset + 1]) / 255.0
             let b = Double(pixels[offset + 2]) / 255.0
-            // Enrich slightly for deep ambient legibility behind white lyrics
             return Color(red: max(0.06, r * 0.72), green: max(0.08, g * 0.72), blue: max(0.12, b * 0.78))
         }
     }

@@ -4,9 +4,8 @@ import Foundation
 import SwiftUI
 
 /// Manages user-imported custom fonts (.ttf / .otf) via CoreText,
-/// verifying Vietnamese diacritics glyph coverage automatically.
+/// verifying Vietnamese diacritics glyph coverage automatically and scaling with Dynamic Type.
 enum CustomFontManager {
-    /// Core Vietnamese diacritic sample characters spanning all vowel/tone combinations.
     static let vietnameseProbe = "ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
 
     static func fontsDirectory() -> URL {
@@ -68,22 +67,24 @@ enum CustomFontManager {
         return Double(supported) / Double(utf16.count)
     }
 
+    /// Resolves font scaled dynamically with user Dynamic Type preference (`relativeTo: .body`).
     static func resolvedFont(choice: String, size: Double, fallbackDesign: Font.Design = .serif) -> Font {
+        let clamped = max(11, size)
         switch choice {
         case "", "system-serif":
-            return .system(size: size, weight: .regular, design: .serif)
+            return .custom("NewYork-Regular", size: clamped, relativeTo: .body)
         case "system-sans":
-            return .system(size: size, weight: .regular, design: .default)
+            return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: clamped), weight: .regular, design: .default)
         case "system-rounded":
-            return .system(size: size, weight: .regular, design: .rounded)
+            return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: clamped), weight: .regular, design: .rounded)
         case "Georgia":
-            return .custom("Georgia", size: size)
+            return .custom("Georgia", size: clamped, relativeTo: .body)
         case "Palatino":
-            return .custom("Palatino", size: size)
+            return .custom("Palatino", size: clamped, relativeTo: .body)
         case "IowanOldStyle-Roman":
-            return .custom("IowanOldStyle-Roman", size: size)
+            return .custom("IowanOldStyle-Roman", size: clamped, relativeTo: .body)
         default:
-            return .custom(choice, size: size)
+            return .custom(choice, size: clamped, relativeTo: .body)
         }
     }
 }

@@ -60,16 +60,16 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
 
 enum AIGatewayError: Error, Equatable {
     case rateLimited(http: Int)
-    case unauthorized
+    case unauthorized(http: Int)
     case localhostUnreachable(url: URL)
     case transport(String)
 
     var hudText: String {
         switch self {
-        case .rateLimited:
-            return "Hết hạn ngạch API (HTTP 429). Đã dừng ngay — hãy đổi provider thủ công hoặc kiểm tra hạn mức."
-        case .unauthorized:
-            return "API key không hợp lệ hoặc hết quyền (HTTP 401)."
+        case .rateLimited(let code):
+            return "Hết hạn ngạch API (HTTP \(code)). Đã dừng ngay — hãy đổi provider thủ công hoặc kiểm tra hạn mức."
+        case .unauthorized(let code):
+            return "API key không hợp lệ hoặc hết quyền truy cập (HTTP \(code))."
         case .localhostUnreachable(let url):
             return "Không kết nối được Localhost \(url.absoluteString). Kiểm tra IP LAN & máy chủ."
         case .transport(let message):
@@ -395,7 +395,7 @@ actor AIGatewayClient {
             throw AIGatewayError.transport("Không gửi được yêu cầu tới \(url.host ?? "máy chủ").")
         }
         if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
-        if code == 401 || code == 403 { throw AIGatewayError.unauthorized }
+        if code == 401 || code == 403 { throw AIGatewayError.unauthorized(http: code) }
         if !(200..<300).contains(code) {
             throw AIGatewayError.transport("Máy chủ trả HTTP \(code).")
         }
@@ -544,7 +544,7 @@ enum NonAITranslator {
         let (data, response) = try await URLSession.shared.data(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
-        if code == 401 || code == 403 { throw AIGatewayError.unauthorized }
+        if code == 401 || code == 403 { throw AIGatewayError.unauthorized(http: code) }
         guard (200..<300).contains(code),
               let json = try? JSONDecoder().decode(JSONValue.self, from: data),
               case .array(let items) = json["translations"] else {
@@ -569,8 +569,16 @@ enum NonAITranslator {
 
 // MARK: - Background Batch Translation Scheduler (Section 5.2D)
 
+struct PendingTranslationJob: Codable, Hashable, Sendable {
+    var storyID: String
+    var chapterID: String
+    var originalText: String
+    var engineModeRaw: String
+}
+
 enum BackgroundTranslateScheduler {
     static let taskIdentifier = "app.meine.translate"
+    @MainActor static var resumeHandler: (() async -> Bool)?
 
     static func registerIfNeeded(handler: @escaping @Sendable (BGProcessingTask) -> Void) {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: taskIdentifier, using: nil) { task in

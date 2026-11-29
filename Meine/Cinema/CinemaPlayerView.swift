@@ -15,6 +15,7 @@ struct CinemaPlayerView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var activeItem: CatalogItem
     @State private var host = CinemaPlaybackHost()
@@ -40,11 +41,15 @@ struct CinemaPlayerView: View {
     @State private var danmakuLines = ["Cảnh này đẹp quá", "Âm thanh nổi thật", "Đoạn chuyển cảnh mượt", "Xem lại lần hai vẫn cuốn"]
     @State private var danmakuDraft = ""
 
-    // Telemetry & Gestures
+    // Telemetry & Non-Cumulative Gestures
     @State private var volume: Double = 0.85
     @State private var brightnessLevel: Double = 0.7
+    @State private var dragStartBrightness: Double?
+    @State private var dragStartVolume: Double?
+    @State private var dragStartSeconds: Double?
     @State private var gestureMeter: (symbol: String, value: Double)?
     @State private var seconds: Double = 0
+    @State private var sliderPreview: Double?
     @State private var length: Double = 0
     @State private var videoSize = CGSize(width: 16, height: 9)
     @State private var scrubLabel: String?
@@ -75,9 +80,18 @@ struct CinemaPlayerView: View {
             let size = geo.size
             ZStack {
                 Color.black.ignoresSafeArea()
+                CinemaVolumeHostView()
+                    .frame(width: 1, height: 1)
+                    .opacity(0.001)
+                    .allowsHitTesting(false)
                 videoStage(in: size)
                 if danmakuOn {
-                    CinemaDanmakuLayer(lines: danmakuLines, speed: danmakuSpeed, opacity: danmakuOpacity)
+                    CinemaDanmakuLayer(
+                        lines: danmakuLines,
+                        speed: danmakuSpeed,
+                        opacity: danmakuOpacity,
+                        reduceMotion: reduceMotion
+                    )
                 }
                 captionOverlay
                 gestureCatcher(in: size)
@@ -97,6 +111,7 @@ struct CinemaPlayerView: View {
         .preferredColorScheme(.dark)
         .statusBarHidden(!chrome)
         .toolbar(.hidden, for: .navigationBar)
+        .enableInteractivePopBack()
         .persistentSystemOverlays(chrome ? .automatic : .hidden)
         .onAppear { boot(for: activeItem) }
         .onChange(of: scenePhase) { _, phase in
@@ -224,7 +239,8 @@ struct CinemaPlayerView: View {
     // MARK: - Floating Liquid Glass Cinema Chrome
 
     private func controlsOverlay(in size: CGSize) -> some View {
-        VStack(spacing: 0) {
+        let wideChrome = size.width >= 430
+        return VStack(spacing: 0) {
             HStack(spacing: 2) {
                 IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
                     persist()
@@ -239,7 +255,7 @@ struct CinemaPlayerView: View {
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Color(hex: "#219EBC").opacity(0.8), in: Capsule())
+                        .background(app.theme.filledAccentColor, in: Capsule())
                 }
                 Spacer(minLength: 6)
                 IconButton(systemName: "captions.bubble", tooltip: "Phụ đề & Đạn mạc") {
@@ -248,16 +264,18 @@ struct CinemaPlayerView: View {
                 IconButton(systemName: aspectMode.symbol, tooltip: aspectMode.title) {
                     cycleAspectMode()
                 }
-                IconButton(systemName: "rotate.right", tooltip: landscapeLocked ? "Mở khóa hướng xoay" : "Khóa xoay ngang", isActive: landscapeLocked) {
-                    toggleLandscapeLock()
+                if wideChrome {
+                    IconButton(systemName: "rotate.right", tooltip: landscapeLocked ? "Mở khóa hướng xoay" : "Khóa xoay ngang", isActive: landscapeLocked) {
+                        toggleLandscapeLock()
+                    }
+                    CinemaAirPlayButton()
+                        .frame(width: 44, height: 44)
+                        .accessibilityLabel("AirPlay xuất TV")
+                    IconButton(systemName: pipWanted ? "pip.exit" : "pip.enter", tooltip: "Hình trong hình (PiP)", isActive: pipWanted) {
+                        togglePiP()
+                    }
                 }
-                CinemaAirPlayButton()
-                    .frame(width: 44, height: 44)
-                    .accessibilityLabel("AirPlay xuất TV")
-                IconButton(systemName: pipWanted ? "pip.exit" : "pip.enter", tooltip: "Hình trong hình (PiP)", isActive: pipWanted) {
-                    togglePiP()
-                }
-                IconButton(systemName: "ellipsis.circle", tooltip: "Động cơ giải mã & Hẹn giờ") {
+                IconButton(systemName: "ellipsis.circle", tooltip: "Giải mã, PiP, AirPlay & Hẹn giờ") {
                     optionsOpen = true
                 }
             }
@@ -305,7 +323,8 @@ struct CinemaPlayerView: View {
     }
 
     private var bottomTransport: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let shownSeconds = sliderPreview ?? min(seconds, max(length, 1))
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 if smartSkipEnabled && IntroOutroHint.showIntroSkip(current: seconds) {
                     Button {
@@ -317,7 +336,8 @@ struct CinemaPlayerView: View {
                         Label("Bỏ qua Intro", systemImage: "forward.fill")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
                             .background(.ultraThinMaterial, in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -329,9 +349,11 @@ struct CinemaPlayerView: View {
                     } label: {
                         Label("Tập tiếp theo", systemImage: "forward.end.fill")
                             .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color(hex: "#219EBC"), in: Capsule())
+                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
+                            .background(app.theme.filledAccentColor, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -346,15 +368,23 @@ struct CinemaPlayerView: View {
             }
 
             HStack(spacing: 10) {
-                Text(TimeCodes.format(seconds))
+                Text(TimeCodes.format(shownSeconds))
                     .font(.caption2.monospacedDigit())
                     .frame(width: 54, alignment: .leading)
                 Slider(
                     value: Binding(
-                        get: { min(seconds, max(length, 1)) },
-                        set: { host.seek(to: $0); seconds = $0 }
+                        get: { shownSeconds },
+                        set: { sliderPreview = $0 }
                     ),
-                    in: 0...max(length, 1)
+                    in: 0...max(length, 1),
+                    onEditingChanged: { editing in
+                        if !editing, let target = sliderPreview {
+                            host.seek(to: target)
+                            seconds = target
+                            sliderPreview = nil
+                            armHide()
+                        }
+                    }
                 )
                 .tint(Color(hex: "#8ECAE6"))
                 .accessibilityLabel("Tiến trình phát")
@@ -379,21 +409,21 @@ struct CinemaPlayerView: View {
                     Spacer()
                     Text("\(Int(cueFontSize)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Slider(value: $cueFontSize, in: 12...36, step: 1).tint(app.theme.activeColor)
+                Slider(value: $cueFontSize, in: 12...36, step: 1).tint(app.theme.filledAccentColor)
 
                 HStack {
                     Text("Độ đậm nhạt chữ phụ đề")
                     Spacer()
                     Text("\(Int(cueInkOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Slider(value: $cueInkOpacity, in: 0.3...1.0).tint(app.theme.activeColor)
+                Slider(value: $cueInkOpacity, in: 0.3...1.0).tint(app.theme.filledAccentColor)
 
                 HStack {
                     Text("Độ mờ hộp nền phụ đề (Box Opacity)")
                     Spacer()
                     Text("\(Int(cueBoxOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Slider(value: $cueBoxOpacity, in: 0...1.0).tint(app.theme.activeColor)
+                Slider(value: $cueBoxOpacity, in: 0...1.0).tint(app.theme.filledAccentColor)
             }
 
             HStack(spacing: 16) {
@@ -418,16 +448,16 @@ struct CinemaPlayerView: View {
                     openSubSheet = true
                 } label: {
                     Label("Tìm OpenSubtitles", systemImage: "text.magnifyingglass")
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(app.theme.activeColor)
+                .tint(app.theme.filledAccentColor)
 
                 Button {
                     showSubFilePicker = true
                 } label: {
                     Label("Nạp .srt/.ass", systemImage: "doc")
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
             }
@@ -435,7 +465,7 @@ struct CinemaPlayerView: View {
             Divider()
 
             Toggle("Bình luận bay (Đạn mạc / Danmaku)", isOn: $danmakuOn)
-                .tint(app.theme.activeColor)
+                .tint(app.theme.filledAccentColor)
             if danmakuOn {
                 HStack(spacing: 8) {
                     TextField("Gửi bình luận bay…", text: $danmakuDraft)
@@ -448,20 +478,21 @@ struct CinemaPlayerView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
+                    .frame(minHeight: 44)
                 }
                 HStack {
                     Text("Tốc độ bay")
                     Spacer()
                     Text(String(format: "%.1fx", danmakuSpeed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Slider(value: $danmakuSpeed, in: 0.4...2.4).tint(app.theme.activeColor)
+                Slider(value: $danmakuSpeed, in: 0.4...2.4).tint(app.theme.filledAccentColor)
                 HStack {
                     Text("Độ mờ đạn mạc")
                     Spacer()
                     Text("\(Int(danmakuOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Slider(value: $danmakuOpacity, in: 0.15...1.0).tint(app.theme.activeColor)
+                Slider(value: $danmakuOpacity, in: 0.15...1.0).tint(app.theme.filledAccentColor)
             }
         }
     }
@@ -474,19 +505,46 @@ struct CinemaPlayerView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(selected ? .semibold : .regular))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
                 .background(selected ? app.theme.primaryColor.opacity(0.30) : Color.secondary.opacity(0.18), in: Capsule())
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - In-Context Drawer 2: Decoder Engine, Playback Speed, Intro/Outro & Sleep Timer
+    // MARK: - In-Context Drawer 2: Decoder Engine, AirPlay/PiP/Rotation, Speed & Sleep Timer
 
     private var optionsDrawer: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Giải mã & Tùy chọn phát")
                 .font(.headline)
+
+            // Quick display & cast actions (accessible on both portrait & landscape)
+            HStack(spacing: 10) {
+                Button {
+                    toggleLandscapeLock()
+                } label: {
+                    Label(landscapeLocked ? "Mở xoay" : "Khóa ngang", systemImage: "rotate.right")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    togglePiP()
+                } label: {
+                    Label(pipWanted ? "Tắt PiP" : "Hình trong hình", systemImage: pipWanted ? "pip.exit" : "pip.enter")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+
+                CinemaAirPlayButton(tint: UIColor.label)
+                    .frame(width: 44, height: 44)
+                    .background(Color.secondary.opacity(0.14), in: Circle())
+                    .accessibilityLabel("AirPlay xuất TV")
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Bộ giải mã VideoToolbox / FFmpeg (VLCKit 4)")
@@ -513,14 +571,14 @@ struct CinemaPlayerView: View {
                             host.setRate(rate)
                         }
                         .buttonStyle(.bordered)
-                        .tint(playbackRate == rate ? app.theme.activeColor : .secondary)
-                        .frame(maxWidth: .infinity)
+                        .tint(playbackRate == rate ? app.theme.filledAccentColor : .secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                     }
                 }
             }
 
             Toggle("Tự động gợi ý bỏ qua Intro / chuyển tập Outro", isOn: $smartSkipEnabled)
-                .tint(app.theme.activeColor)
+                .tint(app.theme.filledAccentColor)
 
             Divider()
 
@@ -539,11 +597,11 @@ struct CinemaPlayerView: View {
                             app.showHUD("Hẹn tắt sau \(mins) phút (fade-out 60s)")
                         }
                         .buttonStyle(.bordered)
-                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                     }
                 }
                 Toggle("Tự dừng khi hết tập phim này", isOn: $sleepEndOfEpisode)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
             }
         }
     }
@@ -561,7 +619,8 @@ struct CinemaPlayerView: View {
                         Task { await runOpenSubSearch() }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
+                    .frame(minHeight: 44)
                     .disabled(openSubSearching)
                 }
 
@@ -608,7 +667,7 @@ struct CinemaPlayerView: View {
         .presentationDetents([.medium, .large])
     }
 
-    // MARK: - Gestures (24pt Deadzones + >60° Vertical Lock + Thumbnail Scrub)
+    // MARK: - Gestures (True 24pt Edge Passthrough + >60° Vertical Lock + Non-Cumulative Drag)
 
     private func gestureCatcher(in size: CGSize) -> some View {
         Color.clear
@@ -616,19 +675,33 @@ struct CinemaPlayerView: View {
             .gesture(
                 DragGesture(minimumDistance: 12)
                     .onChanged { value in
-                        let startX = value.startLocation.x
-                        guard startX >= EdgeDeadzone.margin, startX <= size.width - EdgeDeadzone.margin else { return }
+                        let globalX = value.startLocation.x + EdgeDeadzone.margin
+                        guard globalX >= EdgeDeadzone.margin, globalX <= size.width - EdgeDeadzone.margin else { return }
                         let dx = value.translation.width
                         let dy = value.translation.height
                         if EdgeDeadzone.isVerticalLock(dx: dx, dy: dy) {
-                            if EdgeDeadzone.brightnessZone(width: size.width).contains(startX) {
-                                adjustBrightness(dy: dy, height: size.height)
-                            } else if EdgeDeadzone.volumeZone(width: size.width).contains(startX) {
-                                adjustVolume(dy: dy, height: size.height)
+                            if EdgeDeadzone.brightnessZone(width: size.width).contains(globalX) {
+                                if dragStartBrightness == nil {
+                                    let current = UIApplication.shared.connectedScenes
+                                        .compactMap { $0 as? UIWindowScene }
+                                        .first
+                                        .map { Double($0.screen.brightness) } ?? brightnessLevel
+                                    dragStartBrightness = current
+                                }
+                                adjustBrightness(from: dragStartBrightness ?? brightnessLevel, dy: dy, height: size.height)
+                            } else if EdgeDeadzone.volumeZone(width: size.width).contains(globalX) {
+                                if dragStartVolume == nil {
+                                    dragStartVolume = volume
+                                }
+                                adjustVolume(from: dragStartVolume ?? volume, dy: dy, height: size.height)
                             }
                         } else if abs(dx) >= abs(dy) {
+                            if dragStartSeconds == nil {
+                                dragStartSeconds = seconds
+                            }
+                            let base = dragStartSeconds ?? seconds
                             let span = max(length, 30)
-                            let preview = min(max(seconds + Double(dx / max(size.width, 1)) * span * 0.4, 0), max(length, 0))
+                            let preview = min(max(base + Double(dx / max(size.width, 1)) * span * 0.4, 0), max(length, 0))
                             scrubTarget = preview
                             scrubLabel = TimeCodes.format(preview)
                             requestThumbnail(at: preview)
@@ -636,8 +709,11 @@ struct CinemaPlayerView: View {
                     }
                     .onEnded { value in
                         gestureMeter = nil
-                        let startX = value.startLocation.x
-                        guard startX >= EdgeDeadzone.margin, startX <= size.width - EdgeDeadzone.margin else {
+                        dragStartBrightness = nil
+                        dragStartVolume = nil
+                        dragStartSeconds = nil
+                        let globalX = value.startLocation.x + EdgeDeadzone.margin
+                        guard globalX >= EdgeDeadzone.margin, globalX <= size.width - EdgeDeadzone.margin else {
                             clearScrub()
                             return
                         }
@@ -650,9 +726,10 @@ struct CinemaPlayerView: View {
             )
             .onTapGesture {
                 HapticTap.light()
-                withAnimation(MeineMotion.quickState) { chrome.toggle() }
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { chrome.toggle() }
                 if chrome { armHide() }
             }
+            .padding(.horizontal, EdgeDeadzone.margin)
             .allowsHitTesting(playURL != nil)
     }
 
@@ -876,16 +953,18 @@ struct CinemaPlayerView: View {
         }
     }
 
-    private func adjustBrightness(dy: CGFloat, height: CGFloat) {
+    private func adjustBrightness(from start: Double, dy: CGFloat, height: CGFloat) {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
-        let next = min(1, max(0.02, Double(scene.screen.brightness) - Double(dy / max(height * 3.5, 1))))
+        let delta = -Double(dy / max(height * 0.65, 1))
+        let next = min(1, max(0.02, start + delta))
         scene.screen.brightness = CGFloat(next)
         brightnessLevel = next
         gestureMeter = ("sun.max.fill", next)
     }
 
-    private func adjustVolume(dy: CGFloat, height: CGFloat) {
-        let next = min(1, max(0, volume - Double(dy / max(height * 3.5, 1))))
+    private func adjustVolume(from start: Double, dy: CGFloat, height: CGFloat) {
+        let delta = -Double(dy / max(height * 0.65, 1))
+        let next = min(1, max(0, start + delta))
         volume = next
         host.setVolume(Float(next))
         CinemaVolumeBridge.shared.apply(next)
@@ -950,7 +1029,7 @@ struct CinemaPlayerView: View {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(MeineMotion.quickState) { chrome = false }
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { chrome = false }
             }
         }
     }
@@ -964,6 +1043,7 @@ final class CinemaPlaybackHost {
     let player = AVPlayer()
     var usingVLC = false
     var isPlaying = false
+    private var desiredRate: Float = 1.0
     private(set) var pip: AVPictureInPictureController?
     private weak var boundLayer: AVPlayerLayer?
     private var imageGenerator: AVAssetImageGenerator?
@@ -995,11 +1075,13 @@ final class CinemaPlaybackHost {
         #if canImport(VLCKitSPM)
         if usingVLC {
             vlcPlayer.play()
+            vlcPlayer.rate = desiredRate
             isPlaying = true
             return
         }
         #endif
         player.play()
+        player.rate = desiredRate
         isPlaying = true
     }
 
@@ -1051,6 +1133,7 @@ final class CinemaPlaybackHost {
     }
 
     func setRate(_ rate: Float) {
+        desiredRate = rate
         #if canImport(VLCKitSPM)
         if usingVLC {
             vlcPlayer.rate = rate
@@ -1107,7 +1190,7 @@ final class CinemaPlaybackHost {
     }
 }
 
-// MARK: - Video Surfaces & Cached Volume Bridge
+// MARK: - Video Surfaces & Live Window Volume Bridge
 
 struct CinemaVideoSurface: UIViewRepresentable {
     var host: CinemaPlaybackHost
@@ -1139,17 +1222,31 @@ struct CinemaVideoSurface: UIViewRepresentable {
     }
 }
 
+/// Hosts AVPlayerLayer as a child sublayer so smartCrop framing never mutates the backing UIView.layer frame.
 final class CinemaPlayerCanvas: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer {
-        (layer as? AVPlayerLayer) ?? AVPlayerLayer()
-    }
+    let playerLayer = AVPlayerLayer()
     var targetFrame: CGRect = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        backgroundColor = .black
+        layer.addSublayer(playerLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        clipsToBounds = true
+        backgroundColor = .black
+        layer.addSublayer(playerLayer)
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        clipsToBounds = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         playerLayer.frame = (targetFrame.width > 1 && targetFrame.height > 1) ? targetFrame : bounds
+        CATransaction.commit()
     }
 }
 
@@ -1180,25 +1277,46 @@ struct CinemaVLCSurface: UIViewRepresentable {
 #endif
 
 struct CinemaAirPlayButton: UIViewRepresentable {
+    var tint: UIColor = .white
+
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = true
-        picker.tintColor = .white
+        picker.tintColor = tint
         picker.activeTintColor = UIColor(Color(hex: "#8ECAE6"))
         return picker
     }
 
-    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = tint
+    }
+}
+
+struct CinemaVolumeHostView: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        view.clipsToBounds = true
+        CinemaVolumeBridge.shared.attach(view)
+        return view
+    }
+
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {
+        CinemaVolumeBridge.shared.attach(uiView)
+    }
 }
 
 @MainActor
 final class CinemaVolumeBridge {
     static let shared = CinemaVolumeBridge()
-    private let volumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
+    private weak var hostedVolumeView: MPVolumeView?
+
+    func attach(_ view: MPVolumeView) {
+        hostedVolumeView = view
+    }
 
     func apply(_ value: Double) {
         let clamped = Float(min(1, max(0, value)))
-        if let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first {
+        if let slider = hostedVolumeView?.subviews.compactMap({ $0 as? UISlider }).first {
             slider.value = clamped
         }
     }
@@ -1208,20 +1326,40 @@ struct CinemaDanmakuLayer: View {
     var lines: [String]
     var speed: Double
     var opacity: Double
+    var reduceMotion: Bool = false
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                        let span = geo.size.width + 260
-                        let phase = (t * 72 * speed + Double(index) * 155).truncatingRemainder(dividingBy: span)
+        Group {
+            if reduceMotion {
+                VStack(alignment: .trailing, spacing: 8) {
+                    ForEach(Array(lines.suffix(3).enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white.opacity(opacity))
-                            .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
-                            .position(x: span - phase - 50, y: 74 + CGFloat(index % 6) * 30)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(.black.opacity(0.35), in: Capsule())
+                    }
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.top, 64)
+                .padding(.trailing, 28)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                    let t = timeline.date.timeIntervalSinceReferenceDate
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                                let span = geo.size.width + 260
+                                let phase = (t * 72 * speed + Double(index) * 155).truncatingRemainder(dividingBy: span)
+                                Text(line)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(opacity))
+                                    .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                                    .position(x: span - phase - 50, y: 74 + CGFloat(index % 6) * 30)
+                            }
+                        }
                     }
                 }
             }

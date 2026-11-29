@@ -16,12 +16,14 @@ struct AudioPlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var engine = AudioPlaybackEngine()
     @State private var queue: [CatalogItem] = []
     @State private var queueIndex = 0
     @State private var shuffle = false
     @State private var repeatMode: RepeatMode = .off
     @State private var order: [Int] = []
+    @State private var parsedLines: [LyricLine] = []
+    @State private var scrubPreview: Double?
+    @State private var tickDate = Date()
 
     // Lyric & Backdrop display
     @State private var lyricsFull = false
@@ -33,6 +35,8 @@ struct AudioPlayerView: View {
     @State private var meshColors: [Color] = ArtworkColorExtractor.deterministicPalette(for: "meine")
     @State private var showFullChromeOverlay = false
     @State private var showQueue = false
+    @State private var showPlayTip = false
+    @State private var suppressPlayTap = false
 
     // Contextual drawers
     @State private var eqOpen = false
@@ -40,14 +44,13 @@ struct AudioPlayerView: View {
     @State private var sleepOpen = false
     @State private var shareOpen = false
 
-    // Audiophile DSP state
+    // Audiophile DSP state (mirrored to AppModel for background continuity)
     @State private var bands: [Float] = Array(repeating: 0, count: 10)
     @State private var bassBoost: Float = 0
     @State private var crossfade: Double = 3
     @State private var replayGainEnabled = true
     @State private var gaplessEnabled = true
     @State private var activePreset: AudioEQPreset = .flat
-    @State private var duck: Float = 1
 
     // Lyric Share Card state
     @State private var sharePicks: Set<Int> = []
@@ -59,46 +62,67 @@ struct AudioPlayerView: View {
     @State private var lastSaved = Date.distantPast
     @State private var startTime = Date()
 
+    private var engine: AudioPlaybackEngine { app.audioEngine }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: reduceMotion ? 0.25 : (1.0 / 60.0))) { context in
-            let elapsed = Float(context.date.timeIntervalSince(startTime))
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
             ZStack {
-                backdropView(time: elapsed)
+                backdropView
                 VStack(spacing: 0) {
                     if !lyricsFull || showFullChromeOverlay {
                         topChrome
-                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     }
-                    stageView
+
+                    if isLandscape && !lyricsFull {
+                        HStack(spacing: 22) {
+                            VStack(spacing: 12) {
+                                compactVinylDisc(compactSize: 132)
+                                timeline
+                                transport(now: tickDate)
+                            }
+                            .frame(maxWidth: .infinity)
+
+                            Group {
+                                if showQueue {
+                                    queuePanel
+                                } else {
+                                    dynamicLyricsList(centered: false)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.vertical, 4)
+                    } else {
+                        stageView
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+
                     if !lyricsFull || showFullChromeOverlay {
                         VStack(spacing: 10) {
-                            timeline
-                            transport(now: context.date)
+                            if !isLandscape || lyricsFull {
+                                timeline
+                                transport(now: tickDate)
+                            }
                             bottomChrome
                         }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
                 }
                 .padding(.horizontal, 22)
                 .padding(.vertical, 12)
             }
-            .onChange(of: Int(context.date.timeIntervalSinceReferenceDate * 4)) { _, _ in
-                engine.tick(date: context.date, crossfade: crossfade, duck: duck, replayGain: replayGainEnabled)
-                applySleep(now: context.date)
-                if engine.shouldAdvance {
-                    engine.shouldAdvance = false
-                    advance(automatic: true)
-                }
-                if context.date.timeIntervalSince(lastSaved) >= ResumePolicy.autosaveInterval {
-                    persist()
-                    lastSaved = context.date
-                }
-            }
         }
         .preferredColorScheme(backdropMode == .solidHSB ? (app.theme.ink == .light ? .dark : .light) : .dark)
         .toolbar(.hidden, for: .navigationBar)
+        .enableInteractivePopBack()
         .onAppear(perform: boot)
+        .task { await playbackPollLoop() }
+        .onChange(of: current.id) { _, _ in
+            parsedLines = LyricParser.parse(current.lyrics ?? "")
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive { persist() }
         }
@@ -112,16 +136,31 @@ struct AudioPlayerView: View {
             }
         }
         .onDisappear {
+            // Keep shared audioEngine alive in background so Novel TTS 20% ducking and Now Playing mini-bar work!
             persist()
-            engine.stop()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("meine.audio.policy"))) { note in
-            applyPolicy(note.userInfo?["policy"] as? String)
         }
         .contextualDrawer(isPresented: $eqOpen) { eqDrawer }
         .contextualDrawer(isPresented: $styleOpen) { styleDrawer }
         .contextualDrawer(isPresented: $sleepOpen) { sleepDrawer }
         .sheet(isPresented: $shareOpen) { shareCardSheet }
+    }
+
+    private func playbackPollLoop() async {
+        while !Task.isCancelled {
+            let now = Date()
+            tickDate = now
+            engine.tick(date: now, crossfade: crossfade, replayGain: replayGainEnabled)
+            applySleep(now: now)
+            if engine.shouldAdvance {
+                engine.shouldAdvance = false
+                advance(automatic: true)
+            }
+            if now.timeIntervalSince(lastSaved) >= ResumePolicy.autosaveInterval {
+                persist()
+                lastSaved = now
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
     }
 
     // MARK: - Derived Properties
@@ -131,12 +170,10 @@ struct AudioPlayerView: View {
         return queue[queueIndex]
     }
 
-    private var lines: [LyricLine] {
-        LyricParser.parse(current.lyrics ?? "")
-    }
+    private var lines: [LyricLine] { parsedLines }
 
     private var activeLine: Int {
-        let t = engine.seconds
+        let t = scrubPreview ?? engine.seconds
         var idx = 0
         for (offset, line) in lines.enumerated() where line.time <= t {
             idx = offset
@@ -149,38 +186,42 @@ struct AudioPlayerView: View {
     }
 
     private var stageSecondaryInk: Color {
-        stageInk.opacity(0.66)
+        stageInk.opacity(0.74)
     }
 
-    // MARK: - 3 Backdrop Options (120fps Fluid Mesh / Solid HSB / Personal Photo)
+    // MARK: - 3 Backdrop Options (Native 120Hz ProMotion Fluid Mesh / Solid HSB / Personal Photo)
 
     @ViewBuilder
-    private func backdropView(time: Float) -> some View {
+    private var backdropView: some View {
         switch backdropMode {
         case .fluidMesh:
-            GeometryReader { geo in
-                let c0 = meshColors.indices.contains(0) ? meshColors[0] : Color(hex: "#16324F")
-                let c1 = meshColors.indices.contains(1) ? meshColors[1] : Color(hex: "#219EBC")
-                let c2 = meshColors.indices.contains(2) ? meshColors[2] : Color(hex: "#0D1B2A")
-                let c3 = meshColors.indices.contains(3) ? meshColors[3] : Color(hex: "#3A5A78")
-                if reduceMotion {
-                    LinearGradient(colors: [c0, c1, c2], startPoint: .topLeading, endPoint: .bottomTrailing)
-                } else {
-                    Rectangle()
-                        .fill(.black)
-                        .colorEffect(
-                            ShaderLibrary.meineFluidMesh(
-                                .float2(Float(geo.size.width), Float(geo.size.height)),
-                                .float(time),
-                                .color(c0),
-                                .color(c1),
-                                .color(c2),
-                                .color(c3)
+            let c0 = meshColors.indices.contains(0) ? meshColors[0] : Color(hex: "#16324F")
+            let c1 = meshColors.indices.contains(1) ? meshColors[1] : Color(hex: "#219EBC")
+            let c2 = meshColors.indices.contains(2) ? meshColors[2] : Color(hex: "#0D1B2A")
+            let c3 = meshColors.indices.contains(3) ? meshColors[3] : Color(hex: "#3A5A78")
+            if reduceMotion {
+                LinearGradient(colors: [c0, c1, c2], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .ignoresSafeArea()
+            } else {
+                TimelineView(.animation(paused: !engine.playing)) { context in
+                    let elapsed = Float(context.date.timeIntervalSince(startTime))
+                    GeometryReader { geo in
+                        Rectangle()
+                            .fill(.black)
+                            .colorEffect(
+                                ShaderLibrary.meineFluidMesh(
+                                    .float2(Float(geo.size.width), Float(geo.size.height)),
+                                    .float(elapsed),
+                                    .color(c0),
+                                    .color(c1),
+                                    .color(c2),
+                                    .color(c3)
+                                )
                             )
-                        )
+                    }
                 }
+                .ignoresSafeArea()
             }
-            .ignoresSafeArea()
         case .solidHSB:
             app.theme.backgroundColor.ignoresSafeArea()
         case .personalPhoto:
@@ -208,7 +249,7 @@ struct AudioPlayerView: View {
 
     private var topChrome: some View {
         HStack(spacing: 4) {
-            IconButton(systemName: "chevron.down", tooltip: "Đóng") {
+            IconButton(systemName: "chevron.down", tooltip: "Thu gọn trình phát") {
                 persist()
                 dismiss()
             }
@@ -242,7 +283,7 @@ struct AudioPlayerView: View {
                 tooltip: lyricsFull ? "Chế độ nửa màn hình" : "Lời toàn màn hình",
                 isActive: lyricsFull
             ) {
-                withAnimation(MeineMotion.drawerSpring) {
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
                     lyricsFull.toggle()
                     showFullChromeOverlay = false
                 }
@@ -252,7 +293,7 @@ struct AudioPlayerView: View {
                 tooltip: "Hàng đợi phát",
                 isActive: showQueue
             ) {
-                withAnimation(MeineMotion.quickState) { showQueue.toggle() }
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { showQueue.toggle() }
             }
             Spacer()
             IconButton(
@@ -281,7 +322,7 @@ struct AudioPlayerView: View {
             dynamicLyricsList(centered: false)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    withAnimation(MeineMotion.quickState) {
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                         showFullChromeOverlay.toggle()
                     }
                 }
@@ -295,41 +336,40 @@ struct AudioPlayerView: View {
                 if showQueue {
                     queuePanel
                 } else {
-                    compactVinylDisc
+                    compactVinylDisc(compactSize: showHalfLyrics && !lines.isEmpty ? 156 : 230)
                 }
             }
             .padding(.vertical, 8)
         }
     }
 
-    private var compactVinylDisc: some View {
-        VStack(spacing: 16) {
+    private func compactVinylDisc(compactSize: CGFloat) -> some View {
+        VStack(spacing: 14) {
             ZStack {
                 if let artworkImage {
                     Image(uiImage: artworkImage)
                         .resizable()
                         .scaledToFill()
-                        .frame(width: showHalfLyrics && !lines.isEmpty ? 156 : 230, height: showHalfLyrics && !lines.isEmpty ? 156 : 230)
+                        .frame(width: compactSize, height: compactSize)
                         .clipShape(Circle())
                         .overlay(Circle().strokeBorder(stageInk.opacity(0.24), lineWidth: 3))
                         .overlay(Circle().fill(app.theme.activeColor).frame(width: 24, height: 24))
                 } else {
-                    let size: CGFloat = showHalfLyrics && !lines.isEmpty ? 156 : 230
                     Circle()
                         .fill(
                             RadialGradient(
                                 colors: [stageInk.opacity(0.14), app.theme.primaryColor.opacity(0.82), Color(hex: "#0E1621")],
                                 center: .center,
                                 startRadius: 16,
-                                endRadius: size * 0.56
+                                endRadius: compactSize * 0.56
                             )
                         )
-                        .frame(width: size, height: size)
+                        .frame(width: compactSize, height: compactSize)
                         .overlay {
                             Circle().strokeBorder(stageInk.opacity(0.20), lineWidth: 6)
-                            Circle().strokeBorder(stageInk.opacity(0.10), lineWidth: 1).padding(22)
+                            Circle().strokeBorder(stageInk.opacity(0.10), lineWidth: 1).padding(20)
                             Image(systemName: current.symbol.contains(".") ? current.symbol : "music.note")
-                                .font(.system(size: size * 0.24, weight: .light))
+                                .font(.system(size: compactSize * 0.24, weight: .light))
                                 .foregroundStyle(stageInk.opacity(0.9))
                                 .accessibilityHidden(true)
                         }
@@ -339,7 +379,7 @@ struct AudioPlayerView: View {
             .shadow(color: Color.black.opacity(0.28), radius: 22, y: 12)
             .onTapGesture {
                 HapticTap.selection()
-                withAnimation(MeineMotion.drawerSpring) { showHalfLyrics.toggle() }
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) { showHalfLyrics.toggle() }
             }
 
             VStack(spacing: 4) {
@@ -446,7 +486,7 @@ struct AudioPlayerView: View {
         let font = CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: size, fallbackDesign: .default)
 
         if isActive && !line.words.isEmpty {
-            let now = engine.seconds
+            let now = scrubPreview ?? engine.seconds
             var combined = Text("")
             for (idx, word) in line.words.enumerated() {
                 let lit = now >= word.time
@@ -464,24 +504,32 @@ struct AudioPlayerView: View {
             .foregroundColor(stageInk)
     }
 
-    // MARK: - Timeline & Transport
+    // MARK: - Timeline (Seek on Release) & Transport
 
     private var timeline: some View {
-        VStack(spacing: 4) {
+        let shownSeconds = scrubPreview ?? min(engine.seconds, max(engine.duration, 1))
+        return VStack(spacing: 4) {
             Slider(
                 value: Binding(
-                    get: { min(engine.seconds, max(engine.duration, 1)) },
-                    set: { engine.seek(to: $0) }
+                    get: { shownSeconds },
+                    set: { scrubPreview = $0 }
                 ),
-                in: 0...max(engine.duration, 1)
+                in: 0...max(engine.duration, 1),
+                onEditingChanged: { editing in
+                    if !editing, let target = scrubPreview {
+                        engine.seek(to: target)
+                        scrubPreview = nil
+                        updateNowPlaying()
+                    }
+                }
             )
             .tint(app.theme.primaryColor)
             .accessibilityLabel("Tiến trình bài hát")
 
             HStack {
-                Text(TimeCodes.format(engine.seconds)).font(.caption2.monospacedDigit())
+                Text(TimeCodes.format(shownSeconds)).font(.caption2.monospacedDigit())
                 Spacer()
-                Text("-\(TimeCodes.format(max(engine.duration - engine.seconds, 0)))").font(.caption2.monospacedDigit())
+                Text("-\(TimeCodes.format(max(engine.duration - shownSeconds, 0)))").font(.caption2.monospacedDigit())
             }
             .foregroundStyle(stageSecondaryInk)
         }
@@ -496,6 +544,10 @@ struct AudioPlayerView: View {
                 skip(-1)
             }
             Button {
+                if suppressPlayTap {
+                    suppressPlayTap = false
+                    return
+                }
                 HapticTap.medium()
                 engine.toggle()
                 updateNowPlaying()
@@ -507,11 +559,31 @@ struct AudioPlayerView: View {
                     .background(stageInk, in: Circle())
             }
             .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                    suppressPlayTap = true
+                    HapticTap.selection()
+                    showPlayTip = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        showPlayTip = false
+                    }
+                }
+            )
+            .popover(isPresented: $showPlayTip, arrowEdge: .bottom) {
+                Text(engine.playing ? "Tạm dừng phát nhạc" : "Phát nhạc")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .presentationCompactAdaptation(.popover)
+                    .presentationBackground(.ultraThinMaterial)
+            }
             IconButton(systemName: "forward.fill", tooltip: "Bài sau") {
                 advance(automatic: false)
             }
             IconButton(systemName: "shuffle", tooltip: shuffle ? "Tắt phát ngẫu nhiên" : "Bật phát ngẫu nhiên", isActive: shuffle) {
                 shuffle.toggle()
+                app.activeAudioShuffle = shuffle
                 rebuildOrder()
             }
         }
@@ -541,13 +613,15 @@ struct AudioPlayerView: View {
                             HapticTap.selection()
                             activePreset = preset
                             bands = preset.gains
+                            app.audioPreset = preset
+                            app.audioBands = bands
                             engine.apply(bands: bands, bass: bassBoost)
                         } label: {
                             Text(preset.title)
                                 .font(.caption.weight(selected ? .semibold : .regular))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .frame(minHeight: 38)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .frame(minHeight: 44)
                                 .background(
                                     selected ? app.theme.primaryColor.opacity(0.30) : app.theme.elevatedSurfaceColor.opacity(0.55),
                                     in: Capsule()
@@ -558,23 +632,27 @@ struct AudioPlayerView: View {
                 }
             }
 
-            // Custom vertical EQ sliders (clean touch drag without rotated SwiftUI overlap!)
-            HStack(alignment: .bottom, spacing: 6) {
-                ForEach(AudioEQBands.frequencies.indices, id: \.self) { index in
-                    VerticalEQBar(
-                        label: hzLabel(AudioEQBands.frequencies[index]),
-                        gain: Binding(
-                            get: { bands[index] },
-                            set: {
-                                bands[index] = $0
-                                engine.apply(bands: bands, bass: bassBoost)
-                            }
-                        ),
-                        accent: app.theme.activeColor
-                    )
+            // Custom vertical EQ sliders in horizontal ScrollView so every band meets Apple HIG 44pt width
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .bottom, spacing: 6) {
+                    ForEach(AudioEQBands.frequencies.indices, id: \.self) { index in
+                        VerticalEQBar(
+                            label: hzLabel(AudioEQBands.frequencies[index]),
+                            gain: Binding(
+                                get: { bands[index] },
+                                set: {
+                                    bands[index] = $0
+                                    app.audioBands = bands
+                                    engine.apply(bands: bands, bass: bassBoost)
+                                }
+                            ),
+                            accent: app.theme.filledAccentColor
+                        )
+                    }
                 }
+                .padding(.horizontal, 2)
             }
-            .frame(height: 156)
+            .frame(height: 170)
 
             Divider()
 
@@ -589,27 +667,42 @@ struct AudioPlayerView: View {
                         get: { Double(bassBoost) },
                         set: {
                             bassBoost = Float($0)
+                            app.audioBassBoost = bassBoost
                             engine.apply(bands: bands, bass: bassBoost)
                         }
                     ),
                     in: 0...12,
                     step: 0.5
                 )
-                .tint(app.theme.activeColor)
+                .tint(app.theme.filledAccentColor)
 
                 HStack {
                     Text("Crossfade chuyển bài")
                     Spacer()
                     Text("\(Int(crossfade))s").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Slider(value: $crossfade, in: 1...12, step: 1)
-                    .tint(app.theme.activeColor)
+                Slider(
+                    value: Binding(
+                        get: { crossfade },
+                        set: { crossfade = $0; app.audioCrossfade = $0 }
+                    ),
+                    in: 1...12,
+                    step: 1
+                )
+                .tint(app.theme.filledAccentColor)
             }
 
-            Toggle("Cân bằng âm lượng EBU R128 (ReplayGain)", isOn: $replayGainEnabled)
-                .tint(app.theme.activeColor)
-            Toggle("Phát không khoảng lặng (Gapless)", isOn: $gaplessEnabled)
-                .tint(app.theme.activeColor)
+            Toggle("Cân bằng âm lượng EBU R128 (ReplayGain)", isOn: Binding(
+                get: { replayGainEnabled },
+                set: { replayGainEnabled = $0; app.audioReplayGainEnabled = $0 }
+            ))
+            .tint(app.theme.filledAccentColor)
+
+            Toggle("Phát không khoảng lặng (Gapless)", isOn: Binding(
+                get: { gaplessEnabled },
+                set: { gaplessEnabled = $0; app.audioGaplessEnabled = $0 }
+            ))
+            .tint(app.theme.filledAccentColor)
         }
     }
 
@@ -638,9 +731,9 @@ struct AudioPlayerView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(app.theme.activeColor)
+                .tint(app.theme.filledAccentColor)
             } else {
-                Text("Metal Shader trích xuất 4 gam màu từ bìa album và chuyển động mượt mà ở tốc độ làm tươi cao.")
+                Text("Metal Shader trích xuất 4 gam màu từ bìa album và chuyển động mượt mà ở tốc độ làm tươi màn hình ProMotion.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -673,9 +766,9 @@ struct AudioPlayerView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(selected ? .semibold : .regular))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .frame(minHeight: 40)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
                 .background(
                     selected ? app.theme.primaryColor.opacity(0.30) : app.theme.elevatedSurfaceColor.opacity(0.55),
                     in: Capsule()
@@ -718,14 +811,15 @@ struct AudioPlayerView: View {
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
-            .tint(app.theme.activeColor)
+            .tint(app.theme.filledAccentColor)
 
             if app.sleepTimer.deadline != nil || app.sleepTimer.endOfTrack {
                 Button("Tắt hẹn giờ", role: .destructive) {
                     app.sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
-                    duck = 1
+                    engine.setSleepGain(1.0)
                     sleepOpen = false
                 }
+                .frame(minHeight: 44)
             }
         }
     }
@@ -764,7 +858,7 @@ struct AudioPlayerView: View {
                             } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(chosen ? app.theme.activeColor : .secondary)
+                                        .foregroundStyle(chosen ? app.theme.filledAccentColor : .secondary)
                                     Text(line.text)
                                         .font(.subheadline)
                                         .lineLimit(2)
@@ -800,7 +894,7 @@ struct AudioPlayerView: View {
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
                 }
             }
             .padding(20)
@@ -856,7 +950,15 @@ struct AudioPlayerView: View {
     // MARK: - Playback Coordination, Lock Screen & Persistence
 
     private func boot() {
-        Task { await AudioSessionCoordinator.shared.request(.music) }
+        bands = app.audioBands
+        bassBoost = app.audioBassBoost
+        crossfade = app.audioCrossfade
+        replayGainEnabled = app.audioReplayGainEnabled
+        gaplessEnabled = app.audioGaplessEnabled
+        activePreset = app.audioPreset
+        repeatMode = app.activeAudioRepeatMode
+        shuffle = app.activeAudioShuffle
+
         if let series = item.seriesID {
             let found = app.itemsForSeries(series, sourceID: sourceID)
             queue = found.isEmpty ? [item] : found
@@ -866,9 +968,21 @@ struct AudioPlayerView: View {
         if let idx = queue.firstIndex(where: { $0.id == item.id }) {
             queueIndex = idx
         }
-        let seekTo = restoreProgress()
+        parsedLines = LyricParser.parse(current.lyrics ?? "")
         rebuildOrder()
         configureRemoteCommands()
+
+        // If the user returned to the track already playing in background, resume UI smoothly without restarting playback!
+        if app.activeAudioSourceID == sourceID && app.activeAudioItem?.id == current.id && (engine.playing || engine.seconds > 0.5) {
+            restored = true
+            Task { await AudioSessionCoordinator.shared.request(.music) }
+            loadArtworkAndColors()
+            updateNowPlaying()
+            return
+        }
+
+        Task { await AudioSessionCoordinator.shared.request(.music) }
+        let seekTo = restoreProgress()
         playCurrent(seek: seekTo)
     }
 
@@ -880,6 +994,8 @@ struct AudioPlayerView: View {
               case .music(let sec, _, let mode, let shuf) = snapshot.payload else { return 0 }
         repeatMode = mode
         shuffle = shuf
+        app.activeAudioRepeatMode = mode
+        app.activeAudioShuffle = shuf
         if let toast = ResumePolicy.musicResumeToast(seconds: sec, duration: current.duration ?? 0) {
             app.showHUD(toast)
             return sec
@@ -894,8 +1010,16 @@ struct AudioPlayerView: View {
             return
         }
         Task {
+            let key = "cover:\(url.absoluteString.hashValue)"
+            if let cached = await LRUDiskCache.shared.get(key: key), let img = UIImage(data: cached) {
+                artworkImage = img
+                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: current.title)
+                updateNowPlaying()
+                return
+            }
             if let (data, _) = try? await URLSession.shared.data(from: url),
                let img = UIImage(data: data) {
+                try? await LRUDiskCache.shared.put(key: key, data: data)
                 artworkImage = img
                 meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: current.title)
                 updateNowPlaying()
@@ -904,8 +1028,14 @@ struct AudioPlayerView: View {
     }
 
     private func playCurrent(seek: Double) {
+        parsedLines = LyricParser.parse(current.lyrics ?? "")
         loadArtworkAndColors()
         let track = current
+        app.activeAudioSourceID = sourceID
+        app.activeAudioItem = track
+        app.activeAudioQueue = queue
+        app.activeAudioQueueIndex = queueIndex
+
         let mirrors = track.mirrors.compactMap(MediaLocator.url)
         Task {
             var resolvedItem = track
@@ -913,7 +1043,7 @@ struct AudioPlayerView: View {
                 let healthy = await StreamResolver.resolvePlayable(preferred: pref, mirrors: mirrors)
                 resolvedItem.streamURL = healthy.absoluteString
             }
-            engine.play(item: resolvedItem, seek: seek, bands: bands, bass: bassBoost, duck: duck, replayGain: replayGainEnabled) { msg in
+            engine.play(item: resolvedItem, seek: seek, bands: bands, bass: bassBoost, replayGain: replayGainEnabled) { msg in
                 app.showHUD(msg)
             }
             updateNowPlaying()
@@ -1027,6 +1157,7 @@ struct AudioPlayerView: View {
         case .all: repeatMode = .one
         case .one: repeatMode = .off
         }
+        app.activeAudioRepeatMode = repeatMode
     }
 
     private var repeatSymbol: String {
@@ -1041,21 +1172,6 @@ struct AudioPlayerView: View {
         }
     }
 
-    private func applyPolicy(_ policy: String?) {
-        switch policy {
-        case "videoExclusive", "ttsSolo":
-            engine.pause()
-        case "ttsDuckedMusic":
-            duck = 0.2
-            engine.setDuck(0.2)
-        case "music":
-            duck = 1.0
-            engine.setDuck(1.0)
-        default:
-            break
-        }
-    }
-
     private func applySleep(now: Date) {
         var timer = app.sleepTimer
         if let deadline = timer.deadline {
@@ -1065,7 +1181,7 @@ struct AudioPlayerView: View {
                 timer.deadline = nil
                 timer.fadeStarted = nil
                 app.sleepTimer = timer
-                duck = 1
+                engine.setSleepGain(1.0)
                 return
             }
             if remaining <= 60, timer.fadeStarted == nil {
@@ -1100,7 +1216,7 @@ struct AudioPlayerView: View {
     }
 }
 
-// MARK: - Clean Vertical EQ Slider Bar (Touch-Friendly, Zero Overlap)
+// MARK: - Clean Vertical EQ Slider Bar (Apple HIG 44pt Touch Width, Dynamic Type)
 
 private struct VerticalEQBar: View {
     var label: String
@@ -1110,8 +1226,10 @@ private struct VerticalEQBar: View {
     var body: some View {
         VStack(spacing: 6) {
             Text(String(format: "%+.0f", gain))
-                .font(.system(size: 9, weight: .medium).monospacedDigit())
+                .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
 
             GeometryReader { geo in
                 let h = max(geo.size.height, 1)
@@ -1123,7 +1241,7 @@ private struct VerticalEQBar: View {
                         .fill(accent)
                         .frame(height: max(6, fillH))
                 }
-                .frame(width: 10)
+                .frame(width: 12)
                 .frame(maxWidth: .infinity)
                 .contentShape(Rectangle())
                 .gesture(
@@ -1136,10 +1254,12 @@ private struct VerticalEQBar: View {
             }
 
             Text(label)
-                .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                .font(.caption2.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
-        .frame(maxWidth: .infinity)
+        .frame(minWidth: 44)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Dải tần \(label) Hz")
         .accessibilityValue("\(Int(gain)) dB")
@@ -1240,7 +1360,8 @@ final class AudioPlaybackEngine {
     var usingVLC = false
 
     private var player: AVPlayer?
-    private var endObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
     private var engine: AVAudioEngine?
     private var node: AVAudioPlayerNode?
     private var eq: AVAudioUnitEQ?
@@ -1253,25 +1374,60 @@ final class AudioPlaybackEngine {
     private var sleepGain: Float = 1
     private var userVolume: Float = 1
     private var replayGainLinear: Float = 1
+    private var measuredRMS: Float = 0.24
+    private var measuredPeak: Float = 0.92
     private var fading = false
+    private var scheduleGeneration: UInt64 = 0
     #if canImport(VLCKitSPM)
     private var vlcPlayer: VLCMediaPlayer?
     #endif
+
+    init() {
+        policyObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("meine.audio.policy"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let policy = note.userInfo?["policy"] as? String
+            Task { @MainActor [weak self] in
+                self?.handleAudioPolicy(policy)
+            }
+        }
+    }
+
+    deinit {
+        if let policyObserver { NotificationCenter.default.removeObserver(policyObserver) }
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+    }
+
+    private func handleAudioPolicy(_ policy: String?) {
+        switch policy {
+        case "videoExclusive", "ttsSolo":
+            pause()
+        case "ttsDuckedMusic":
+            setDuck(0.2)
+        case "music":
+            setDuck(1.0)
+        default:
+            break
+        }
+    }
 
     func play(
         item: CatalogItem,
         seek: Double,
         bands: [Float],
         bass: Float,
-        duck: Float,
         replayGain: Bool,
         hud: (String) -> Void
     ) {
         stop()
-        self.duck = duck
-        self.sleepGain = 1
+        self.duck = 1.0
+        self.sleepGain = 1.0
         self.seconds = seek
-        self.replayGainLinear = replayGain ? ReplayGainDSP.linearGain(rms: 0.24) : 1.0
+        self.measuredRMS = 0.24
+        self.measuredPeak = 0.92
+        self.replayGainLinear = replayGain ? ReplayGainDSP.linearGain(rms: measuredRMS, peak: measuredPeak) : 1.0
 
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         try? AVAudioSession.sharedInstance().setActive(true)
@@ -1303,7 +1459,7 @@ final class AudioPlaybackEngine {
         }
 
         do {
-            try startEngine(item: item, seek: seek, bands: bands, bass: bass)
+            try startEngine(item: item, seek: seek, bands: bands, bass: bass, replayGain: replayGain)
         } catch {
             #if canImport(VLCKitSPM)
             if let url {
@@ -1383,6 +1539,7 @@ final class AudioPlaybackEngine {
     }
 
     func stop() {
+        scheduleGeneration &+= 1
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
         #if canImport(VLCKitSPM)
@@ -1404,7 +1561,7 @@ final class AudioPlaybackEngine {
     }
 
     func seek(to value: Double) {
-        let target = min(max(0, value), max(duration, 0.1))
+        let target = min(max(0, value), max(duration - 0.05, 0))
         seconds = target
         #if canImport(VLCKitSPM)
         if usingVLC {
@@ -1442,9 +1599,8 @@ final class AudioPlaybackEngine {
         applyVolume()
     }
 
-    func tick(date: Date, crossfade: Double, duck: Float, replayGain: Bool) {
-        self.duck = duck
-        self.replayGainLinear = replayGain ? ReplayGainDSP.linearGain(rms: 0.24) : 1.0
+    func tick(date: Date, crossfade: Double, replayGain: Bool) {
+        self.replayGainLinear = replayGain ? ReplayGainDSP.linearGain(rms: measuredRMS, peak: measuredPeak) : 1.0
 
         #if canImport(VLCKitSPM)
         if usingVLC, let vp = vlcPlayer {
@@ -1464,7 +1620,7 @@ final class AudioPlaybackEngine {
 
         if usingEngine {
             if playing, let startedAt {
-                seconds = date.timeIntervalSince(startedAt)
+                seconds = min(duration, date.timeIntervalSince(startedAt))
             }
             let remaining = duration - seconds
             if playing, remaining < crossfade, remaining > 0 {
@@ -1475,8 +1631,10 @@ final class AudioPlaybackEngine {
                 userVolume = 1
                 fading = false
                 applyVolume()
+            } else {
+                applyVolume()
             }
-            if seconds >= duration {
+            if playing, seconds >= duration {
                 shouldAdvance = true
                 playing = false
             }
@@ -1494,13 +1652,20 @@ final class AudioPlaybackEngine {
                 userVolume = 1
                 fading = false
                 applyVolume()
+            } else {
+                applyVolume()
             }
         }
     }
 
-    private func startEngine(item: CatalogItem, seek: Double, bands: [Float], bass: Float) throws {
+    private func startEngine(item: CatalogItem, seek: Double, bands: [Float], bass: Float, replayGain: Bool) throws {
         let url = try previewURL(for: item)
         let file = try AVAudioFile(forReading: url)
+        let loudness = Self.measureLoudness(of: file)
+        self.measuredRMS = loudness.rms
+        self.measuredPeak = loudness.peak
+        self.replayGainLinear = replayGain ? ReplayGainDSP.linearGain(rms: loudness.rms, peak: loudness.peak) : 1.0
+
         let audioEngine = AVAudioEngine()
         let playerNode = AVAudioPlayerNode()
         let unit = AVAudioUnitEQ(numberOfBands: AudioEQBands.frequencies.count)
@@ -1532,22 +1697,62 @@ final class AudioPlaybackEngine {
     }
 
     private func scheduleEngine(from seek: Double, play: Bool) {
-        guard let node, let file else { return }
+        guard let node, let file, file.length > 0 else { return }
+        scheduleGeneration &+= 1
+        let expectedGen = scheduleGeneration
         node.stop()
-        let startFrame = AVAudioFramePosition(max(0, seek) * sampleRate)
-        let remain = max(1, file.length - startFrame)
+        let maxStart = max(AVAudioFramePosition(0), file.length - 1)
+        let startFrame = min(AVAudioFramePosition(max(0, seek) * sampleRate), maxStart)
+        let remain = max(AVAudioFramePosition(1), file.length - startFrame)
         node.scheduleSegment(file, startingFrame: startFrame, frameCount: AVAudioFrameCount(remain), at: nil) { [weak self] in
-            Task { @MainActor in
-                self?.shouldAdvance = true
-                self?.playing = false
+            Task { @MainActor [weak self] in
+                guard let self, self.scheduleGeneration == expectedGen else { return }
+                self.shouldAdvance = true
+                self.playing = false
             }
         }
+        pausedAt = seek
+        seconds = seek
         if play {
             node.play()
             startedAt = Date().addingTimeInterval(-seek)
-            pausedAt = seek
-            seconds = seek
         }
+    }
+
+    /// Samples up to 65,536 frames from the AVAudioFile to measure actual RMS & peak for ReplayGain EBU R128.
+    private static func measureLoudness(of file: AVAudioFile) -> (rms: Float, peak: Float) {
+        let format = file.processingFormat
+        let framesToRead = AVAudioFrameCount(min(file.length, 65_536))
+        guard framesToRead > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesToRead) else {
+            return (0.24, 0.92)
+        }
+        let savedPos = file.framePosition
+        file.framePosition = 0
+        defer { file.framePosition = savedPos }
+        do {
+            try file.read(into: buffer, frameCount: framesToRead)
+        } catch {
+            return (0.24, 0.92)
+        }
+        guard let channelData = buffer.floatChannelData, buffer.frameLength > 0 else {
+            return (0.24, 0.92)
+        }
+        let chCount = Int(format.channelCount)
+        let len = Int(buffer.frameLength)
+        var sumSq: Double = 0
+        var peak: Float = 0
+        for c in 0..<chCount {
+            let ptr = channelData[c]
+            for i in 0..<len {
+                let s = abs(ptr[i])
+                if s > peak { peak = s }
+                sumSq += Double(s * s)
+            }
+        }
+        let total = Double(max(1, chCount * len))
+        let rms = Float(sqrt(sumSq / total))
+        return (max(rms, 0.001), max(peak, 0.001))
     }
 
     private func previewURL(for item: CatalogItem) throws -> URL {

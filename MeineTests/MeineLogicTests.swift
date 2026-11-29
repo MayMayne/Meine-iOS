@@ -251,4 +251,81 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(rows.count, 2)
         XCTAssertEqual(rows[0].title, "Một")
     }
+
+    func testMangaRingBufferLastPageDoesNotCrash() async {
+        let cache = MangaRingBufferCache()
+        let singleCount = await cache.configure(archivePath: nil, pageURLs: ["https://example.com/1.jpg"])
+        XCTAssertEqual(singleCount, 1)
+        await cache.updateWindow(around: 0, autoCrop: false)
+
+        let tenURLs = (1...10).map { "https://example.com/\($0).jpg" }
+        let tenCount = await cache.configure(archivePath: nil, pageURLs: tenURLs)
+        XCTAssertEqual(tenCount, 10)
+        // Historically crashed with fatal Range error when safe == high (last page)
+        await cache.updateWindow(around: 9, autoCrop: false)
+        await cache.updateWindow(around: 10, autoCrop: false)
+        await cache.updateWindow(around: 0, autoCrop: false)
+    }
+
+    func testShortsPreloaderMetaRoundTrip() throws {
+        let key = ShortsPreloader.cacheKey("unit-test-ep")
+        let dataURL = ShortsPreloader.cacheFileURL(for: key)
+        let metaURL = ShortsPreloader.metaFileURL(for: key)
+        defer {
+            try? FileManager.default.removeItem(at: dataURL)
+            try? FileManager.default.removeItem(at: metaURL)
+        }
+        let sample = Data(repeating: 0xAB, count: 512)
+        try sample.write(to: dataURL)
+        try "12345678".write(to: metaURL, atomically: true, encoding: .utf8)
+
+        let loaded = ShortsPreloader.loadCachedEntry(key: key)
+        XCTAssertEqual(loaded?.prefix, sample)
+        XCTAssertEqual(loaded?.totalLength, 12_345_678)
+    }
+
+    func testAIUnauthorizedPreserves403Status() async {
+        let client = AIGatewayClient.shared
+        await client.resetTrace()
+        await client.setConfig(AIGatewayConfig(provider: .openAICompatible, baseURL: "https://auth.example", model: "m", apiKey: "bad"))
+        await client.setTransport { _ in (403, Data("forbidden".utf8)) }
+        do {
+            _ = try await client.translate(segments: ["hi"], context: .empty(storyID: "s"))
+            XCTFail("expected unauthorized(http: 403)")
+        } catch let error as AIGatewayError {
+            XCTAssertEqual(error, .unauthorized(http: 403))
+            XCTAssertTrue(error.hudText.contains("403"))
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        let hosts = await client.hostsTouched()
+        XCTAssertEqual(hosts, ["auth.example"])
+    }
+
+    func testReplayGainDSPLoudnessAndPeakClamp() {
+        let quietGain = ReplayGainDSP.linearGain(rms: 0.05, peak: 0.30)
+        let loudGain = ReplayGainDSP.linearGain(rms: 0.60, peak: 0.98)
+        XCTAssertGreaterThan(quietGain, 1.0)
+        XCTAssertLessThan(loudGain, 1.0)
+        // Peak safety clamp ensures linearGain * peak <= 0.98
+        let clamped = ReplayGainDSP.linearGain(rms: 0.05, peak: 0.95)
+        XCTAssertLessThanOrEqual(clamped * 0.95, 0.981)
+    }
+
+    @MainActor
+    func testTextKit2PaginationAndParagraphAnchorMapping() {
+        let longParagraphs = (0..<12).map { i in
+            "Đoạn \(i): " + String(repeating: "Ánh sáng nhẹ nhàng trải dài trên mặt giấy trắng tuyết của Meine. ", count: 5)
+        }
+        let pages = CharacterAnchorLock.paginate(
+            paragraphs: longParagraphs,
+            pageSize: CGSize(width: 300, height: 340),
+            fontSize: 19,
+            lineSpacing: 8
+        )
+        XCTAssertGreaterThan(pages.count, 1)
+        XCTAssertEqual(CharacterAnchorLock.pageIndex(forParagraph: 0, in: pages), 0)
+        let lastMapped = CharacterAnchorLock.pageIndex(forParagraph: longParagraphs.count - 1, in: pages)
+        XCTAssertEqual(lastMapped, pages.count - 1)
+    }
 }

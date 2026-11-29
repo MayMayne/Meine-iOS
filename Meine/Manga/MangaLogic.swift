@@ -295,8 +295,9 @@ actor MangaRingBufferCache {
     func updateWindow(around current: Int, autoCrop: Bool) {
         let count = totalPages()
         guard count > 0 else { return }
-        let low = max(0, current - Self.retainBehind)
-        let high = min(count - 1, current + Self.prefetchAhead)
+        let safe = min(max(current, 0), count - 1)
+        let low = max(0, safe - Self.retainBehind)
+        let high = min(count - 1, safe + Self.prefetchAhead)
         let validRange = low...high
 
         // Evict distant pages immediately to keep RAM low
@@ -309,14 +310,16 @@ actor MangaRingBufferCache {
             inFlight.removeValue(forKey: key)
         }
 
-        // Schedule prefetch for next 5 pages
-        for idx in (current + 1)...high where idx < count {
-            if decoded[idx] == nil && inFlight[idx] == nil {
-                let task = makeDecodeTask(for: idx)
-                inFlight[idx] = task
-                Task { [weak self] in
-                    let img = await task.value
-                    await self?.storePrefetched(img, at: idx, autoCrop: autoCrop)
+        // Schedule prefetch for next 5 pages safely
+        if safe + 1 <= high {
+            for idx in (safe + 1)...high where idx < count {
+                if decoded[idx] == nil && inFlight[idx] == nil {
+                    let task = makeDecodeTask(for: idx)
+                    inFlight[idx] = task
+                    Task { [weak self] in
+                        let img = await task.value
+                        await self?.storePrefetched(img, at: idx, autoCrop: autoCrop)
+                    }
                 }
             }
         }

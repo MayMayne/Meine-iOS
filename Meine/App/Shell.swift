@@ -7,8 +7,15 @@ struct MeineApp: App {
 
     init() {
         BackgroundTranslateScheduler.registerIfNeeded { task in
-            task.expirationHandler = { task.setTaskCompleted(success: false) }
-            task.setTaskCompleted(success: true)
+            let work = Task {
+                let handler = await MainActor.run { BackgroundTranslateScheduler.resumeHandler }
+                let ok = await (handler?() ?? true)
+                task.setTaskCompleted(success: ok)
+            }
+            task.expirationHandler = {
+                work.cancel()
+                task.setTaskCompleted(success: false)
+            }
         }
     }
 
@@ -17,7 +24,7 @@ struct MeineApp: App {
             RootTabView()
                 .environment(app)
                 .preferredColorScheme(app.theme.ink == .light ? .dark : .light)
-                .tint(app.theme.activeColor)
+                .tint(app.theme.filledAccentColor)
                 .onAppear { app.loadPersisted() }
         }
     }
@@ -28,31 +35,49 @@ struct MeineApp: App {
 struct RootTabView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tab = 0
+    @State private var showMiniPlayer = false
 
     var body: some View {
         TabView(selection: $tab) {
             HomeView()
-                .tabItem { Image(systemName: "square.grid.2x2") }
+                .tabItem {
+                    Image(systemName: "square.grid.2x2")
+                        .accessibilityLabel("Trang chủ nguồn")
+                }
                 .tag(0)
-                .accessibilityLabel("Trang chủ nguồn")
             VaultView()
-                .tabItem { Image(systemName: "books.vertical") }
+                .tabItem {
+                    Image(systemName: "books.vertical")
+                        .accessibilityLabel("Thư viện riêng")
+                }
                 .tag(1)
-                .accessibilityLabel("Thư viện riêng")
             RecentsView()
-                .tabItem { Image(systemName: "play.circle") }
+                .tabItem {
+                    Image(systemName: "play.circle")
+                        .accessibilityLabel("Tiến trình")
+                }
                 .tag(2)
-                .accessibilityLabel("Tiến trình")
             SettingsRootView()
-                .tabItem { Image(systemName: "gearshape") }
+                .tabItem {
+                    Image(systemName: "gearshape")
+                        .accessibilityLabel("Cài đặt")
+                }
                 .tag(3)
-                .accessibilityLabel("Cài đặt")
         }
         .overlay(alignment: .top) { topBanners }
+        .overlay(alignment: .bottom) { nowPlayingMiniBar }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { detectClipboard() }
             if phase == .background || phase == .inactive { app.persistSoon() }
+        }
+        .fullScreenCover(isPresented: $showMiniPlayer) {
+            if let sid = app.activeAudioSourceID, let track = app.activeAudioItem {
+                NavigationStack {
+                    AudioPlayerView(sourceID: sid, item: track)
+                }
+            }
         }
         .alert("Nạp nguồn từ Clipboard?", isPresented: clipboardPresented) {
             Button("Nạp ngay") {
@@ -70,8 +95,91 @@ struct RootTabView: View {
     }
 
     @ViewBuilder
+    private var nowPlayingMiniBar: some View {
+        if let track = app.activeAudioItem, (app.audioEngine.playing || app.audioEngine.seconds > 0) {
+            HStack(spacing: 12) {
+                Button {
+                    HapticTap.light()
+                    showMiniPlayer = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: app.audioEngine.playing ? "waveform" : "music.note")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .frame(width: 34, height: 34)
+                            .background(app.theme.primaryColor.opacity(0.24), in: Circle())
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(track.title)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(app.theme.inkColor)
+                                .lineLimit(1)
+                            Text(track.artist ?? track.subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(app.theme.secondaryInkColor)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Mở trình phát nhạc \(track.title)")
+
+                IconButton(
+                    systemName: app.audioEngine.playing ? "pause.fill" : "play.fill",
+                    tooltip: app.audioEngine.playing ? "Tạm dừng nhạc nền" : "Tiếp tục nhạc nền"
+                ) {
+                    app.audioEngine.toggle()
+                }
+                IconButton(systemName: "xmark", tooltip: "Tắt nhạc nền") {
+                    app.audioEngine.stop()
+                    app.activeAudioItem = nil
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            .padding(.vertical, 6)
+            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+            .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 58)
+            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    @ViewBuilder
     private var topBanners: some View {
+        let slide: AnyTransition = reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
         VStack(spacing: 8) {
+            if let errorText = app.persistentErrorBanner {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(errorText)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(app.theme.inkColor)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    Button {
+                        app.persistentErrorBanner = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Đóng thông báo lỗi")
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 6)
+                .padding(.vertical, 8)
+                .liquidGlassCard(cornerRadius: 20, border: Color.orange.opacity(0.55))
+                .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+                .padding(.horizontal, 16)
+                .transition(slide)
+            }
+
             if let status = app.activeBackgroundStatus {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.mini)
@@ -82,7 +190,8 @@ struct RootTabView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .allowsHitTesting(false)
+                .transition(slide)
             }
 
             if let message = app.hudMessage {
@@ -95,11 +204,11 @@ struct RootTabView: View {
                     .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
                     .shadow(color: .black.opacity(0.08), radius: 14, y: 6)
                     .padding(.horizontal, 28)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(false)
+                    .transition(slide)
             }
         }
         .padding(.top, 8)
-        .allowsHitTesting(false)
     }
 
     private func detectClipboard() {
@@ -110,11 +219,12 @@ struct RootTabView: View {
     }
 }
 
-// MARK: - Home Surface (Progressive Reveal + SDUI v2)
+// MARK: - Home Surface (Native Collapsing Large Title + Progressive Reveal + SDUI v2)
 
 struct HomeView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var searchExpanded = false
     @State private var showAddSource = false
@@ -128,71 +238,57 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
-                    topHeader
-                        .progressiveReveal(index: 0)
-
                     if searchExpanded {
                         expandedSearchBar
-                            .transition(.opacity.combined(with: .move(edge: .top)))
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                     }
 
                     if query.isEmpty {
                         if !recentItems.isEmpty {
                             continueRibbon
-                                .progressiveReveal(index: 1)
+                                .progressiveReveal(index: 0)
                         }
 
                         ForEach(Array(app.visibleSources.enumerated()), id: \.element.id) { idx, source in
                             sourceSection(source)
-                                .progressiveReveal(index: idx + 2)
+                                .progressiveReveal(index: idx + 1)
                         }
                     } else {
                         searchResults
                     }
                 }
                 .padding(.horizontal, 20)
-                .padding(.top, 10)
-                .padding(.bottom, 32)
+                .padding(.top, 8)
+                .padding(.bottom, app.activeAudioItem != nil ? 96 : 32)
             }
             .background(app.theme.backgroundColor.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle("Meine")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    IconButton(
+                        systemName: searchExpanded ? "xmark" : "magnifyingglass",
+                        tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm kiếm nhanh",
+                        isActive: searchExpanded
+                    ) {
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                            searchExpanded.toggle()
+                            if !searchExpanded { query = "" }
+                        }
+                    }
+                    IconButton(systemName: "paintpalette", tooltip: "Ma trận 12 màu HSB") {
+                        showThemeDrawer = true
+                    }
+                    IconButton(systemName: "plus", tooltip: "Nạp nguồn JSON / QR / Thư mục") {
+                        showAddSource = true
+                    }
+                }
+            }
             .navigationDestination(for: Route.self) { routeDestination($0) }
             .sheet(isPresented: $showAddSource) { SourceImportSheet() }
             .contextualDrawer(isPresented: $showThemeDrawer) { homeThemeDrawer }
             .contextualDrawer(isPresented: $showFilterSheet) { filterDrawer }
             .task { await app.refreshSourceETags() }
-        }
-    }
-
-    private var topHeader: some View {
-        HStack(alignment: .center, spacing: 8) {
-            Text("Meine")
-                .font(.system(.largeTitle, design: .serif, weight: .bold))
-                .foregroundStyle(app.theme.inkColor)
-
-            Spacer()
-
-            HStack(spacing: 2) {
-                IconButton(
-                    systemName: searchExpanded ? "xmark" : "magnifyingglass",
-                    tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm kiếm nhanh",
-                    isActive: searchExpanded
-                ) {
-                    withAnimation(MeineMotion.drawerSpring) {
-                        searchExpanded.toggle()
-                        if !searchExpanded { query = "" }
-                    }
-                }
-                IconButton(systemName: "paintpalette", tooltip: "Ma trận 12 màu HSB") {
-                    showThemeDrawer = true
-                }
-                IconButton(systemName: "plus", tooltip: "Nạp nguồn JSON / QR / Thư mục") {
-                    showAddSource = true
-                }
-            }
-            .foregroundStyle(app.theme.inkColor)
-            .padding(.horizontal, 4)
-            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
         }
     }
 
@@ -210,12 +306,16 @@ struct HomeView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(app.theme.secondaryInkColor)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Xóa từ khóa tìm kiếm")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.leading, 16)
+        .padding(.trailing, query.isEmpty ? 16 : 4)
+        .padding(.vertical, query.isEmpty ? 12 : 4)
         .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
     }
 
@@ -235,7 +335,7 @@ struct HomeView: View {
             HStack(spacing: 6) {
                 Image(systemName: "clock.arrow.circlepath")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(app.theme.activeColor)
+                    .foregroundStyle(app.theme.filledAccentColor)
                 Text("Tiếp tục")
                     .font(.headline)
                     .foregroundStyle(app.theme.inkColor)
@@ -243,12 +343,12 @@ struct HomeView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
-                    ForEach(recentItems, id: \.1.id) { pair in
+                    ForEach(recentItems, id: \.2.ref) { pair in
                         NavigationLink(value: Route.item(pair.0.rawValue, pair.1.id)) {
                             HStack(spacing: 10) {
                                 Image(systemName: pair.1.symbol)
                                     .font(.body.weight(.semibold))
-                                    .foregroundStyle(app.theme.activeColor)
+                                    .foregroundStyle(app.theme.filledAccentColor)
                                     .frame(width: 38, height: 38)
                                     .background(app.theme.primaryColor.opacity(0.24), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 VStack(alignment: .leading, spacing: 3) {
@@ -258,7 +358,7 @@ struct HomeView: View {
                                         .lineLimit(1)
                                     if let frac = pair.2.completionFraction {
                                         ProgressView(value: frac)
-                                            .tint(app.theme.activeColor)
+                                            .tint(app.theme.filledAccentColor)
                                             .frame(width: 96)
                                     } else {
                                         Text(pair.1.kind.accessibilityName)
@@ -279,17 +379,20 @@ struct HomeView: View {
     }
 
     private func sourceSection(_ source: SourceManifest) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Text(source.name)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(app.theme.inkColor)
-                Spacer()
-                if source.passwordProtected {
-                    Image(systemName: "lock.open.fill")
-                        .font(.caption)
-                        .foregroundStyle(app.theme.activeColor)
-                        .accessibilityLabel("Nguồn riêng đã mở khóa")
+        let hideRedundantHeader = app.visibleSources.count == 1 && source.name == "Meine"
+        return VStack(alignment: .leading, spacing: 14) {
+            if !hideRedundantHeader {
+                HStack(spacing: 8) {
+                    Text(source.name)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(app.theme.inkColor)
+                    Spacer()
+                    if source.passwordProtected {
+                        Image(systemName: "lock.open.fill")
+                            .font(.caption)
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .accessibilityLabel("Nguồn riêng đã mở khóa")
+                    }
                 }
             }
 
@@ -343,12 +446,12 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 44)
             } else {
-                ForEach(hits, id: \.1.id) { pair in
+                ForEach(Array(hits.enumerated()), id: \.offset) { _, pair in
                     NavigationLink(value: Route.item(pair.0.rawValue, pair.1.id)) {
                         HStack(spacing: 12) {
                             Image(systemName: pair.1.symbol)
                                 .font(.title3)
-                                .foregroundStyle(app.theme.activeColor)
+                                .foregroundStyle(app.theme.filledAccentColor)
                                 .frame(width: 44, height: 44)
                                 .background(app.theme.primaryColor.opacity(0.24), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             VStack(alignment: .leading, spacing: 2) {
@@ -388,7 +491,8 @@ struct HomeView: View {
                     app.persistSoon()
                 }
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(app.theme.activeColor)
+                .foregroundStyle(app.theme.filledAccentColor)
+                .frame(minHeight: 44)
             }
             HSBColorMatrixView(color: $theme.background) {
                 app.persistSoon()
@@ -408,7 +512,8 @@ struct HomeView: View {
                         selectedCategory = "Tất cả"
                     }
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(app.theme.activeColor)
+                    .foregroundStyle(app.theme.filledAccentColor)
+                    .frame(minHeight: 44)
                 }
             }
 
@@ -422,8 +527,8 @@ struct HomeView: View {
                     } label: {
                         Text(cat)
                             .font(.caption.weight(on ? .semibold : .regular))
-                            .frame(maxWidth: .infinity, minHeight: 40)
-                            .background(on ? app.theme.activeColor : app.theme.primaryColor.opacity(0.18), in: Capsule())
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(on ? app.theme.filledAccentColor : app.theme.primaryColor.opacity(0.18), in: Capsule())
                             .foregroundStyle(on ? .white : app.theme.inkColor)
                     }
                     .buttonStyle(.plain)
@@ -442,8 +547,8 @@ struct HomeView: View {
                         } label: {
                             Text(tag)
                                 .font(.caption.weight(on ? .semibold : .regular))
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                                .background(on ? app.theme.activeColor : app.theme.elevatedSurfaceColor, in: Capsule())
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
                                 .foregroundStyle(on ? .white : app.theme.inkColor)
                         }
                         .buttonStyle(.plain)
@@ -463,15 +568,22 @@ struct HomeView: View {
             } else {
                 MissingView()
             }
+        case .collection(let collectionID):
+            if let col = app.visibleCollections.first(where: { $0.id == collectionID }) {
+                CollectionDetailView(collection: col)
+            } else {
+                MissingView()
+            }
         }
     }
 }
 
 enum Route: Hashable {
     case item(String, String)
+    case collection(String)
 }
 
-// MARK: - MediaCard (Badges, Rating, Cover Artwork & Live Progress)
+// MARK: - MediaCard (Cached Cover Artwork, Dynamic Type Badges, Rating & Live Progress)
 
 struct MediaCard: View {
     @Environment(AppModel.self) private var app
@@ -489,47 +601,36 @@ struct MediaCard: View {
                         LinearGradient(
                             colors: [
                                 palette.first ?? app.theme.primaryColor,
-                                (palette.dropFirst().first ?? app.theme.activeColor).opacity(0.82)
+                                (palette.dropFirst().first ?? app.theme.filledAccentColor).opacity(0.86)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
                     )
 
-                if let cover = item.coverURL, let url = MediaLocator.url(for: cover) {
-                    AsyncImage(url: url) { phase in
-                        if case .success(let image) = phase {
-                            image.resizable().scaledToFill()
-                        }
-                    }
+                CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                } else {
-                    Image(systemName: item.symbol)
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundStyle(.white.opacity(0.90))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
 
-                // Top badges & rating pill
+                // Top badges & rating pill (Dynamic Type caption2)
                 HStack {
                     if let badge = item.badge, !badge.isEmpty {
                         Text(badge)
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(.black.opacity(0.36), in: Capsule())
+                            .background(.black.opacity(0.45), in: Capsule())
                     }
                     Spacer()
                     if let rating = item.rating {
                         HStack(spacing: 2) {
-                            Image(systemName: "star.fill").font(.system(size: 9))
-                            Text(String(format: "%.1f", rating)).font(.system(size: 10, weight: .bold).monospacedDigit())
+                            Image(systemName: "star.fill").font(.caption2)
+                            Text(String(format: "%.1f", rating)).font(.caption2.weight(.bold).monospacedDigit())
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 4)
-                        .background(.black.opacity(0.36), in: Capsule())
+                        .background(.black.opacity(0.45), in: Capsule())
                     }
                 }
                 .padding(10)
@@ -638,7 +739,7 @@ private struct SDUIBlock: View {
         case .symbol(let name):
             Image(systemName: name)
                 .font(.title2)
-                .foregroundStyle(app.theme.activeColor)
+                .foregroundStyle(app.theme.filledAccentColor)
                 .accessibilityLabel(name)
         case .mediaCard(let itemID):
             if let item = source.catalog.first(where: { $0.id == itemID }), matchesActiveFilter(item) {
@@ -681,10 +782,10 @@ private struct SDUIBlock: View {
                                 .font(.caption.weight(selected ? .semibold : .medium))
                                 .foregroundStyle(selected ? .white : app.theme.inkColor)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 9)
-                                .frame(minHeight: 38)
+                                .padding(.vertical, 10)
+                                .frame(minHeight: 44)
                                 .background(
-                                    selected ? app.theme.activeColor : app.theme.elevatedSurfaceColor,
+                                    selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor,
                                     in: Capsule()
                                 )
                                 .overlay(Capsule().strokeBorder(app.theme.hairlineBorderColor, lineWidth: selected ? 0 : 0.75))
@@ -700,7 +801,7 @@ private struct SDUIBlock: View {
             } label: {
                 Image(systemName: activeFilterTags.isEmpty ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(activeFilterTags.isEmpty ? app.theme.inkColor : app.theme.activeColor)
+                    .foregroundStyle(activeFilterTags.isEmpty ? app.theme.inkColor : app.theme.filledAccentColor)
                     .frame(width: 44, height: 44)
                     .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
             }
@@ -737,11 +838,12 @@ private struct SDUIBlock: View {
 
 private struct SDUIHero: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.horizontalSizeClass) private var sizeClass
     var item: CatalogItem
     var aspectRatio: Double
 
     var body: some View {
-        let width: CGFloat = 292
+        let width: CGFloat = sizeClass == .regular ? 380 : 292
         let height = width / CGFloat(aspectRatio)
         let palette = ArtworkColorExtractor.deterministicPalette(for: item.title)
 
@@ -751,20 +853,16 @@ private struct SDUIHero: View {
                     LinearGradient(
                         colors: [
                             palette.first ?? app.theme.primaryColor,
-                            app.theme.activeColor.opacity(0.92)
+                            app.theme.filledAccentColor.opacity(0.95)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
-            if let cover = item.coverURL, let url = MediaLocator.url(for: cover) {
-                AsyncImage(url: url) { phase in
-                    if case .success(let image) = phase {
-                        image.resizable().scaledToFill()
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-                LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .center, endPoint: .bottom)
+            if item.coverURL != nil {
+                CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
+                    .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                LinearGradient(colors: [.clear, .black.opacity(0.68)], startPoint: .center, endPoint: .bottom)
                     .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
             }
 
@@ -784,19 +882,20 @@ private struct SDUIHero: View {
                     .lineLimit(1)
                 Text(item.subtitle)
                     .font(.caption)
-                    .opacity(0.88)
+                    .opacity(0.90)
                     .lineLimit(2)
             }
             .foregroundStyle(.white)
             .padding(20)
         }
         .frame(width: width, height: height)
-        .shadow(color: app.theme.activeColor.opacity(0.16), radius: 14, y: 8)
+        .shadow(color: app.theme.filledAccentColor.opacity(0.16), radius: 14, y: 8)
     }
 }
 
 private struct SDUIParallaxBanner: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var item: CatalogItem
     var height: CGFloat
 
@@ -805,7 +904,7 @@ private struct SDUIParallaxBanner: View {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [app.theme.primaryColor.opacity(0.32), app.theme.activeColor.opacity(0.22)],
+                        colors: [app.theme.primaryColor.opacity(0.32), app.theme.filledAccentColor.opacity(0.22)],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
@@ -818,7 +917,7 @@ private struct SDUIParallaxBanner: View {
             HStack(spacing: 16) {
                 Image(systemName: item.symbol)
                     .font(.system(size: 34, weight: .light))
-                    .foregroundStyle(app.theme.activeColor)
+                    .foregroundStyle(app.theme.filledAccentColor)
                     .frame(width: 60, height: 60)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
@@ -835,12 +934,13 @@ private struct SDUIParallaxBanner: View {
                 Spacer()
                 Image(systemName: "arrow.up.right")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(app.theme.activeColor)
+                    .foregroundStyle(app.theme.filledAccentColor)
             }
             .padding(18)
         }
         .frame(height: height)
         .visualEffect { content, proxy in
+            if reduceMotion { return content.offset(y: 0) }
             let minY = proxy.frame(in: .scrollView).minY
             return content.offset(y: minY > 0 ? -minY * 0.14 : 0)
         }
@@ -900,35 +1000,66 @@ struct VaultView: View {
     @State private var showQRScanner = false
     @State private var shareCollection: VaultCollection?
     @State private var showPINAlert = false
+    @State private var showSetPINAlert = false
     @State private var pinInput = ""
+    @State private var newPINInput = ""
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
-                    vaultHeader
+                    kindFilterBar
                         .progressiveReveal(index: 0)
 
-                    kindFilterBar
+                    collectionsSection
                         .progressiveReveal(index: 1)
 
-                    collectionsSection
-                        .progressiveReveal(index: 2)
-
                     savedItemsSection
-                        .progressiveReveal(index: 3)
+                        .progressiveReveal(index: 2)
                 }
                 .padding(.horizontal, 20)
-                .padding(.top, 10)
-                .padding(.bottom, 32)
+                .padding(.top, 8)
+                .padding(.bottom, app.activeAudioItem != nil ? 96 : 32)
             }
             .background(app.theme.backgroundColor.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle("Thư viện")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    IconButton(
+                        systemName: app.privateVaultUnlocked ? "lock.open.fill" : BiometricAuth.symbolName,
+                        tooltip: app.privateVaultUnlocked ? "Khóa Kho Riêng Tư" : "Mở Kho Riêng Tư (Face ID / PIN)",
+                        isActive: app.privateVaultUnlocked
+                    ) {
+                        handlePrivateVaultToggle()
+                    }
+                    IconButton(systemName: "key", tooltip: "Đặt / Đổi mã PIN Kho Riêng Tư") {
+                        newPINInput = ""
+                        showSetPINAlert = true
+                    }
+                    IconButton(systemName: "qrcode.viewfinder", tooltip: "Quét QR nạp Playlist Public") {
+                        showQRScanner = true
+                    }
+                    IconButton(systemName: "folder.badge.plus", tooltip: "Tạo Danh sách / Album") {
+                        showCreateCollection = true
+                    }
+                }
+            }
             .navigationDestination(for: Route.self) { route in
-                if case .item(let source, let id) = route,
-                   let sid = app.sources.first(where: { $0.id.rawValue == source })?.id,
-                   let item = app.item(sourceID: sid, itemID: id) {
-                    PlayerHost(sourceID: sid, item: item)
+                switch route {
+                case .item(let source, let id):
+                    if let sid = app.sources.first(where: { $0.id.rawValue == source })?.id,
+                       let item = app.item(sourceID: sid, itemID: id) {
+                        PlayerHost(sourceID: sid, item: item)
+                    } else {
+                        MissingView()
+                    }
+                case .collection(let cid):
+                    if let col = app.visibleCollections.first(where: { $0.id == cid }) {
+                        CollectionDetailView(collection: col)
+                    } else {
+                        MissingView()
+                    }
                 }
             }
             .sheet(isPresented: $showCreateCollection) { CreateCollectionSheet() }
@@ -955,48 +1086,49 @@ struct VaultView: View {
                     Task {
                         let ok = await app.unlockPrivateVault(pin: pinInput)
                         pinInput = ""
-                        if !ok { app.showHUD("Mã PIN không đúng") }
+                        if !ok { app.showError("Mã PIN Kho Riêng Tư không đúng.") }
                     }
                 }
                 Button("Hủy", role: .cancel) { pinInput = "" }
             }
+            .alert("Đặt mã PIN Kho Riêng Tư", isPresented: $showSetPINAlert) {
+                SecureField("Mã PIN tối thiểu 4 ký tự", text: $newPINInput)
+                Button("Lưu PIN") {
+                    let clean = newPINInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    newPINInput = ""
+                    if clean.count >= 4 {
+                        app.setPrivateVaultPIN(clean)
+                    } else {
+                        app.showError("Mã PIN Kho Riêng Tư cần tối thiểu 4 ký tự.")
+                    }
+                }
+                Button("Hủy", role: .cancel) { newPINInput = "" }
+            }
         }
     }
 
-    private var vaultHeader: some View {
-        HStack {
-            Text("Thư viện")
-                .font(.system(.largeTitle, design: .serif, weight: .bold))
-                .foregroundStyle(app.theme.inkColor)
-            Spacer()
-            HStack(spacing: 2) {
-                IconButton(
-                    systemName: app.privateVaultUnlocked ? "lock.open.fill" : BiometricAuth.symbolName,
-                    tooltip: app.privateVaultUnlocked ? "Khóa Kho Riêng Tư" : "Mở Kho Riêng Tư (Face ID / PIN)",
-                    isActive: app.privateVaultUnlocked
-                ) {
-                    if app.privateVaultUnlocked {
-                        app.lockPrivateVault()
-                        app.showHUD("Đã khóa Kho Riêng Tư")
-                    } else {
-                        Task {
-                            let ok = await app.unlockPrivateVault(pin: nil)
-                            if !ok && app.privateVaultPINHash != nil {
-                                showPINAlert = true
-                            }
+    private func handlePrivateVaultToggle() {
+        if app.privateVaultUnlocked {
+            app.lockPrivateVault()
+            app.showHUD("Đã khóa Kho Riêng Tư")
+        } else {
+            Task {
+                if BiometricAuth.isAvailable {
+                    let ok = await app.unlockPrivateVault(pin: nil)
+                    if !ok {
+                        if app.privateVaultPINHash != nil {
+                            showPINAlert = true
+                        } else {
+                            app.showHUD("Xác thực sinh trắc học không thành công. Bạn có thể đặt mã PIN dự phòng.")
                         }
                     }
-                }
-                IconButton(systemName: "qrcode.viewfinder", tooltip: "Quét QR nạp Playlist Public") {
-                    showQRScanner = true
-                }
-                IconButton(systemName: "folder.badge.plus", tooltip: "Tạo Danh sách / Album") {
-                    showCreateCollection = true
+                } else if app.privateVaultPINHash != nil {
+                    showPINAlert = true
+                } else {
+                    newPINInput = ""
+                    showSetPINAlert = true
                 }
             }
-            .foregroundStyle(app.theme.inkColor)
-            .padding(.horizontal, 4)
-            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
         }
     }
 
@@ -1021,9 +1153,9 @@ struct VaultView: View {
                 .font(.caption.weight(on ? .semibold : .medium))
                 .foregroundStyle(on ? .white : app.theme.inkColor)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .frame(minHeight: 38)
-                .background(on ? app.theme.activeColor : app.theme.elevatedSurfaceColor, in: Capsule())
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+                .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
                 .overlay(Capsule().strokeBorder(app.theme.hairlineBorderColor, lineWidth: on ? 0 : 0.75))
         }
         .buttonStyle(.plain)
@@ -1041,9 +1173,12 @@ struct VaultView: View {
                     showImportPlaylist = true
                 } label: {
                     Image(systemName: "square.and.arrow.down")
-                        .font(.subheadline)
-                        .foregroundStyle(app.theme.activeColor)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Nhập tệp Playlist JSON")
             }
 
@@ -1051,7 +1186,7 @@ struct VaultView: View {
                 HStack(spacing: 12) {
                     Image(systemName: "rectangle.stack.badge.plus")
                         .font(.title3)
-                        .foregroundStyle(app.theme.activeColor)
+                        .foregroundStyle(app.theme.filledAccentColor)
                     Text("Tạo Danh sách đọc, Playlist nhạc hoặc Album phim ngắn (Công khai QR/JSON hoặc Riêng tư AES-256).")
                         .font(.caption)
                         .foregroundStyle(app.theme.secondaryInkColor)
@@ -1062,27 +1197,34 @@ struct VaultView: View {
             } else {
                 ForEach(cols) { col in
                     HStack(spacing: 12) {
-                        Image(systemName: col.collectionKind.symbol)
-                            .font(.title3)
-                            .foregroundStyle(col.isPrivate ? .orange : app.theme.activeColor)
-                            .frame(width: 44, height: 44)
-                            .background(app.theme.primaryColor.opacity(0.20), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 5) {
-                                Text(col.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(app.theme.inkColor)
-                                if col.isPrivate {
-                                    Image(systemName: "lock.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
+                        NavigationLink(value: Route.collection(col.id)) {
+                            HStack(spacing: 12) {
+                                Image(systemName: col.collectionKind.symbol)
+                                    .font(.title3)
+                                    .foregroundStyle(col.isPrivate ? .orange : app.theme.filledAccentColor)
+                                    .frame(width: 44, height: 44)
+                                    .background(app.theme.primaryColor.opacity(0.20), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 5) {
+                                        Text(col.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(app.theme.inkColor)
+                                        if col.isPrivate {
+                                            Image(systemName: "lock.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.orange)
+                                        }
+                                    }
+                                    Text(collectionSummary(col))
+                                        .font(.caption)
+                                        .foregroundStyle(app.theme.secondaryInkColor)
                                 }
+                                Spacer(minLength: 4)
                             }
-                            Text("\(col.collectionKind.title) · \(col.items.count) mục")
-                                .font(.caption)
-                                .foregroundStyle(app.theme.secondaryInkColor)
+                            .contentShape(Rectangle())
                         }
-                        Spacer()
+                        .buttonStyle(.plain)
+
                         if !col.isPrivate {
                             IconButton(systemName: "qrcode", tooltip: "Chia sẻ Public QR / JSON") {
                                 shareCollection = col
@@ -1097,6 +1239,13 @@ struct VaultView: View {
                 }
             }
         }
+    }
+
+    private func collectionSummary(_ col: VaultCollection) -> String {
+        if col.childCollectionIDs.isEmpty {
+            return "\(col.collectionKind.title) · \(col.items.count) mục"
+        }
+        return "\(col.collectionKind.title) · \(col.items.count) mục · \(col.childCollectionIDs.count) danh sách con"
     }
 
     private var savedItemsSection: some View {
@@ -1124,7 +1273,7 @@ struct VaultView: View {
                         HStack(spacing: 12) {
                             Image(systemName: record.symbol)
                                 .font(.title3)
-                                .foregroundStyle(app.theme.activeColor)
+                                .foregroundStyle(app.theme.filledAccentColor)
                                 .frame(width: 44, height: 44)
                                 .background(app.theme.primaryColor.opacity(0.22), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             VStack(alignment: .leading, spacing: 3) {
@@ -1150,6 +1299,73 @@ struct VaultView: View {
     }
 }
 
+struct CollectionDetailView: View {
+    @Environment(AppModel.self) private var app
+    var collection: VaultCollection
+    @State private var showShare = false
+
+    var body: some View {
+        let nested = collection.childCollectionIDs.compactMap { cid in
+            app.visibleCollections.first(where: { $0.id == cid })
+        }
+        List {
+            if !nested.isEmpty {
+                Section("Danh sách lồng trong Album (\(nested.count))") {
+                    ForEach(nested) { sub in
+                        NavigationLink(value: Route.collection(sub.id)) {
+                            Label("\(sub.title) (\(sub.items.count))", systemImage: sub.collectionKind.symbol)
+                        }
+                    }
+                }
+            }
+
+            Section("Nội dung (\(collection.items.count))") {
+                if collection.items.isEmpty {
+                    Text("Danh sách chưa có mục nào.").foregroundStyle(.secondary)
+                } else {
+                    ForEach(collection.items, id: \.self) { ref in
+                        if let item = app.item(sourceID: ref.sourceID, itemID: ref.itemID.rawValue) {
+                            NavigationLink(value: Route.item(ref.sourceID.rawValue, item.id)) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: item.symbol)
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .frame(width: 32)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title).font(.subheadline.weight(.semibold))
+                                        Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                }
+                            }
+                        } else {
+                            HStack(spacing: 10) {
+                                Image(systemName: "questionmark.folder").foregroundStyle(.secondary)
+                                Text("\(ref.itemID.rawValue) (nguồn đang ẩn hoặc chưa nạp)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(app.theme.backgroundColor.ignoresSafeArea())
+        .navigationTitle(collection.title)
+        .toolbar {
+            if !collection.isPrivate {
+                ToolbarItem(placement: .topBarTrailing) {
+                    IconButton(systemName: "qrcode", tooltip: "Chia sẻ Public QR / JSON") {
+                        showShare = true
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showShare) {
+            PublicPlaylistShareSheet(collection: collection)
+        }
+    }
+}
+
 private struct CreateCollectionSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
@@ -1158,8 +1374,11 @@ private struct CreateCollectionSheet: View {
     @State private var mediaKind: MediaKind = .music
     @State private var isPrivate = false
     @State private var selectedRefs: Set<MediaRef> = []
+    @State private var selectedChildIDs: Set<String> = []
 
     var body: some View {
+        let candidateChildren = app.visibleCollections.filter { $0.isPrivate == isPrivate && $0.collectionKind != .album }
+
         NavigationStack {
             Form {
                 Section("Thông tin danh sách") {
@@ -1175,7 +1394,28 @@ private struct CreateCollectionSheet: View {
                         }
                     }
                     Toggle("Chế độ Riêng tư (Mã hóa AES-GCM-256 + Face ID)", isOn: $isPrivate)
-                        .tint(app.theme.activeColor)
+                        .tint(app.theme.filledAccentColor)
+                }
+
+                if collectionKind == .album && !candidateChildren.isEmpty {
+                    Section("Gom các Danh sách con vào Album") {
+                        ForEach(candidateChildren) { sub in
+                            let picked = selectedChildIDs.contains(sub.id)
+                            Button {
+                                if picked { selectedChildIDs.remove(sub.id) } else { selectedChildIDs.insert(sub.id) }
+                            } label: {
+                                HStack {
+                                    Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(picked ? app.theme.filledAccentColor : .secondary)
+                                    Text(sub.title)
+                                    Spacer()
+                                    Text("\(sub.items.count) mục").font(.caption).foregroundStyle(.secondary)
+                                }
+                                .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
 
                 Section("Chọn nội dung từ Thư viện") {
@@ -1190,10 +1430,11 @@ private struct CreateCollectionSheet: View {
                             } label: {
                                 HStack {
                                     Image(systemName: picked ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(picked ? app.theme.activeColor : .secondary)
+                                        .foregroundStyle(picked ? app.theme.filledAccentColor : .secondary)
                                     Text(rec.title)
                                     Spacer()
                                 }
+                                .frame(minHeight: 44)
                             }
                             .buttonStyle(.plain)
                         }
@@ -1215,6 +1456,7 @@ private struct CreateCollectionSheet: View {
                             kind: mediaKind,
                             collectionKind: collectionKind,
                             items: Array(selectedRefs),
+                            childCollectionIDs: collectionKind == .album ? Array(selectedChildIDs) : [],
                             isPrivate: isPrivate
                         )
                         dismiss()
@@ -1277,7 +1519,7 @@ private struct PublicPlaylistShareSheet: View {
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
                 }
                 Spacer()
             }
@@ -1305,13 +1547,13 @@ struct RecentsView: View {
     var body: some View {
         NavigationStack {
             List {
-                ForEach(recent, id: \.updatedAt) { snapshot in
+                ForEach(recent, id: \.ref) { snapshot in
                     if let item = app.item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID.rawValue) {
                         NavigationLink(value: Route.item(snapshot.ref.sourceID.rawValue, item.id)) {
                             HStack(spacing: 12) {
                                 Image(systemName: item.symbol)
                                     .font(.title3)
-                                    .foregroundStyle(app.theme.activeColor)
+                                    .foregroundStyle(app.theme.filledAccentColor)
                                     .frame(width: 44, height: 44)
                                     .background(app.theme.primaryColor.opacity(0.20), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                                 VStack(alignment: .leading, spacing: 4) {
@@ -1323,7 +1565,7 @@ struct RecentsView: View {
                                         .foregroundStyle(app.theme.secondaryInkColor)
                                     if let frac = snapshot.completionFraction {
                                         ProgressView(value: frac)
-                                            .tint(app.theme.activeColor)
+                                            .tint(app.theme.filledAccentColor)
                                     }
                                 }
                             }

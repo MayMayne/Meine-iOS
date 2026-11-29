@@ -334,7 +334,13 @@ enum TranslationContinue {
     }
 }
 
-// MARK: - TextKit 2 Character Anchor Lock (Section 5.3)
+// MARK: - TextKit 2 Character Anchor Lock & Pagination (Section 5.3)
+
+struct TextKitPage: Equatable, Sendable {
+    var text: String
+    var startParagraphIndex: Int
+    var startCharOffset: Int
+}
 
 enum CharacterAnchorLock {
     static func paragraphIndex(offset: Int, in paragraphs: [String]) -> Int {
@@ -357,6 +363,115 @@ enum CharacterAnchorLock {
             cursor += paragraphs[index].utf16.count + 1
         }
         return cursor
+    }
+
+    /// Paginates paragraphs into screen-fitting pages using TextKit 2 (`NSTextContentStorage` + `NSTextLayoutManager`)
+    /// so paginated reading fills the reader viewport accurately and preserves exact paragraph/character anchors.
+    @MainActor
+    static func paginate(
+        paragraphs: [String],
+        pageSize: CGSize,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat
+    ) -> [TextKitPage] {
+        guard !paragraphs.isEmpty else { return [] }
+        let usableWidth = max(pageSize.width, 160)
+        let usableHeight = max(pageSize.height, 200)
+
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = lineSpacing
+        style.paragraphSpacing = 14
+        let font = UIFont.systemFont(ofSize: fontSize)
+
+        var pages: [TextKitPage] = []
+        var bucket: [String] = []
+        var bucketStartParagraph = 0
+        var bucketStartOffset = 0
+        var bucketHeight: CGFloat = 0
+        var runningOffset = 0
+
+        for (index, paragraph) in paragraphs.enumerated() {
+            let measured = measureTextHeight(
+                paragraph,
+                width: usableWidth,
+                font: font,
+                style: style
+            )
+            let delta = measured + (bucket.isEmpty ? 0 : 14)
+
+            if !bucket.isEmpty && bucketHeight + delta > usableHeight {
+                pages.append(TextKitPage(
+                    text: bucket.joined(separator: "\n\n"),
+                    startParagraphIndex: bucketStartParagraph,
+                    startCharOffset: bucketStartOffset
+                ))
+                bucket = [paragraph]
+                bucketStartParagraph = index
+                bucketStartOffset = runningOffset
+                bucketHeight = measured
+            } else {
+                if bucket.isEmpty {
+                    bucketStartParagraph = index
+                    bucketStartOffset = runningOffset
+                }
+                bucket.append(paragraph)
+                bucketHeight += delta
+            }
+            runningOffset += paragraph.utf16.count + 2
+        }
+
+        if !bucket.isEmpty {
+            pages.append(TextKitPage(
+                text: bucket.joined(separator: "\n\n"),
+                startParagraphIndex: bucketStartParagraph,
+                startCharOffset: bucketStartOffset
+            ))
+        }
+        return pages
+    }
+
+    static func pageIndex(forParagraph paragraphIndex: Int, in pages: [TextKitPage]) -> Int {
+        guard !pages.isEmpty else { return 0 }
+        var matched = 0
+        for (idx, page) in pages.enumerated() {
+            if page.startParagraphIndex <= paragraphIndex {
+                matched = idx
+            } else {
+                break
+            }
+        }
+        return matched
+    }
+
+    @MainActor
+    private static func measureTextHeight(
+        _ text: String,
+        width: CGFloat,
+        font: UIFont,
+        style: NSParagraphStyle
+    ) -> CGFloat {
+        let attributed = NSAttributedString(
+            string: text,
+            attributes: [.font: font, .paragraphStyle: style]
+        )
+        let contentStorage = NSTextContentStorage()
+        contentStorage.attributedString = attributed
+        let layoutManager = NSTextLayoutManager()
+        contentStorage.addTextLayoutManager(layoutManager)
+        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layoutManager.textContainer = container
+        layoutManager.ensureLayout(for: contentStorage.documentRange)
+
+        var maxY: CGFloat = 0
+        layoutManager.enumerateTextLayoutFragments(
+            from: contentStorage.documentRange.location,
+            options: [.ensuresLayout]
+        ) { fragment in
+            maxY = max(maxY, fragment.layoutFragmentFrame.maxY)
+            return true
+        }
+        return max(maxY, font.lineHeight)
     }
 
     /// Uses TextKit 2 (`NSTextContentStorage` + `NSTextLayoutManager`) to calculate exact

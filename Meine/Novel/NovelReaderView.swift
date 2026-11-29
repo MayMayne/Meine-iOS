@@ -11,10 +11,14 @@ struct NovelReaderView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var chapters: [TextChapter] = []
     @State private var chapterIndex = 0
     @State private var paragraphIndex = 0
+    @State private var pageIndex = 0
+    @State private var textKitPages: [TextKitPage] = []
+    @State private var readerViewportSize: CGSize = CGSize(width: 340, height: 640)
     @State private var bodies: [String] = []
     @State private var chromeVisible = true
     @State private var fontScale: Double = 19
@@ -40,6 +44,8 @@ struct NovelReaderView: View {
     @State private var paragraphOpacities: [Int: Double] = [:]
     @State private var isTranslating = false
     @State private var batchProgressText: String?
+    @State private var batchTask: Task<Void, Never>?
+    @State private var remainingBatchIndices: [Int] = []
 
     // 4-Layer AI inputs
     @State private var glossaryOriginal = ""
@@ -71,37 +77,46 @@ struct NovelReaderView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            app.theme.backgroundColor.ignoresSafeArea()
-            readerStage
-            if chromeVisible {
-                topBar
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-            if let batchProgressText {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(batchProgressText)
-                            .font(.caption.weight(.medium))
+        GeometryReader { geo in
+            ZStack(alignment: .top) {
+                app.theme.backgroundColor.ignoresSafeArea()
+                readerStage
+                if chromeVisible {
+                    topBar
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                }
+                if let batchProgressText {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(batchProgressText)
+                                .font(.caption.weight(.medium))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+                        .padding(.bottom, chromeVisible ? 84 : 24)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
-                    .padding(.bottom, chromeVisible ? 84 : 24)
+                    .allowsHitTesting(false)
                 }
-                .allowsHitTesting(false)
+                if chromeVisible && !chapters.isEmpty {
+                    VStack {
+                        Spacer()
+                        bottomBar
+                    }
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                }
             }
-            if chromeVisible && !chapters.isEmpty {
-                VStack {
-                    Spacer()
-                    bottomBar
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+            .onAppear {
+                updateViewportSize(geo.size)
+            }
+            .onChange(of: geo.size) { _, newSize in
+                updateViewportSize(newSize)
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .enableInteractivePopBack()
         .statusBarHidden(!chromeVisible)
         .contextualDrawer(isPresented: $showChapters) { chapterDrawer }
         .contextualDrawer(isPresented: $showDisplay) { displayDrawer }
@@ -119,6 +134,7 @@ struct NovelReaderView: View {
         .onChange(of: chapterIndex) { _, newIdx in
             guard didRestore else { return }
             inflateLazyChapterIfNeeded(index: newIdx)
+            rebuildTextKitPages(anchorParagraph: paragraphIndex)
             anchorID = NovelParagraphID.make(paragraphIndex)
             persist()
         }
@@ -127,16 +143,35 @@ struct NovelReaderView: View {
             anchorID = NovelParagraphID.make(newValue)
             persist()
         }
+        .onChange(of: fontScale) { _, _ in rebuildTextKitPages(anchorParagraph: paragraphIndex) }
+        .onChange(of: lineSpacing) { _, _ in rebuildTextKitPages(anchorParagraph: paragraphIndex) }
+        .onChange(of: pageMode) { _, enabled in
+            if enabled { rebuildTextKitPages(anchorParagraph: paragraphIndex) }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 persist()
-                if !app.allowBackgroundTranslate && isTranslating {
-                    batchProgressText = "Tạm dừng dịch khi chạy nền"
+                if isTranslating {
+                    if !app.allowBackgroundTranslate {
+                        batchTask?.cancel()
+                        batchTask = nil
+                        isTranslating = false
+                        batchProgressText = nil
+                        app.activeBackgroundStatus = nil
+                        app.showHUD("Đã tạm dừng dịch hàng loạt khi chạy nền")
+                    } else {
+                        enqueueRemainingForBGTask()
+                        BackgroundTranslateScheduler.syncPolicy(enabled: true)
+                    }
                 }
             }
         }
         .onDisappear {
             autoScroll = false
+            if !app.allowBackgroundTranslate {
+                batchTask?.cancel()
+                batchTask = nil
+            }
             ttsDriver.stop()
             persist()
         }
@@ -202,7 +237,7 @@ struct NovelReaderView: View {
                     .foregroundStyle(app.theme.inkColor)
                     .lineLimit(1)
                 ProgressView(value: currentWorkPercent)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
             }
             .frame(maxWidth: .infinity)
 
@@ -282,7 +317,7 @@ struct NovelReaderView: View {
                         .contentShape(Rectangle())
                         .onTapGesture {
                             paragraphIndex = index
-                            withAnimation(MeineMotion.quickState) {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                                 chromeVisible.toggle()
                             }
                         }
@@ -302,31 +337,50 @@ struct NovelReaderView: View {
     }
 
     private var pageReader: some View {
-        let pages = paginatedGroups
+        let pages = textKitPages.isEmpty
+            ? paragraphs.enumerated().map { TextKitPage(text: $0.element, startParagraphIndex: $0.offset, startCharOffset: 0) }
+            : textKitPages
         return TabView(selection: Binding(
-            get: { min(max(paragraphIndex, 0), max(pages.count - 1, 0)) },
-            set: { paragraphIndex = min(max($0, 0), max(pages.count - 1, 0)) }
-        )) {
-            ForEach(Array(pages.enumerated()), id: \.offset) { idx, block in
-                VStack(alignment: .leading, spacing: 16) {
-                    Spacer(minLength: 74)
-                    if idx == 0, chapters.indices.contains(chapterIndex) {
-                        Text(chapters[chapterIndex].title)
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(effectiveInk)
-                    }
-                    Text(block)
-                        .font(effectiveFont)
-                        .lineSpacing(lineSpacing)
-                        .foregroundStyle(effectiveInk)
-                        .opacity(paragraphOpacities[idx] ?? 1.0)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Spacer(minLength: 64)
+            get: { min(max(pageIndex, 0), max(pages.count - 1, 0)) },
+            set: { nextPage in
+                let clamped = min(max(nextPage, 0), max(pages.count - 1, 0))
+                pageIndex = clamped
+                if pages.indices.contains(clamped) {
+                    paragraphIndex = pages[clamped].startParagraphIndex
                 }
-                .padding(.horizontal, 26)
+            }
+        )) {
+            ForEach(Array(pages.enumerated()), id: \.offset) { idx, page in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Color.clear.frame(height: 70)
+                        if idx == 0, chapters.indices.contains(chapterIndex) {
+                            Text(chapters[chapterIndex].title)
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(effectiveInk)
+                        }
+                        Text(page.text)
+                            .font(effectiveFont)
+                            .lineSpacing(lineSpacing)
+                            .foregroundStyle(effectiveInk)
+                            .opacity(paragraphOpacities[page.startParagraphIndex] ?? 1.0)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            Spacer()
+                            Text("Trang \(idx + 1)/\(pages.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(app.theme.secondaryInkColor)
+                        }
+                        .padding(.top, 8)
+                        Color.clear.frame(height: 74)
+                    }
+                    .padding(.horizontal, 26)
+                    .frame(maxWidth: 720)
+                    .frame(maxWidth: .infinity)
+                }
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    withAnimation(MeineMotion.quickState) { chromeVisible.toggle() }
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { chromeVisible.toggle() }
                 }
                 .tag(idx)
             }
@@ -334,12 +388,7 @@ struct NovelReaderView: View {
         .tabViewStyle(.page(indexDisplayMode: .never))
     }
 
-    private var paginatedGroups: [String] {
-        // Group paragraphs into readable pages while preserving paragraph-to-page anchor lock
-        paragraphs
-    }
-
-    // MARK: - Drawer 1: Hierarchical Volume -> Chapter TOC
+    // MARK: - Drawer 1: Hierarchical Volume -> Chapter TOC (O(1) Translated Badge Lookup)
 
     private var chapterDrawer: some View {
         let volumes = HeuristicChapterSplitter.groupVolumes(chapters)
@@ -359,30 +408,31 @@ struct NovelReaderView: View {
                     if volumes.count > 1 || volume.title != "Mục lục chính" {
                         Text(volume.title)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.activeColor)
+                            .foregroundStyle(app.theme.filledAccentColor)
                             .padding(.top, 4)
                     }
                     ForEach(volume.chapters) { chapter in
                         let idx = chapters.firstIndex(where: { $0.id == chapter.id }) ?? 0
                         let isCurrent = idx == chapterIndex
-                        let cached = app.translatedChapters[TranslationContinue.cacheKey(chapterID: chapter.id, original: chapter.body)] != nil
+                        let cached = app.translatedChapterIDs.contains(chapter.id)
                         Button {
                             HapticTap.light()
                             chapterIndex = idx
                             paragraphIndex = 0
+                            pageIndex = 0
                             showChapters = false
                             persist()
                         } label: {
                             HStack(spacing: 10) {
                                 Text(chapter.title)
                                     .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                    .foregroundStyle(isCurrent ? app.theme.activeColor : app.theme.inkColor)
+                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : app.theme.inkColor)
                                     .multilineTextAlignment(.leading)
                                 Spacer()
                                 if cached {
                                     Image(systemName: "checkmark.seal.fill")
                                         .font(.caption)
-                                        .foregroundStyle(app.theme.activeColor)
+                                        .foregroundStyle(app.theme.filledAccentColor)
                                         .accessibilityLabel("Đã dịch offline")
                                 }
                             }
@@ -422,7 +472,7 @@ struct NovelReaderView: View {
                     Text("\(Int(fontScale)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Slider(value: $fontScale, in: 14...30, step: 1)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
                     .accessibilityLabel("Cỡ chữ")
 
                 HStack {
@@ -434,7 +484,7 @@ struct NovelReaderView: View {
                 }
 
                 Toggle("Màu chữ tùy chỉnh", isOn: $useCustomTextColor)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
                 if useCustomTextColor {
                     ColorPicker("Chọn màu chữ", selection: $customTextColor, supportsOpacity: false)
                 }
@@ -444,7 +494,7 @@ struct NovelReaderView: View {
                     Text("\(Int(textOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Slider(value: $textOpacity, in: 0.45...1.0)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
             }
 
             Divider()
@@ -460,9 +510,10 @@ struct NovelReaderView: View {
                     } label: {
                         Label("Tải .ttf/.otf", systemImage: "plus.circle")
                             .font(.caption.weight(.semibold))
+                            .frame(minHeight: 36)
                     }
                     .buttonStyle(.bordered)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -480,12 +531,12 @@ struct NovelReaderView: View {
 
             Divider()
 
-            Toggle(pageMode ? "Chế độ lật trang" : "Chế độ cuộn dọc", isOn: $pageMode)
-                .tint(app.theme.activeColor)
+            Toggle(pageMode ? "Chế độ lật trang (TextKit 2)" : "Chế độ cuộn dọc", isOn: $pageMode)
+                .tint(app.theme.filledAccentColor)
 
             if !pageMode {
                 Toggle("Tự động cuộn", isOn: $autoScroll)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
                 if autoScroll {
                     HStack {
                         Text("Tốc độ cuộn")
@@ -493,7 +544,7 @@ struct NovelReaderView: View {
                         Text("\(Int(autoScrollSpeed)) pt/s").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     Slider(value: $autoScrollSpeed, in: 12...140, step: 4)
-                        .tint(app.theme.activeColor)
+                        .tint(app.theme.filledAccentColor)
                 }
             }
         }
@@ -511,16 +562,16 @@ struct NovelReaderView: View {
                     .font(.caption.weight(selected ? .semibold : .regular))
                 Image(systemName: vnOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.caption2)
-                    .foregroundStyle(vnOK ? app.theme.activeColor : .orange)
+                    .foregroundStyle(vnOK ? app.theme.filledAccentColor : .orange)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .frame(minHeight: 40)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
             .background(
                 selected ? app.theme.primaryColor.opacity(0.28) : app.theme.elevatedSurfaceColor.opacity(0.6),
                 in: Capsule()
             )
-            .overlay(Capsule().strokeBorder(selected ? app.theme.activeColor : Color.clear, lineWidth: 1))
+            .overlay(Capsule().strokeBorder(selected ? app.theme.filledAccentColor : Color.clear, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(title), \(vnOK ? "hỗ trợ tiếng Việt đầy đủ" : "thiếu một số dấu tiếng Việt")")
@@ -554,6 +605,20 @@ struct NovelReaderView: View {
             }
             .disabled(isTranslating)
 
+            if isTranslating {
+                Button(role: .destructive) {
+                    batchTask?.cancel()
+                    batchTask = nil
+                    isTranslating = false
+                    batchProgressText = nil
+                    app.activeBackgroundStatus = nil
+                } label: {
+                    Label("Dừng dịch hàng loạt", systemImage: "stop.circle")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+            }
+
             if translateMode == .aiGateway {
                 Divider()
                 // Layer 2: Presets & Dual Prompt
@@ -571,8 +636,9 @@ struct NovelReaderView: View {
                                 } label: {
                                     Text(preset.name)
                                         .font(.caption.weight(.medium))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .frame(minHeight: 44)
                                         .background(
                                             active ? app.theme.primaryColor.opacity(0.30) : app.theme.elevatedSurfaceColor.opacity(0.65),
                                             in: Capsule()
@@ -593,6 +659,7 @@ struct NovelReaderView: View {
                             .textFieldStyle(.roundedBorder)
                         Button("Lưu mẫu") { saveAsGlobalPreset() }
                             .buttonStyle(.bordered)
+                            .frame(minHeight: 44)
                             .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
@@ -617,10 +684,10 @@ struct NovelReaderView: View {
                         addGlossaryEntry()
                     } label: {
                         Label("Thêm nhân vật", systemImage: "plus")
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
 
                     let entries = app.context(for: item.id).allGlossaryEntries
                     ForEach(entries) { entry in
@@ -631,17 +698,20 @@ struct NovelReaderView: View {
                             if !entry.pronoun.isEmpty {
                                 Text("· \(entry.pronoun)")
                                     .font(.caption)
-                                    .foregroundStyle(app.theme.activeColor)
+                                    .foregroundStyle(app.theme.filledAccentColor)
                             }
                             Spacer()
                             Button(role: .destructive) {
                                 removeGlossary(entry)
                             } label: {
-                                Image(systemName: "trash").font(.caption)
+                                Image(systemName: "trash")
+                                    .font(.subheadline)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Xóa nhân vật \(entry.original)")
                         }
-                        .padding(.vertical, 4)
                     }
                 }
 
@@ -694,7 +764,7 @@ struct NovelReaderView: View {
                 if ttsDriver.isSpeaking {
                     Text("Đoạn \(ttsDriver.activeParagraph + 1)/\(max(paragraphs.count, 1))")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(app.theme.activeColor)
+                        .foregroundStyle(app.theme.filledAccentColor)
                 }
             }
 
@@ -707,6 +777,9 @@ struct NovelReaderView: View {
                     HapticTap.medium()
                     if ttsDriver.isSpeaking {
                         ttsDriver.stop()
+                        if ttsMixMusic {
+                            Task { await AudioSessionCoordinator.shared.request(.music) }
+                        }
                     } else {
                         startTTS(from: paragraphIndex)
                     }
@@ -715,7 +788,7 @@ struct NovelReaderView: View {
                         .font(.title2)
                         .foregroundStyle(.white)
                         .frame(width: 56, height: 56)
-                        .background(app.theme.activeColor, in: Circle())
+                        .background(app.theme.filledAccentColor, in: Circle())
                 }
                 .accessibilityLabel(ttsDriver.isSpeaking ? "Dừng đọc" : "Bắt đầu đọc")
 
@@ -733,7 +806,7 @@ struct NovelReaderView: View {
                     Text(String(format: "%.2fx", ttsSpeed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Slider(value: $ttsSpeed, in: 0.6...1.6, step: 0.05)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
 
                 HStack {
                     Text("Cao độ giọng")
@@ -741,15 +814,15 @@ struct NovelReaderView: View {
                     Text(String(format: "%.2f", ttsPitch)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Slider(value: $ttsPitch, in: 0.75...1.35, step: 0.05)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
             }
 
             Toggle("Đổi cao độ tự nhiên cho câu thoại (“…”)", isOn: $ttsDialogueModulation)
-                .tint(app.theme.activeColor)
+                .tint(app.theme.filledAccentColor)
             Toggle("Hòa âm thư giãn (hạ nhạc nền còn 20%)", isOn: $ttsMixMusic)
-                .tint(app.theme.activeColor)
+                .tint(app.theme.filledAccentColor)
             Toggle("Dùng Localhost / Cloud TTS từ AI Gateway", isOn: $ttsUseGateway)
-                .tint(app.theme.activeColor)
+                .tint(app.theme.filledAccentColor)
 
             Divider()
 
@@ -765,10 +838,12 @@ struct NovelReaderView: View {
                         addPhoneticRule()
                     } label: {
                         Image(systemName: "plus")
-                            .frame(width: 40, height: 36)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
+                    .accessibilityLabel("Thêm quy tắc phát âm")
                 }
                 ForEach(app.phoneticRules) { rule in
                     HStack {
@@ -780,9 +855,13 @@ struct NovelReaderView: View {
                             app.phoneticRules.removeAll { $0.id == rule.id }
                             app.persistSoon()
                         } label: {
-                            Image(systemName: "trash").font(.caption)
+                            Image(systemName: "trash")
+                                .font(.subheadline)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Xóa quy tắc \(rule.source)")
                     }
                 }
             }
@@ -810,6 +889,48 @@ struct NovelReaderView: View {
         return min(1, max(0, chapFrac + paraFrac))
     }
 
+    private func updateViewportSize(_ size: CGSize) {
+        let contentW = min(max(size.width - 52, 180), 668)
+        let contentH = max(size.height - 180, 240)
+        let next = CGSize(width: contentW, height: contentH)
+        if abs(next.width - readerViewportSize.width) > 4 || abs(next.height - readerViewportSize.height) > 4 {
+            readerViewportSize = next
+            rebuildTextKitPages(anchorParagraph: paragraphIndex)
+        }
+    }
+
+    private func rebuildTextKitPages(anchorParagraph: Int) {
+        let computed = CharacterAnchorLock.paginate(
+            paragraphs: paragraphs,
+            pageSize: readerViewportSize,
+            fontSize: CGFloat(fontScale),
+            lineSpacing: CGFloat(lineSpacing)
+        )
+        textKitPages = computed
+        if !computed.isEmpty {
+            pageIndex = CharacterAnchorLock.pageIndex(forParagraph: anchorParagraph, in: computed)
+        } else {
+            pageIndex = 0
+        }
+    }
+
+    private func enqueueRemainingForBGTask() {
+        var jobs: [PendingTranslationJob] = []
+        for idx in remainingBatchIndices where chapters.indices.contains(idx) {
+            inflateLazyChapterIfNeeded(index: idx)
+            let ch = chapters[idx]
+            if !ch.body.isEmpty {
+                jobs.append(PendingTranslationJob(
+                    storyID: item.id,
+                    chapterID: ch.id,
+                    originalText: ch.body,
+                    engineModeRaw: translateMode.rawValue
+                ))
+            }
+        }
+        app.enqueueBackgroundTranslations(jobs)
+    }
+
     private func restore() {
         guard !didRestore else { return }
         var loaded: [TextChapter]
@@ -827,7 +948,11 @@ struct NovelReaderView: View {
         chapters = loaded
         bodies = loaded.map { ch in
             let key = TranslationContinue.cacheKey(chapterID: ch.id, original: ch.body)
-            return app.translatedChapters[key] ?? ch.body
+            if let hit = app.translatedChapters[key] {
+                app.translatedChapterIDs.insert(ch.id)
+                return hit
+            }
+            return ch.body
         }
 
         let ref = app.mediaRef(sourceID: sourceID, item: item)
@@ -842,6 +967,7 @@ struct NovelReaderView: View {
         let clamped = paragraphs.indices.contains(paragraphIndex) ? paragraphIndex : 0
         paragraphIndex = clamped
         anchorID = NovelParagraphID.make(clamped)
+        rebuildTextKitPages(anchorParagraph: clamped)
         didRestore = true
     }
 
@@ -854,7 +980,12 @@ struct NovelReaderView: View {
         if let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: URL(fileURLWithPath: archivePath)) {
             chapters[index].body = body
             let key = TranslationContinue.cacheKey(chapterID: chapters[index].id, original: body)
-            bodies[index] = app.translatedChapters[key] ?? body
+            if let hit = app.translatedChapters[key] {
+                app.translatedChapterIDs.insert(chapters[index].id)
+                bodies[index] = hit
+            } else {
+                bodies[index] = body
+            }
         }
     }
 
@@ -890,43 +1021,58 @@ struct NovelReaderView: View {
         guard chapters.indices.contains(chapterIndex) else { return }
         inflateLazyChapterIfNeeded(index: chapterIndex)
         let chapter = chapters[chapterIndex]
-        let source = bodies[chapterIndex]
+        // Always translate from original source chapter.body (never re-translate an already-translated buffer)
+        let source = chapter.body
         if translateMode == .appleOffline {
-            appleText = paragraphs.indices.contains(paragraphIndex) ? paragraphs[paragraphIndex] : source
+            let rawParts = NovelParagraphs.split(source)
+            appleText = rawParts.indices.contains(paragraphIndex) ? rawParts[paragraphIndex] : source
             showAppleSheet = true
             return
         }
         let segments = NovelParagraphs.split(source)
-        Task {
+        batchTask?.cancel()
+        remainingBatchIndices = [chapterIndex]
+        batchTask = Task {
             await translateSegmentsInPlace(
                 segments: segments.isEmpty ? [source] : segments,
                 chapterIndex: chapterIndex,
                 chapterID: chapter.id,
-                originalRaw: chapter.body
+                originalRaw: source
             )
+            remainingBatchIndices = []
         }
     }
 
     private func continueRemaining() {
         guard chapters.indices.contains(chapterIndex) else { return }
         let slice = Array(chapterIndex..<chapters.count)
-        Task { await translateBatch(indices: slice, skipCached: true) }
+        batchTask?.cancel()
+        batchTask = Task { await translateBatch(indices: slice, skipCached: true) }
     }
 
     private func translateAll() {
         let all = Array(chapters.indices)
-        Task { await translateBatch(indices: all, skipCached: false) }
+        batchTask?.cancel()
+        batchTask = Task { await translateBatch(indices: all, skipCached: false) }
     }
 
     private func translateBatch(indices: [Int], skipCached: Bool) async {
         BackgroundTranslateScheduler.syncPolicy(enabled: app.allowBackgroundTranslate)
         let total = indices.count
+        remainingBatchIndices = indices
+        defer {
+            batchProgressText = nil
+            app.activeBackgroundStatus = nil
+            remainingBatchIndices = []
+        }
         for (pos, idx) in indices.enumerated() {
-            guard chapters.indices.contains(idx) else { continue }
+            guard !Task.isCancelled, chapters.indices.contains(idx) else { break }
+            remainingBatchIndices = Array(indices.dropFirst(pos))
             inflateLazyChapterIfNeeded(index: idx)
             let chapter = chapters[idx]
             let cacheKey = TranslationContinue.cacheKey(chapterID: chapter.id, original: chapter.body)
             if skipCached, app.translatedChapters[cacheKey] != nil {
+                app.translatedChapterIDs.insert(chapter.id)
                 continue
             }
             batchProgressText = "Đang dịch chương \(pos + 1)/\(total)…"
@@ -940,8 +1086,6 @@ struct NovelReaderView: View {
             )
             if !ok { break }
         }
-        batchProgressText = nil
-        app.activeBackgroundStatus = nil
     }
 
     @discardableResult
@@ -972,11 +1116,12 @@ struct NovelReaderView: View {
                 return true
             }
 
+            guard !Task.isCancelled else { return false }
             let joined = translated.joined(separator: "\n\n")
             guard !joined.isEmpty, bodies.indices.contains(targetIdx) else { return true }
 
             // Smooth per-paragraph cross-dissolve replacement
-            if targetIdx == chapterIndex {
+            if targetIdx == chapterIndex && !reduceMotion {
                 withAnimation(.easeInOut(duration: 0.20)) {
                     for i in 0..<translated.count { paragraphOpacities[i] = 0.18 }
                 }
@@ -985,33 +1130,41 @@ struct NovelReaderView: View {
 
             bodies[targetIdx] = joined
             let key = TranslationContinue.cacheKey(chapterID: chapterID, original: originalRaw)
-            app.translatedChapters[key] = joined
+            app.markChapterTranslated(chapterID: chapterID, cacheKey: key, text: joined)
 
-            // Restore exact paragraph anchor using TextKit 2 character anchor lock
+            // Restore exact paragraph & TextKit 2 page anchor even when translated text expands
             if targetIdx == chapterIndex {
                 let lockedParagraph = min(anchorParagraph, max(translated.count - 1, 0))
-                let _ = CharacterAnchorLock.resolvedPageIndex(
-                    anchorOffset: oldOffset,
-                    fullText: joined,
-                    pageSize: CGSize(width: 340, height: 640),
-                    fontSize: CGFloat(fontScale),
-                    lineSpacing: CGFloat(lineSpacing)
-                )
+                let newOffset = CharacterAnchorLock.offsetFor(paragraphIndex: lockedParagraph, in: translated)
+                rebuildTextKitPages(anchorParagraph: lockedParagraph)
+                if !textKitPages.isEmpty {
+                    let resolved = CharacterAnchorLock.resolvedPageIndex(
+                        anchorOffset: max(newOffset, oldOffset > 0 ? newOffset : 0),
+                        fullText: joined,
+                        pageSize: readerViewportSize,
+                        fontSize: CGFloat(fontScale),
+                        lineSpacing: CGFloat(lineSpacing)
+                    )
+                    let byParagraph = CharacterAnchorLock.pageIndex(forParagraph: lockedParagraph, in: textKitPages)
+                    pageIndex = min(max(byParagraph, min(resolved, textKitPages.count - 1)), textKitPages.count - 1)
+                }
                 paragraphIndex = lockedParagraph
                 anchorID = NovelParagraphID.make(lockedParagraph)
                 scrollPosition.scrollTo(id: NovelParagraphID.make(lockedParagraph), anchor: .top)
-                withAnimation(.easeInOut(duration: 0.28)) {
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.28)) {
                     for i in 0..<translated.count { paragraphOpacities[i] = 1.0 }
                 }
             }
             persist()
             app.persistSoon()
             return true
+        } catch is CancellationError {
+            return false
         } catch let error as AIGatewayError {
-            app.showHUD(error.hudText)
+            app.showError(error.hudText)
             return false
         } catch {
-            app.showHUD("Không dịch được: \(error.localizedDescription)")
+            app.showError("Không dịch được: \(error.localizedDescription)")
             return false
         }
     }
@@ -1092,7 +1245,7 @@ struct NovelReaderView: View {
                 ? "Đã nạp \(record.displayName) (Tiếng Việt \(pct)%)"
                 : "Đã nạp \(record.displayName) · Cảnh báo thiếu dấu tiếng Việt (\(pct)%)")
         } catch {
-            app.showHUD("Không đọc được tệp font")
+            app.showError("Không đọc được tệp font .ttf/.otf.")
         }
     }
 
@@ -1121,10 +1274,13 @@ struct NovelReaderView: View {
             phoneticRules: app.phoneticRules,
             onParagraphChanged: { idx in
                 paragraphIndex = idx
+                if pageMode, !textKitPages.isEmpty {
+                    pageIndex = CharacterAnchorLock.pageIndex(forParagraph: idx, in: textKitPages)
+                }
                 scrollPosition.scrollTo(id: NovelParagraphID.make(idx), anchor: .center)
             },
             onError: { msg in
-                app.showHUD(msg)
+                app.showError(msg)
             }
         )
     }

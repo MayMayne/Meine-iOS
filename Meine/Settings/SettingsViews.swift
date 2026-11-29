@@ -9,55 +9,45 @@ struct SettingsRootView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("Cài đặt")
-                        .font(.system(.largeTitle, design: .serif, weight: .bold))
-                        .foregroundStyle(app.theme.inkColor)
-                        .padding(.top, 10)
-                        .progressiveReveal(index: 0)
-
+            List {
+                Section {
                     settingsRow(
                         symbol: "antenna.radiowaves.left.and.right",
-                        tooltip: "Quản lý danh mục Nguồn",
-                        detail: "\(app.sources.count) nguồn",
-                        index: 1
+                        title: "Nguồn",
+                        detail: "\(app.sources.count) nguồn"
                     ) { SourceManagerView() }
 
                     settingsRow(
                         symbol: "sparkles",
-                        tooltip: "Universal AI Gateway",
-                        detail: app.aiConfig.provider.title,
-                        index: 2
+                        title: "AI Gateway",
+                        detail: app.aiConfig.provider.title
                     ) { AIGatewaySettingsView() }
 
                     settingsRow(
                         symbol: "internaldrive",
-                        tooltip: "Bộ nhớ đệm & Dịch ngầm",
-                        detail: String(format: "%.1f GB", app.cacheQuotaGB),
-                        index: 3
+                        title: "Bộ nhớ đệm",
+                        detail: String(format: "%.1f GB", app.cacheQuotaGB)
                     ) { CacheQuotaView() }
 
                     settingsRow(
                         symbol: "archivebox",
-                        tooltip: "Sao lưu & Phục hồi (.meinebackup)",
-                        detail: ".meinebackup",
-                        index: 4
+                        title: "Sao lưu",
+                        detail: ".meinebackup"
                     ) { BackupRestoreView() }
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 32)
             }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
             .background(app.theme.backgroundColor.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle("Cài đặt")
+            .navigationBarTitleDisplayMode(.large)
         }
     }
 
     private func settingsRow<Dest: View>(
         symbol: String,
-        tooltip: String,
+        title: String,
         detail: String,
-        index: Int,
         @ViewBuilder dest: () -> Dest
     ) -> some View {
         NavigationLink {
@@ -66,28 +56,26 @@ struct SettingsRootView: View {
             HStack(spacing: 14) {
                 Image(systemName: symbol)
                     .symbolRenderingMode(.hierarchical)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(app.theme.activeColor)
-                    .frame(width: 52, height: 52)
-                    .background(app.theme.primaryColor.opacity(0.24), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+                    .frame(width: 38, height: 38)
+                    .background(app.theme.primaryColor.opacity(0.24), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                Text(detail)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(app.theme.secondaryInkColor)
+                Text(title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(app.theme.inkColor)
 
                 Spacer()
 
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
+                Text(detail)
+                    .font(.subheadline)
                     .foregroundStyle(app.theme.secondaryInkColor)
+                    .lineLimit(1)
             }
-            .padding(12)
-            .frame(minHeight: 74)
-            .liquidGlassCard(cornerRadius: 24, border: app.theme.hairlineBorderColor)
+            .padding(.vertical, 6)
+            .frame(minHeight: 48)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(tooltip), \(detail)")
-        .progressiveReveal(index: index)
+        .accessibilityLabel("\(title), \(detail)")
     }
 }
 
@@ -141,43 +129,73 @@ struct SourceManagerView: View {
                             Spacer()
                             if source.passwordProtected {
                                 Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
-                                    .foregroundStyle(isUnlocked ? app.theme.activeColor : .orange)
+                                    .foregroundStyle(isUnlocked ? app.theme.filledAccentColor : .orange)
                                     .accessibilityLabel(isUnlocked ? "Đã mở khóa" : "Đang khóa")
                             }
                         }
 
-                        HStack(spacing: 8) {
-                            Button("Đặt mật khẩu") {
+                        HStack(spacing: 10) {
+                            Button {
                                 passwordTarget = source.id
                                 passwordModeUnlock = false
                                 passwordDraft = ""
+                            } label: {
+                                Text("Mật khẩu")
+                                    .font(.footnote.weight(.medium))
+                                    .frame(minHeight: 36)
                             }
+                            .buttonStyle(.bordered)
+
                             if source.passwordProtected {
                                 if isUnlocked {
-                                    Button("Khóa lại") { app.lock(source.id) }
+                                    Button {
+                                        app.lock(source.id)
+                                    } label: {
+                                        Text("Khóa lại")
+                                            .font(.footnote.weight(.medium))
+                                            .frame(minHeight: 36)
+                                    }
+                                    .buttonStyle(.bordered)
                                 } else {
-                                    Button("Mở khóa") {
+                                    Button {
                                         passwordTarget = source.id
                                         passwordModeUnlock = true
                                         passwordDraft = ""
+                                    } label: {
+                                        Text("Mở khóa")
+                                            .font(.footnote.weight(.medium))
+                                            .frame(minHeight: 36)
                                     }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(app.theme.filledAccentColor)
+
                                     if BiometricAuth.isAvailable {
                                         Button {
                                             Task { _ = await app.unlockWithBiometrics(sourceID: source.id) }
                                         } label: {
                                             Image(systemName: BiometricAuth.symbolName)
+                                                .frame(minWidth: 36, minHeight: 36)
                                         }
+                                        .buttonStyle(.bordered)
                                         .accessibilityLabel("Mở bằng Face ID / Touch ID")
                                     }
                                 }
                             }
                             Spacer()
-                            Button("Xóa", role: .destructive) { app.removeSource(source.id) }
+                            Button(role: .destructive) {
+                                app.removeSource(source.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .frame(minWidth: 36, minHeight: 36)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel("Xóa nguồn \(source.name)")
                         }
-                        .font(.caption)
-                        .buttonStyle(.bordered)
                     }
                     .padding(.vertical, 6)
+                    .swipeActions(edge: .trailing) {
+                        Button("Xóa", role: .destructive) { app.removeSource(source.id) }
+                    }
                 }
             }
 
@@ -185,7 +203,7 @@ struct SourceManagerView: View {
                 Section("Thư mục cục bộ đã cấp quyền vĩnh viễn") {
                     ForEach(app.localBookmarks) { bm in
                         HStack {
-                            Image(systemName: "folder.fill").foregroundStyle(app.theme.activeColor)
+                            Image(systemName: "folder.fill").foregroundStyle(app.theme.filledAccentColor)
                             Text(bm.name).font(.subheadline)
                             Spacer()
                             Text("Bookmark Keychain").font(.caption2).foregroundStyle(.secondary)
@@ -227,7 +245,7 @@ struct SourceManagerView: View {
                 if passwordModeUnlock {
                     let ok = app.unlock(sourceID: id, password: text)
                     if ok { app.showHUD("Đã mở khóa nguồn") }
-                    else { app.showHUD("Sai mật khẩu nguồn") }
+                    else { app.showError("Sai mật khẩu nguồn.") }
                 } else if !text.isEmpty {
                     app.setPassword(text, sourceID: id)
                     app.showHUD("Đã khóa nguồn bằng PBKDF2-SHA256")
@@ -249,7 +267,7 @@ struct SourceManagerView: View {
                    let manifest = try? SourceImporter.decode(text) {
                     app.importManifest(manifest)
                 } else {
-                    app.showHUD("Không tải được nguồn từ mã QR")
+                    app.showError("Không tải được nguồn từ mã QR.")
                 }
             }
             return
@@ -257,7 +275,7 @@ struct SourceManagerView: View {
         if let manifest = try? SourceImporter.importQRPayload(trimmed) {
             app.importManifest(manifest)
         } else {
-            app.showHUD("Mã QR không phải định dạng nguồn Meine")
+            app.showError("Mã QR không phải định dạng nguồn Meine.")
         }
     }
 }
@@ -272,10 +290,33 @@ struct SourceImportSheet: View {
     @State private var showQR = false
     @State private var showFolder = false
     @State private var busy = false
+    @State private var inlineError: String?
 
     var body: some View {
         NavigationStack {
             Form {
+                if let inlineError {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(inlineError)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Button {
+                                self.inlineError = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Đóng thông báo lỗi")
+                        }
+                    }
+                }
+
                 Section("Nạp qua URL (GitHub / Gist / Cloudflare / VPS)") {
                     TextField("https://…/source.json", text: $urlText)
                         .textInputAutocapitalization(.never)
@@ -318,7 +359,7 @@ struct SourceImportSheet: View {
                         app.importManifest(manifest)
                         dismiss()
                     } else {
-                        app.showHUD("Tệp không phải nguồn Meine hợp lệ")
+                        inlineError = "Tệp không phải định dạng nguồn Meine hợp lệ."
                     }
                 }
             }
@@ -337,7 +378,7 @@ struct SourceImportSheet: View {
                         urlText = code
                         Task { await loadURL() }
                     } else {
-                        app.showHUD("Mã QR không hợp lệ")
+                        inlineError = "Mã QR không phải nguồn Meine hợp lệ."
                     }
                 }
             }
@@ -345,9 +386,10 @@ struct SourceImportSheet: View {
     }
 
     private func importDrivePublic() {
+        inlineError = nil
         let raw = driveFolderLink.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let folderID = DrivePublicResolver.folderID(from: raw) ?? (raw.count > 10 ? raw : nil) else {
-            app.showHUD("Không tìm thấy Folder ID Google Drive")
+            inlineError = "Không tìm thấy Folder ID Google Drive trong đường dẫn."
             return
         }
         let manifest = SourceManifest(
@@ -361,17 +403,22 @@ struct SourceImportSheet: View {
     }
 
     private func importJSON() {
+        inlineError = nil
         do {
             let manifest = try SourceImporter.importRawJSON(jsonText)
             app.importManifest(manifest)
             dismiss()
         } catch {
-            app.showHUD("JSON / YAML nguồn không hợp lệ")
+            inlineError = "JSON / YAML nguồn không hợp lệ. Kiểm tra trường id, name và cú pháp."
         }
     }
 
     private func paste() {
-        guard let text = UIPasteboard.general.string else { return }
+        inlineError = nil
+        guard let text = UIPasteboard.general.string else {
+            inlineError = "Clipboard hiện đang trống."
+            return
+        }
         jsonText = text
         if let manifest = ClipboardSourceDetector.detect(text) ?? (try? SourceImporter.importRawJSON(text)) {
             app.importManifest(manifest)
@@ -380,8 +427,9 @@ struct SourceImportSheet: View {
     }
 
     private func loadURL() async {
+        inlineError = nil
         guard let url = URL(string: urlText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            app.showHUD("URL không hợp lệ")
+            inlineError = "URL không hợp lệ."
             return
         }
         busy = true
@@ -391,7 +439,7 @@ struct SourceImportSheet: View {
             let http = response as? HTTPURLResponse
             let code = http?.statusCode ?? 0
             guard (200..<300).contains(code), let text = String(data: data, encoding: .utf8) else {
-                app.showHUD("Không tải được nguồn (HTTP \(code))")
+                inlineError = "Không tải được nguồn (HTTP \(code))."
                 return
             }
             var manifest = try SourceImporter.importRawJSON(text)
@@ -400,7 +448,7 @@ struct SourceImportSheet: View {
             app.importManifest(manifest)
             dismiss()
         } catch {
-            app.showHUD("Không tải được nguồn")
+            inlineError = "Không tải được nguồn: \(error.localizedDescription)"
         }
     }
 }
@@ -411,6 +459,7 @@ struct AIGatewaySettingsView: View {
     @Environment(AppModel.self) private var app
     @State private var testing = false
     @State private var testResult: String?
+    @State private var testFailed = false
 
     var body: some View {
         @Bindable var app = app
@@ -457,7 +506,7 @@ struct AIGatewaySettingsView: View {
             }
 
             Section {
-                Text("Minh bạch lỗi tuyệt đối: khi gặp HTTP 429 (Hết hạn ngạch), HTTP 401 (Sai API Key) hoặc mất kết nối Localhost, Meine dừng ngay và báo lỗi chi tiết — KHÔNG tự ý chuyển ngầm sang provider khác.")
+                Text("Minh bạch lỗi tuyệt đối: khi gặp HTTP 429 (Hết hạn ngạch), HTTP 401/403 (Sai API Key) hoặc mất kết nối Localhost, Meine dừng ngay và báo lỗi chi tiết — KHÔNG tự ý chuyển ngầm sang provider khác.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
@@ -478,7 +527,7 @@ struct AIGatewaySettingsView: View {
                 if let testResult {
                     Text(testResult)
                         .font(.footnote.weight(.medium))
-                        .foregroundStyle(app.theme.activeColor)
+                        .foregroundStyle(testFailed ? Color.orange : app.theme.filledAccentColor)
                 }
             }
         }
@@ -486,28 +535,36 @@ struct AIGatewaySettingsView: View {
     }
 
     private func quickPreset(_ label: String, _ kind: ProviderKind, _ url: String, _ model: String) -> some View {
-        Button(label) {
+        Button {
             HapticTap.selection()
             app.aiConfig.provider = kind
             app.aiConfig.baseURL = url
             app.aiConfig.model = model
+        } label: {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .frame(minHeight: 36)
         }
         .buttonStyle(.bordered)
-        .font(.caption)
     }
 
     private func runConnectionTest() async {
         app.applyAIConfig()
         testing = true
+        testFailed = false
         defer { testing = false }
         do {
             let msg = try await AIGatewayClient.shared.testConnection()
             testResult = msg
+            testFailed = false
         } catch let err as AIGatewayError {
             testResult = err.hudText
-            app.showHUD(err.hudText)
+            testFailed = true
+            app.showError(err.hudText)
         } catch {
             testResult = "Lỗi: \(error.localizedDescription)"
+            testFailed = true
+            app.showError(error.localizedDescription)
         }
     }
 }
@@ -549,7 +606,7 @@ struct CacheQuotaView: View {
 
             Section("Dịch hàng loạt chạy ngầm (BGProcessingTaskRequest)") {
                 Toggle("Cho phép dịch hàng loạt chạy ngầm", isOn: $app.allowBackgroundTranslate)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
                     .onChange(of: app.allowBackgroundTranslate) { _, on in
                         app.persistSoon()
                         BackgroundTranslateScheduler.syncPolicy(enabled: on)
@@ -583,7 +640,7 @@ struct BackupRestoreView: View {
             Section("Mã hóa AES-GCM-256 (.meinebackup)") {
                 SecureField("PIN sao lưu (tối thiểu 4 ký tự)", text: $pin)
                 Toggle("Kèm khóa API trong bản sao lưu", isOn: Bindable(app).includeSecretsInBackup)
-                    .tint(app.theme.activeColor)
+                    .tint(app.theme.filledAccentColor)
             }
 
             Section {
@@ -618,7 +675,7 @@ struct BackupRestoreView: View {
                     incomingData = data
                     showRestoreChoice = true
                 } else {
-                    app.showHUD("Không đọc được tệp sao lưu")
+                    app.showError("Không đọc được tệp sao lưu .meinebackup.")
                 }
             }
         }
@@ -637,7 +694,7 @@ struct BackupRestoreView: View {
 
     private func exportNow() {
         guard pin.count >= 4 else {
-            app.showHUD("PIN tối thiểu 4 ký tự")
+            app.showError("Mã PIN sao lưu cần tối thiểu 4 ký tự.")
             return
         }
         do {
@@ -648,20 +705,20 @@ struct BackupRestoreView: View {
             exportURL = url
             showShare = true
         } catch {
-            app.showHUD("Không xuất được bản sao lưu")
+            app.showError("Không xuất được bản sao lưu .meinebackup.")
         }
     }
 
     private func restore(_ data: Data, merge: Bool) {
         guard pin.count >= 4 else {
-            app.showHUD("Nhập mã PIN trước khi khôi phục")
+            app.showError("Nhập mã PIN trước khi khôi phục.")
             return
         }
         do {
             try app.restoreBackup(data, pin: pin, merge: merge)
             app.showHUD("Đã khôi phục toàn bộ hồ sơ")
         } catch {
-            app.showHUD("PIN sai hoặc tệp .meinebackup bị hỏng")
+            app.showError("Mã PIN sai hoặc tệp .meinebackup bị hỏng.")
         }
     }
 }

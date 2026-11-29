@@ -39,6 +39,8 @@ final class AppModel {
 
     var contexts: [String: StoryAIContext] = [:]
     var translatedChapters: [String: String] = [:]
+    var translatedChapterIDs: Set<String> = []
+    var pendingBackgroundTranslations: [PendingTranslationJob] = []
     var presets: [AIPresetTemplate] = []
     var phoneticRules: [PhoneticRule] = []
     var customFonts: [CustomFontRecord] = []
@@ -50,12 +52,31 @@ final class AppModel {
     var cacheQuotaGB: Double = 2
     var allowBackgroundTranslate = false
     var hudMessage: String?
+    var persistentErrorBanner: String?
     var activeBackgroundStatus: String?
     var pendingClipboard: SourceManifest?
     var aiConfig = AIGatewayConfig.empty
     var includeSecretsInBackup = false
 
+    // Shared background audio playback engine (survives navigating away from AudioPlayerView so Novel TTS ducking works)
+    let audioEngine = AudioPlaybackEngine()
+    var activeAudioSourceID: SourceID?
+    var activeAudioItem: CatalogItem?
+    var activeAudioQueue: [CatalogItem] = []
+    var activeAudioQueueIndex: Int = 0
+    var activeAudioRepeatMode: RepeatMode = .off
+    var activeAudioShuffle: Bool = false
+    var audioBands: [Float] = Array(repeating: 0, count: 10)
+    var audioBassBoost: Float = 0
+    var audioCrossfade: Double = 3
+    var audioReplayGainEnabled: Bool = true
+    var audioGaplessEnabled: Bool = true
+    var audioPreset: AudioEQPreset = .flat
+
+    private var didLoad = false
     private var didCheckETags = false
+    private var privateVaultLoaded = false
+    private var activeScopedURLs: [String: URL] = [:]
 
     init() {
         sources = [SampleCatalog.bundledManifest()]
@@ -139,6 +160,70 @@ final class AppModel {
         }
     }
 
+    /// Surfaces a persistent, user-dismissible error banner visible inside BOTH open drawers/sheets and the root shell.
+    /// Enforces strict Error Transparency (Section 9.1): critical API errors never vanish after 2s or hide behind sheets.
+    func showError(_ message: String) {
+        HapticTap.warning()
+        withAnimation(MeineMotion.quickState) {
+            persistentErrorBanner = message
+        }
+    }
+
+    func markChapterTranslated(chapterID: String, cacheKey: String, text: String) {
+        translatedChapters[cacheKey] = text
+        translatedChapterIDs.insert(chapterID)
+    }
+
+    func enqueueBackgroundTranslations(_ jobs: [PendingTranslationJob]) {
+        guard !jobs.isEmpty else { return }
+        let existingKeys = Set(pendingBackgroundTranslations.map { "\($0.storyID)|\($0.chapterID)" })
+        for job in jobs where !existingKeys.contains("\(job.storyID)|\(job.chapterID)") {
+            pendingBackgroundTranslations.append(job)
+        }
+        persistSoon()
+    }
+
+    func runBackgroundTranslationQueue() async -> Bool {
+        guard allowBackgroundTranslate, !pendingBackgroundTranslations.isEmpty else { return true }
+        while !pendingBackgroundTranslations.isEmpty && !Task.isCancelled {
+            let job = pendingBackgroundTranslations.first!
+            let key = TranslationContinue.cacheKey(chapterID: job.chapterID, original: job.originalText)
+            if translatedChapters[key] != nil {
+                translatedChapterIDs.insert(job.chapterID)
+                pendingBackgroundTranslations.removeFirst()
+                continue
+            }
+            let segments = job.originalText
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let input = segments.isEmpty ? [job.originalText] : segments
+            do {
+                let translated: [String]
+                switch job.engineModeRaw {
+                case "googleWeb":
+                    translated = try await NonAITranslator.translateGoogleWeb(input)
+                case "deepLFree":
+                    translated = try await NonAITranslator.translateDeepLFree(input, apiKey: aiConfig.deepLApiKey)
+                default:
+                    translated = try await AIGatewayClient.shared.translate(segments: input, context: context(for: job.storyID))
+                }
+                let joined = translated.joined(separator: "\n\n")
+                if !joined.isEmpty {
+                    markChapterTranslated(chapterID: job.chapterID, cacheKey: key, text: joined)
+                }
+                pendingBackgroundTranslations.removeFirst()
+                persistSoon()
+            } catch let err as AIGatewayError {
+                showError(err.hudText)
+                return false
+            } catch {
+                return false
+            }
+        }
+        return true
+    }
+
     func context(for storyID: String) -> StoryAIContext {
         contexts[storyID] ?? StoryAIContext.empty(storyID: storyID)
     }
@@ -199,9 +284,7 @@ final class AppModel {
     }
 
     func importLocalFolder(_ folderURL: URL) {
-        let accessing = folderURL.startAccessingSecurityScopedResource()
-        defer { if accessing { folderURL.stopAccessingSecurityScopedResource() } }
-
+        let accessed = folderURL.startAccessingSecurityScopedResource()
         if let bookmark = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
             let record = LocalFolderBookmark(
                 id: UUID().uuidString,
@@ -212,21 +295,46 @@ final class AppModel {
             localBookmarks.removeAll { $0.name == record.name }
             localBookmarks.append(record)
         }
-        let manifest = LocalFolderScanner.scanFolder(folderURL)
-        importManifest(manifest)
+        Task {
+            let manifest = await Task.detached(priority: .userInitiated) {
+                LocalFolderScanner.scanFolder(folderURL)
+            }.value
+            if accessed {
+                if let prev = activeScopedURLs[manifest.id.rawValue], prev != folderURL {
+                    prev.stopAccessingSecurityScopedResource()
+                }
+                activeScopedURLs[manifest.id.rawValue] = folderURL
+            }
+            importManifest(manifest)
+        }
     }
 
-    func rescanLocalBookmarks() {
-        for bookmark in localBookmarks {
-            var stale = false
-            guard let url = try? URL(resolvingBookmarkData: bookmark.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
-                continue
-            }
-            let manifest = LocalFolderScanner.scanFolder(url)
-            if let idx = sources.firstIndex(where: { $0.id == manifest.id }) {
-                sources[idx] = manifest
-            } else {
-                sources.append(manifest)
+    func rescanLocalBookmarksAsync() {
+        let bookmarks = localBookmarks
+        guard !bookmarks.isEmpty else { return }
+        Task {
+            for bookmark in bookmarks {
+                var stale = false
+                guard let url = try? URL(resolvingBookmarkData: bookmark.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+                    continue
+                }
+                let accessed = url.startAccessingSecurityScopedResource()
+                let manifest = await Task.detached(priority: .utility) {
+                    LocalFolderScanner.scanFolder(url)
+                }.value
+                if accessed {
+                    if let prev = activeScopedURLs[manifest.id.rawValue], prev != url {
+                        prev.stopAccessingSecurityScopedResource()
+                    }
+                    activeScopedURLs[manifest.id.rawValue] = url
+                }
+                if let idx = sources.firstIndex(where: { $0.id == manifest.id }) {
+                    var merged = manifest
+                    merged.passwordProtected = sources[idx].passwordProtected
+                    sources[idx] = merged
+                } else {
+                    sources.append(manifest)
+                }
             }
         }
     }
@@ -254,6 +362,9 @@ final class AppModel {
     }
 
     func removeSource(_ id: SourceID) {
+        if let scoped = activeScopedURLs.removeValue(forKey: id.rawValue) {
+            scoped.stopAccessingSecurityScopedResource()
+        }
         sources.removeAll { $0.id == id }
         unlocked.remove(id.rawValue)
         persistSoon()
@@ -310,6 +421,10 @@ final class AppModel {
             isPrivate: isPrivate
         )
         if isPrivate {
+            guard ensureSealedPrivateCollectionsLoaded() else {
+                showError("Không thể giải mã Kho Riêng Tư hiện có để lưu thêm danh sách mới.")
+                return
+            }
             privateCollections.insert(col, at: 0)
             privateVaultUnlocked = true
         } else {
@@ -320,8 +435,12 @@ final class AppModel {
     }
 
     func deleteCollection(_ col: VaultCollection) {
-        publicCollections.removeAll { $0.id == col.id }
-        privateCollections.removeAll { $0.id == col.id }
+        if col.isPrivate {
+            guard ensureSealedPrivateCollectionsLoaded() else { return }
+            privateCollections.removeAll { $0.id == col.id }
+        } else {
+            publicCollections.removeAll { $0.id == col.id }
+        }
         persistSoon()
     }
 
@@ -329,25 +448,30 @@ final class AppModel {
         if let pin, let hash = privateVaultPINHash {
             let ok = SourcePasswordHasher.verify(password: pin, stored: hash)
             if ok {
+                _ = ensureSealedPrivateCollectionsLoaded()
                 privateVaultUnlocked = true
-                loadSealedPrivateCollections()
                 showHUD("Đã mở khóa Kho Riêng Tư")
             }
             return ok
         }
+        guard BiometricAuth.isAvailable else {
+            return false
+        }
         let ok = await BiometricAuth.authenticate(reason: "Mở khóa Danh sách & Album Riêng tư trong Meine")
         if ok {
+            _ = ensureSealedPrivateCollectionsLoaded()
             privateVaultUnlocked = true
-            loadSealedPrivateCollections()
             showHUD("Đã mở khóa Kho Riêng Tư")
         }
         return ok
     }
 
     func setPrivateVaultPIN(_ pin: String) {
+        _ = ensureSealedPrivateCollectionsLoaded()
         privateVaultPINHash = SourcePasswordHasher.make(password: pin)
         privateVaultUnlocked = true
         persistSoon()
+        showHUD("Đã thiết lập mã PIN Kho Riêng Tư")
     }
 
     func lockPrivateVault() {
@@ -438,6 +562,9 @@ final class AppModel {
     // MARK: - Persistence & Encrypted Private Vault
 
     func loadPersisted() {
+        guard !didLoad else { return }
+        didLoad = true
+
         let dir = supportDir()
         if let data = try? Data(contentsOf: dir.appendingPathComponent("library.json")),
            let blob = try? JSONDecoder().decode(LibraryBlob.self, from: data) {
@@ -453,6 +580,8 @@ final class AppModel {
             publicCollections = blob.publicCollections ?? []
             contexts = Dictionary(uniqueKeysWithValues: blob.contexts.map { ($0.storyID, $0) })
             translatedChapters = blob.translatedChapters ?? [:]
+            translatedChapterIDs = Set(blob.translatedChapterIDs ?? [])
+            pendingBackgroundTranslations = blob.pendingBackgroundTranslations ?? []
             if !blob.presets.isEmpty { presets = blob.presets }
             phoneticRules = blob.phoneticRules ?? []
             customFonts = blob.customFonts ?? []
@@ -482,18 +611,32 @@ final class AppModel {
         if let data = KeychainStore.get(account: "local.bookmarks"),
            let saved = try? JSONDecoder().decode([LocalFolderBookmark].self, from: data) {
             localBookmarks = saved
-            rescanLocalBookmarks()
+            rescanLocalBookmarksAsync()
+        }
+
+        BackgroundTranslateScheduler.resumeHandler = { [weak self] in
+            guard let self else { return true }
+            return await self.runBackgroundTranslationQueue()
         }
     }
 
-    private func loadSealedPrivateCollections() {
+    /// Loads `private_vault.sealed` at most once per launch. Never overwrites an existing sealed file if unreadable.
+    @discardableResult
+    private func ensureSealedPrivateCollectionsLoaded() -> Bool {
+        if privateVaultLoaded { return true }
         let sealedURL = supportDir().appendingPathComponent("private_vault.sealed")
+        if !FileManager.default.fileExists(atPath: sealedURL.path) {
+            privateVaultLoaded = true
+            return true
+        }
         guard let sealed = try? Data(contentsOf: sealedURL),
               let plain = try? VaultCrypto.open(combined: sealed, key: VaultCrypto.devicePrivateVaultKey()),
               let decoded = try? JSONDecoder().decode([VaultCollection].self, from: plain) else {
-            return
+            return false
         }
         privateCollections = decoded
+        privateVaultLoaded = true
+        return true
     }
 
     func persistSoon() {
@@ -504,6 +647,8 @@ final class AppModel {
             publicCollections: publicCollections,
             contexts: Array(contexts.values),
             translatedChapters: translatedChapters,
+            translatedChapterIDs: Array(translatedChapterIDs),
+            pendingBackgroundTranslations: pendingBackgroundTranslations,
             presets: presets,
             phoneticRules: phoneticRules,
             customFonts: customFonts,
@@ -517,7 +662,7 @@ final class AppModel {
         if let data = try? JSONEncoder().encode(blob) {
             try? data.write(to: dir.appendingPathComponent("library.json"), options: .atomic)
         }
-        if privateVaultUnlocked || !privateCollections.isEmpty {
+        if privateVaultLoaded {
             if let plain = try? JSONEncoder().encode(privateCollections),
                let sealed = try? VaultCrypto.seal(plaintext: plain, key: VaultCrypto.devicePrivateVaultKey()) {
                 try? sealed.write(to: dir.appendingPathComponent("private_vault.sealed"), options: .atomic)
@@ -535,6 +680,7 @@ final class AppModel {
     }
 
     func makeBackup(pin: String) throws -> Data {
+        _ = ensureSealedPrivateCollectionsLoaded()
         let payload = MeineBackupPayload(
             schema: BackupCodec.schema,
             sources: sources,
@@ -555,6 +701,7 @@ final class AppModel {
     func restoreBackup(_ data: Data, pin: String, merge: Bool) throws {
         let payload = try BackupCodec.restore(data: data, pin: pin)
         if merge {
+            _ = ensureSealedPrivateCollectionsLoaded()
             for source in payload.sources { importManifest(source) }
             for snapshot in payload.progress { progressByKey[progressKey(snapshot.ref)] = snapshot }
             if let v = payload.vault {
@@ -576,6 +723,7 @@ final class AppModel {
             vault = payload.vault ?? []
             publicCollections = (payload.collections ?? []).filter { !$0.isPrivate }
             privateCollections = (payload.collections ?? []).filter { $0.isPrivate }
+            privateVaultLoaded = true
         }
         if let rules = payload.phoneticRules { phoneticRules = rules }
         theme.background = HSBColor(baseHex: payload.themeHex, saturation: payload.saturation, brightness: payload.brightness)
@@ -602,6 +750,8 @@ struct LibraryBlob: Codable {
     var publicCollections: [VaultCollection]?
     var contexts: [StoryAIContext]
     var translatedChapters: [String: String]?
+    var translatedChapterIDs: [String]?
+    var pendingBackgroundTranslations: [PendingTranslationJob]?
     var presets: [AIPresetTemplate]
     var phoneticRules: [PhoneticRule]?
     var customFonts: [CustomFontRecord]?

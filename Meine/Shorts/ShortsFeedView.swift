@@ -27,17 +27,21 @@ struct ShortsFeedView: View {
 
     var body: some View {
         GeometryReader { geo in
+            let insets = geo.safeAreaInsets
+            let size = CGSize(
+                width: geo.size.width + insets.leading + insets.trailing,
+                height: geo.size.height + insets.top + insets.bottom
+            )
             ZStack {
                 Color.black.ignoresSafeArea()
                 if items.isEmpty {
                     emptyView
                 } else {
-                    // Native iOS 18 vertical paging ScrollView (no 90-degree rotated TabView!)
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(spacing: 0) {
                             ForEach(items) { item in
-                                shortCard(item, size: geo.size)
-                                    .frame(width: geo.size.width, height: geo.size.height)
+                                shortCard(item, size: size, insets: insets)
+                                    .frame(width: size.width, height: size.height)
                                     .id(item.id)
                             }
                         }
@@ -45,13 +49,14 @@ struct ShortsFeedView: View {
                     }
                     .scrollTargetBehavior(.paging)
                     .scrollPosition(id: $activeID)
-                    .ignoresSafeArea()
                 }
 
-                topBar
+                topBar(safeTop: insets.top)
             }
+            .ignoresSafeArea()
         }
         .background(Color.black.ignoresSafeArea())
+        .enableInteractivePopBack()
         .preferredColorScheme(.dark)
         .toolbar(.hidden, for: .navigationBar)
         .statusBarHidden(true)
@@ -80,7 +85,7 @@ struct ShortsFeedView: View {
 
     // MARK: - Top Floating Controls
 
-    private var topBar: some View {
+    private func topBar(safeTop: CGFloat) -> some View {
         VStack {
             HStack {
                 IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
@@ -94,7 +99,7 @@ struct ShortsFeedView: View {
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 16)
-            .padding(.top, 8)
+            .padding(.top, max(safeTop, 12) + 4)
             Spacer()
         }
     }
@@ -109,20 +114,19 @@ struct ShortsFeedView: View {
         .foregroundStyle(.white.opacity(0.8))
     }
 
-    // MARK: - Single 9:16 Short Slot (Active = 1 AVPlayer; Neighbors = Lightweight Poster)
+    // MARK: - Single 9:16 Short Slot
 
-    private func shortCard(_ item: CatalogItem, size: CGSize) -> some View {
+    private func shortCard(_ item: CatalogItem, size: CGSize, insets: EdgeInsets) -> some View {
         let isCurrent = item.id == activeID
         return ZStack {
             if isCurrent && hasPlayableStream(item) {
                 ShortsVideoSurface(pool: pool)
-                    .ignoresSafeArea()
             } else {
                 staticPoster(item)
             }
 
             LinearGradient(
-                colors: [.black.opacity(0.28), .clear, .clear, .black.opacity(0.72)],
+                colors: [.black.opacity(0.28), .clear, .clear, .black.opacity(0.75)],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -145,10 +149,9 @@ struct ShortsFeedView: View {
                     rightActionRail(item)
                 }
                 .padding(.horizontal, 18)
-                .padding(.bottom, 16)
+                .padding(.bottom, 8)
 
-                // Ultra-thin 2pt interactive bottom scrub bar
-                bottomScrubBar(item, width: size.width)
+                bottomScrubBar(item, width: size.width, safeBottom: insets.bottom)
             }
         }
         .frame(width: size.width, height: size.height)
@@ -174,28 +177,25 @@ struct ShortsFeedView: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            if let cover = item.coverURL, let url = MediaLocator.url(for: cover) {
-                AsyncImage(url: url) { phase in
-                    if case .success(let image) = phase {
-                        image.resizable().scaledToFill()
-                    }
-                }
+            if item.coverURL != nil {
+                CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
             }
             VStack(spacing: 12) {
-                Image(systemName: item.symbol.contains(".") ? item.symbol : "rectangle.portrait")
-                    .font(.system(size: 56, weight: .ultraLight))
-                    .foregroundStyle(.white.opacity(0.82))
+                if item.coverURL == nil {
+                    Image(systemName: item.symbol.contains(".") ? item.symbol : "rectangle.portrait")
+                        .font(.system(size: 56, weight: .ultraLight))
+                        .foregroundStyle(.white.opacity(0.84))
+                }
                 if !hasPlayableStream(item) {
                     Text("Tập mẫu · Nạp nguồn video 9:16 để phát")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(.white.opacity(0.8))
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 7)
                         .background(.ultraThinMaterial, in: Capsule())
                 }
             }
         }
-        .ignoresSafeArea()
     }
 
     private func bottomInfoBlock(_ item: CatalogItem) -> some View {
@@ -208,13 +208,12 @@ struct ShortsFeedView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "rectangle.stack.fill").font(.caption2)
-                        Text("Tập \(ep)/\(total)")
-                            .font(.caption.weight(.bold))
+                        Text("Tập \(ep)/\(total)").font(.caption.weight(.bold))
                         Image(systemName: "chevron.up").font(.caption2)
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
                     .background(.ultraThinMaterial, in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -229,7 +228,7 @@ struct ShortsFeedView: View {
             if !item.subtitle.isEmpty {
                 Text(item.subtitle)
                     .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(.white.opacity(0.86))
                     .lineLimit(2)
             }
         }
@@ -241,11 +240,11 @@ struct ShortsFeedView: View {
         let likeCount = hearts[item.id, default: 0]
         let commentCount = commentsByItem[item.id, default: []].count
 
-        return VStack(spacing: 16) {
-            railButton(
+        return VStack(spacing: 14) {
+            ShortsRailButton(
                 symbol: isLiked ? "heart.fill" : "heart",
                 tint: isLiked ? Color.pink : .white,
-                label: "Thích",
+                tooltip: "Thích",
                 badge: likeCount > 0 ? "\(likeCount)" : nil
             ) {
                 HapticTap.medium()
@@ -258,28 +257,28 @@ struct ShortsFeedView: View {
                 }
             }
 
-            railButton(
+            ShortsRailButton(
                 symbol: "bubble.right.fill",
                 tint: .white,
-                label: "Bình luận",
+                tooltip: "Bình luận",
                 badge: commentCount > 0 ? "\(commentCount)" : nil
             ) {
                 commentsOpen = true
             }
 
-            railButton(
+            ShortsRailButton(
                 symbol: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
                 tint: app.inVault(sourceID: sourceID, item: item) ? Color(hex: "#8ECAE6") : .white,
-                label: "Lưu trữ",
+                tooltip: "Lưu vào Thư viện riêng",
                 badge: nil
             ) {
                 app.toggleVault(sourceID: sourceID, item: item)
             }
 
-            railButton(
+            ShortsRailButton(
                 symbol: "arrowshape.turn.up.right.fill",
                 tint: .white,
-                label: "Chia sẻ",
+                tooltip: "Chia sẻ",
                 badge: nil
             ) {
                 shareTitle = item.title
@@ -287,50 +286,31 @@ struct ShortsFeedView: View {
         }
     }
 
-    private func railButton(symbol: String, tint: Color, label: String, badge: String?, action: @escaping () -> Void) -> some View {
-        Button {
-            HapticTap.light()
-            action()
-        } label: {
-            VStack(spacing: 3) {
-                Image(systemName: symbol)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 46, height: 44)
-                    .background(.ultraThinMaterial.opacity(0.65), in: Circle())
-                if let badge {
-                    Text(badge)
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.white)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-    }
-
-    /// Ultra-thin 2pt bottom scrub bar hugging the bottom edge.
-    private func bottomScrubBar(_ item: CatalogItem, width: CGFloat) -> some View {
+    /// Ultra-thin 2pt visual bar backed by a full 44pt HIG touch target hugging the safe bottom edge.
+    private func bottomScrubBar(_ item: CatalogItem, width: CGFloat, safeBottom: CGFloat) -> some View {
         let fraction = item.id == activeID ? liveFraction(item) : savedFraction(item)
-        return ZStack(alignment: .leading) {
-            Rectangle().fill(.white.opacity(0.24)).frame(height: 2)
-            Rectangle()
-                .fill(Color(hex: "#8ECAE6"))
-                .frame(width: max(2, width * fraction), height: 2)
+        return VStack(spacing: 0) {
+            ZStack(alignment: .leading) {
+                Rectangle().fill(.white.opacity(0.26)).frame(height: 2)
+                Rectangle()
+                    .fill(Color(hex: "#8ECAE6"))
+                    .frame(width: max(2, width * fraction), height: 2)
+            }
+            .frame(height: 44, alignment: .bottom)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard item.id == activeID else { return }
+                        let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
+                        let total = max(item.duration ?? lengthFallback, 1)
+                        let target = ratio * total
+                        seconds = target
+                        pool.seek(target)
+                    }
+            )
+            Color.clear.frame(height: max(safeBottom, 4))
         }
-        .frame(height: 22, alignment: .bottom)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    guard item.id == activeID else { return }
-                    let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
-                    let total = max(item.duration ?? lengthFallback, 1)
-                    let target = ratio * total
-                    seconds = target
-                    pool.seek(target)
-                }
-        )
         .accessibilityLabel("Thanh tiến trình video ngắn")
     }
 
@@ -361,7 +341,7 @@ struct ShortsFeedView: View {
                                     .frame(maxWidth: .infinity, minHeight: 50)
                                     .background(
                                         isCurrent
-                                            ? Color(hex: "#219EBC")
+                                            ? app.theme.filledAccentColor
                                             : (completed ? Color.white.opacity(0.14) : Color.white.opacity(0.07)),
                                         in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                                     )
@@ -371,7 +351,7 @@ struct ShortsFeedView: View {
                                     )
                                 if completed {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 11))
+                                        .font(.caption2)
                                         .foregroundStyle(Color(hex: "#8ECAE6"))
                                         .padding(5)
                                 } else if inProgress {
@@ -403,7 +383,7 @@ struct ShortsFeedView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Local Comments Drawer
+    // MARK: - Local Comments Drawer (Keyboard-Friendly Medium + Large Detents)
 
     private var commentsSheet: some View {
         let currentKey = activeID ?? startID
@@ -425,7 +405,8 @@ struct ShortsFeedView: View {
                         commentDraft = ""
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: "#219EBC"))
+                    .tint(app.theme.filledAccentColor)
+                    .frame(minHeight: 44)
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 14)
@@ -438,7 +419,7 @@ struct ShortsFeedView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .presentationCornerRadius(28)
     }
 
@@ -570,6 +551,62 @@ struct ShortsFeedView: View {
     private func episodeLabel(_ item: CatalogItem) -> String {
         if let ep = item.episode { return "\(ep)" }
         return item.title
+    }
+}
+
+private struct ShortsRailButton: View {
+    var symbol: String
+    var tint: Color
+    var tooltip: String
+    var badge: String?
+    var action: () -> Void
+
+    @State private var showTip = false
+    @State private var suppressTap = false
+
+    var body: some View {
+        Button {
+            if suppressTap {
+                suppressTap = false
+                return
+            }
+            HapticTap.light()
+            action()
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: symbol)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 46, height: 46)
+                    .background(.ultraThinMaterial.opacity(0.65), in: Circle())
+                if let badge {
+                    Text(badge)
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tooltip)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                suppressTap = true
+                HapticTap.selection()
+                showTip = true
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    showTip = false
+                }
+            }
+        )
+        .popover(isPresented: $showTip, arrowEdge: .trailing) {
+            Text(tooltip)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .presentationCompactAdaptation(.popover)
+                .presentationBackground(.ultraThinMaterial)
+        }
     }
 }
 

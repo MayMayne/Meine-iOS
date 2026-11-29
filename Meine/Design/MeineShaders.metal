@@ -17,7 +17,6 @@ using namespace metal;
     float delta = maxC - minC;
     float sat = (maxC > 0.0001) ? (delta / maxC) : 0.0;
 
-    // Hue in [0, 360)
     float hue = 0.0;
     if (delta > 0.0001) {
         if (maxC == rgb.r) {
@@ -29,19 +28,15 @@ using namespace metal;
         }
     }
 
-    // Preserve human skin tones (warm peach/tan hues) and vivid colored panels
     bool isSkinHue = (hue >= 4.0 && hue <= 48.0) && (sat >= 0.12 && sat <= 0.72) && (maxC >= 0.25);
     float colorProtection = smoothstep(0.14, 0.34, sat);
     if (isSkinHue) {
         colorProtection = max(colorProtection, 0.88);
     }
 
-    // Invert luminance cleanly for monochrome / paper regions
     float3 inverted = float3(1.0) - rgb;
-    // Soften pure black inversion floor to calm OLED charcoal (#0C0E12)
     inverted = mix(float3(0.047, 0.055, 0.071), float3(0.94, 0.95, 0.97), inverted);
 
-    // For preserved color regions, gently dim peak highlights so they sit comfortably at night
     float3 preserved = rgb * 0.88;
     float3 target = mix(inverted, preserved, colorProtection);
     float3 finalRGB = mix(rgb, target, clamp(strength, 0.0, 1.0));
@@ -49,10 +44,10 @@ using namespace metal;
     return half4(half3(finalRGB * float(color.a)), color.a);
 }
 
-/// 5-tap GPU Unsharp Mask filter to crisp up scanned manga linework.
+/// 5-tap GPU Unsharp Mask filter with premultiplied-alpha preservation for crisp manga linework.
 [[ stitchable ]] half4 meineEnhanceSharpen(float2 position, SwiftUI::Layer layer, float amount) {
     half4 center = layer.sample(position);
-    if (amount <= 0.001) {
+    if (amount <= 0.001 || center.a <= 0.001h) {
         return center;
     }
 
@@ -62,12 +57,13 @@ using namespace metal;
     half4 w = layer.sample(position + float2(-1.0, 0.0));
 
     half4 blur = (n + s + e + w + center * 2.0h) / 6.0h;
-    half4 detail = center - blur;
-    half4 sharpened = center + detail * half(clamp(amount, 0.0, 2.2));
+    half3 centerStraight = center.rgb / max(center.a, 0.0001h);
+    half3 blurStraight = blur.rgb / max(blur.a, 0.0001h);
+    half3 detail = centerStraight - blurStraight;
+    half3 sharpened = clamp(centerStraight + detail * half(clamp(amount, 0.0, 2.2)), 0.0h, 1.0h);
 
-    // Mild micro-contrast enhancement for crisp black ink
-    half3 contrasted = clamp((sharpened.rgb - 0.5h) * half(1.0 + 0.14 * amount) + 0.5h, 0.0h, 1.0h);
-    return half4(contrasted, center.a);
+    half3 contrasted = clamp((sharpened - 0.5h) * half(1.0 + 0.14 * amount) + 0.5h, 0.0h, 1.0h);
+    return half4(contrasted * center.a, center.a);
 }
 
 /// 120fps Fluid Mesh Gradient Shader for Audio Player dynamic lyrics backdrop.
@@ -84,7 +80,6 @@ using namespace metal;
     float2 safeSize = max(size, float2(1.0, 1.0));
     float2 uv = position / safeSize;
 
-    // Gentle multi-harmonic domain warp for silky liquid silk motion
     float t = time * 0.28;
     float2 p = uv * 2.0 - 1.0;
 
@@ -99,7 +94,6 @@ using namespace metal;
     half3 botMix = mix(c2.rgb, c3.rgb, half(mX));
     half3 col = mix(topMix, botMix, half(mY));
 
-    // Subtle organic sheen wave
     float sheen = 0.06 * sin((warped.x + warped.y) * 5.0 - t * 1.4);
     col = clamp(col + half3(sheen), 0.02h, 0.96h);
 
