@@ -174,7 +174,7 @@ struct SourceManagerView: View {
                                             Task { _ = await app.unlockWithBiometrics(sourceID: source.id) }
                                         } label: {
                                             Image(systemName: BiometricAuth.symbolName)
-                                                .frame(minWidth: 36, minHeight: 36)
+                                                .frame(minWidth: 44, minHeight: 36)
                                         }
                                         .buttonStyle(.bordered)
                                         .accessibilityLabel("Mở bằng Face ID / Touch ID")
@@ -186,7 +186,7 @@ struct SourceManagerView: View {
                                 app.removeSource(source.id)
                             } label: {
                                 Image(systemName: "trash")
-                                    .frame(minWidth: 36, minHeight: 36)
+                                    .frame(minWidth: 44, minHeight: 36)
                             }
                             .buttonStyle(.bordered)
                             .accessibilityLabel("Xóa nguồn \(source.name)")

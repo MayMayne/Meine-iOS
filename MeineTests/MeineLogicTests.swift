@@ -328,4 +328,31 @@ final class MeineLogicTests: XCTestCase {
         let lastMapped = CharacterAnchorLock.pageIndex(forParagraph: longParagraphs.count - 1, in: pages)
         XCTAssertEqual(lastMapped, pages.count - 1)
     }
+
+    func testShortsSafeRequestedEndDoesNotOverflow() {
+        let total: Int64 = 12_000_000
+        let allToEnd = ShortsCachingResourceLoader.safeRequestedEnd(
+            startOffset: 2_000_000,
+            requestedLength: Int.max,
+            requestsAllToEnd: true,
+            totalLength: total
+        )
+        XCTAssertEqual(allToEnd, total)
+
+        let overflowSum = ShortsCachingResourceLoader.safeRequestedEnd(
+            startOffset: 4_000_000,
+            requestedLength: Int.max,
+            requestsAllToEnd: false,
+            totalLength: total
+        )
+        XCTAssertEqual(overflowSum, total)
+
+        let normalSlice = ShortsCachingResourceLoader.safeRequestedEnd(
+            startOffset: 0,
+            requestedLength: 65_536,
+            requestsAllToEnd: false,
+            totalLength: total
+        )
+        XCTAssertEqual(normalSlice, 65_536)
+    }
 }

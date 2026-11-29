@@ -60,6 +60,7 @@ final class AppModel {
 
     // Shared background audio playback engine (survives navigating away from AudioPlayerView so Novel TTS ducking works)
     let audioEngine = AudioPlaybackEngine()
+    var isInMediaPlayer = false
     var activeAudioSourceID: SourceID?
     var activeAudioItem: CatalogItem?
     var activeAudioQueue: [CatalogItem] = []
@@ -77,6 +78,68 @@ final class AppModel {
     private var didCheckETags = false
     private var privateVaultLoaded = false
     private var activeScopedURLs: [String: URL] = [:]
+
+    func tickBackgroundAudio(now: Date) {
+        guard activeAudioItem != nil, audioEngine.playing else { return }
+        audioEngine.tick(date: now, crossfade: audioCrossfade, replayGain: audioReplayGainEnabled)
+
+        if let deadline = sleepTimer.deadline {
+            let remaining = deadline.timeIntervalSince(now)
+            if remaining <= 0 {
+                audioEngine.pause()
+                sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
+                audioEngine.setSleepGain(1.0)
+                return
+            }
+            if remaining <= 60, sleepTimer.fadeStarted == nil {
+                sleepTimer.fadeStarted = now
+            }
+        }
+        let gain = SleepFade.gain(now: now, fadeStarted: sleepTimer.fadeStarted)
+        audioEngine.setSleepGain(gain)
+        if gain <= 0 {
+            audioEngine.pause()
+            return
+        }
+
+        if audioEngine.shouldAdvance {
+            audioEngine.shouldAdvance = false
+            advanceBackgroundAudio()
+        }
+    }
+
+    private func advanceBackgroundAudio() {
+        if sleepTimer.endOfTrack {
+            audioEngine.pause()
+            sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
+            return
+        }
+        if activeAudioRepeatMode == .one, let track = activeAudioItem {
+            audioEngine.play(item: track, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
+            return
+        }
+        guard !activeAudioQueue.isEmpty else {
+            audioEngine.pause()
+            return
+        }
+        let nextIdx = activeAudioQueueIndex + 1
+        let resolvedIdx: Int?
+        if activeAudioQueue.indices.contains(nextIdx) {
+            resolvedIdx = nextIdx
+        } else if activeAudioRepeatMode == .all {
+            resolvedIdx = 0
+        } else {
+            resolvedIdx = nil
+        }
+        guard let idx = resolvedIdx else {
+            audioEngine.pause()
+            return
+        }
+        activeAudioQueueIndex = idx
+        let nextTrack = activeAudioQueue[idx]
+        activeAudioItem = nextTrack
+        audioEngine.play(item: nextTrack, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
+    }
 
     init() {
         sources = [SampleCatalog.bundledManifest()]

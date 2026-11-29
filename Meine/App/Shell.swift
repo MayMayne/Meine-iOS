@@ -1,5 +1,26 @@
+import BackgroundTasks
 import SwiftUI
 import UIKit
+
+private final class BGTaskCompletionOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    private let task: BGProcessingTask
+
+    init(_ task: BGProcessingTask) {
+        self.task = task
+    }
+
+    func complete(success: Bool) {
+        lock.lock()
+        let shouldFinish = !completed
+        completed = true
+        lock.unlock()
+        if shouldFinish {
+            task.setTaskCompleted(success: success)
+        }
+    }
+}
 
 @main
 struct MeineApp: App {
@@ -7,14 +28,15 @@ struct MeineApp: App {
 
     init() {
         BackgroundTranslateScheduler.registerIfNeeded { task in
+            let once = BGTaskCompletionOnce(task)
             let work = Task {
                 let handler = await MainActor.run { BackgroundTranslateScheduler.resumeHandler }
                 let ok = await (handler?() ?? true)
-                task.setTaskCompleted(success: ok)
+                once.complete(success: ok)
             }
             task.expirationHandler = {
                 work.cancel()
-                task.setTaskCompleted(success: false)
+                once.complete(success: false)
             }
         }
     }
@@ -68,6 +90,13 @@ struct RootTabView: View {
         }
         .overlay(alignment: .top) { topBanners }
         .overlay(alignment: .bottom) { nowPlayingMiniBar }
+        .task(id: app.audioEngine.playing && !app.isInMediaPlayer && !showMiniPlayer) {
+            guard app.audioEngine.playing && !app.isInMediaPlayer && !showMiniPlayer else { return }
+            while !Task.isCancelled && app.audioEngine.playing && !app.isInMediaPlayer && !showMiniPlayer {
+                app.tickBackgroundAudio(now: Date())
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { detectClipboard() }
             if phase == .background || phase == .inactive { app.persistSoon() }
@@ -96,7 +125,7 @@ struct RootTabView: View {
 
     @ViewBuilder
     private var nowPlayingMiniBar: some View {
-        if let track = app.activeAudioItem, (app.audioEngine.playing || app.audioEngine.seconds > 0) {
+        if !app.isInMediaPlayer, !showMiniPlayer, let track = app.activeAudioItem, (app.audioEngine.playing || app.audioEngine.seconds > 0) {
             HStack(spacing: 12) {
                 Button {
                     HapticTap.light()
@@ -939,8 +968,8 @@ private struct SDUIParallaxBanner: View {
             .padding(18)
         }
         .frame(height: height)
-        .visualEffect { content, proxy in
-            if reduceMotion { return content.offset(y: 0) }
+        .visualEffect { [reduce = reduceMotion] content, proxy in
+            if reduce { return content.offset(y: 0) }
             let minY = proxy.frame(in: .scrollView).minY
             return content.offset(y: minY > 0 ? -minY * 0.14 : 0)
         }
@@ -955,18 +984,22 @@ struct PlayerHost: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
-        switch item.kind {
-        case .novel:
-            NovelReaderView(sourceID: sourceID, item: item)
-        case .manga:
-            MangaReaderView(sourceID: sourceID, item: item)
-        case .music:
-            AudioPlayerView(sourceID: sourceID, item: item)
-        case .cinema, .shortFilm:
-            CinemaPlayerView(sourceID: sourceID, item: item)
-        case .shorts:
-            ShortsFeedView(sourceID: sourceID, items: shorts, startID: item.id)
+        Group {
+            switch item.kind {
+            case .novel:
+                NovelReaderView(sourceID: sourceID, item: item)
+            case .manga:
+                MangaReaderView(sourceID: sourceID, item: item)
+            case .music:
+                AudioPlayerView(sourceID: sourceID, item: item)
+            case .cinema, .shortFilm:
+                CinemaPlayerView(sourceID: sourceID, item: item)
+            case .shorts:
+                ShortsFeedView(sourceID: sourceID, items: shorts, startID: item.id)
+            }
         }
+        .onAppear { app.isInMediaPlayer = true }
+        .onDisappear { app.isInMediaPlayer = false }
     }
 
     private var shorts: [CatalogItem] {
@@ -994,6 +1027,7 @@ struct MissingView: View {
 
 struct VaultView: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var filterKind: MediaKind? = nil
     @State private var showCreateCollection = false
     @State private var showImportPlaylist = false
@@ -1020,6 +1054,8 @@ struct VaultView: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
                 .padding(.bottom, app.activeAudioItem != nil ? 96 : 32)
+                .frame(maxWidth: sizeClass == .regular ? 820 : .infinity)
+                .frame(maxWidth: .infinity)
             }
             .background(app.theme.backgroundColor.ignoresSafeArea())
             .navigationTitle("Thư viện")
@@ -1482,6 +1518,7 @@ private struct PublicPlaylistShareSheet: View {
 
         NavigationStack {
             VStack(spacing: 18) {
+                SheetFeedbackBanner()
                 if let qr {
                     Image(uiImage: qr)
                         .interpolation(.none)

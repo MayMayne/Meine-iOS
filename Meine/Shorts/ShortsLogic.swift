@@ -138,16 +138,22 @@ enum ShortsPreloader {
             let clipped = data.prefix(byteBudget)
             guard !clipped.isEmpty else { return }
 
-            var totalLength: Int64 = Int64(clipped.count)
+            var validTotalLength: Int64?
             if let http = response as? HTTPURLResponse {
-                if let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                if http.statusCode == 206,
+                   let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
                    let slash = rangeHeader.split(separator: "/").last,
                    let parsedTotal = Int64(slash), parsedTotal > 0 {
-                    totalLength = parsedTotal
-                } else if http.statusCode == 200, http.expectedContentLength > 0 {
-                    totalLength = http.expectedContentLength
+                    validTotalLength = parsedTotal
+                } else if http.statusCode == 200,
+                          http.expectedContentLength > 0,
+                          Int64(data.count) >= http.expectedContentLength,
+                          Int64(clipped.count) == http.expectedContentLength {
+                    // Only cache HTTP 200 if the entire short fits inside the 2 MB budget
+                    validTotalLength = http.expectedContentLength
                 }
             }
+            guard let totalLength = validTotalLength, totalLength > 0 else { return }
             try clipped.write(to: dest, options: .atomic)
             try "\(totalLength)".write(to: metaFileURL(for: key), atomically: true, encoding: .utf8)
         } catch {
@@ -191,6 +197,21 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
         return comps.url
     }
 
+    /// Computes overflow-safe requested byte end in Int64 even when `requestsAllDataToEndOfResource` passes `Int.max`.
+    static func safeRequestedEnd(
+        startOffset: Int64,
+        requestedLength: Int,
+        requestsAllToEnd: Bool,
+        totalLength: Int64
+    ) -> Int64 {
+        let clampedStart = max(Int64(0), startOffset)
+        guard totalLength > clampedStart else { return clampedStart }
+        if requestsAllToEnd { return totalLength }
+        let len64 = max(Int64(0), Int64(requestedLength))
+        let (sum, overflow) = clampedStart.addingReportingOverflow(len64)
+        return overflow ? totalLength : min(totalLength, sum)
+    }
+
     func resourceLoader(
         _ resourceLoader: AVAssetResourceLoader,
         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
@@ -206,29 +227,35 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
             return true
         }
 
-        let start = Int(dataReq.requestedOffset)
-        let requestedEnd = min(Int(totalLength), start + dataReq.requestedLength)
-        guard requestedEnd > start else {
+        let start64 = max(Int64(0), dataReq.requestedOffset)
+        let requestedEnd64 = Self.safeRequestedEnd(
+            startOffset: start64,
+            requestedLength: dataReq.requestedLength,
+            requestsAllToEnd: dataReq.requestsAllDataToEndOfResource,
+            totalLength: totalLength
+        )
+        guard requestedEnd64 > start64 else {
             loadingRequest.finishLoading()
             return true
         }
 
         // Serve immediately from the preloaded 2MB disk prefix!
-        if start < cachedPrefix.count {
-            let prefixEnd = min(cachedPrefix.count, requestedEnd)
-            let slice = cachedPrefix.subdata(in: start..<prefixEnd)
+        let prefixCount64 = Int64(cachedPrefix.count)
+        if start64 < prefixCount64 {
+            let prefixEnd64 = min(prefixCount64, requestedEnd64)
+            let slice = cachedPrefix.subdata(in: Int(start64)..<Int(prefixEnd64))
             dataReq.respond(with: slice)
-            if prefixEnd >= requestedEnd {
+            if prefixEnd64 >= requestedEnd64 {
                 loadingRequest.finishLoading()
                 return true
             }
         }
 
         // Stream remaining bytes beyond the 2MB prefix incrementally in small network chunks
-        let netStart = max(start, cachedPrefix.count)
-        let netEnd = requestedEnd - 1
+        let netStart64 = max(start64, prefixCount64)
+        let netEnd64 = requestedEnd64 - 1
         var req = URLRequest(url: originalURL)
-        req.setValue("bytes=\(netStart)-\(netEnd)", forHTTPHeaderField: "Range")
+        req.setValue("bytes=\(netStart64)-\(netEnd64)", forHTTPHeaderField: "Range")
         guard let task = session?.dataTask(with: req) else {
             loadingRequest.finishLoading()
             return true

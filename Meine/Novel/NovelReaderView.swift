@@ -70,6 +70,9 @@ struct NovelReaderView: View {
     @State private var scrollPosition = ScrollPosition(edge: .top)
     @State private var scrollY: CGFloat = 0
     @State private var didRestore = false
+    @State private var epubEntries: [ZIPEntry]?
+    @State private var showTTSTip = false
+    @State private var suppressTTSTap = false
 
     init(sourceID: SourceID, item: CatalogItem) {
         self.sourceID = sourceID
@@ -774,6 +777,10 @@ struct NovelReaderView: View {
                     if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
                 }
                 Button {
+                    if suppressTTSTap {
+                        suppressTTSTap = false
+                        return
+                    }
                     HapticTap.medium()
                     if ttsDriver.isSpeaking {
                         ttsDriver.stop()
@@ -791,6 +798,25 @@ struct NovelReaderView: View {
                         .background(app.theme.filledAccentColor, in: Circle())
                 }
                 .accessibilityLabel(ttsDriver.isSpeaking ? "Dừng đọc" : "Bắt đầu đọc")
+                .simultaneousGesture(
+                    LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                        suppressTTSTap = true
+                        HapticTap.selection()
+                        showTTSTip = true
+                        Task {
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            showTTSTip = false
+                        }
+                    }
+                )
+                .popover(isPresented: $showTTSTip, arrowEdge: .bottom) {
+                    Text(ttsDriver.isSpeaking ? "Dừng đọc giọng nói" : "Bắt đầu đọc từ đoạn hiện tại")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .presentationCompactAdaptation(.popover)
+                        .presentationBackground(.ultraThinMaterial)
+                }
 
                 IconButton(systemName: "forward.frame", tooltip: "Đoạn sau") {
                     paragraphIndex = min(max(paragraphs.count - 1, 0), paragraphIndex + 1)
@@ -933,6 +959,9 @@ struct NovelReaderView: View {
 
     private func restore() {
         guard !didRestore else { return }
+        if let path = item.localArchivePath, path.lowercased().hasSuffix(".epub") {
+            epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: path))
+        }
         var loaded: [TextChapter]
         if !item.chapters.isEmpty {
             loaded = item.chapters
@@ -977,7 +1006,11 @@ struct NovelReaderView: View {
               bodies[index].isEmpty,
               let archivePath = item.localArchivePath,
               let entryPath = chapters[index].archiveEntryPath else { return }
-        if let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: URL(fileURLWithPath: archivePath)) {
+        let archiveURL = URL(fileURLWithPath: archivePath)
+        if epubEntries == nil {
+            epubEntries = try? ZIPStreamArchive.indexEntries(at: archiveURL)
+        }
+        if let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: archiveURL, cachedEntries: epubEntries) {
             chapters[index].body = body
             let key = TranslationContinue.cacheKey(chapterID: chapters[index].id, original: body)
             if let hit = app.translatedChapters[key] {

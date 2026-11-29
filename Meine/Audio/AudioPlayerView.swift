@@ -829,6 +829,7 @@ struct AudioPlayerView: View {
     private var shareCardSheet: some View {
         NavigationStack {
             VStack(spacing: 14) {
+                SheetFeedbackBanner()
                 Picker("Tỉ lệ thiệp", selection: $shareAspect) {
                     ForEach(LyricCardAspect.allCases) { ratio in
                         Text(ratio.title).tag(ratio)

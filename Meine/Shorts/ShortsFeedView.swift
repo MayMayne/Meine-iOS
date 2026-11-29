@@ -320,7 +320,7 @@ struct ShortsFeedView: View {
         let series = seriesItems
         return NavigationStack {
             ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 10) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 56), spacing: 10)], spacing: 10) {
                     ForEach(series) { row in
                         let isCurrent = row.id == activeID
                         let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: row))

@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Manages user-imported custom fonts (.ttf / .otf) via CoreText,
 /// verifying Vietnamese diacritics glyph coverage automatically and scaling with Dynamic Type.
@@ -67,16 +68,17 @@ enum CustomFontManager {
         return Double(supported) / Double(utf16.count)
     }
 
-    /// Resolves font scaled dynamically with user Dynamic Type preference (`relativeTo: .body`).
+    /// Resolves font scaled dynamically with user Dynamic Type preference (`UIFontMetrics` / `relativeTo: .body`).
     static func resolvedFont(choice: String, size: Double, fallbackDesign: Font.Design = .serif) -> Font {
         let clamped = max(11, size)
+        let scaledSystem = UIFontMetrics(forTextStyle: .body).scaledValue(for: clamped)
         switch choice {
         case "", "system-serif":
-            return .custom("NewYork-Regular", size: clamped, relativeTo: .body)
+            return .system(size: scaledSystem, weight: .regular, design: fallbackDesign)
         case "system-sans":
-            return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: clamped), weight: .regular, design: .default)
+            return .system(size: scaledSystem, weight: .regular, design: .default)
         case "system-rounded":
-            return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: clamped), weight: .regular, design: .rounded)
+            return .system(size: scaledSystem, weight: .regular, design: .rounded)
         case "Georgia":
             return .custom("Georgia", size: clamped, relativeTo: .body)
         case "Palatino":

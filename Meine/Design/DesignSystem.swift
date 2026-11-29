@@ -111,6 +111,9 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
 }
 
 final class PopEnablerController: UIViewController, UIGestureRecognizerDelegate {
+    private weak var previousDelegate: UIGestureRecognizerDelegate?
+    private weak var attachedNavigationController: UINavigationController?
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         enablePop()
@@ -121,10 +124,26 @@ final class PopEnablerController: UIViewController, UIGestureRecognizerDelegate 
         enablePop()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        restorePopDelegate()
+    }
+
     private func enablePop() {
-        guard let nav = navigationController else { return }
-        nav.interactivePopGestureRecognizer?.isEnabled = true
-        nav.interactivePopGestureRecognizer?.delegate = self
+        guard let nav = navigationController, let pop = nav.interactivePopGestureRecognizer else { return }
+        if pop.delegate !== self {
+            previousDelegate = pop.delegate
+            attachedNavigationController = nav
+        }
+        pop.isEnabled = true
+        pop.delegate = self
+    }
+
+    private func restorePopDelegate() {
+        guard let nav = attachedNavigationController ?? navigationController,
+              let pop = nav.interactivePopGestureRecognizer,
+              pop.delegate === self else { return }
+        pop.delegate = previousDelegate
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -136,6 +155,46 @@ extension View {
     /// Preserves iOS's native left-edge Interactive Pop Back gesture even when the system navigation bar is hidden.
     func enableInteractivePopBack() -> some View {
         background(InteractivePopEnabler().frame(width: 0, height: 0))
+    }
+}
+
+/// Reusable inline feedback strip for standard SwiftUI `.sheet` modals so HUD & persistent error messages
+/// are never obscured behind a presented sheet.
+struct SheetFeedbackBanner: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        if let errorText = app.persistentErrorBanner {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(errorText)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
+                Button {
+                    app.persistentErrorBanner = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đóng thông báo lỗi")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        } else if let hud = app.hudMessage {
+            Text(hud)
+                .font(.footnote.weight(.medium))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule()
+        }
     }
 }
 

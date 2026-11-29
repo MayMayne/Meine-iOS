@@ -180,9 +180,9 @@ enum EPUBTOCParser {
         }
     }
 
-    /// On-demand single-chapter inflation from an EPUB archive on disk.
-    static func loadChapterBody(entryPath: String, from epubURL: URL) -> String? {
-        guard let entries = try? ZIPStreamArchive.indexEntries(at: epubURL) else { return nil }
+    /// On-demand single-chapter inflation from an EPUB archive on disk, reusing cached CD entries when provided.
+    static func loadChapterBody(entryPath: String, from epubURL: URL, cachedEntries: [ZIPEntry]? = nil) -> String? {
+        guard let entries = cachedEntries ?? (try? ZIPStreamArchive.indexEntries(at: epubURL)) else { return nil }
         let clean = NovelPath.dropFragment(entryPath).lowercased()
         guard let match = entries.first(where: {
             $0.name.lowercased() == clean || $0.name.lowercased().hasSuffix("/" + clean)

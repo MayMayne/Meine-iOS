@@ -1,0 +1,358 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-29T14:15:00Z",
+  "title": "Design System: Meine iOS",
+  "extensions": {
+    "colorMeta": {
+      "pastel-sky": {
+        "role": "primary",
+        "displayName": "Pastel Sky",
+        "canonical": "#8ECAE6",
+        "tonalRamp": [
+          "oklch(24% 0.04 228)",
+          "oklch(34% 0.055 228)",
+          "oklch(46% 0.07 228)",
+          "oklch(58% 0.08 228)",
+          "oklch(70% 0.08 228)",
+          "oklch(80% 0.075 228)",
+          "oklch(89% 0.045 228)",
+          "oklch(96% 0.018 228)"
+        ]
+      },
+      "deep-cyan": {
+        "role": "primary",
+        "displayName": "Deep Cyan",
+        "canonical": "#219EBC",
+        "tonalRamp": [
+          "oklch(22% 0.06 218)",
+          "oklch(32% 0.085 218)",
+          "oklch(44% 0.105 218)",
+          "oklch(55% 0.115 218)",
+          "oklch(65% 0.11 218)",
+          "oklch(76% 0.085 218)",
+          "oklch(87% 0.045 218)",
+          "oklch(95% 0.018 218)"
+        ]
+      },
+      "ocean-teal-filled": {
+        "role": "primary",
+        "displayName": "Ocean Teal Filled (WCAG AA)",
+        "canonical": "#177A94",
+        "tonalRamp": [
+          "oklch(20% 0.055 218)",
+          "oklch(30% 0.075 218)",
+          "oklch(42% 0.09 218)",
+          "oklch(53% 0.095 218)",
+          "oklch(64% 0.085 218)",
+          "oklch(76% 0.065 218)",
+          "oklch(87% 0.035 218)",
+          "oklch(95% 0.015 218)"
+        ]
+      },
+      "snow-white": {
+        "role": "neutral",
+        "displayName": "Snow White",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(18% 0 0)",
+          "oklch(30% 0 0)",
+          "oklch(45% 0 0)",
+          "oklch(60% 0 0)",
+          "oklch(74% 0 0)",
+          "oklch(86% 0 0)",
+          "oklch(94% 0 0)",
+          "oklch(100% 0 0)"
+        ]
+      },
+      "ivory-pearl": {
+        "role": "neutral",
+        "displayName": "Ivory Pearl",
+        "canonical": "#FAFCFE",
+        "tonalRamp": [
+          "oklch(20% 0.008 235)",
+          "oklch(32% 0.01 235)",
+          "oklch(46% 0.01 235)",
+          "oklch(60% 0.01 235)",
+          "oklch(75% 0.008 235)",
+          "oklch(87% 0.006 235)",
+          "oklch(95% 0.004 235)",
+          "oklch(99% 0.003 235)"
+        ]
+      },
+      "oled-obsidian": {
+        "role": "neutral",
+        "displayName": "OLED Obsidian",
+        "canonical": "#000000",
+        "tonalRamp": [
+          "oklch(0% 0 0)",
+          "oklch(16% 0 0)",
+          "oklch(28% 0 0)",
+          "oklch(42% 0 0)",
+          "oklch(56% 0 0)",
+          "oklch(72% 0 0)",
+          "oklch(86% 0 0)",
+          "oklch(96% 0 0)"
+        ]
+      },
+      "charcoal-ink": {
+        "role": "neutral",
+        "displayName": "Charcoal Ink",
+        "canonical": "#1E1E1E",
+        "tonalRamp": [
+          "oklch(16% 0 0)",
+          "oklch(24% 0 0)",
+          "oklch(36% 0 0)",
+          "oklch(50% 0 0)",
+          "oklch(64% 0 0)",
+          "oklch(78% 0 0)",
+          "oklch(88% 0 0)",
+          "oklch(96% 0 0)"
+        ]
+      },
+      "frost-ink": {
+        "role": "neutral",
+        "displayName": "Frost Ink",
+        "canonical": "#F5F5F7",
+        "tonalRamp": [
+          "oklch(20% 0.004 265)",
+          "oklch(32% 0.004 265)",
+          "oklch(46% 0.004 265)",
+          "oklch(60% 0.004 265)",
+          "oklch(74% 0.004 265)",
+          "oklch(86% 0.004 265)",
+          "oklch(93% 0.003 265)",
+          "oklch(97% 0.002 265)"
+        ]
+      },
+      "warning-amber": {
+        "role": "secondary",
+        "displayName": "Warning Amber",
+        "canonical": "#FF9500",
+        "tonalRamp": [
+          "oklch(25% 0.08 68)",
+          "oklch(36% 0.11 68)",
+          "oklch(48% 0.14 68)",
+          "oklch(60% 0.16 68)",
+          "oklch(72% 0.175 68)",
+          "oklch(82% 0.14 68)",
+          "oklch(90% 0.08 68)",
+          "oklch(96% 0.03 68)"
+        ]
+      },
+      "midnight-slate": {
+        "role": "neutral",
+        "displayName": "Midnight Slate",
+        "canonical": "#0D131A",
+        "tonalRamp": [
+          "oklch(14% 0.015 245)",
+          "oklch(22% 0.02 245)",
+          "oklch(34% 0.024 245)",
+          "oklch(48% 0.024 245)",
+          "oklch(62% 0.02 245)",
+          "oklch(76% 0.016 245)",
+          "oklch(88% 0.01 245)",
+          "oklch(96% 0.005 245)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display Serif",
+        "purpose": "Native collapsing navigation bar titles and full-screen focus lyrics."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Contextual drawer titles, source headers, and major section landmarks."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Media card titles, queue rows, and TOC chapter headings."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Native inset-grouped settings, forms, and inline metadata."
+      },
+      "reading": {
+        "displayName": "Long-Form Reading Serif",
+        "purpose": "Novel reader body prose constrained to 720pt measure on iPad with custom .ttf/.otf support."
+      },
+      "label": {
+        "displayName": "Label & Tabular Metadata",
+        "purpose": "Filter pills, format badges, ratings, and monospaced playback timecodes."
+      }
+    },
+    "shadows": [
+      {
+        "name": "floating-capsule",
+        "value": "0 6px 14px rgba(0, 0, 0, 0.12)",
+        "purpose": "Floating Now Playing mini-bar, persistent error banners, and root HUD toasts."
+      },
+      {
+        "name": "hero-ambient",
+        "value": "0 8px 14px rgba(23, 122, 148, 0.16)",
+        "purpose": "Soft cyan-tinted grounding beneath SDUI Hero carousel cards."
+      },
+      {
+        "name": "vinyl-stage",
+        "value": "0 12px 22px rgba(0, 0, 0, 0.28)",
+        "purpose": "Physical separation beneath rotating album vinyl on dark and Fluid Mesh backdrops."
+      }
+    ],
+    "motion": [
+      {
+        "name": "reveal-curve",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1) 480ms",
+        "purpose": "Progressive Reveal (UI hien dan) blur-fade-rise entrance with capped 45ms/item stagger."
+      },
+      {
+        "name": "quick-state",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1) 220ms",
+        "purpose": "Chrome visibility toggles, filter selection, and tooltip/banner transitions."
+      },
+      {
+        "name": "drawer-spring",
+        "value": "spring(response: 0.38, dampingFraction: 0.86)",
+        "purpose": "Search expansion, half-to-full lyrics morph, and contextual sheet motion."
+      },
+      {
+        "name": "reduced-fade",
+        "value": "ease-out 180ms",
+        "purpose": "Automatic crossfade fallback whenever iOS Reduce Motion is enabled."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "compact-portrait",
+        "value": "375px"
+      },
+      {
+        "name": "compact-wide",
+        "value": "430px"
+      },
+      {
+        "name": "dual-page-spread",
+        "value": "700px"
+      },
+      {
+        "name": "ipad-regular",
+        "value": "768px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Icon-First Glass Button",
+      "kind": "button",
+      "refersTo": "icon-button",
+      "description": "44x44pt SF Symbol trigger with tactile press scale, light haptic, and long-press Liquid Glass tooltip.",
+      "html": "<button class=\"ds-icon-btn\" aria-label=\"Ma tran 12 mau HSB\"><svg width=\"20\" height=\"20\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"13.5\" cy=\"6.5\" r=\"1.5\"/><circle cx=\"17.5\" cy=\"10.5\" r=\"1.5\"/><circle cx=\"8.5\" cy=\"7.5\" r=\"1.5\"/><circle cx=\"6.5\" cy=\"12.5\" r=\"1.5\"/><path d=\"M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6Z\"/></svg></button>",
+      "css": ".ds-icon-btn { width: 44px; height: 44px; border-radius: 9999px; background: rgba(250,252,254,0.82); backdrop-filter: blur(18px); color: #1E1E1E; border: 0.75px solid rgba(30,30,30,0.10); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: transform 0.14s ease-out, background 0.22s cubic-bezier(0.16,1,0.3,1), color 0.22s; } .ds-icon-btn:hover { background: rgba(142,202,230,0.24); color: #177A94; } .ds-icon-btn:active { transform: scale(0.90); opacity: 0.72; } .ds-icon-btn:focus-visible { outline: 2px solid #177A94; outline-offset: 2px; }"
+    },
+    {
+      "name": "Selected Filter Pill",
+      "kind": "chip",
+      "refersTo": "pill-selected",
+      "description": "WCAG AA Ocean Teal Filled pill for active category and tag filters (44pt minimum height).",
+      "html": "<button class=\"ds-pill-active\" aria-pressed=\"true\">Tất cả</button>",
+      "css": ".ds-pill-active { min-height: 44px; padding: 10px 14px; border-radius: 9999px; background: #177A94; color: #FFFFFF; border: none; font: 600 12px/1.25 -apple-system, BlinkMacSystemFont, sans-serif; cursor: pointer; transition: transform 0.14s ease-out, filter 0.22s; } .ds-pill-active:hover { filter: brightness(1.08); } .ds-pill-active:active { transform: scale(0.96); } .ds-pill-active:focus-visible { outline: 2px solid #8ECAE6; outline-offset: 2px; }"
+    },
+    {
+      "name": "Unselected Filter Pill",
+      "kind": "chip",
+      "refersTo": "pill-default",
+      "description": "Ivory Pearl capsule filter pill with hairline border and Charcoal Ink label.",
+      "html": "<button class=\"ds-pill-default\" aria-pressed=\"false\">Tiểu thuyết</button>",
+      "css": ".ds-pill-default { min-height: 44px; padding: 10px 14px; border-radius: 9999px; background: #FAFCFE; color: #1E1E1E; border: 0.75px solid rgba(30,30,30,0.10); font: 500 12px/1.25 -apple-system, BlinkMacSystemFont, sans-serif; cursor: pointer; transition: background 0.22s, border-color 0.22s; } .ds-pill-default:hover { background: rgba(142,202,230,0.22); border-color: rgba(23,122,148,0.35); } .ds-pill-default:focus-visible { outline: 2px solid #177A94; outline-offset: 2px; }"
+    },
+    {
+      "name": "MediaCard",
+      "kind": "card",
+      "refersTo": "media-card",
+      "description": "24pt Liquid Glass media tile with cached cover art, Dynamic Type badges, and live bottom progress track.",
+      "html": "<article class=\"ds-media-card\"><div class=\"ds-media-cover\"><span class=\"ds-badge\">4K</span><div class=\"ds-progress\"><div class=\"ds-progress-fill\"></div></div></div><div class=\"ds-media-meta\"><div class=\"ds-media-title\">Mùa Mưa Tháng Bảy</div><div class=\"ds-media-sub\">Tiểu thuyết · 12 chương</div></div></article>",
+      "css": ".ds-media-card { width: 176px; padding: 12px; border-radius: 24px; background: rgba(250,252,254,0.84); backdrop-filter: blur(20px); border: 0.75px solid rgba(30,30,30,0.10); font-family: -apple-system, BlinkMacSystemFont, sans-serif; transition: transform 0.22s cubic-bezier(0.16,1,0.3,1); } .ds-media-card:hover { transform: translateY(-2px); } .ds-media-cover { position: relative; height: 116px; border-radius: 20px; background: linear-gradient(135deg, #8ECAE6, #177A94); padding: 10px; display: flex; flex-direction: column; justify-content: space-between; } .ds-badge { align-self: flex-start; padding: 3px 8px; border-radius: 9999px; background: rgba(0,0,0,0.45); color: #FFFFFF; font-size: 11px; font-weight: 700; } .ds-progress { height: 3.5px; border-radius: 9999px; background: rgba(255,255,255,0.28); overflow: hidden; } .ds-progress-fill { width: 62%; height: 100%; background: #8ECAE6; border-radius: 9999px; } .ds-media-meta { margin-top: 10px; } .ds-media-title { font-size: 14px; font-weight: 600; color: #1E1E1E; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .ds-media-sub { margin-top: 3px; font-size: 12px; color: rgba(30,30,30,0.74); }"
+    },
+    {
+      "name": "Liquid Glass Search Field",
+      "kind": "input",
+      "refersTo": "search-field",
+      "description": "Progressive-disclosure search field revealed inside HomeView on tapping the search icon.",
+      "html": "<div class=\"ds-search-wrap\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><circle cx=\"11\" cy=\"11\" r=\"8\"/><path d=\"m21 21-4.3-4.3\"/></svg><input class=\"ds-search-input\" type=\"search\" placeholder=\"Tìm phim, truyện, nhạc…\" /></div>",
+      "css": ".ds-search-wrap { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 20px; background: rgba(250,252,254,0.86); backdrop-filter: blur(20px); border: 0.75px solid rgba(30,30,30,0.10); color: rgba(30,30,30,0.74); } .ds-search-wrap:focus-within { border-color: #177A94; box-shadow: 0 0 0 3px rgba(142,202,230,0.35); } .ds-search-input { border: none; background: transparent; outline: none; flex: 1; font: 400 15px/1.4 -apple-system, BlinkMacSystemFont, sans-serif; color: #1E1E1E; }"
+    },
+    {
+      "name": "Persistent AI Error Banner",
+      "kind": "custom",
+      "refersTo": "error-banner",
+      "description": "Dismissible error banner mirrored inside open drawers and the root shell for strict HTTP 429/401/LAN transparency.",
+      "html": "<div class=\"ds-error-banner\" role=\"alert\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"#FF9500\"><path d=\"M12 2 1 21h22L12 2Zm1 14h-2v2h2v-2Zm0-6h-2v4h2v-4Z\"/></svg><span class=\"ds-error-text\">Hết hạn ngạch API (HTTP 429). Đã dừng ngay — hãy đổi provider thủ công.</span><button class=\"ds-error-close\" aria-label=\"Đóng thông báo lỗi\">×</button></div>",
+      "css": ".ds-error-banner { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 18px; background: rgba(255,149,0,0.14); backdrop-filter: blur(18px); border: 0.75px solid rgba(255,149,0,0.55); font: 500 13px/1.35 -apple-system, BlinkMacSystemFont, sans-serif; color: #1E1E1E; } .ds-error-text { flex: 1; } .ds-error-close { width: 44px; height: 44px; border: none; background: transparent; color: rgba(30,30,30,0.74); font-size: 20px; border-radius: 9999px; cursor: pointer; } .ds-error-close:hover { background: rgba(30,30,30,0.08); }"
+    },
+    {
+      "name": "Floating Now Playing Mini-Bar",
+      "kind": "nav",
+      "refersTo": "icon-button",
+      "description": "Translucent Liquid Glass audio bar floating above the 4-tab bar whenever background music is active.",
+      "html": "<div class=\"ds-now-playing\"><div class=\"ds-np-badge\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#177A94\" stroke-width=\"2.2\"><path d=\"M2 12h3l2-6 4 12 3-8 2 2h6\"/></svg></div><div class=\"ds-np-info\"><div class=\"ds-np-title\">Dạ Khúc Mưa Đêm</div><div class=\"ds-np-artist\">Meine Lossless</div></div><button class=\"ds-np-btn\" aria-label=\"Tạm dừng\">❚❚</button></div>",
+      "css": ".ds-now-playing { display: flex; align-items: center; gap: 12px; padding: 6px 8px 6px 12px; border-radius: 9999px; background: rgba(250,252,254,0.88); backdrop-filter: blur(22px); border: 0.75px solid rgba(30,30,30,0.10); box-shadow: 0 6px 14px rgba(0,0,0,0.12); font-family: -apple-system, BlinkMacSystemFont, sans-serif; } .ds-np-badge { width: 34px; height: 34px; border-radius: 9999px; background: rgba(142,202,230,0.28); display: flex; align-items: center; justify-content: center; } .ds-np-info { flex: 1; min-width: 0; } .ds-np-title { font-size: 13px; font-weight: 600; color: #1E1E1E; } .ds-np-artist { font-size: 11px; color: rgba(30,30,30,0.74); } .ds-np-btn { width: 44px; height: 44px; border-radius: 9999px; border: none; background: transparent; color: #1E1E1E; font-size: 14px; cursor: pointer; } .ds-np-btn:hover { background: rgba(142,202,230,0.24); color: #177A94; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Luminous Glass Sanctuary",
+    "overview": "Meine is a native iOS 18+ entertainment super-app uniting five distinct media environments—Text Novels, Manga/Webtoon, Lossless Audio with Dynamic Lyrics, Cinema, and Vertical 9:16 Shorts—inside one tranquil, progressively revealed workspace. Rather than confronting users with loud streaming carousels or dense toolbar labels, surfaces open quietly from an airy snow-white canvas (or any user-selected HSB tint down to pure OLED black) with calm blur-fade-rise staging (0.48s exponential ease-out) and floating .ultraThinMaterial Liquid Glass controls that appear only when invited.\n\nEvery interaction honors Apple Human Interface Guidelines and physical iOS gestures. Media artwork, prose, and film frames own the viewport edge-to-edge while deep utilities—10-band audiophile EQ, 12-color HSB tuning, 4-layer AI translation, TTS modulation, Metal manga filters, subtitles, and Danmaku—live inside contextual Liquid Glass drawers right inside each player. Global Settings stays deliberately locked to four top-level destinations so routine reading, listening, and watching remain effortless.",
+    "keyCharacteristics": [
+      "Icon-first chrome using SF Symbols 6 with hierarchical/palette rendering, light haptic confirmation on tap, and Liquid Glass Tooltips on long-press.",
+      "Progressive reveal (\"UI hiện dần\") entrance choreography with capped stagger and automatic crossfade fallback under Reduce Motion.",
+      "Dynamic 12-color HSB canvas engine paired with automatic WCAG Relative Luminance ink calculation (L > 0.5 -> Charcoal Ink, L <= 0.5 -> Frost Ink).",
+      "Translucent .ultraThinMaterial Liquid Glass capsules, cards, and contextual drawers shaped with continuous 18pt–28pt squircle corners and subtle hairline borders.",
+      "Uncompromising error transparency via persistent, dismissible banners rendered inside both open drawers and the root shell."
+    ],
+    "rules": [
+      {
+        "name": "The Relative Luminance Rule",
+        "body": "Text and icon ink never hardcode light or dark mode independently of the active HSB canvas; every surface computes L = 0.2126*R + 0.7152*G + 0.0722*B and switches strictly at L > 0.5.",
+        "section": "colors"
+      },
+      {
+        "name": "The WCAG Filled-Chip Rule",
+        "body": "White text on solid accent buttons and selected filter pills always uses Ocean Teal Filled (#177A94) rather than lighter Deep Cyan (#219EBC) or Pastel Sky (#8ECAE6).",
+        "section": "colors"
+      },
+      {
+        "name": "The Achromatic Purity Rule",
+        "body": "Selecting White, Black, or Gray in the 12-color HSB matrix locks saturation to 0 so adjusting brightness yields pure neutral luminance without red hue bleed.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Timecode Rule",
+        "body": "Every changing numeric readout—video/audio timecodes, sleep countdowns, EQ frequency gains, and reading percentages—uses .monospacedDigit() so digits never jitter horizontally during playback.",
+        "section": "typography"
+      },
+      {
+        "name": "The Dynamic Type Floor Rule",
+        "body": "Never declare fixed sub-11pt point sizes (9pt or 10pt); badges and metadata scale natively via .caption2 and UIFontMetrics.",
+        "section": "typography"
+      },
+      {
+        "name": "The Material-First Depth Rule",
+        "body": "Convey hierarchy first through .ultraThinMaterial translucency and 0.75pt hairline strokes (10% dark ink / 16% light ink); reserve drop shadows strictly for floating chrome above scrolling content or dark media stages.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do enforce a 44×44pt minimum touch target on every button, chip, trash icon, EQ slider band, and scrub bar across all screens and drawers.",
+      "Do compute foreground ink via RelativeLuminance.ink(for:) so every HSB background maintains crisp contrast in daylight and OLED night modes.",
+      "Do place deep media settings inside .contextualDrawer sheets within each player/reader and keep global Settings strictly to its 4 top-level rows.",
+      "Do surface critical AI Gateway, archive, or vault errors via app.showError(_:) persistent banners visible inside open sheets as well as the root shell.",
+      "Do honor accessibilityReduceMotion by converting blur-rise reveals, parallax offsets, Danmaku flight, and Fluid Mesh shaders into calm static or crossfade states.",
+      "Do preserve 24pt left/right edge deadzones and .enableInteractivePopBack() on full-bleed readers and video players."
+    ],
+    "donts": [
+      "Don't place white text on Pastel Sky (#8ECAE6) or light Deep Cyan (#219EBC) pills; always use Ocean Teal Filled (#177A94).",
+      "Don't wrap an entire player screen in a 60fps/120fps TimelineView; isolate animation clocks strictly to the Metal backdrop layer.",
+      "Don't add a 5th top-level row to global Settings or hide Theme/HSB inside Cache settings.",
+      "Don't silently switch AI providers on HTTP 429, 401/403, or unreachable LAN localhost—halt immediately and show the exact HTTP error.",
+      "Don't use sub-11pt fixed font sizes (9pt/10pt) or uncached AsyncImage inside scrolling media grids."
+    ]
+  }
+}

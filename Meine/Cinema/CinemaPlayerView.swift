@@ -68,6 +68,8 @@ struct CinemaPlayerView: View {
     @State private var pipWanted = false
     @State private var sleepEndOfEpisode = false
     @State private var hideWork: Task<Void, Never>?
+    @State private var showPlayTip = false
+    @State private var suppressPlayTap = false
 
     init(sourceID: SourceID, item: CatalogItem) {
         self.sourceID = sourceID
@@ -294,6 +296,10 @@ struct CinemaPlayerView: View {
                     armHide()
                 }
                 Button {
+                    if suppressPlayTap {
+                        suppressPlayTap = false
+                        return
+                    }
                     HapticTap.medium()
                     host.togglePlayPause()
                     armHide()
@@ -305,6 +311,25 @@ struct CinemaPlayerView: View {
                         .background(.ultraThinMaterial, in: Circle())
                 }
                 .accessibilityLabel(host.isPlaying ? "Tạm dừng" : "Phát")
+                .simultaneousGesture(
+                    LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                        suppressPlayTap = true
+                        HapticTap.selection()
+                        showPlayTip = true
+                        Task {
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            showPlayTip = false
+                        }
+                    }
+                )
+                .popover(isPresented: $showPlayTip, arrowEdge: .bottom) {
+                    Text(host.isPlaying ? "Tạm dừng phát phim" : "Phát phim")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .presentationCompactAdaptation(.popover)
+                        .presentationBackground(.ultraThinMaterial)
+                }
                 IconButton(systemName: "goforward.10", tooltip: "Tua tới 10 giây") {
                     let t = min(max(length, 1), seconds + 10)
                     host.seek(to: t)
@@ -611,6 +636,7 @@ struct CinemaPlayerView: View {
     private var openSubtitlesSheet: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
+                SheetFeedbackBanner()
                 HStack(spacing: 8) {
                     TextField("Tên phim tiếng Anh / tiếng Việt…", text: $openSubQuery)
                         .textFieldStyle(.roundedBorder)
