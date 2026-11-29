@@ -69,6 +69,85 @@ struct NovelVolume: Codable, Hashable, Sendable, Identifiable {
     var chapters: [TextChapter]
 }
 
+struct SourceDesignTheme: Codable, Hashable, Sendable {
+    var eyebrow: String?
+    var tagline: String?
+    var iconSymbol: String?
+    var accentHex: String?
+    var backgroundHex: String?
+    var surfaceHex: String?
+    var inkHex: String?
+    var fontStyle: String?       // "editorialSerif", "cleanSans", "rounded", "monoTech"
+    var cardStyle: String?       // "editorial", "glass", "compactList", "minimal"
+    var defaultLayout: String?   // "auto", "sdui", "editorial", "trackList", "grid2", "grid3"
+    var heroBannerURL: String?
+    var cornerRadius: Double?
+
+    init(
+        eyebrow: String? = nil,
+        tagline: String? = nil,
+        iconSymbol: String? = nil,
+        accentHex: String? = nil,
+        backgroundHex: String? = nil,
+        surfaceHex: String? = nil,
+        inkHex: String? = nil,
+        fontStyle: String? = nil,
+        cardStyle: String? = nil,
+        defaultLayout: String? = nil,
+        heroBannerURL: String? = nil,
+        cornerRadius: Double? = nil
+    ) {
+        self.eyebrow = eyebrow
+        self.tagline = tagline
+        self.iconSymbol = iconSymbol
+        self.accentHex = accentHex
+        self.backgroundHex = backgroundHex
+        self.surfaceHex = surfaceHex
+        self.inkHex = inkHex
+        self.fontStyle = fontStyle
+        self.cardStyle = cardStyle
+        self.defaultLayout = defaultLayout
+        self.heroBannerURL = heroBannerURL
+        self.cornerRadius = cornerRadius
+    }
+}
+
+enum MergedHomeTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
+    case shelf
+    case catalog
+    case gallery
+    case editorial
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .shelf: return "Kệ theo nguồn"
+        case .catalog: return "Danh mục nhanh"
+        case .gallery: return "Lưới triển lãm"
+        case .editorial: return "Tạp chí Xyris"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .shelf: return "Giữ từng hàng riêng cho mỗi nguồn kèm tìm kiếm chung"
+        case .catalog: return "Danh sách mảnh tốc độ cao, gắn nhãn nguồn rõ ràng"
+        case .gallery: return "Lưới bìa trực quan lọc nhanh theo loại media & nguồn"
+        case .editorial: return "Trình bày thẻ nổi 3D và tiêu đề Serif nổi bật"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .shelf: return "rectangle.stack"
+        case .catalog: return "list.bullet.rectangle"
+        case .gallery: return "square.grid.2x2"
+        case .editorial: return "sparkles.rectangle.stack"
+        }
+    }
+}
+
 struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var id: String
     var title: String
@@ -85,7 +164,9 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var chapters: [TextChapter]
     var pageURLs: [String]
     var lyrics: String?
+    var lyricsURL: String?
     var subtitles: String?
+    var subtitleURL: String?
     var duration: Double?
     var artist: String?
     var seriesID: String?
@@ -108,7 +189,9 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         chapters: [TextChapter] = [],
         pageURLs: [String] = [],
         lyrics: String? = nil,
+        lyricsURL: String? = nil,
         subtitles: String? = nil,
+        subtitleURL: String? = nil,
         duration: Double? = nil,
         artist: String? = nil,
         seriesID: String? = nil,
@@ -130,7 +213,9 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         self.chapters = chapters
         self.pageURLs = pageURLs
         self.lyrics = lyrics
+        self.lyricsURL = lyricsURL
         self.subtitles = subtitles
+        self.subtitleURL = subtitleURL
         self.duration = duration
         self.artist = artist
         self.seriesID = seriesID
@@ -140,7 +225,8 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, subtitle, kind, symbol, streamURL, coverURL, rating, badge, tags, mirrors
-        case localArchivePath, chapters, pageURLs, lyrics, subtitles, duration, artist, seriesID, episode, episodeTotal
+        case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, subtitles, subtitleURL
+        case duration, artist, seriesID, episode, episodeTotal
     }
 
     init(from decoder: Decoder) throws {
@@ -160,7 +246,9 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         chapters = try c.decodeIfPresent([TextChapter].self, forKey: .chapters) ?? []
         pageURLs = try c.decodeIfPresent([String].self, forKey: .pageURLs) ?? []
         lyrics = try c.decodeIfPresent(String.self, forKey: .lyrics)
+        lyricsURL = try c.decodeIfPresent(String.self, forKey: .lyricsURL)
         subtitles = try c.decodeIfPresent(String.self, forKey: .subtitles)
+        subtitleURL = try c.decodeIfPresent(String.self, forKey: .subtitleURL)
         duration = try c.decodeIfPresent(Double.self, forKey: .duration)
         artist = try c.decodeIfPresent(String.self, forKey: .artist)
         seriesID = try c.decodeIfPresent(String.self, forKey: .seriesID)

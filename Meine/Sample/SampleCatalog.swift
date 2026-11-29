@@ -4,19 +4,42 @@ enum SampleCatalog {
     static func bundledManifest() -> SourceManifest {
         SourceManifest(
             id: SourceID(rawValue: "meine.demo"),
-            name: "Meine",
-            version: "2.0",
+            name: "Meine Studio",
+            version: "2.1",
             updateURL: nil,
             passwordProtected: false,
+            design: SourceDesignTheme(
+                eyebrow: "DECENTRALIZED · 5 NATIVE ENGINES",
+                tagline: "Nguồn mẫu minh họa khả năng tự do thiết kế SDUI & phong cách Editorial hiện dần.",
+                iconSymbol: "sparkles",
+                accentHex: "#177A94",
+                fontStyle: "editorialSerif",
+                cardStyle: "editorial",
+                defaultLayout: "sdui",
+                cornerRadius: 22
+            ),
             upstreams: [UpstreamDescriptor(id: "local", kind: .local, config: .object(["path": .string("bundle")]))],
             mirrors: [],
             home: SDUINode.vStack(children: [
-                .hero(itemIDs: ["film-song-bien", "novel-gio", "music-mua-nhe"], aspectRatio: 1.72),
+                .editorialHeader(
+                    eyebrow: "MEINE STUDIO · 8 SAMPLES",
+                    title: "Một không gian cho mọi trải nghiệm đọc, nghe & xem",
+                    subtitle: "Mỗi nguồn sở hữu thiết kế SDUI riêng độc lập — chuyển nguồn phía trên hoặc bật Gộp nguồn khi cần tìm chung.",
+                    align: "leading"
+                ),
+                .deckCarousel(itemIDs: ["film-song-bien", "novel-gio", "music-mua-nhe", "manga-mua", "short-01"]),
+                .statBar(items: [
+                    SDUIStatItem(label: "TRÌNH PHÁT", value: "5 Native"),
+                    SDUIStatItem(label: "AUDIO", value: "Lossless · LRC"),
+                    SDUIStatItem(label: "GPU", value: "Metal 120Hz")
+                ]),
                 .hStack(children: [
                     .segmentedPills(categories: ["Tất cả", "Truyện chữ", "Truyện tranh", "Nhạc", "Phim", "Shorts"]),
                     .filterSheetTrigger(label: "Lọc", tags: ["Cổ phong", "Lossless", "Webtoon", "9:16"])
                 ], spacing: 10),
+                .sectionHeader(indexLabel: "[01]", title: "Nổi bật hôm nay", subtitle: "Chọn bất kỳ nội dung nào để kiểm thử 5 trình đọc/phát native"),
                 .parallaxBanner(itemID: "manga-mua", height: 126),
+                .sectionHeader(indexLabel: "[02]", title: "Danh mục mẫu", subtitle: nil),
                 .grid(columns: 2, children: [
                     .mediaCard(itemID: "novel-gio"),
                     .mediaCard(itemID: "manga-mua"),
@@ -25,7 +48,7 @@ enum SampleCatalog {
                     .mediaCard(itemID: "film-short-lantern"),
                     .mediaCard(itemID: "short-01")
                 ])
-            ], spacing: 16),
+            ], spacing: 18),
             catalog: items
         )
     }

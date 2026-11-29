@@ -70,5 +70,16 @@
 	</array>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>app.meine.oauth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>meine</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

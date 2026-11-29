@@ -57,12 +57,43 @@ final class AppModel {
     var activeBackgroundStatus: String?
     var pendingClipboard: SourceManifest?
     var aiConfig = AIGatewayConfig.empty
+    var aiProviders: [AIProviderInstance] = []
+    var activeAIProviderID: String?
+    var activeTTSProviderID: String?
     var includeSecretsInBackup = false
+
+    // Isolated per-source workspace vs user-opted Merged Hub with fixed templates
+    var activeHomeSourceID: String?
+    var isMergedHome = false
+    var mergedTemplate: MergedHomeTemplate = .shelf
+    var mergedSourceIDs: Set<String> = []
+
+    var activeAIProviderLabel: String {
+        if let active = aiProviders.first(where: { $0.id == activeAIProviderID }) {
+            return active.label
+        }
+        return aiConfig.provider.title
+    }
+
+    var selectedHomeSource: SourceManifest? {
+        if let id = activeHomeSourceID, let found = visibleSources.first(where: { $0.id.rawValue == id }) {
+            return found
+        }
+        return visibleSources.first
+    }
+
+    var effectiveMergedSources: [SourceManifest] {
+        let vis = visibleSources
+        if mergedSourceIDs.isEmpty { return vis }
+        let picked = vis.filter { mergedSourceIDs.contains($0.id.rawValue) }
+        return picked.isEmpty ? vis : picked
+    }
 
     // Shared background audio playback engine (survives navigating away from AudioPlayerView so Novel TTS ducking works)
     let audioEngine = AudioPlaybackEngine()
     var isInMediaPlayer = false
     var isAudioPlayerVisible = false
+    var presentMiniPlayer = false
     var activeAudioSourceID: SourceID?
     var activeAudioItem: CatalogItem?
     var activeAudioQueue: [CatalogItem] = []
@@ -349,27 +380,49 @@ final class AppModel {
     // MARK: - Sources, ETag Refresh, Local Bookmarks & Biometric Lock
 
     func importManifest(_ manifest: SourceManifest) {
-        if let index = sources.firstIndex(where: { $0.id == manifest.id }) {
-            var merged = manifest
-            merged.passwordProtected = sources[index].passwordProtected || manifest.passwordProtected
+        var cleanManifest = manifest
+        cleanManifest.catalog = MediaFolderGrouper.repairLegacyCatalog(manifest.catalog, sourceID: manifest.id.rawValue)
+
+        if let index = sources.firstIndex(where: { $0.id == cleanManifest.id }) {
+            var merged = cleanManifest
+            merged.passwordProtected = sources[index].passwordProtected || cleanManifest.passwordProtected
+            if merged.design == nil { merged.design = sources[index].design }
             sources[index] = merged
         } else {
-            sources.append(manifest)
+            sources.append(cleanManifest)
         }
+        // Automatically focus the newly imported source in its own isolated space
+        activeHomeSourceID = cleanManifest.id.rawValue
+        isMergedHome = false
         persistSoon()
-        showHUD("Đã nạp nguồn \(manifest.name)")
+        showHUD("Đã nạp nguồn \(cleanManifest.name)")
 
         // Hydrate any dynamic upstreams (Google Drive Public, REST, Scraper) in background
-        if !manifest.upstreams.isEmpty {
+        if !cleanManifest.upstreams.isEmpty {
             Task {
-                let hydrated = await UpstreamRunner.hydrate(manifest)
-                if hydrated.catalog.count > manifest.catalog.count,
-                   let idx = sources.firstIndex(where: { $0.id == hydrated.id }) {
-                    sources[idx] = hydrated
-                    persistSoon()
-                }
+                await rehydrateSource(cleanManifest.id)
             }
         }
+    }
+
+    func rehydrateSource(_ sourceID: SourceID) async {
+        guard let current = sources.first(where: { $0.id == sourceID }),
+              !current.upstreams.isEmpty else { return }
+        let hydrated = await UpstreamRunner.hydrate(current)
+        if !hydrated.catalog.isEmpty,
+           let idx = sources.firstIndex(where: { $0.id == hydrated.id }) {
+            var updated = hydrated
+            updated.design = sources[idx].design ?? hydrated.design
+            updated.passwordProtected = sources[idx].passwordProtected
+            sources[idx] = updated
+            persistSoon()
+        }
+    }
+
+    func updateSourceDesign(_ design: SourceDesignTheme?, for sourceID: SourceID) {
+        guard let idx = sources.firstIndex(where: { $0.id == sourceID }) else { return }
+        sources[idx].design = design
+        persistSoon()
     }
 
     func importLocalFolder(_ folderURL: URL) {
@@ -624,20 +677,93 @@ final class AppModel {
         return true
     }
 
-    // MARK: - Search
+    // MARK: - Search (Per-Source or Scoped Merged Sources)
 
-    func search(_ query: String) -> [(SourceID, CatalogItem)] {
+    func search(_ query: String, scopeSourceIDs: Set<String>? = nil) -> [(SourceID, CatalogItem)] {
         let needle = query.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
         guard !needle.isEmpty else { return [] }
+        let pool: [SourceManifest]
+        if let scope = scopeSourceIDs, !scope.isEmpty {
+            pool = visibleSources.filter { scope.contains($0.id.rawValue) }
+        } else {
+            pool = visibleSources
+        }
         var rows: [(SourceID, CatalogItem)] = []
-        for source in visibleSources {
+        for source in pool {
             for item in source.catalog {
-                let hay = "\(item.title) \(item.subtitle) \(item.artist ?? "") \(item.tags.joined(separator: " "))"
+                let hay = "\(item.title) \(item.subtitle) \(item.artist ?? "") \(item.badge ?? "") \(source.name) \(item.tags.joined(separator: " "))"
                     .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
                 if hay.contains(needle) { rows.append((source.id, item)) }
             }
         }
         return rows
+    }
+
+    // MARK: - Multi-Provider AI Manager (Open Minis Architecture)
+
+    func upsertAIProvider(_ instance: AIProviderInstance, setActiveIfFirst: Bool) {
+        if let idx = aiProviders.firstIndex(where: { $0.id == instance.id }) {
+            aiProviders[idx] = instance
+        } else {
+            aiProviders.append(instance)
+        }
+        if setActiveIfFirst {
+            if !instance.vendor.isTTSOnly && activeAIProviderID == nil {
+                activeAIProviderID = instance.id
+            } else if instance.vendor.isTTSOnly && activeTTSProviderID == nil {
+                activeTTSProviderID = instance.id
+            }
+        }
+        syncActiveAIProviderToGateway()
+        persistSoon()
+    }
+
+    func deleteAIProvider(_ id: String) {
+        aiProviders.removeAll { $0.id == id }
+        AIProviderSecretVault.delete(instanceID: id)
+        if activeAIProviderID == id {
+            activeAIProviderID = aiProviders.first(where: { !$0.vendor.isTTSOnly && $0.isEnabled })?.id
+        }
+        if activeTTSProviderID == id {
+            activeTTSProviderID = aiProviders.first(where: { $0.vendor.isTTSOnly && $0.isEnabled })?.id
+        }
+        syncActiveAIProviderToGateway()
+        persistSoon()
+    }
+
+    func selectActiveAIProvider(_ id: String) {
+        guard aiProviders.contains(where: { $0.id == id }) else { return }
+        activeAIProviderID = id
+        syncActiveAIProviderToGateway()
+        persistSoon()
+    }
+
+    func selectActiveTTSProvider(_ id: String) {
+        guard aiProviders.contains(where: { $0.id == id }) else { return }
+        activeTTSProviderID = id
+        persistSoon()
+    }
+
+    func syncActiveAIProviderToGateway() {
+        if let active = aiProviders.first(where: { $0.id == activeAIProviderID }) {
+            let secret = AIProviderSecretVault.load(instanceID: active.id)
+            let cred = active.authMode == .keyless ? "" : secret.effectiveCredential
+            let useBearer = (active.authMode == .oauthPKCE || active.authMode == .oauthDeviceCode || active.authMode == .manualBearer)
+                && !(active.vendor == .openRouter && !secret.apiKey.isEmpty)
+            aiConfig = AIGatewayConfig(
+                provider: active.vendor.gatewayKind,
+                baseURL: active.baseURL,
+                model: active.selectedModel,
+                apiKey: cred,
+                deepLApiKey: aiConfig.deepLApiKey,
+                ttsVoiceID: active.ttsVoiceID,
+                useBearerAuth: useBearer,
+                appendV1Suffix: active.appendV1Suffix,
+                azureHeaderMode: active.azureHeaderMode,
+                customUserAgent: active.customUserAgent
+            )
+            applyAIConfig()
+        }
     }
 
     func applyAIConfig() {
@@ -658,11 +784,20 @@ final class AppModel {
         if let data = try? Data(contentsOf: dir.appendingPathComponent("library.json")),
            let blob = try? JSONDecoder().decode(LibraryBlob.self, from: data) {
             if !blob.sources.isEmpty {
-                sources = blob.sources
-                // Keep bundled sample upgraded to v2 if user only has v1 demo
-                if let demoIdx = sources.firstIndex(where: { $0.id.rawValue == "meine.demo" && $0.version == "1.0" }) {
-                    sources[demoIdx] = SampleCatalog.bundledManifest()
+                var migratedSources = blob.sources
+                // Keep bundled sample upgraded to v2.1 editorial showcase
+                if let demoIdx = migratedSources.firstIndex(where: { $0.id.rawValue == "meine.demo" && ($0.version == "1.0" || $0.version == "2.0") }) {
+                    migratedSources[demoIdx] = SampleCatalog.bundledManifest()
                 }
+                // Automatically repair legacy Google Drive catalogs (pair stray LRC/SRT items + upgrade fast usercontent URLs)
+                for idx in migratedSources.indices {
+                    let repaired = MediaFolderGrouper.repairLegacyCatalog(
+                        migratedSources[idx].catalog,
+                        sourceID: migratedSources[idx].id.rawValue
+                    )
+                    migratedSources[idx].catalog = repaired
+                }
+                sources = migratedSources
             }
             progressByKey = Dictionary(uniqueKeysWithValues: blob.progress.map { (progressKey($0.ref), $0) })
             vault = blob.vault
@@ -679,6 +814,13 @@ final class AppModel {
             if let lName = blob.lyricFontName { theme.lyricFontName = lName }
             cacheQuotaGB = blob.cacheQuotaGB
             allowBackgroundTranslate = blob.allowBackgroundTranslate
+            if let providers = blob.aiProviders { aiProviders = providers }
+            activeAIProviderID = blob.activeAIProviderID
+            activeTTSProviderID = blob.activeTTSProviderID
+            activeHomeSourceID = blob.activeHomeSourceID
+            isMergedHome = blob.isMergedHome ?? false
+            mergedTemplate = blob.mergedTemplate ?? .shelf
+            mergedSourceIDs = Set(blob.mergedSourceIDs ?? [])
         }
 
         CustomFontManager.registerAllSaved(customFonts)
@@ -688,6 +830,32 @@ final class AppModel {
            let config = try? JSONDecoder().decode(AIGatewayConfig.self, from: data) {
             aiConfig = config
             Task { await AIGatewayClient.shared.setConfig(config) }
+            // Migrate legacy single AI config into Manage Providers list on first upgrade
+            if aiProviders.isEmpty && (!config.apiKey.isEmpty || config.baseURL != AIGatewayConfig.empty.baseURL) {
+                let vendor: AIProviderVendor = {
+                    switch config.provider {
+                    case .gemini: return .gemini
+                    case .claude: return .anthropic
+                    case .elevenLabs: return .elevenLabs
+                    case .azureSpeech: return .azureSpeech
+                    case .localPiper, .localKokoro, .localXTTS: return .localTTS
+                    default: return .openAI
+                    }
+                }()
+                let migrated = AIProviderInstance(
+                    vendor: vendor,
+                    authMode: config.apiKey.isEmpty ? .keyless : .apiKey,
+                    baseURL: config.baseURL,
+                    selectedModel: config.model,
+                    ttsVoiceID: config.ttsVoiceID
+                )
+                AIProviderSecretVault.save(AIProviderSecret(apiKey: config.apiKey), instanceID: migrated.id)
+                aiProviders = [migrated]
+                activeAIProviderID = migrated.id
+            }
+        }
+        if !aiProviders.isEmpty {
+            syncActiveAIProviderToGateway()
         }
         if let data = KeychainStore.get(account: "source.passwords"),
            let map = try? JSONDecoder().decode([String: PasswordHash].self, from: data) {
@@ -745,7 +913,14 @@ final class AppModel {
             customFontName: theme.customFontName,
             lyricFontName: theme.lyricFontName,
             cacheQuotaGB: cacheQuotaGB,
-            allowBackgroundTranslate: allowBackgroundTranslate
+            allowBackgroundTranslate: allowBackgroundTranslate,
+            aiProviders: aiProviders,
+            activeAIProviderID: activeAIProviderID,
+            activeTTSProviderID: activeTTSProviderID,
+            activeHomeSourceID: activeHomeSourceID,
+            isMergedHome: isMergedHome,
+            mergedTemplate: mergedTemplate,
+            mergedSourceIDs: Array(mergedSourceIDs)
         )
         let dir = supportDir()
         if let data = try? JSONEncoder().encode(blob) {
@@ -849,6 +1024,13 @@ struct LibraryBlob: Codable {
     var lyricFontName: String?
     var cacheQuotaGB: Double
     var allowBackgroundTranslate: Bool
+    var aiProviders: [AIProviderInstance]?
+    var activeAIProviderID: String?
+    var activeTTSProviderID: String?
+    var activeHomeSourceID: String?
+    var isMergedHome: Bool?
+    var mergedTemplate: MergedHomeTemplate?
+    var mergedSourceIDs: [String]?
 }
 
 @MainActor

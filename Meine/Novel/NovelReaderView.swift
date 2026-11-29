@@ -119,6 +119,7 @@ struct NovelReaderView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
         .statusBarHidden(!chromeVisible)
         .contextualDrawer(isPresented: $showChapters) { chapterDrawer }
@@ -624,6 +625,37 @@ struct NovelReaderView: View {
 
             if translateMode == .aiGateway {
                 Divider()
+                let llmProviders = app.aiProviders.filter { !$0.vendor.isTTSOnly && $0.isEnabled }
+                if !llmProviders.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Provider đang dùng (\(app.activeAIProviderLabel))")
+                            .font(.subheadline.weight(.semibold))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(llmProviders) { prov in
+                                    let on = app.activeAIProviderID == prov.id
+                                    Button {
+                                        HapticTap.selection()
+                                        app.selectActiveAIProvider(prov.id)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: prov.vendor.symbol)
+                                                .font(.caption2)
+                                            Text(prov.label)
+                                                .font(.caption.weight(on ? .semibold : .medium))
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .frame(minHeight: 38)
+                                        .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
+                                        .foregroundStyle(on ? .white : app.theme.inkColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
                 // Layer 2: Presets & Dual Prompt
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Lớp 2 · Văn phong & Presets")

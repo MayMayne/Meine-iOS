@@ -124,6 +124,7 @@ struct MangaReaderView: View {
         .enableInteractivePopBack()
         .statusBarHidden(!chromeVisible)
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         .contextualDrawer(isPresented: $modeDrawer) { modeDrawerContent }
         .contextualDrawer(isPresented: $zoneDrawer) { zoneDrawerContent }
         .contextualDrawer(isPresented: $filterDrawer) { filterDrawerContent }

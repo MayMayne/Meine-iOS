@@ -10,13 +10,19 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
     var config: JSONValue
 }
 
-struct SourceManifest: Codable, Sendable, Equatable {
+struct SDUIStatItem: Codable, Hashable, Sendable {
+    var label: String
+    var value: String
+}
+
+struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
     var id: SourceID
     var name: String
     var version: String
     var updateURL: URL?
     var etag: String?
     var passwordProtected: Bool
+    var design: SourceDesignTheme?
     var upstreams: [UpstreamDescriptor]
     var mirrors: [URL]
     var home: SDUINode?
@@ -29,6 +35,7 @@ struct SourceManifest: Codable, Sendable, Equatable {
         updateURL: URL? = nil,
         etag: String? = nil,
         passwordProtected: Bool = false,
+        design: SourceDesignTheme? = nil,
         upstreams: [UpstreamDescriptor] = [],
         mirrors: [URL] = [],
         home: SDUINode? = nil,
@@ -40,6 +47,7 @@ struct SourceManifest: Codable, Sendable, Equatable {
         self.updateURL = updateURL
         self.etag = etag
         self.passwordProtected = passwordProtected
+        self.design = design
         self.upstreams = upstreams
         self.mirrors = mirrors
         self.home = home
@@ -47,7 +55,7 @@ struct SourceManifest: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, version, updateURL, etag, passwordProtected, upstreams, mirrors, home, catalog
+        case id, name, version, updateURL, etag, passwordProtected, design, upstreams, mirrors, home, catalog
     }
 
     init(from decoder: Decoder) throws {
@@ -58,6 +66,7 @@ struct SourceManifest: Codable, Sendable, Equatable {
         updateURL = try c.decodeIfPresent(URL.self, forKey: .updateURL)
         etag = try c.decodeIfPresent(String.self, forKey: .etag)
         passwordProtected = try c.decodeIfPresent(Bool.self, forKey: .passwordProtected) ?? false
+        design = try c.decodeIfPresent(SourceDesignTheme.self, forKey: .design)
         upstreams = try c.decodeIfPresent([UpstreamDescriptor].self, forKey: .upstreams) ?? []
         mirrors = try c.decodeIfPresent([URL].self, forKey: .mirrors) ?? []
         home = try c.decodeIfPresent(SDUINode.self, forKey: .home)
@@ -72,19 +81,28 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
     case scroll(axis: String, child: SDUINode)
     case glassCard(children: [SDUINode], cornerRadius: Double?)
     case text(value: String)
+    case styledText(value: String, style: String?, colorHex: String?)
     case symbol(name: String)
     case mediaCard(itemID: String)
     case hero(itemIDs: [String], aspectRatio: Double?)
+    case deckCarousel(itemIDs: [String])
+    case editorialHeader(eyebrow: String?, title: String, subtitle: String?, align: String?)
+    case sectionHeader(indexLabel: String?, title: String, subtitle: String?)
+    case trackList(itemIDs: [String], showArtwork: Bool?)
+    case statBar(items: [SDUIStatItem])
+    case bannerCard(title: String, subtitle: String?, imageURL: String?, badge: String?, itemID: String?)
     case parallaxBanner(itemID: String, height: Double?)
     case segmentedPills(categories: [String])
     case filterSheetTrigger(label: String, tags: [String])
     case grid(columns: Int, children: [SDUINode])
+    case divider
     case spacer
     case unknown(type: String)
 
     private enum CodingKeys: String, CodingKey {
         case type, children, child, spacing, axis, cornerRadius, value, name
         case itemID, itemIDs, aspectRatio, height, categories, label, tags, columns
+        case eyebrow, title, subtitle, align, indexLabel, showArtwork, items, style, colorHex, imageURL, badge
     }
 
     init(from decoder: Decoder) throws {
@@ -118,6 +136,12 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
             )
         case "text":
             self = .text(value: try box.decodeIfPresent(String.self, forKey: .value) ?? "")
+        case "styledText", "StyledText":
+            self = .styledText(
+                value: try box.decodeIfPresent(String.self, forKey: .value) ?? "",
+                style: try box.decodeIfPresent(String.self, forKey: .style),
+                colorHex: try box.decodeIfPresent(String.self, forKey: .colorHex)
+            )
         case "symbol":
             self = .symbol(name: try box.decodeIfPresent(String.self, forKey: .name) ?? "circle")
         case "mediaCard", "MediaCard":
@@ -126,6 +150,36 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
             self = .hero(
                 itemIDs: try box.decodeIfPresent([String].self, forKey: .itemIDs) ?? [],
                 aspectRatio: try box.decodeIfPresent(Double.self, forKey: .aspectRatio)
+            )
+        case "deckCarousel", "DeckCarousel", "CardDeck":
+            self = .deckCarousel(itemIDs: try box.decodeIfPresent([String].self, forKey: .itemIDs) ?? [])
+        case "editorialHeader", "EditorialHeader":
+            self = .editorialHeader(
+                eyebrow: try box.decodeIfPresent(String.self, forKey: .eyebrow),
+                title: try box.decodeIfPresent(String.self, forKey: .title) ?? "",
+                subtitle: try box.decodeIfPresent(String.self, forKey: .subtitle),
+                align: try box.decodeIfPresent(String.self, forKey: .align)
+            )
+        case "sectionHeader", "SectionHeader":
+            self = .sectionHeader(
+                indexLabel: try box.decodeIfPresent(String.self, forKey: .indexLabel),
+                title: try box.decodeIfPresent(String.self, forKey: .title) ?? "",
+                subtitle: try box.decodeIfPresent(String.self, forKey: .subtitle)
+            )
+        case "trackList", "TrackList":
+            self = .trackList(
+                itemIDs: try box.decodeIfPresent([String].self, forKey: .itemIDs) ?? [],
+                showArtwork: try box.decodeIfPresent(Bool.self, forKey: .showArtwork)
+            )
+        case "statBar", "StatBar":
+            self = .statBar(items: try box.decodeIfPresent([SDUIStatItem].self, forKey: .items) ?? [])
+        case "bannerCard", "BannerCard":
+            self = .bannerCard(
+                title: try box.decodeIfPresent(String.self, forKey: .title) ?? "",
+                subtitle: try box.decodeIfPresent(String.self, forKey: .subtitle),
+                imageURL: try box.decodeIfPresent(String.self, forKey: .imageURL),
+                badge: try box.decodeIfPresent(String.self, forKey: .badge),
+                itemID: try box.decodeIfPresent(String.self, forKey: .itemID)
             )
         case "parallaxBanner", "ParallaxBanner":
             self = .parallaxBanner(
@@ -145,6 +199,8 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
                 columns: min(6, max(1, cols)),
                 children: try box.decodeIfPresent([SDUINode].self, forKey: .children) ?? []
             )
+        case "divider", "Divider":
+            self = .divider
         case "spacer":
             self = .spacer
         default:
@@ -177,6 +233,11 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
         case .text(let value):
             try box.encode("text", forKey: .type)
             try box.encode(value, forKey: .value)
+        case .styledText(let value, let style, let colorHex):
+            try box.encode("styledText", forKey: .type)
+            try box.encode(value, forKey: .value)
+            try box.encodeIfPresent(style, forKey: .style)
+            try box.encodeIfPresent(colorHex, forKey: .colorHex)
         case .symbol(let name):
             try box.encode("symbol", forKey: .type)
             try box.encode(name, forKey: .name)
@@ -187,6 +248,34 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
             try box.encode("hero", forKey: .type)
             try box.encode(itemIDs, forKey: .itemIDs)
             try box.encodeIfPresent(aspectRatio, forKey: .aspectRatio)
+        case .deckCarousel(let itemIDs):
+            try box.encode("deckCarousel", forKey: .type)
+            try box.encode(itemIDs, forKey: .itemIDs)
+        case .editorialHeader(let eyebrow, let title, let subtitle, let align):
+            try box.encode("editorialHeader", forKey: .type)
+            try box.encodeIfPresent(eyebrow, forKey: .eyebrow)
+            try box.encode(title, forKey: .title)
+            try box.encodeIfPresent(subtitle, forKey: .subtitle)
+            try box.encodeIfPresent(align, forKey: .align)
+        case .sectionHeader(let indexLabel, let title, let subtitle):
+            try box.encode("sectionHeader", forKey: .type)
+            try box.encodeIfPresent(indexLabel, forKey: .indexLabel)
+            try box.encode(title, forKey: .title)
+            try box.encodeIfPresent(subtitle, forKey: .subtitle)
+        case .trackList(let itemIDs, let showArtwork):
+            try box.encode("trackList", forKey: .type)
+            try box.encode(itemIDs, forKey: .itemIDs)
+            try box.encodeIfPresent(showArtwork, forKey: .showArtwork)
+        case .statBar(let items):
+            try box.encode("statBar", forKey: .type)
+            try box.encode(items, forKey: .items)
+        case .bannerCard(let title, let subtitle, let imageURL, let badge, let itemID):
+            try box.encode("bannerCard", forKey: .type)
+            try box.encode(title, forKey: .title)
+            try box.encodeIfPresent(subtitle, forKey: .subtitle)
+            try box.encodeIfPresent(imageURL, forKey: .imageURL)
+            try box.encodeIfPresent(badge, forKey: .badge)
+            try box.encodeIfPresent(itemID, forKey: .itemID)
         case .parallaxBanner(let itemID, let height):
             try box.encode("parallaxBanner", forKey: .type)
             try box.encode(itemID, forKey: .itemID)
@@ -202,6 +291,8 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
             try box.encode("grid", forKey: .type)
             try box.encode(columns, forKey: .columns)
             try box.encode(children, forKey: .children)
+        case .divider:
+            try box.encode("divider", forKey: .type)
         case .spacer:
             try box.encode("spacer", forKey: .type)
         case .unknown(let type):
@@ -293,6 +384,299 @@ enum SimpleYAMLConverter {
     }
 }
 
+/// Pairs media entries with sidecar lyrics (`.lrc`, `.ttml`), subtitles (`.srt`, `.ass`, `.vtt`),
+/// and cover artwork (`.jpg`, `.png`, `.webp`) so sidecar files never appear as standalone cards.
+enum MediaFolderGrouper {
+    static let lyricSidecarExts: Set<String> = ["lrc", "ttml", "elrc", "krc"]
+    static let subtitleSidecarExts: Set<String> = ["srt", "ass", "ssa", "vtt"]
+    static let coverSidecarExts: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
+
+    struct RemoteFileEntry: Sendable, Hashable {
+        var id: String
+        var filename: String
+        var url: String
+        var mirrorURL: String?
+    }
+
+    static func normalizedStem(_ filename: String) -> String {
+        var base = (filename as NSString).deletingPathExtension
+            .precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip common sidecar language suffixes like ".vi", ".en", ".synced"
+        let lower = base.lowercased()
+        for suffix in [".vi", ".vie", ".en", ".eng", ".synced", ".lyrics", ".lyric"] {
+            if lower.hasSuffix(suffix), base.count > suffix.count {
+                base = String(base.dropLast(suffix.count))
+                break
+            }
+        }
+        return base
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    /// Secondary stem with leading track numbers stripped ("01 - Song" -> "song") for fuzzy sidecar match.
+    static func strippedTrackPrefixStem(_ stem: String) -> String {
+        stem.replacingOccurrences(of: #"^\d{1,3}[\s._–—-]+"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func splitArtistAndTitle(_ rawBase: String) -> (artist: String?, title: String) {
+        let clean = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        for sep in [" – ", " — ", " - "] {
+            if let range = clean.range(of: sep) {
+                let left = String(clean[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = String(clean[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !left.isEmpty, !right.isEmpty, left.count <= 60 {
+                    // Avoid mistaking numeric track prefix ("01 - Song") for artist
+                    if left.allSatisfy({ $0.isNumber || $0 == "." }) {
+                        return (nil, right)
+                    }
+                    return (left, right)
+                }
+            }
+        }
+        return (nil, clean)
+    }
+
+    static func decodeHTMLEntities(_ text: String) -> String {
+        var out = text
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+        if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
+            let matches = regex.matches(in: out, range: NSRange(location: 0, length: (out as NSString).length)).reversed()
+            for match in matches where match.numberOfRanges >= 2 {
+                let ns = out as NSString
+                let codeStr = ns.substring(with: match.range(at: 1))
+                let scalarVal: UInt32? = codeStr.lowercased().hasPrefix("x")
+                    ? UInt32(codeStr.dropFirst(), radix: 16)
+                    : UInt32(codeStr, radix: 10)
+                if let val = scalarVal, let scalar = UnicodeScalar(val) {
+                    out = ns.replacingCharacters(in: match.range, with: String(Character(scalar)))
+                }
+            }
+        }
+        return out
+    }
+
+    static func group(
+        entries: [RemoteFileEntry],
+        seriesID: String,
+        sourceLabel: String
+    ) -> [CatalogItem] {
+        var lyricByStem: [String: RemoteFileEntry] = [:]
+        var lyricByStripped: [String: RemoteFileEntry] = [:]
+        var subByStem: [String: RemoteFileEntry] = [:]
+        var subByStripped: [String: RemoteFileEntry] = [:]
+        var coverByStem: [String: RemoteFileEntry] = [:]
+        var folderCover: RemoteFileEntry?
+        var primaries: [(entry: RemoteFileEntry, ext: String, kind: MediaKind)] = []
+
+        for entry in entries {
+            let ext = (entry.filename as NSString).pathExtension.lowercased()
+            let stem = normalizedStem(entry.filename)
+            let stripped = strippedTrackPrefixStem(stem)
+
+            if lyricSidecarExts.contains(ext) {
+                lyricByStem[stem] = entry
+                if !stripped.isEmpty { lyricByStripped[stripped] = entry }
+                continue
+            }
+            if subtitleSidecarExts.contains(ext) {
+                subByStem[stem] = entry
+                if !stripped.isEmpty { subByStripped[stripped] = entry }
+                continue
+            }
+            if coverSidecarExts.contains(ext) {
+                if stem == "cover" || stem == "folder" || stem == "poster" || stem == "artwork" || stem == "front" {
+                    folderCover = entry
+                } else {
+                    coverByStem[stem] = entry
+                }
+                continue
+            }
+
+            let kind: MediaKind
+            if LocalFolderScanner.audioExts.contains(ext) {
+                kind = .music
+            } else if LocalFolderScanner.comicArchiveExts.contains(ext) {
+                kind = .manga
+            } else if LocalFolderScanner.novelExts.contains(ext) {
+                kind = .novel
+            } else if LocalFolderScanner.videoExts.contains(ext) {
+                kind = .cinema
+            } else {
+                continue
+            }
+            primaries.append((entry, ext, kind))
+        }
+
+        // If folder only had images (e.g. a manga chapter folder on Google Drive), expose as single manga item
+        if primaries.isEmpty && !coverByStem.isEmpty {
+            let pages = coverByStem.values.sorted {
+                $0.filename.localizedStandardCompare($1.filename) == .orderedAscending
+            }
+            if pages.count >= 2 {
+                return [CatalogItem(
+                    id: "\(seriesID)-manga",
+                    title: sourceLabel,
+                    subtitle: "\(pages.count) trang ảnh",
+                    kind: .manga,
+                    symbol: MediaKind.manga.symbol,
+                    coverURL: pages.first?.url,
+                    badge: "\(pages.count)p",
+                    pageURLs: pages.map(\.url),
+                    seriesID: seriesID
+                )]
+            }
+        }
+
+        primaries.sort { $0.entry.filename.localizedStandardCompare($1.entry.filename) == .orderedAscending }
+        let musicTotal = primaries.filter { $0.kind == .music }.count
+        var musicIndex = 0
+
+        return primaries.map { row in
+            let base = (row.entry.filename as NSString).deletingPathExtension
+            let stem = normalizedStem(row.entry.filename)
+            let stripped = strippedTrackPrefixStem(stem)
+
+            let matchedLyric = row.kind == .music ? (lyricByStem[stem] ?? lyricByStripped[stripped]) : nil
+            let matchedSub = row.kind == .cinema ? (subByStem[stem] ?? subByStripped[stripped]) : nil
+            let matchedCover = coverByStem[stem] ?? folderCover
+
+            var tags: [String] = [row.kind.accessibilityName]
+            if matchedLyric != nil { tags.append("LRC") }
+            if matchedSub != nil { tags.append("SUB") }
+
+            var artist: String? = nil
+            var cleanTitle = base
+            var subtitle = sourceLabel
+            var ep: Int? = nil
+            var epTotal: Int? = nil
+
+            if row.kind == .music {
+                musicIndex += 1
+                ep = musicIndex
+                epTotal = musicTotal
+                let split = splitArtistAndTitle(base)
+                artist = split.artist
+                cleanTitle = split.title
+                subtitle = split.artist ?? (matchedLyric != nil ? "Có lời đồng bộ · \(row.ext.uppercased())" : row.ext.uppercased())
+            } else if row.kind == .cinema {
+                let parsed = LocalFolderScanner.parseFilename(row.entry.filename)
+                cleanTitle = parsed.title
+                ep = parsed.episode
+                subtitle = matchedSub != nil ? "Có phụ đề · \(row.ext.uppercased())" : sourceLabel
+            }
+
+            return CatalogItem(
+                id: row.entry.id,
+                title: cleanTitle,
+                subtitle: subtitle,
+                kind: row.kind,
+                symbol: row.kind.symbol,
+                streamURL: row.entry.url,
+                coverURL: matchedCover?.url,
+                badge: row.ext.isEmpty ? "DRIVE" : row.ext.uppercased(),
+                tags: tags,
+                mirrors: row.entry.mirrorURL.map { [$0] } ?? [],
+                lyricsURL: matchedLyric?.url,
+                subtitleURL: matchedSub?.url,
+                artist: artist,
+                seriesID: row.kind == .music ? "\(seriesID)-music" : seriesID,
+                episode: ep,
+                episodeTotal: epTotal
+            )
+        }
+    }
+
+    /// Repairs previously persisted Google Drive catalogs where `.lrc`/`.srt` files were erroneously stored as separate items
+    /// and upgrades legacy `drive.google.com/uc` URLs to fast direct `drive.usercontent.google.com` links.
+    static func repairLegacyCatalog(_ catalog: [CatalogItem], sourceID: String) -> [CatalogItem] {
+        var lyricByStem: [String: String] = [:]
+        var subByStem: [String: String] = [:]
+        var primaries: [CatalogItem] = []
+
+        for item in catalog {
+            let badgeLower = (item.badge ?? "").lowercased()
+            let stem = normalizedStem(item.title + "." + (badgeLower.isEmpty ? "bin" : badgeLower))
+            if lyricSidecarExts.contains(badgeLower), let url = item.streamURL {
+                lyricByStem[stem] = upgradeDriveURL(url)
+                let stripped = strippedTrackPrefixStem(stem)
+                if !stripped.isEmpty { lyricByStem[stripped] = upgradeDriveURL(url) }
+                continue
+            }
+            if subtitleSidecarExts.contains(badgeLower), let url = item.streamURL {
+                subByStem[stem] = upgradeDriveURL(url)
+                continue
+            }
+            primaries.append(item)
+        }
+
+        let musicCount = primaries.filter { $0.kind == .music }.count
+        var mIdx = 0
+
+        return primaries.map { raw in
+            var item = raw
+            if let u = item.streamURL {
+                let upgraded = upgradeDriveURL(u)
+                if upgraded != u {
+                    item.streamURL = upgraded
+                    if !item.mirrors.contains(u) { item.mirrors.append(u) }
+                }
+            }
+            if let lu = item.lyricsURL {
+                item.lyricsURL = upgradeDriveURL(lu)
+            }
+            let stem = normalizedStem(item.title + ".m4a")
+            let stripped = strippedTrackPrefixStem(stem)
+            if item.kind == .music {
+                mIdx += 1
+                if item.lyricsURL == nil, let matched = lyricByStem[stem] ?? lyricByStem[stripped] {
+                    item.lyricsURL = matched
+                    if !item.tags.contains("LRC") { item.tags.append("LRC") }
+                }
+                if item.seriesID == nil {
+                    item.seriesID = "\(sourceID)-music"
+                    item.episode = mIdx
+                    item.episodeTotal = musicCount
+                }
+                if item.artist == nil && item.subtitle.contains("Google Drive Public") {
+                    let split = splitArtistAndTitle(item.title)
+                    if let art = split.artist {
+                        item.artist = art
+                        item.title = split.title
+                        item.subtitle = art
+                    } else {
+                        item.subtitle = item.lyricsURL != nil ? "Có lời đồng bộ · \(item.badge ?? "AUDIO")" : (item.badge ?? "AUDIO")
+                    }
+                }
+            } else if item.kind == .cinema, item.subtitleURL == nil, let matched = subByStem[stem] {
+                item.subtitleURL = matched
+            }
+            return item
+        }
+    }
+
+    static func upgradeDriveURL(_ raw: String) -> String {
+        guard raw.contains("drive.google.com/uc"),
+              let comps = URLComponents(string: raw),
+              let id = comps.queryItems?.first(where: { $0.name == "id" })?.value,
+              !id.isEmpty,
+              let fast = DrivePublicResolver.directDownload(fileID: id) else {
+            return raw
+        }
+        return fast.absoluteString
+    }
+}
+
 enum DrivePublicResolver {
     static func folderID(from link: String) -> String? {
         guard let url = URL(string: link) else { return nil }
@@ -308,12 +692,17 @@ enum DrivePublicResolver {
         return nil
     }
 
+    /// Uses `drive.usercontent.google.com` with `confirm=t` to skip redirect hops and large-file HTML confirm pages.
     static func directDownload(fileID: String) -> URL? {
+        URL(string: "https://drive.usercontent.google.com/download?id=\(fileID)&export=download&confirm=t")
+    }
+
+    static func legacyFallbackDownload(fileID: String) -> URL? {
         URL(string: "https://drive.google.com/uc?export=download&id=\(fileID)")
     }
 
     /// Resolves public shared Google Drive folder entries without personal OAuth2 tokens,
-    /// returning Range-capable direct media download URLs.
+    /// pairing `.lrc`/`.ttml`/`.srt`/`.vtt`/cover sidecars directly onto their matching media tracks.
     static func fetchPublicFolderItems(folderID: String) async -> [CatalogItem] {
         guard let url = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)#list") else { return [] }
         var req = URLRequest(url: url)
@@ -325,29 +714,25 @@ enum DrivePublicResolver {
         let pattern = #"id="entry-([A-Za-z0-9_-]{10,})"[\s\S]*?<div class="flip-entry-title">([^<]+)</div>"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
         let ns = html as NSString
-        var found: [CatalogItem] = []
+        var rawEntries: [MediaFolderGrouper.RemoteFileEntry] = []
         regex.enumerateMatches(in: html, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
             guard let match, match.numberOfRanges >= 3 else { return }
             let fileID = ns.substring(with: match.range(at: 1))
-            let title = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !fileID.isEmpty, !title.isEmpty, let stream = directDownload(fileID: fileID) else { return }
-            let ext = (title as NSString).pathExtension.lowercased()
-            let kind: MediaKind
-            if LocalFolderScanner.audioExts.contains(ext) { kind = .music }
-            else if LocalFolderScanner.comicArchiveExts.contains(ext) { kind = .manga }
-            else if LocalFolderScanner.novelExts.contains(ext) { kind = .novel }
-            else { kind = .cinema }
-            found.append(CatalogItem(
+            let rawTitle = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let filename = MediaFolderGrouper.decodeHTMLEntities(rawTitle)
+            guard !fileID.isEmpty, !filename.isEmpty, let stream = directDownload(fileID: fileID) else { return }
+            rawEntries.append(MediaFolderGrouper.RemoteFileEntry(
                 id: "gdrive-\(fileID)",
-                title: (title as NSString).deletingPathExtension,
-                subtitle: "Google Drive Public · Range stream",
-                kind: kind,
-                symbol: kind.symbol,
-                streamURL: stream.absoluteString,
-                badge: ext.isEmpty ? "DRIVE" : ext.uppercased()
+                filename: filename,
+                url: stream.absoluteString,
+                mirrorURL: legacyFallbackDownload(fileID: fileID)?.absoluteString
             ))
         }
-        return found
+        return MediaFolderGrouper.group(
+            entries: rawEntries,
+            seriesID: "gdrive-folder-\(folderID)",
+            sourceLabel: "Google Drive"
+        )
     }
 }
 
@@ -473,8 +858,13 @@ enum UpstreamRunner {
                 if let rawFolder = upstream.config["folderID"]?.string ?? upstream.config["url"]?.string {
                     let id = DrivePublicResolver.folderID(from: rawFolder) ?? rawFolder
                     let driveItems = await DrivePublicResolver.fetchPublicFolderItems(folderID: id)
-                    for item in driveItems where existingIDs.insert(item.id).inserted {
-                        updated.catalog.append(item)
+                    if !driveItems.isEmpty {
+                        // Replace previous gdrive-* items cleanly so old unpaired LRC entries are removed
+                        updated.catalog.removeAll { $0.id.hasPrefix("gdrive-") }
+                        existingIDs = Set(updated.catalog.map(\.id))
+                        for item in driveItems where existingIDs.insert(item.id).inserted {
+                            updated.catalog.append(item)
+                        }
                     }
                 }
             case .scraper:

@@ -113,6 +113,7 @@ struct CinemaPlayerView: View {
         .preferredColorScheme(.dark)
         .statusBarHidden(!chrome)
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
         .persistentSystemOverlays(chrome ? .automatic : .hidden)
         .onAppear { boot(for: activeItem) }
@@ -797,6 +798,19 @@ struct CinemaPlayerView: View {
         cues = SubtitleParser.parse(target.subtitles ?? "")
         importedCues = []
         length = target.duration ?? 0
+        if cues.isEmpty, let subRaw = target.subtitleURL, let subURL = MediaLocator.url(for: subRaw) {
+            let targetID = target.id
+            Task {
+                if let (data, resp) = try? await URLSession.shared.data(from: subURL),
+                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                   let decoded = TextEncodingDecoder.decode(data) {
+                    let parsed = SubtitleParser.parse(decoded)
+                    if !parsed.isEmpty && activeItem.id == targetID {
+                        cues = parsed
+                    }
+                }
+            }
+        }
         Task {
             await AudioSessionCoordinator.shared.request(.videoExclusive)
             guard let raw = target.streamURL, let preferred = MediaLocator.url(for: raw) else { return }

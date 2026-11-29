@@ -333,21 +333,27 @@ enum LocalFolderScanner {
                         episode: parsed.episode
                     ))
                 } else if audioExts.contains(ext) {
-                    let lrcText = findSidecarText(near: fileURL, extensions: ["ttml", "lrc", "srt"])
+                    let sidecar = findSidecarFile(near: fileURL, extensions: ["ttml", "lrc", "vi.lrc", "synced.lrc", "elrc", "srt"])
                     let cover = findSiblingFile(in: parent, names: ["cover.jpg", "cover.png", "folder.jpg", "artwork.jpg"])
                     let album = parent.lastPathComponent
-                    let artist = parent.deletingLastPathComponent().lastPathComponent
+                    let parentArtist = parent.deletingLastPathComponent().lastPathComponent
+                    let split = MediaFolderGrouper.splitArtistAndTitle(parsed.title)
+                    let resolvedArtist = split.artist ?? (parentArtist == folderURL.lastPathComponent ? nil : parentArtist)
+                    var tags = [MediaKind.music.accessibilityName]
+                    if sidecar != nil { tags.append("LRC") }
                     items.append(CatalogItem(
                         id: "local-aud-\(stableID(fileURL))",
-                        title: parsed.title,
-                        subtitle: album,
+                        title: split.title,
+                        subtitle: resolvedArtist ?? album,
                         kind: .music,
                         symbol: "music.note",
                         streamURL: fileURL.absoluteString,
                         coverURL: cover?.absoluteString,
                         badge: ext.uppercased(),
-                        lyrics: lrcText,
-                        artist: artist == folderURL.lastPathComponent ? nil : artist,
+                        tags: tags,
+                        lyrics: sidecar?.text,
+                        lyricsURL: sidecar?.url.absoluteString,
+                        artist: resolvedArtist,
                         seriesID: "album-\(stableID(parent))"
                     ))
                 } else if comicArchiveExts.contains(ext) {
@@ -365,7 +371,8 @@ enum LocalFolderScanner {
                     let chapters: [TextChapter]
                     if ext == "epub" {
                         chapters = (try? EPUBTOCParser.lazyIndexChapters(at: fileURL)) ?? []
-                    } else if let text = try? String(contentsOf: fileURL, encoding: .utf8) {
+                    } else if let data = try? Data(contentsOf: fileURL),
+                              let text = TextEncodingDecoder.decode(data) {
                         chapters = HeuristicChapterSplitter.split(text)
                     } else {
                         chapters = []
@@ -420,12 +427,32 @@ enum LocalFolderScanner {
     }
 
     private static func findSidecarText(near fileURL: URL, extensions: [String]) -> String? {
+        findSidecarFile(near: fileURL, extensions: extensions)?.text
+    }
+
+    private static func findSidecarFile(near fileURL: URL, extensions: [String]) -> (url: URL, text: String)? {
         let base = fileURL.deletingPathExtension()
         for ext in extensions {
             let candidate = URL(fileURLWithPath: base.path + "." + ext)
             if FileManager.default.fileExists(atPath: candidate.path),
-               let content = try? String(contentsOf: candidate, encoding: .utf8) {
-                return content
+               let data = try? Data(contentsOf: candidate),
+               let content = TextEncodingDecoder.decode(data) {
+                return (candidate, content)
+            }
+        }
+        // Fallback: case-insensitive / normalized stem match in the same directory
+        let parent = fileURL.deletingLastPathComponent()
+        let wantedStem = MediaFolderGrouper.normalizedStem(fileURL.lastPathComponent)
+        let allowedExts = Set(extensions.map { $0.lowercased() })
+        if let siblings = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
+            for sibling in siblings {
+                let sExt = sibling.pathExtension.lowercased()
+                guard allowedExts.contains(sExt) else { continue }
+                if MediaFolderGrouper.normalizedStem(sibling.lastPathComponent) == wantedStem,
+                   let data = try? Data(contentsOf: sibling),
+                   let content = TextEncodingDecoder.decode(data) {
+                    return (sibling, content)
+                }
             }
         }
         return nil
@@ -449,5 +476,32 @@ enum LocalFolderScanner {
             hash = hash &* 1099511628211
         }
         return String(format: "%016llx", hash)
+    }
+}
+
+/// Decodes UTF-8 (with or without BOM), UTF-16 LE/BE, UTF-32, Windows-1252, and ISO-Latin-1 text files cleanly.
+enum TextEncodingDecoder {
+    static func decode(_ data: Data) -> String? {
+        guard !data.isEmpty else { return "" }
+        let bytes = [UInt8](data.prefix(4))
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            return String(data: data.dropFirst(3), encoding: .utf8)
+        }
+        if bytes.count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+            return String(data: data, encoding: .utf16LittleEndian)
+        }
+        if bytes.count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+            return String(data: data, encoding: .utf16BigEndian)
+        }
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+        if let utf16 = String(data: data, encoding: .utf16) {
+            return utf16
+        }
+        if let win = String(data: data, encoding: .windowsCP1252) {
+            return win
+        }
+        return String(data: data, encoding: .isoLatin1)
     }
 }

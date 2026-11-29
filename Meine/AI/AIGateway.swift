@@ -85,6 +85,10 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
     var apiKey: String
     var deepLApiKey: String
     var ttsVoiceID: String
+    var useBearerAuth: Bool
+    var appendV1Suffix: Bool
+    var azureHeaderMode: Bool
+    var customUserAgent: String?
 
     init(
         provider: ProviderKind,
@@ -92,7 +96,11 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         model: String,
         apiKey: String,
         deepLApiKey: String = "",
-        ttsVoiceID: String = "alloy"
+        ttsVoiceID: String = "alloy",
+        useBearerAuth: Bool = false,
+        appendV1Suffix: Bool = true,
+        azureHeaderMode: Bool = false,
+        customUserAgent: String? = nil
     ) {
         self.provider = provider
         self.baseURL = baseURL
@@ -100,10 +108,15 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         self.apiKey = apiKey
         self.deepLApiKey = deepLApiKey
         self.ttsVoiceID = ttsVoiceID
+        self.useBearerAuth = useBearerAuth
+        self.appendV1Suffix = appendV1Suffix
+        self.azureHeaderMode = azureHeaderMode
+        self.customUserAgent = customUserAgent
     }
 
     private enum CodingKeys: String, CodingKey {
         case provider, baseURL, model, apiKey, deepLApiKey, ttsVoiceID
+        case useBearerAuth, appendV1Suffix, azureHeaderMode, customUserAgent
     }
 
     init(from decoder: Decoder) throws {
@@ -114,6 +127,10 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
         deepLApiKey = try c.decodeIfPresent(String.self, forKey: .deepLApiKey) ?? ""
         ttsVoiceID = try c.decodeIfPresent(String.self, forKey: .ttsVoiceID) ?? "alloy"
+        useBearerAuth = try c.decodeIfPresent(Bool.self, forKey: .useBearerAuth) ?? false
+        appendV1Suffix = try c.decodeIfPresent(Bool.self, forKey: .appendV1Suffix) ?? true
+        azureHeaderMode = try c.decodeIfPresent(Bool.self, forKey: .azureHeaderMode) ?? false
+        customUserAgent = try c.decodeIfPresent(String.self, forKey: .customUserAgent)
     }
 
     static let empty = AIGatewayConfig(
@@ -281,20 +298,34 @@ actor AIGatewayClient {
         request.httpMethod = "POST"
         request.timeoutInterval = 90
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let ua = config.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+            request.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
 
         let payload: [String: JSONValue]
         switch config.provider {
         case .gemini:
+            if config.useBearerAuth, !config.apiKey.isEmpty {
+                request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+            }
             payload = AIRequestBuilder.geminiBody(segments: segments, context: context)
         case .claude:
             if !config.apiKey.isEmpty {
-                request.setValue(config.apiKey, forHTTPHeaderField: "x-api-key")
+                if config.useBearerAuth {
+                    request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+                } else {
+                    request.setValue(config.apiKey, forHTTPHeaderField: "x-api-key")
+                }
             }
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             payload = AIRequestBuilder.claudeBody(segments: segments, context: context, model: config.model)
         default:
             if !config.apiKey.isEmpty {
-                request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+                if config.azureHeaderMode {
+                    request.setValue(config.apiKey, forHTTPHeaderField: "api-key")
+                } else {
+                    request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+                }
             }
             payload = AIRequestBuilder.translateBody(segments: segments, context: context, model: config.model)
         }
@@ -420,7 +451,7 @@ actor AIGatewayClient {
             if !path.contains(":generateContent") {
                 path += "/v1beta/models/\(model):generateContent"
             }
-            if !config.apiKey.isEmpty {
+            if !config.useBearerAuth, !config.apiKey.isEmpty {
                 var items = components.queryItems ?? []
                 if !items.contains(where: { $0.name == "key" }) {
                     items.append(URLQueryItem(name: "key", value: config.apiKey))
@@ -432,8 +463,12 @@ actor AIGatewayClient {
                 path += "/v1/messages"
             }
         default:
-            if !path.hasSuffix("/v1/chat/completions") {
-                path += "/v1/chat/completions"
+            if !path.hasSuffix("/chat/completions") {
+                if config.appendV1Suffix && !path.hasSuffix("/v1") {
+                    path += "/v1/chat/completions"
+                } else {
+                    path += "/chat/completions"
+                }
             }
         }
         components.path = path

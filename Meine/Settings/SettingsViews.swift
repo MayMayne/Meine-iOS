@@ -19,9 +19,9 @@ struct SettingsRootView: View {
 
                     settingsRow(
                         symbol: "sparkles",
-                        title: "AI Gateway",
-                        detail: app.aiConfig.provider.title
-                    ) { AIGatewaySettingsView() }
+                        title: "Manage Providers",
+                        detail: app.activeAIProviderLabel
+                    ) { ManageProvidersView() }
 
                     settingsRow(
                         symbol: "internaldrive",
@@ -39,6 +39,7 @@ struct SettingsRootView: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(app.theme.backgroundColor.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.large)
         }
@@ -286,6 +287,7 @@ struct SourceImportSheet: View {
     @State private var urlText = ""
     @State private var jsonText = ""
     @State private var driveFolderLink = ""
+    @State private var driveSourceName = ""
     @State private var showFile = false
     @State private var showQR = false
     @State private var showFolder = false
@@ -326,6 +328,7 @@ struct SourceImportSheet: View {
                 }
 
                 Section("Google Drive Public Folder (Không OAuth 60p)") {
+                    TextField("Tên nguồn riêng (VD: Kho Nhạc Lossless)", text: $driveSourceName)
                     TextField("https://drive.google.com/drive/folders/…", text: $driveFolderLink)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -392,10 +395,19 @@ struct SourceImportSheet: View {
             inlineError = "Không tìm thấy Folder ID Google Drive trong đường dẫn."
             return
         }
+        let customName = driveSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let manifest = SourceManifest(
-            id: SourceID(rawValue: "gdrive.\(folderID.prefix(10))"),
-            name: "Google Drive Public",
+            id: SourceID(rawValue: "gdrive.\(folderID.prefix(12))"),
+            name: customName.isEmpty ? "Google Drive" : customName,
             version: "1.0",
+            design: SourceDesignTheme(
+                eyebrow: "GOOGLE DRIVE · DIRECT STREAM",
+                iconSymbol: "cloud.fill",
+                accentHex: "#177A94",
+                fontStyle: "editorialSerif",
+                cardStyle: "editorial",
+                defaultLayout: "auto"
+            ),
             upstreams: [UpstreamDescriptor(id: "drive", kind: .googleDrivePublic, config: .object(["folderID": .string(folderID)]))]
         )
         app.importManifest(manifest)

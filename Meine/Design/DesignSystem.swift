@@ -221,8 +221,9 @@ struct ProgressiveRevealModifier: ViewModifier {
         let shown = active && revealed
         content
             .opacity(shown ? 1 : 0)
-            .offset(y: (shown || reduceMotion) ? 0 : 10)
-            .blur(radius: (shown || reduceMotion) ? 0 : 4.5)
+            .offset(y: (shown || reduceMotion) ? 0 : 12)
+            .scaleEffect((shown || reduceMotion) ? 1.0 : 0.97, anchor: .top)
+            .blur(radius: (shown || reduceMotion) ? 0 : 3.5)
             .onAppear {
                 guard !revealed else { return }
                 let delay = reduceMotion ? 0 : MeineMotion.staggerDelay(for: index)
@@ -236,9 +237,103 @@ struct ProgressiveRevealModifier: ViewModifier {
     }
 }
 
+/// Scroll-linked progressive reveal ("UI hiện dần" as sections enter the viewport while scrolling, modeled after ai.xyris.space).
+struct ScrollRevealModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let reduced = reduceMotion
+        content.visualEffect { view, proxy in
+            let opacity: Double
+            let scale: CGFloat
+            let offsetY: CGFloat
+            if reduced {
+                opacity = 1.0
+                scale = 1.0
+                offsetY = 0.0
+            } else if let bounds = proxy.bounds(of: .scrollView) {
+                let frame = proxy.frame(in: .scrollView)
+                let viewportH = max(bounds.height, 1)
+                let enterProgress = (viewportH - frame.minY) / (viewportH * 0.24)
+                let clamped = min(max(enterProgress, 0.0), 1.0)
+                let eased = 1.0 - pow(1.0 - clamped, 3.0)
+                opacity = 0.18 + 0.82 * eased
+                scale = CGFloat(0.965 + 0.035 * eased)
+                offsetY = CGFloat((1.0 - eased) * 14.0)
+            } else {
+                opacity = 1.0
+                scale = 1.0
+                offsetY = 0.0
+            }
+            return view
+                .opacity(opacity)
+                .scaleEffect(scale, anchor: .center)
+                .offset(y: offsetY)
+        }
+    }
+}
+
+/// Xyris-inspired monospace micro-eyebrow pill with subtle live status dot.
+struct XyrisEyebrowPill: View {
+    var text: String
+    var isLive: Bool = true
+    var accent: Color = Color(hex: "#219EBC")
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if isLive {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 6, height: 6)
+            }
+            Text(text.uppercased())
+                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                .tracking(1.1)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(accent.opacity(0.24), lineWidth: 0.75))
+    }
+}
+
+/// Xyris-inspired numbered editorial section header (`[01]` monospace + Apple New York Serif display title).
+struct XyrisSectionHeader: View {
+    var indexLabel: String? = nil
+    var title: String
+    var subtitle: String? = nil
+    var accent: Color = Color(hex: "#177A94")
+    var ink: Color = .primary
+    var secondaryInk: Color = .secondary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let indexLabel, !indexLabel.isEmpty {
+                Text(indexLabel)
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(accent)
+            }
+            Text(title)
+                .font(.system(.title2, design: .serif).weight(.medium))
+                .foregroundStyle(ink)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(secondaryInk)
+            }
+        }
+    }
+}
+
 extension View {
     func progressiveReveal(index: Int = 0, active: Bool = true) -> some View {
         modifier(ProgressiveRevealModifier(index: index, active: active))
+    }
+
+    func scrollReveal() -> some View {
+        modifier(ScrollRevealModifier())
     }
 
     func liquidGlassCard(cornerRadius: CGFloat = 22, border: Color = .primary.opacity(0.08)) -> some View {

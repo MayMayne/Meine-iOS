@@ -22,6 +22,12 @@ struct AudioPlayerView: View {
     @State private var repeatMode: RepeatMode = .off
     @State private var order: [Int] = []
     @State private var parsedLines: [LyricLine] = []
+    @State private var lyricsAreSynced = true
+    @State private var loadingLyrics = false
+    @State private var embeddedArtist: String?
+    @State private var embeddedTitle: String?
+    @State private var metadataTask: Task<Void, Never>?
+    @State private var prefetchTask: Task<Void, Never>?
     @State private var scrubPreview: Double?
     @State private var tickDate = Date()
 
@@ -67,10 +73,11 @@ struct AudioPlayerView: View {
     var body: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
+            let chromeShown = !lyricsFull || showFullChromeOverlay || lines.isEmpty
             ZStack {
                 backdropView
                 VStack(spacing: 0) {
-                    if !lyricsFull || showFullChromeOverlay {
+                    if chromeShown {
                         topChrome
                             .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     }
@@ -100,7 +107,7 @@ struct AudioPlayerView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
 
-                    if !lyricsFull || showFullChromeOverlay {
+                    if chromeShown {
                         VStack(spacing: 10) {
                             if !isLandscape || lyricsFull {
                                 timeline
@@ -117,6 +124,7 @@ struct AudioPlayerView: View {
         }
         .preferredColorScheme(backdropMode == .solidHSB ? (app.theme.ink == .light ? .dark : .light) : .dark)
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
         .onAppear {
             app.isAudioPlayerVisible = true
@@ -124,7 +132,7 @@ struct AudioPlayerView: View {
         }
         .task { await playbackPollLoop() }
         .onChange(of: current.id) { _, _ in
-            parsedLines = LyricParser.parse(current.lyrics ?? "")
+            loadLyricsAndMetadata(for: current)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive { persist() }
@@ -140,6 +148,8 @@ struct AudioPlayerView: View {
         }
         .onDisappear {
             // Keep shared audioEngine alive in background so Novel TTS 20% ducking and Now Playing mini-bar work!
+            metadataTask?.cancel()
+            prefetchTask?.cancel()
             app.isAudioPlayerVisible = false
             persist()
         }
@@ -387,14 +397,21 @@ struct AudioPlayerView: View {
             }
 
             VStack(spacing: 4) {
-                Text(current.title)
+                Text(embeddedTitle ?? current.title)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(stageInk)
                     .lineLimit(1)
-                Text(current.artist ?? current.subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(stageSecondaryInk)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    if engine.isBuffering {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(stageInk)
+                    }
+                    Text(engine.isBuffering ? "Đang đệm luồng âm thanh…" : (embeddedArtist ?? current.artist ?? current.subtitle))
+                        .font(.subheadline)
+                        .foregroundStyle(stageSecondaryInk)
+                        .lineLimit(1)
+                }
             }
         }
     }
@@ -424,6 +441,14 @@ struct AudioPlayerView: View {
                                     .lineLimit(1)
                             }
                             Spacer()
+                            if track.lyrics != nil || track.lyricsURL != nil {
+                                Text("LRC")
+                                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                    .foregroundStyle(app.theme.primaryColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(stageInk.opacity(0.08), in: Capsule())
+                            }
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
@@ -440,33 +465,68 @@ struct AudioPlayerView: View {
         .frame(maxHeight: 220)
     }
 
-    /// Focus-Mode Dynamic Lyrics with TTML/LRC syllable-by-syllable karaoke illumination + spring bounce.
+    /// Focus-Mode Dynamic Lyrics with TTML/LRC syllable-by-syllable karaoke illumination + spring bounce + unsynced fallback.
     private func dynamicLyricsList(centered: Bool) -> some View {
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
-                LazyVStack(alignment: centered ? .center : .leading, spacing: lyricsFull ? 24 : 14) {
-                    if lines.isEmpty {
-                        Text("Chưa có lời đồng bộ cho bài hát này")
-                            .font(.subheadline)
-                            .foregroundStyle(stageSecondaryInk)
-                            .padding(.top, 48)
+                LazyVStack(alignment: centered ? .center : .leading, spacing: lyricsFull ? 22 : 14) {
+                    if loadingLyrics && lines.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().tint(stageInk)
+                            Text("Đang tải lời bài hát…")
+                                .font(.subheadline)
+                                .foregroundStyle(stageSecondaryInk)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 56)
+                    } else if lines.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "quote.bubble")
+                                .font(.title2)
+                                .foregroundStyle(stageSecondaryInk.opacity(0.7))
+                            Text("Chưa có lời cho bài hát này")
+                                .font(.subheadline)
+                                .foregroundStyle(stageSecondaryInk)
+                            if lyricsFull {
+                                Button("Quay lại đĩa nhạc") {
+                                    HapticTap.light()
+                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                                        lyricsFull = false
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(stageInk)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(stageInk.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 48)
                     } else {
-                        Color.clear.frame(height: lyricsFull ? 44 : 12)
+                        Color.clear.frame(height: lyricsFull ? 36 : 10)
+                        if !lyricsAreSynced {
+                            Text("LỜI BÀI HÁT (CHƯA GẮN MỐC GIỜ)")
+                                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                .foregroundStyle(stageSecondaryInk)
+                                .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+                        }
                         ForEach(lines) { line in
-                            let isActive = line.id == activeLine
-                            let distance = abs(line.id - activeLine)
-                            let blurRadius: CGFloat = isActive ? 0 : min(CGFloat(distance) * 1.1, 3.2)
-                            let lineOpacity: Double = isActive ? 1.0 : max(0.24, 0.56 - Double(distance) * 0.12)
+                            let isActive = lyricsAreSynced ? (line.id == activeLine) : true
+                            let distance = lyricsAreSynced ? abs(line.id - activeLine) : 0
+                            let blurRadius: CGFloat = (!lyricsAreSynced || isActive) ? 0 : min(CGFloat(distance) * 1.1, 3.2)
+                            let lineOpacity: Double = !lyricsAreSynced ? 0.90 : (isActive ? 1.0 : max(0.24, 0.56 - Double(distance) * 0.12))
 
-                            karaokeLineText(line: line, isActive: isActive)
+                            karaokeLineText(line: line, isActive: isActive && lyricsAreSynced)
                                 .multilineTextAlignment(centered ? .center : .leading)
                                 .blur(radius: reduceMotion ? 0 : blurRadius)
                                 .opacity(lineOpacity)
-                                .scaleEffect(isActive ? 1.03 : 0.97, anchor: centered ? .center : .leading)
+                                .scaleEffect((lyricsAreSynced && isActive) ? 1.03 : 0.98, anchor: centered ? .center : .leading)
                                 .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
                                 .id(line.id)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
+                                    guard lyricsAreSynced else { return }
                                     HapticTap.light()
                                     engine.seek(to: line.time)
                                 }
@@ -476,8 +536,10 @@ struct AudioPlayerView: View {
                     }
                 }
                 .padding(.vertical, 8)
+                .frame(maxWidth: .infinity)
             }
             .onChange(of: activeLine) { _, id in
+                guard lyricsAreSynced else { return }
                 withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.45, dampingFraction: 0.85)) {
                     proxy.scrollTo(id, anchor: .center)
                 }
@@ -967,13 +1029,15 @@ struct AudioPlayerView: View {
         if let series = item.seriesID {
             let found = app.itemsForSeries(series, sourceID: sourceID)
             queue = found.isEmpty ? [item] : found
+        } else if let src = app.sources.first(where: { $0.id == sourceID }) {
+            let allMusic = src.catalog.filter { $0.kind == .music }
+            queue = allMusic.isEmpty ? [item] : allMusic
         } else {
             queue = [item]
         }
         if let idx = queue.firstIndex(where: { $0.id == item.id }) {
             queueIndex = idx
         }
-        parsedLines = LyricParser.parse(current.lyrics ?? "")
         rebuildOrder()
         configureRemoteCommands()
 
@@ -982,6 +1046,7 @@ struct AudioPlayerView: View {
             restored = true
             Task { await AudioSessionCoordinator.shared.request(.music) }
             loadArtworkAndColors()
+            loadLyricsAndMetadata(for: current)
             updateNowPlaying()
             return
         }
@@ -1032,26 +1097,215 @@ struct AudioPlayerView: View {
         }
     }
 
+    /// 3-tier lyrics & metadata loader:
+    /// 1) Inline manifest lyrics (instant 0ms)
+    /// 2) Sidecar `.lrc`/`.ttml` URL (Google Drive / Local / HTTP with LRUDiskCache + multi-encoding decode)
+    /// 3) Embedded audio metadata (`AVURLAsset` `©lyr` / `USLT` / `SYLT` / `LYRICS` + embedded cover artwork & artist)
+    private func loadLyricsAndMetadata(for track: CatalogItem) {
+        metadataTask?.cancel()
+        embeddedArtist = nil
+        embeddedTitle = nil
+
+        // Tier 1: Inline lyrics
+        if let inline = track.lyrics, !inline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let parsed = LyricParser.parseWithMode(inline)
+            parsedLines = parsed.lines
+            lyricsAreSynced = parsed.isSynced
+            loadingLyrics = false
+        } else {
+            parsedLines = []
+            lyricsAreSynced = true
+            loadingLyrics = true
+        }
+
+        let trackID = track.id
+        let activeAsset = engine.activeURLAsset
+        metadataTask = Task {
+            defer {
+                if current.id == trackID {
+                    loadingLyrics = false
+                }
+            }
+
+            // Tier 2: Remote or local sidecar .lrc / .ttml URL
+            if parsedLines.isEmpty, let rawLRC = track.lyricsURL, let lrcURL = MediaLocator.url(for: rawLRC) {
+                if let text = await Self.fetchLyricText(from: lrcURL) {
+                    let parsed = LyricParser.parseWithMode(text)
+                    if !parsed.lines.isEmpty, !Task.isCancelled, current.id == trackID {
+                        parsedLines = parsed.lines
+                        lyricsAreSynced = parsed.isSynced
+                        loadingLyrics = false
+                    }
+                }
+            }
+
+            // Tier 3: Embedded metadata (lyrics + cover artwork + artist/title) from AVURLAsset
+            let asset: AVURLAsset?
+            if let activeAsset {
+                asset = activeAsset
+            } else if let local = await AudioStreamCache.shared.cachedURL(for: track) {
+                asset = AVURLAsset(url: local)
+            } else if let raw = track.streamURL, let url = MediaLocator.url(for: raw) {
+                var opts: [String: Any] = [:]
+                if let mime = AudioFormatSupport.mimeType(forBadge: track.badge, url: url) {
+                    opts["AVURLAssetOverrideMIMETypeKey"] = mime
+                }
+                asset = AVURLAsset(url: url, options: opts.isEmpty ? nil : opts)
+            } else {
+                asset = nil
+            }
+            guard let asset, !Task.isCancelled else { return }
+
+            let extracted = await Self.extractEmbeddedMetadata(from: asset)
+            guard !Task.isCancelled, current.id == trackID else { return }
+
+            if parsedLines.isEmpty, let rawEmbedded = extracted.lyrics {
+                let parsed = LyricParser.parseWithMode(rawEmbedded)
+                if !parsed.lines.isEmpty {
+                    parsedLines = parsed.lines
+                    lyricsAreSynced = parsed.isSynced
+                }
+            }
+            if artworkImage == nil, let art = extracted.artwork {
+                artworkImage = art
+                meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: track.title)
+            }
+            if let artist = extracted.artist, !artist.isEmpty, track.artist == nil {
+                embeddedArtist = artist
+            }
+            if let title = extracted.title, !title.isEmpty {
+                embeddedTitle = title
+            }
+            updateNowPlaying()
+        }
+    }
+
+    private static func fetchLyricText(from url: URL) async -> String? {
+        if url.isFileURL {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return TextEncodingDecoder.decode(data)
+        }
+        let cacheKey = "lyrics:\(url.absoluteString)"
+        if let cached = await LRUDiskCache.shared.get(key: cacheKey),
+           let decoded = TextEncodingDecoder.decode(cached),
+           !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return decoded
+        }
+
+        // Try direct URL first, then legacy Drive fallback if applicable
+        var candidates: [URL] = [url]
+        if url.absoluteString.contains("drive.usercontent.google.com"),
+           let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
+           let fallback = DrivePublicResolver.legacyFallbackDownload(fileID: id) {
+            candidates.append(fallback)
+        }
+        for candidate in candidates {
+            var req = URLRequest(url: candidate)
+            req.timeoutInterval = 18
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               !(http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false),
+               let decoded = TextEncodingDecoder.decode(data) {
+                let lower = decoded.prefix(200).lowercased()
+                if !lower.contains("<!doctype html") && !lower.contains("<html") {
+                    try? await LRUDiskCache.shared.put(key: cacheKey, data: data)
+                    return decoded
+                }
+            }
+        }
+        return nil
+    }
+
+    private struct EmbeddedTrackMetadata: Sendable {
+        var lyrics: String?
+        var artwork: UIImage?
+        var artist: String?
+        var title: String?
+    }
+
+    private static func extractEmbeddedMetadata(from asset: AVURLAsset) async -> EmbeddedTrackMetadata {
+        var lyrics: String? = (try? await asset.load(.lyrics))
+        if let l = lyrics, l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lyrics = nil
+        }
+
+        var artwork: UIImage?
+        var artist: String?
+        var title: String?
+
+        if let common = try? await asset.load(.commonMetadata) {
+            for item in common {
+                guard let key = item.commonKey else { continue }
+                switch key {
+                case .commonKeyArtwork:
+                    if artwork == nil, let data = try? await item.load(.dataValue), let img = UIImage(data: data) {
+                        artwork = img
+                    }
+                case .commonKeyArtist:
+                    if artist == nil { artist = try? await item.load(.stringValue) }
+                case .commonKeyTitle:
+                    if title == nil { title = try? await item.load(.stringValue) }
+                default:
+                    break
+                }
+            }
+        }
+
+        // Inspect format-specific metadata (MP4 iTunes `©lyr`, ID3 `USLT`/`SYLT`, FLAC/Vorbis `LYRICS`)
+        if lyrics == nil, let formats = try? await asset.load(.availableMetadataFormats) {
+            outer: for format in formats {
+                guard let items = try? await asset.loadMetadata(for: format) else { continue }
+                for item in items {
+                    let idRaw = (item.identifier?.rawValue ?? "").lowercased()
+                    let keyRaw = (item.key as? String)?.lowercased() ?? ""
+                    if idRaw.contains("lyr") || idRaw.contains("uslt") || idRaw.contains("sylt") || keyRaw.contains("lyr") || keyRaw.contains("uslt") {
+                        if let text = try? await item.load(.stringValue),
+                           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            lyrics = text
+                            break outer
+                        }
+                    }
+                }
+            }
+        }
+        return EmbeddedTrackMetadata(lyrics: lyrics, artwork: artwork, artist: artist, title: title)
+    }
+
     private func playCurrent(seek: Double) {
-        parsedLines = LyricParser.parse(current.lyrics ?? "")
-        loadArtworkAndColors()
         let track = current
         app.activeAudioSourceID = sourceID
         app.activeAudioItem = track
         app.activeAudioQueue = queue
         app.activeAudioQueueIndex = queueIndex
 
-        let mirrors = track.mirrors.compactMap(MediaLocator.url)
+        loadArtworkAndColors()
+        // Instant start without blocking HEAD requests; AudioPlaybackEngine checks local disk cache first
+        // and streams immediately via MIME-hinted AVURLAsset with automatic mirror failover!
         Task {
-            var resolvedItem = track
-            if let raw = track.streamURL, let pref = MediaLocator.url(for: raw), !mirrors.isEmpty {
-                let healthy = await StreamResolver.resolvePlayable(preferred: pref, mirrors: mirrors)
-                resolvedItem.streamURL = healthy.absoluteString
+            let cachedLocal = await AudioStreamCache.shared.cachedURL(for: track)
+            var playableItem = track
+            if let cachedLocal {
+                playableItem.streamURL = cachedLocal.absoluteString
             }
-            engine.play(item: resolvedItem, seek: seek, bands: bands, bass: bassBoost, replayGain: replayGainEnabled) { msg in
+            engine.play(item: playableItem, seek: seek, bands: bands, bass: bassBoost, replayGain: replayGainEnabled) { msg in
                 app.showHUD(msg)
             }
+            loadLyricsAndMetadata(for: track)
             updateNowPlaying()
+            scheduleBackgroundCacheAndPrefetch(currentTrack: track)
+        }
+    }
+
+    private func scheduleBackgroundCacheAndPrefetch(currentTrack: CatalogItem) {
+        prefetchTask?.cancel()
+        let nextTrack: CatalogItem? = nextIndex(forward: true).flatMap { queue.indices.contains($0) ? queue[$0] : nil }
+        prefetchTask = Task.detached(priority: .utility) {
+            _ = await AudioStreamCache.shared.cacheInBackground(item: currentTrack)
+            if !Task.isCancelled, let nextTrack, nextTrack.id != currentTrack.id {
+                await AudioStreamCache.shared.prefetchNext(item: nextTrack)
+            }
         }
     }
 
@@ -1359,14 +1613,23 @@ private struct AudioShareCard: View {
 @Observable
 final class AudioPlaybackEngine {
     var playing = false
+    var isBuffering = false
     var seconds: Double = 0
     var duration: Double = 12
     var shouldAdvance = false
     var usingVLC = false
+    var activeURLAsset: AVURLAsset?
 
     private var player: AVPlayer?
     private nonisolated(unsafe) var endObserver: NSObjectProtocol?
     private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
+    private var statusObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
+    private var remainingMirrors: [URL] = []
+    private var lastBands: [Float] = []
+    private var lastBass: Float = 0
+    private var lastBadge: String?
+    private var lastSeek: Double = 0
     private var engine: AVAudioEngine?
     private var node: AVAudioPlayerNode?
     private var eq: AVAudioUnitEQ?
@@ -1430,6 +1693,11 @@ final class AudioPlaybackEngine {
         self.duck = 1.0
         self.sleepGain = 1.0
         self.seconds = seek
+        self.lastBands = bands
+        self.lastBass = bass
+        self.lastBadge = item.badge
+        self.lastSeek = seek
+        self.remainingMirrors = item.mirrors.compactMap(MediaLocator.url)
         self.measuredRMS = 0.24
         self.measuredPeak = 0.92
         self.replayGainLinear = replayGain ? ReplayGainDSP.linearGain(rms: measuredRMS, peak: measuredPeak) : 1.0
@@ -1441,25 +1709,14 @@ final class AudioPlaybackEngine {
 
         // Route exotic lossless formats (.dsf, .dff, .ape, .ogg, .opus, .wma, .mpc, .tta) to VLCKit 4.0!
         #if canImport(VLCKitSPM)
-        if let url, AudioFormatSupport.requiresExtendedDecoder(url) {
+        if let url, AudioFormatSupport.requiresExtendedDecoder(badge: item.badge, url: url) {
             startVLC(url: url, seek: seek, bands: bands, bass: bass)
             return
         }
         #endif
 
         if let url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-            usingEngine = false
-            usingVLC = false
-            let player = AVPlayer(url: url)
-            self.player = player
-            player.play()
-            playing = true
-            if seek > 0 {
-                player.seek(to: CMTime(seconds: seek, preferredTimescale: 600))
-            }
-            applyVolume()
-            observeEnd(player)
-            Task { await loadDuration(player) }
+            startFastStreaming(url: url, badge: item.badge, seek: seek)
             return
         }
 
@@ -1477,6 +1734,80 @@ final class AudioPlaybackEngine {
         }
     }
 
+    /// Fast-start streaming with MIME-type hints (skips extensionless Drive probing), low buffer threshold,
+    /// live buffering indicator, and automatic mirror / VLCKit failover on stream error.
+    private func startFastStreaming(url: URL, badge: String?, seek: Double) {
+        usingEngine = false
+        usingVLC = false
+        isBuffering = true
+
+        var options: [String: Any] = [
+            "AVURLAssetHTTPHeaderFieldsKey": [
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+                "Accept": "*/*"
+            ]
+        ]
+        if let mime = AudioFormatSupport.mimeType(forBadge: badge, url: url) {
+            options["AVURLAssetOverrideMIMETypeKey"] = mime
+        }
+        let asset = AVURLAsset(url: url, options: options)
+        self.activeURLAsset = asset
+        let playerItem = AVPlayerItem(asset: asset)
+        playerItem.preferredForwardBufferDuration = 2.0
+
+        let player = AVPlayer(playerItem: playerItem)
+        player.automaticallyWaitsToMinimizeStalling = false
+        self.player = player
+        playing = true
+        applyVolume()
+        observeEnd(player)
+
+        statusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] item, _ in
+            let st = item.status
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch st {
+                case .readyToPlay:
+                    self.isBuffering = false
+                    if seek > 0 {
+                        self.player?.seek(to: CMTime(seconds: seek, preferredTimescale: 600))
+                    }
+                    self.player?.playImmediately(atRate: 1.0)
+                case .failed:
+                    self.handleStreamFailure(failedURL: url)
+                default:
+                    break
+                }
+            }
+        }
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] pl, _ in
+            let st = pl.timeControlStatus
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isBuffering = (st == .waitingToPlayAtSpecifiedRate && self.playing)
+            }
+        }
+
+        player.playImmediately(atRate: 1.0)
+        Task { await loadDuration(player) }
+    }
+
+    private func handleStreamFailure(failedURL: URL) {
+        statusObservation?.invalidate()
+        statusObservation = nil
+        if let nextMirror = remainingMirrors.first {
+            remainingMirrors.removeFirst()
+            startFastStreaming(url: nextMirror, badge: lastBadge, seek: lastSeek)
+            return
+        }
+        #if canImport(VLCKitSPM)
+        startVLC(url: failedURL, seek: lastSeek, bands: lastBands, bass: lastBass)
+        #else
+        isBuffering = false
+        playing = false
+        #endif
+    }
+
     #if canImport(VLCKitSPM)
     private func startVLC(url: URL, seek: Double, bands: [Float], bass: Float) {
         let vp = VLCMediaPlayer()
@@ -1489,6 +1820,7 @@ final class AudioPlaybackEngine {
         self.vlcPlayer = vp
         self.usingVLC = true
         self.usingEngine = false
+        self.isBuffering = false
         self.playing = true
         applyVolume()
     }
@@ -1521,6 +1853,7 @@ final class AudioPlaybackEngine {
         } else {
             player?.pause()
         }
+        isBuffering = false
         playing = false
     }
 
@@ -1537,7 +1870,7 @@ final class AudioPlaybackEngine {
             node?.play()
             startedAt = Date().addingTimeInterval(-pausedAt)
         } else {
-            player?.play()
+            player?.playImmediately(atRate: 1.0)
         }
         playing = true
         applyVolume()
@@ -1545,6 +1878,10 @@ final class AudioPlaybackEngine {
 
     func stop() {
         scheduleGeneration &+= 1
+        statusObservation?.invalidate()
+        statusObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
         #if canImport(VLCKitSPM)
@@ -1553,6 +1890,7 @@ final class AudioPlaybackEngine {
         #endif
         player?.pause()
         player = nil
+        activeURLAsset = nil
         node?.stop()
         engine?.stop()
         engine = nil
@@ -1560,6 +1898,7 @@ final class AudioPlaybackEngine {
         eq = nil
         file = nil
         playing = false
+        isBuffering = false
         shouldAdvance = false
         usingEngine = false
         usingVLC = false

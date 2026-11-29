@@ -59,6 +59,7 @@ struct ShortsFeedView: View {
         .enableInteractivePopBack()
         .preferredColorScheme(.dark)
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(true)
         .onAppear(perform: boot)
         .onChange(of: scenePhase) { _, phase in

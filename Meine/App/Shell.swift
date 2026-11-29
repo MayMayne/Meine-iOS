@@ -59,9 +59,9 @@ struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tab = 0
-    @State private var showMiniPlayer = false
 
     var body: some View {
+        @Bindable var app = app
         TabView(selection: $tab) {
             HomeView()
                 .tabItem {
@@ -89,7 +89,6 @@ struct RootTabView: View {
                 .tag(3)
         }
         .overlay(alignment: .top) { topBanners }
-        .overlay(alignment: .bottom) { nowPlayingMiniBar }
         .task(id: app.audioEngine.playing && !app.isAudioPlayerVisible) {
             guard app.audioEngine.playing && !app.isAudioPlayerVisible else { return }
             while !Task.isCancelled && app.audioEngine.playing && !app.isAudioPlayerVisible {
@@ -101,7 +100,7 @@ struct RootTabView: View {
             if phase == .active { detectClipboard() }
             if phase == .background || phase == .inactive { app.persistSoon() }
         }
-        .fullScreenCover(isPresented: $showMiniPlayer) {
+        .fullScreenCover(isPresented: $app.presentMiniPlayer) {
             if let sid = app.activeAudioSourceID, let track = app.activeAudioItem {
                 NavigationStack {
                     AudioPlayerView(sourceID: sid, item: track)
@@ -121,59 +120,6 @@ struct RootTabView: View {
 
     private var clipboardPresented: Binding<Bool> {
         Binding(get: { app.pendingClipboard != nil }, set: { if !$0 { app.pendingClipboard = nil } })
-    }
-
-    @ViewBuilder
-    private var nowPlayingMiniBar: some View {
-        if !app.isInMediaPlayer, !showMiniPlayer, let track = app.activeAudioItem, (app.audioEngine.playing || app.audioEngine.seconds > 0) {
-            HStack(spacing: 12) {
-                Button {
-                    HapticTap.light()
-                    showMiniPlayer = true
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: app.audioEngine.playing ? "waveform" : "music.note")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                            .frame(width: 34, height: 34)
-                            .background(app.theme.primaryColor.opacity(0.24), in: Circle())
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(track.title)
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(app.theme.inkColor)
-                                .lineLimit(1)
-                            Text(track.artist ?? track.subtitle)
-                                .font(.caption2)
-                                .foregroundStyle(app.theme.secondaryInkColor)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Mở trình phát nhạc \(track.title)")
-
-                IconButton(
-                    systemName: app.audioEngine.playing ? "pause.fill" : "play.fill",
-                    tooltip: app.audioEngine.playing ? "Tạm dừng nhạc nền" : "Tiếp tục nhạc nền"
-                ) {
-                    app.audioEngine.toggle()
-                }
-                IconButton(systemName: "xmark", tooltip: "Tắt nhạc nền") {
-                    app.audioEngine.stop()
-                    app.activeAudioItem = nil
-                }
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .padding(.vertical, 6)
-            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
-            .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 58)
-            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-        }
     }
 
     @ViewBuilder
@@ -248,7 +194,77 @@ struct RootTabView: View {
     }
 }
 
-// MARK: - Home Surface (Native Collapsing Large Title + Progressive Reveal + SDUI v2)
+// MARK: - Safe-Area Inset Now Playing Mini-Bar (Clears iOS 18 & iOS 26 Floating Liquid Glass TabBar)
+
+struct NowPlayingMiniBarSlot: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if !app.isInMediaPlayer, !app.presentMiniPlayer,
+           let track = app.activeAudioItem,
+           (app.audioEngine.playing || app.audioEngine.seconds > 0) {
+            HStack(spacing: 12) {
+                Button {
+                    HapticTap.light()
+                    app.presentMiniPlayer = true
+                } label: {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(app.theme.primaryColor.opacity(0.24))
+                                .frame(width: 34, height: 34)
+                            if app.audioEngine.isBuffering {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(app.theme.filledAccentColor)
+                            } else {
+                                Image(systemName: app.audioEngine.playing ? "waveform" : "music.note")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(track.title)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(app.theme.inkColor)
+                                .lineLimit(1)
+                            Text(app.audioEngine.isBuffering ? "Đang đệm luồng…" : (track.artist ?? track.subtitle))
+                                .font(.caption2)
+                                .foregroundStyle(app.theme.secondaryInkColor)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Mở trình phát nhạc \(track.title)")
+
+                IconButton(
+                    systemName: app.audioEngine.playing ? "pause.fill" : "play.fill",
+                    tooltip: app.audioEngine.playing ? "Tạm dừng nhạc nền" : "Tiếp tục nhạc nền"
+                ) {
+                    app.audioEngine.toggle()
+                }
+                IconButton(systemName: "xmark", tooltip: "Tắt nhạc nền") {
+                    app.audioEngine.stop()
+                    app.activeAudioItem = nil
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            .padding(.vertical, 6)
+            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+            .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+// MARK: - Home Surface (Isolated Per-Source Free Design + Optional Fixed-Template Merged Hub)
 
 struct HomeView: View {
     @Environment(AppModel.self) private var app
@@ -262,36 +278,48 @@ struct HomeView: View {
     @State private var activeFilterTags: Set<String> = []
     @State private var filterTagsOffered: [String] = []
     @State private var showFilterSheet = false
+    @State private var designStudioSource: SourceManifest?
+    @State private var showMergedConfig = false
+    @State private var mergedKindFilter: MediaKind? = nil
+    @State private var refreshingSourceID: SourceID?
+
+    private var navTitleText: String {
+        if app.isMergedHome {
+            return "Gộp nguồn"
+        }
+        return app.selectedHomeSource?.name ?? "Meine"
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    sourceSwitcherStrip
+                        .progressiveReveal(index: 0)
+
                     if searchExpanded {
                         expandedSearchBar
                             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                     }
 
-                    if query.isEmpty {
-                        if !recentItems.isEmpty {
-                            continueRibbon
-                                .progressiveReveal(index: 0)
-                        }
-
-                        ForEach(Array(app.visibleSources.enumerated()), id: \.element.id) { idx, source in
-                            sourceSection(source)
-                                .progressiveReveal(index: idx + 1)
-                        }
-                    } else {
+                    if !query.isEmpty {
                         searchResults
+                    } else if app.isMergedHome {
+                        mergedHubBody
+                    } else if let activeSource = app.selectedHomeSource {
+                        isolatedSourceBody(activeSource)
+                            .id(activeSource.id.rawValue)
+                    } else {
+                        emptyHomeState
                     }
                 }
                 .padding(.horizontal, 20)
-                .padding(.top, 8)
-                .padding(.bottom, app.activeAudioItem != nil ? 96 : 32)
+                .padding(.top, 6)
+                .padding(.bottom, 24)
             }
             .background(app.theme.backgroundColor.ignoresSafeArea())
-            .navigationTitle("Meine")
+            .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
+            .navigationTitle(navTitleText)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -305,27 +333,559 @@ struct HomeView: View {
                             if !searchExpanded { query = "" }
                         }
                     }
+                    if app.isMergedHome {
+                        IconButton(systemName: "square.grid.2x2.fill", tooltip: "Chọn Template & nguồn gộp", isActive: true) {
+                            showMergedConfig = true
+                        }
+                    } else if let activeSource = app.selectedHomeSource {
+                        IconButton(systemName: "slider.horizontal.3", tooltip: "Thiết kế giao diện nguồn \(activeSource.name)") {
+                            designStudioSource = activeSource
+                        }
+                    }
                     IconButton(systemName: "paintpalette", tooltip: "Ma trận 12 màu HSB") {
                         showThemeDrawer = true
                     }
-                    IconButton(systemName: "plus", tooltip: "Nạp nguồn JSON / QR / Thư mục") {
+                    IconButton(systemName: "plus", tooltip: "Nạp nguồn JSON / QR / Drive / Thư mục") {
                         showAddSource = true
                     }
                 }
             }
             .navigationDestination(for: Route.self) { routeDestination($0) }
             .sheet(isPresented: $showAddSource) { SourceImportSheet() }
+            .sheet(item: $designStudioSource) { src in SourceDesignStudioSheet(source: src) }
+            .sheet(isPresented: $showMergedConfig) { MergedHubConfigSheet() }
             .contextualDrawer(isPresented: $showThemeDrawer) { homeThemeDrawer }
             .contextualDrawer(isPresented: $showFilterSheet) { filterDrawer }
             .task { await app.refreshSourceETags() }
         }
     }
 
+    // MARK: - Independent Source Switcher vs User-Opted Merged Mode
+
+    private var sourceSwitcherStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(app.visibleSources, id: \.id) { src in
+                    let isSelected = !app.isMergedHome && app.selectedHomeSource?.id == src.id
+                    let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+                    let sym = src.design?.iconSymbol ?? (src.catalog.first?.symbol ?? "antenna.radiowaves.left.and.right")
+                    Button {
+                        HapticTap.selection()
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                            app.isMergedHome = false
+                            app.activeHomeSourceID = src.id.rawValue
+                            selectedCategory = "Tất cả"
+                            activeFilterTags.removeAll()
+                        }
+                        app.persistSoon()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: sym)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isSelected ? .white : accent)
+                            Text(src.name)
+                                .font(.caption.weight(isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                            Text("\(src.catalog.count)")
+                                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                .opacity(isSelected ? 0.85 : 0.60)
+                        }
+                        .foregroundStyle(isSelected ? .white : app.theme.inkColor)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 40)
+                        .background(isSelected ? accent : app.theme.elevatedSurfaceColor, in: Capsule())
+                        .overlay(Capsule().strokeBorder(isSelected ? Color.clear : app.theme.hairlineBorderColor, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Mở không gian riêng của nguồn \(src.name)")
+                }
+
+                // Opt-in Merged Hub pill (fixed templates for easy cross-source discovery)
+                if app.visibleSources.count >= 2 || app.isMergedHome {
+                    let on = app.isMergedHome
+                    Button {
+                        HapticTap.selection()
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                            app.isMergedHome = true
+                        }
+                        app.persistSoon()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.stack.3d.up.fill")
+                                .font(.caption.weight(.semibold))
+                            Text("Gộp nguồn")
+                                .font(.caption.weight(on ? .semibold : .medium))
+                        }
+                        .foregroundStyle(on ? .white : app.theme.filledAccentColor)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 40)
+                        .background(
+                            on ? app.theme.filledAccentColor : app.theme.primaryColor.opacity(0.18),
+                            in: Capsule()
+                        )
+                        .overlay(Capsule().strokeBorder(app.theme.filledAccentColor.opacity(on ? 0 : 0.30), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Chế độ gộp nhiều nguồn theo template cố định")
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    // MARK: - Isolated Per-Source Space (Honors Creator's Free Design & Smart Auto-Layout)
+
+    @ViewBuilder
+    private func isolatedSourceBody(_ source: SourceManifest) -> some View {
+        let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        let preferredLayout = source.design?.defaultLayout ?? "auto"
+        let musicItems = source.catalog.filter { $0.kind == .music }
+        let isMusicFocused = !musicItems.isEmpty && Double(musicItems.count) / Double(max(source.catalog.count, 1)) >= 0.6
+
+        VStack(alignment: .leading, spacing: 18) {
+            if !recentItems(in: [source.id]).isEmpty {
+                continueRibbon(items: recentItems(in: [source.id]), accent: accent)
+                    .progressiveReveal(index: 0)
+            }
+
+            // Creator-owned SDUI layout takes full control when provided and layout is auto/sdui
+            if let home = source.home, (preferredLayout == "auto" || preferredLayout == "sdui") {
+                SDUIView(
+                    node: home,
+                    source: source,
+                    selectedCategory: $selectedCategory,
+                    activeFilterTags: $activeFilterTags,
+                    onOpenFilter: { tags in
+                        filterTagsOffered = tags
+                        showFilterSheet = true
+                    }
+                )
+            } else {
+                // Dedicated source identity banner (customizable via SourceDesignStudio or manifest JSON)
+                isolatedSourceHeader(source, accent: accent, musicItems: musicItems)
+                    .progressiveReveal(index: 1)
+
+                let filtered = filteredCatalog(in: source)
+                if filtered.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "tray")
+                            .font(.system(size: 34, weight: .ultraLight))
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                        Text("Nguồn chưa có mục nào khớp bộ lọc.")
+                            .font(.subheadline)
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+                } else if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
+                    LazyVStack(spacing: 10) {
+                        ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, item in
+                            NavigationLink(value: Route.item(source.id.rawValue, item.id)) {
+                                TrackRowView(
+                                    index: idx + 1,
+                                    sourceID: source.id,
+                                    item: item,
+                                    accent: accent,
+                                    sourceNameBadge: nil
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .scrollReveal()
+                        }
+                    }
+                } else if preferredLayout == "editorial" {
+                    VStack(alignment: .leading, spacing: 18) {
+                        XyrisCardDeck(
+                            entries: Array(filtered.prefix(6)).map { (source, $0) },
+                            showSourceBadge: false
+                        )
+                        XyrisSectionHeader(
+                            indexLabel: "[01]",
+                            title: "Toàn bộ danh mục",
+                            subtitle: "\(filtered.count) mục trong \(source.name)",
+                            accent: accent,
+                            ink: app.theme.inkColor,
+                            secondaryInk: app.theme.secondaryInkColor
+                        )
+                        sourceMediaGrid(source: source, items: filtered, columns: sizeClass == .regular ? 4 : 2)
+                    }
+                } else {
+                    let baseCols = preferredLayout == "grid3" ? 3 : 2
+                    let cols = sizeClass == .regular ? max(baseCols, 4) : baseCols
+                    sourceMediaGrid(source: source, items: filtered, columns: cols)
+                }
+            }
+        }
+    }
+
+    private func isolatedSourceHeader(_ source: SourceManifest, accent: Color, musicItems: [CatalogItem]) -> some View {
+        let lrcCount = musicItems.filter { $0.lyrics != nil || $0.lyricsURL != nil }.count
+        let eyebrowText = source.design?.eyebrow
+            ?? (musicItems.isEmpty
+                ? "\(source.catalog.count) MỤC · NGUỒN RIÊNG"
+                : "\(musicItems.count) BÀI HÁT\(lrcCount > 0 ? " · \(lrcCount) CÓ LRC" : "")")
+        let titleFont: Font = {
+            switch source.design?.fontStyle {
+            case "cleanSans": return .title2.weight(.bold)
+            case "rounded": return .system(.title2, design: .rounded).weight(.bold)
+            case "monoTech": return .system(.title3, design: .monospaced).weight(.semibold)
+            default: return .system(.title2, design: .serif).weight(.medium)
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center) {
+                XyrisEyebrowPill(text: eyebrowText, isLive: true, accent: accent)
+                Spacer()
+                if !source.upstreams.isEmpty {
+                    Button {
+                        HapticTap.light()
+                        refreshingSourceID = source.id
+                        Task {
+                            await app.rehydrateSource(source.id)
+                            refreshingSourceID = nil
+                            app.showHUD("Đã làm mới \(source.name)")
+                        }
+                    } label: {
+                        if refreshingSourceID == source.id {
+                            ProgressView().controlSize(.small)
+                                .frame(width: 36, height: 36)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accent)
+                                .frame(width: 36, height: 36)
+                                .background(accent.opacity(0.14), in: Circle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Làm mới dữ liệu nguồn")
+                }
+                Button {
+                    HapticTap.light()
+                    designStudioSource = source
+                } label: {
+                    Image(systemName: "paintbrush.pointed")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .frame(width: 36, height: 36)
+                        .background(accent.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Tùy biến thiết kế nguồn")
+            }
+
+            if let tagline = source.design?.tagline, !tagline.isEmpty {
+                Text(tagline)
+                    .font(titleFont)
+                    .foregroundStyle(app.theme.inkColor)
+            }
+
+            if let firstSong = musicItems.first {
+                HStack(spacing: 10) {
+                    NavigationLink(value: Route.item(source.id.rawValue, firstSong.id)) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                            Text("Phát tất cả")
+                                .fontWeight(.semibold)
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    if let randomSong = musicItems.randomElement() {
+                        NavigationLink(value: Route.item(source.id.rawValue, randomSong.id)) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "shuffle")
+                                Text("Phát ngẫu nhiên")
+                                    .fontWeight(.semibold)
+                            }
+                            .font(.footnote)
+                            .foregroundStyle(app.theme.inkColor)
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+                        }
+                        .buttonStyle(.plain)
+                        .simultaneousGesture(TapGesture().onEnded {
+                            app.activeAudioShuffle = true
+                        })
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .liquidGlassCard(cornerRadius: CGFloat(source.design?.cornerRadius ?? 24), border: accent.opacity(0.20))
+    }
+
+    private func sourceMediaGrid(source: SourceManifest, items: [CatalogItem], columns: Int) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                NavigationLink(value: Route.item(source.id.rawValue, item.id)) {
+                    MediaCard(sourceID: source.id, item: item, design: source.design, sourceNameBadge: nil)
+                }
+                .buttonStyle(.plain)
+                .scrollReveal()
+            }
+        }
+    }
+
+    // MARK: - Opt-In Merged Hub with 4 Fixed Templates (Easy Cross-Source Search & Discovery)
+
+    @ViewBuilder
+    private var mergedHubBody: some View {
+        let sources = app.effectiveMergedSources
+        let mergedPairs: [(SourceManifest, CatalogItem)] = sources.flatMap { src in
+            src.catalog
+                .filter { mergedKindFilter == nil || $0.kind == mergedKindFilter }
+                .map { (src, $0) }
+        }
+
+        VStack(alignment: .leading, spacing: 18) {
+            // Fixed Template Switcher Strip + Merge Scope trigger
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    XyrisEyebrowPill(
+                        text: "GỘP \(sources.count) NGUỒN · \(mergedPairs.count) MỤC",
+                        isLive: true,
+                        accent: app.theme.filledAccentColor
+                    )
+                    Spacer()
+                    Button {
+                        HapticTap.light()
+                        showMergedConfig = true
+                    } label: {
+                        Label("Nguồn gộp", systemImage: "checklist")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(app.theme.primaryColor.opacity(0.18), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(MergedHomeTemplate.allCases) { tpl in
+                            let picked = app.mergedTemplate == tpl
+                            Button {
+                                HapticTap.selection()
+                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                    app.mergedTemplate = tpl
+                                }
+                                app.persistSoon()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: tpl.symbol)
+                                        .font(.caption.weight(.semibold))
+                                    Text(tpl.title)
+                                        .font(.caption.weight(picked ? .semibold : .medium))
+                                }
+                                .foregroundStyle(picked ? .white : app.theme.inkColor)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .frame(minHeight: 38)
+                                .background(picked ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
+                                .overlay(Capsule().strokeBorder(picked ? Color.clear : app.theme.hairlineBorderColor, lineWidth: 0.75))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                // MediaKind quick filter inside Merged Hub
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        mergedKindPill(nil, "Tất cả")
+                        ForEach(MediaKind.allCases) { k in
+                            mergedKindPill(k, k.accessibilityName)
+                        }
+                    }
+                }
+            }
+
+            switch app.mergedTemplate {
+            case .shelf:
+                // Template 1: Source Shelves — clear horizontal lanes per source
+                ForEach(Array(sources.enumerated()), id: \.element.id) { idx, src in
+                    let items = src.catalog.filter { mergedKindFilter == nil || $0.kind == mergedKindFilter }
+                    if !items.isEmpty {
+                        let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .bottom) {
+                                XyrisSectionHeader(
+                                    indexLabel: String(format: "[%02d]", idx + 1),
+                                    title: src.name,
+                                    subtitle: "\(items.count) mục",
+                                    accent: accent,
+                                    ink: app.theme.inkColor,
+                                    secondaryInk: app.theme.secondaryInkColor
+                                )
+                                Spacer()
+                                Button("Mở riêng") {
+                                    HapticTap.selection()
+                                    withAnimation(MeineMotion.quickState) {
+                                        app.activeHomeSourceID = src.id.rawValue
+                                        app.isMergedHome = false
+                                    }
+                                    app.persistSoon()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accent)
+                                .frame(minHeight: 36)
+                            }
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(items.prefix(20), id: \.id) { item in
+                                        NavigationLink(value: Route.item(src.id.rawValue, item.id)) {
+                                            MediaCard(sourceID: src.id, item: item, design: nil, sourceNameBadge: nil)
+                                                .frame(width: 162)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                        .scrollReveal()
+                    }
+                }
+
+            case .catalog:
+                // Template 2: Compact Fast Index — ideal for scanning hundreds of tracks/books across sources
+                LazyVStack(spacing: 9) {
+                    ForEach(Array(mergedPairs.enumerated()), id: \.offset) { idx, pair in
+                        NavigationLink(value: Route.item(pair.0.id.rawValue, pair.1.id)) {
+                            TrackRowView(
+                                index: idx + 1,
+                                sourceID: pair.0.id,
+                                item: pair.1,
+                                accent: pair.0.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor,
+                                sourceNameBadge: pair.0.name
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .scrollReveal()
+                    }
+                }
+
+            case .gallery:
+                // Template 3: Unified Visual Grid with source badges
+                let cols = sizeClass == .regular ? 4 : 2
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
+                    ForEach(Array(mergedPairs.enumerated()), id: \.offset) { _, pair in
+                        NavigationLink(value: Route.item(pair.0.id.rawValue, pair.1.id)) {
+                            MediaCard(sourceID: pair.0.id, item: pair.1, design: nil, sourceNameBadge: pair.0.name)
+                        }
+                        .buttonStyle(.plain)
+                        .scrollReveal()
+                    }
+                }
+
+            case .editorial:
+                // Template 4: Xyris Editorial Showcase (3D Card Deck + grouped MediaKind sections)
+                VStack(alignment: .leading, spacing: 20) {
+                    if !mergedPairs.isEmpty {
+                        XyrisCardDeck(entries: Array(mergedPairs.prefix(8)), showSourceBadge: true)
+                    }
+                    ForEach(Array(MediaKind.allCases.enumerated()), id: \.element.id) { idx, kind in
+                        let rows = mergedPairs.filter { $0.1.kind == kind }
+                        if !rows.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                XyrisSectionHeader(
+                                    indexLabel: String(format: "[%02d]", idx + 1),
+                                    title: kind.accessibilityName,
+                                    subtitle: "\(rows.count) mục từ các nguồn đã gộp",
+                                    accent: app.theme.filledAccentColor,
+                                    ink: app.theme.inkColor,
+                                    secondaryInk: app.theme.secondaryInkColor
+                                )
+                                if kind == .music {
+                                    LazyVStack(spacing: 8) {
+                                        ForEach(Array(rows.prefix(12).enumerated()), id: \.offset) { rIdx, pair in
+                                            NavigationLink(value: Route.item(pair.0.id.rawValue, pair.1.id)) {
+                                                TrackRowView(
+                                                    index: rIdx + 1,
+                                                    sourceID: pair.0.id,
+                                                    item: pair.1,
+                                                    accent: app.theme.filledAccentColor,
+                                                    sourceNameBadge: pair.0.name
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                } else {
+                                    let cols = sizeClass == .regular ? 4 : 2
+                                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
+                                        ForEach(Array(rows.prefix(8).enumerated()), id: \.offset) { _, pair in
+                                            NavigationLink(value: Route.item(pair.0.id.rawValue, pair.1.id)) {
+                                                MediaCard(sourceID: pair.0.id, item: pair.1, design: nil, sourceNameBadge: pair.0.name)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                            .scrollReveal()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func mergedKindPill(_ kind: MediaKind?, _ title: String) -> some View {
+        let on = mergedKindFilter == kind
+        return Button {
+            HapticTap.selection()
+            withAnimation(MeineMotion.quickState) { mergedKindFilter = kind }
+        } label: {
+            Text(title)
+                .font(.caption2.weight(on ? .semibold : .medium))
+                .foregroundStyle(on ? .white : app.theme.secondaryInkColor)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var emptyHomeState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .font(.system(size: 42, weight: .ultraLight))
+                .foregroundStyle(app.theme.secondaryInkColor)
+            Text("Chưa có nguồn nào đang mở")
+                .font(.headline)
+                .foregroundStyle(app.theme.inkColor)
+            Button {
+                showAddSource = true
+            } label: {
+                Label("Nạp nguồn mới", systemImage: "plus")
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(app.theme.filledAccentColor)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
+    }
+
     private var expandedSearchBar: some View {
-        HStack(spacing: 10) {
+        let placeholder = app.isMergedHome
+            ? "Tìm xuyên \(app.effectiveMergedSources.count) nguồn đã gộp…"
+            : "Tìm trong \(app.selectedHomeSource?.name ?? "nguồn này")…"
+        return HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(app.theme.secondaryInkColor)
-            TextField("Tìm phim, truyện, nhạc trong nguồn đang mở…", text: $query)
+            TextField(placeholder, text: $query)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .foregroundStyle(app.theme.inkColor)
@@ -348,38 +908,40 @@ struct HomeView: View {
         .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
     }
 
-    private var recentItems: [(SourceID, CatalogItem, ProgressSnapshot)] {
-        app.progressByKey.values
+    private func recentItems(in allowedIDs: [SourceID]) -> [(SourceID, CatalogItem, ProgressSnapshot)] {
+        let set = Set(allowedIDs)
+        return app.progressByKey.values
             .sorted { $0.updatedAt > $1.updatedAt }
             .compactMap { snap in
-                guard let item = app.item(sourceID: snap.ref.sourceID, itemID: snap.ref.itemID.rawValue) else { return nil }
+                guard set.contains(snap.ref.sourceID),
+                      let item = app.item(sourceID: snap.ref.sourceID, itemID: snap.ref.itemID.rawValue) else { return nil }
                 return (snap.ref.sourceID, item, snap)
             }
-            .prefix(8)
+            .prefix(6)
             .map { $0 }
     }
 
-    private var continueRibbon: some View {
+    private func continueRibbon(items: [(SourceID, CatalogItem, ProgressSnapshot)], accent: Color) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "clock.arrow.circlepath")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(app.theme.filledAccentColor)
+                    .foregroundStyle(accent)
                 Text("Tiếp tục")
-                    .font(.headline)
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(app.theme.inkColor)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
-                    ForEach(recentItems, id: \.2.ref) { pair in
+                    ForEach(items, id: \.2.ref) { pair in
                         NavigationLink(value: Route.item(pair.0.rawValue, pair.1.id)) {
                             HStack(spacing: 10) {
                                 Image(systemName: pair.1.symbol)
                                     .font(.body.weight(.semibold))
-                                    .foregroundStyle(app.theme.filledAccentColor)
+                                    .foregroundStyle(accent)
                                     .frame(width: 38, height: 38)
-                                    .background(app.theme.primaryColor.opacity(0.24), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(pair.1.title)
                                         .font(.subheadline.weight(.semibold))
@@ -387,12 +949,13 @@ struct HomeView: View {
                                         .lineLimit(1)
                                     if let frac = pair.2.completionFraction {
                                         ProgressView(value: frac)
-                                            .tint(app.theme.filledAccentColor)
+                                            .tint(accent)
                                             .frame(width: 96)
                                     } else {
-                                        Text(pair.1.kind.accessibilityName)
+                                        Text(pair.1.artist ?? pair.1.kind.accessibilityName)
                                             .font(.caption2)
                                             .foregroundStyle(app.theme.secondaryInkColor)
+                                            .lineLimit(1)
                                     }
                                 }
                             }
@@ -401,51 +964,6 @@ struct HomeView: View {
                             .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
                         }
                         .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-    }
-
-    private func sourceSection(_ source: SourceManifest) -> some View {
-        let hideRedundantHeader = app.visibleSources.count == 1 && source.name == "Meine"
-        return VStack(alignment: .leading, spacing: 14) {
-            if !hideRedundantHeader {
-                HStack(spacing: 8) {
-                    Text(source.name)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
-                    Spacer()
-                    if source.passwordProtected {
-                        Image(systemName: "lock.open.fill")
-                            .font(.caption)
-                            .foregroundStyle(app.theme.filledAccentColor)
-                            .accessibilityLabel("Nguồn riêng đã mở khóa")
-                    }
-                }
-            }
-
-            if let home = source.home {
-                SDUIView(
-                    node: home,
-                    source: source,
-                    selectedCategory: $selectedCategory,
-                    activeFilterTags: $activeFilterTags,
-                    onOpenFilter: { tags in
-                        filterTagsOffered = tags
-                        showFilterSheet = true
-                    }
-                )
-            } else {
-                let cols = sizeClass == .regular ? 4 : 2
-                let filtered = filteredCatalog(in: source)
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
-                    ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, item in
-                        NavigationLink(value: Route.item(source.id.rawValue, item.id)) {
-                            MediaCard(sourceID: source.id, item: item)
-                        }
-                        .buttonStyle(.plain)
-                        .progressiveReveal(index: idx)
                     }
                 }
             }
@@ -461,7 +979,10 @@ struct HomeView: View {
     }
 
     private var searchResults: some View {
-        let hits = app.search(query)
+        let scope: Set<String>? = app.isMergedHome
+            ? Set(app.effectiveMergedSources.map(\.id.rawValue))
+            : app.selectedHomeSource.map { Set([$0.id.rawValue]) }
+        let hits = app.search(query, scopeSourceIDs: scope)
         return VStack(spacing: 10) {
             if hits.isEmpty {
                 VStack(spacing: 10) {
@@ -475,31 +996,16 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 44)
             } else {
-                ForEach(Array(hits.enumerated()), id: \.offset) { _, pair in
+                ForEach(Array(hits.enumerated()), id: \.offset) { idx, pair in
+                    let srcName = app.sources.first(where: { $0.id == pair.0 })?.name
                     NavigationLink(value: Route.item(pair.0.rawValue, pair.1.id)) {
-                        HStack(spacing: 12) {
-                            Image(systemName: pair.1.symbol)
-                                .font(.title3)
-                                .foregroundStyle(app.theme.filledAccentColor)
-                                .frame(width: 44, height: 44)
-                                .background(app.theme.primaryColor.opacity(0.24), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(pair.1.title)
-                                    .font(.headline)
-                                    .foregroundStyle(app.theme.inkColor)
-                                    .lineLimit(1)
-                                Text(pair.1.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(app.theme.secondaryInkColor)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.secondaryInkColor)
-                        }
-                        .padding(12)
-                        .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+                        TrackRowView(
+                            index: idx + 1,
+                            sourceID: pair.0,
+                            item: pair.1,
+                            accent: app.theme.filledAccentColor,
+                            sourceNameBadge: app.isMergedHome ? srcName : nil
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -612,25 +1118,243 @@ enum Route: Hashable {
     case collection(String)
 }
 
-// MARK: - MediaCard (Cached Cover Artwork, Dynamic Type Badges, Rating & Live Progress)
+// MARK: - Compact Track / Catalog Row (Clean Apple Music / Xyris Index Style)
+
+struct TrackRowView: View {
+    @Environment(AppModel.self) private var app
+    var index: Int
+    var sourceID: SourceID
+    var item: CatalogItem
+    var accent: Color
+    var sourceNameBadge: String?
+
+    var body: some View {
+        let isNowPlaying = app.activeAudioSourceID == sourceID && app.activeAudioItem?.id == item.id
+        let hasLyrics = item.lyrics != nil || item.lyricsURL != nil
+        let palette = ArtworkColorExtractor.deterministicPalette(for: item.title + item.id)
+
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [palette.first ?? accent, (palette.dropFirst().first ?? accent).opacity(0.75)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                if item.coverURL != nil {
+                    CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else {
+                    Image(systemName: isNowPlaying ? "waveform" : item.symbol)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .frame(width: 46, height: 46)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title)
+                    .font(.subheadline.weight(isNowPlaying ? .bold : .semibold))
+                    .foregroundStyle(isNowPlaying ? accent : app.theme.inkColor)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    if let sourceNameBadge, !sourceNameBadge.isEmpty {
+                        Text(sourceNameBadge)
+                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(accent.opacity(0.14), in: Capsule())
+                    }
+                    Text(item.artist ?? item.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            HStack(spacing: 5) {
+                if hasLyrics {
+                    Text("LRC")
+                        .font(.system(.caption2, design: .monospaced).weight(.bold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(accent.opacity(0.14), in: Capsule())
+                }
+                if let badge = item.badge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(.caption2, design: .monospaced).weight(.medium))
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(app.theme.elevatedSurfaceColor, in: Capsule())
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .liquidGlassCard(cornerRadius: 18, border: isNowPlaying ? accent.opacity(0.42) : app.theme.hairlineBorderColor)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Xyris-Inspired 3D Fanned Card Deck Carousel
+
+struct XyrisCardDeck: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var entries: [(SourceManifest, CatalogItem)]
+    var showSourceBadge: Bool
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 14) {
+                ForEach(Array(entries.enumerated()), id: \.offset) { idx, pair in
+                    let src = pair.0
+                    let item = pair.1
+                    let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+                    let palette = ArtworkColorExtractor.deterministicPalette(for: item.title + item.id)
+                    let isAccentSurface = idx % 3 == 1
+
+                    NavigationLink(value: Route.item(src.id.rawValue, item.id)) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 6) {
+                                Text((showSourceBadge ? src.name : item.kind.accessibilityName).uppercased())
+                                    .font(.system(.caption2, design: .monospaced).weight(.bold))
+                                    .tracking(0.8)
+                                    .lineLimit(1)
+                                Spacer()
+                                HStack(spacing: 4) {
+                                    Circle().fill(Color.green).frame(width: 5, height: 5)
+                                    Text(item.badge ?? "READY")
+                                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    (isAccentSurface ? Color.white : Color.primary).opacity(0.12),
+                                    in: Capsule()
+                                )
+                            }
+                            .foregroundStyle(isAccentSurface ? Color.white.opacity(0.85) : app.theme.secondaryInkColor)
+
+                            Spacer(minLength: 4)
+
+                            Text(item.title)
+                                .font(.system(.title3, design: .serif).weight(.medium))
+                                .foregroundStyle(isAccentSurface ? .white : app.theme.inkColor)
+                                .lineLimit(2)
+
+                            Text(item.artist ?? item.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(isAccentSurface ? Color.white.opacity(0.82) : app.theme.secondaryInkColor)
+                                .lineLimit(2)
+
+                            HStack(spacing: 6) {
+                                Image(systemName: item.symbol)
+                                    .font(.caption2.weight(.semibold))
+                                if item.lyrics != nil || item.lyricsURL != nil {
+                                    Text("LRC Synced")
+                                        .font(.system(.caption2, design: .monospaced))
+                                } else if let r = item.rating {
+                                    Text(String(format: "★ %.1f", r))
+                                        .font(.system(.caption2, design: .monospaced))
+                                } else {
+                                    Text(item.kind.accessibilityName)
+                                        .font(.system(.caption2, design: .monospaced))
+                                }
+                            }
+                            .foregroundStyle(isAccentSurface ? Color.white.opacity(0.90) : accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                (isAccentSurface ? Color.white.opacity(0.18) : accent.opacity(0.12)),
+                                in: Capsule()
+                            )
+                        }
+                        .padding(16)
+                        .frame(width: 224, height: 214, alignment: .leading)
+                        .background {
+                            if isAccentSurface {
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [palette.first ?? accent, accent.opacity(0.92)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                    )
+                            } else {
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .fill(.ultraThinMaterial)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+                                    )
+                            }
+                        }
+                        .shadow(color: .black.opacity(isAccentSurface ? 0.18 : 0.08), radius: 14, y: 8)
+                    }
+                    .buttonStyle(.plain)
+                    .scrollTransition(.interactive, axis: .horizontal) { [reduced = reduceMotion] content, phase in
+                        let scale: CGFloat = (reduced || phase.isIdentity) ? 1.0 : 0.93
+                        let angle: Double = reduced ? 0.0 : phase.value * -10.0
+                        let alpha: Double = (reduced || phase.isIdentity) ? 1.0 : 0.84
+                        return content
+                            .scaleEffect(scale)
+                            .rotation3DEffect(
+                                .degrees(angle),
+                                axis: (x: 0, y: 1, z: 0),
+                                perspective: 0.65
+                            )
+                            .opacity(alpha)
+                    }
+                }
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 2)
+        }
+    }
+}
+
+// MARK: - MediaCard (Honors Creator SourceDesignTheme, Cached Cover Artwork & Live Progress)
 
 struct MediaCard: View {
     @Environment(AppModel.self) private var app
     var sourceID: SourceID
     var item: CatalogItem
+    var design: SourceDesignTheme? = nil
+    var sourceNameBadge: String? = nil
 
     var body: some View {
         let progress = app.progress(for: app.mediaRef(sourceID: sourceID, item: item))?.completionFraction
         let palette = ArtworkColorExtractor.deterministicPalette(for: item.title + item.id)
+        let accent = design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        let radius = CGFloat(design?.cornerRadius ?? 22)
+        let isMinimal = design?.cardStyle == "minimal"
+        let titleFont: Font = {
+            switch design?.fontStyle {
+            case "editorialSerif": return .system(.subheadline, design: .serif).weight(.semibold)
+            case "rounded": return .system(.subheadline, design: .rounded).weight(.semibold)
+            case "monoTech": return .system(.footnote, design: .monospaced).weight(.semibold)
+            default: return .subheadline.weight(.semibold)
+            }
+        }()
 
         VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                RoundedRectangle(cornerRadius: max(12, radius - 4), style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: [
                                 palette.first ?? app.theme.primaryColor,
-                                (palette.dropFirst().first ?? app.theme.filledAccentColor).opacity(0.86)
+                                (palette.dropFirst().first ?? accent).opacity(0.86)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
@@ -638,17 +1362,24 @@ struct MediaCard: View {
                     )
 
                 CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: max(12, radius - 4), style: .continuous))
 
-                // Top badges & rating pill (Dynamic Type caption2)
-                HStack {
+                HStack(spacing: 4) {
                     if let badge = item.badge, !badge.isEmpty {
                         Text(badge)
-                            .font(.caption2.weight(.bold))
+                            .font(.system(.caption2, design: .monospaced).weight(.bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.45), in: Capsule())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(.black.opacity(0.48), in: Capsule())
+                    }
+                    if item.lyrics != nil || item.lyricsURL != nil {
+                        Text("LRC")
+                            .font(.system(.caption2, design: .monospaced).weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(accent.opacity(0.85), in: Capsule())
                     }
                     Spacer()
                     if let rating = item.rating {
@@ -658,13 +1389,12 @@ struct MediaCard: View {
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 3)
                         .background(.black.opacity(0.45), in: Capsule())
                     }
                 }
-                .padding(10)
+                .padding(9)
 
-                // Subtle bottom progress track
                 if let progress {
                     VStack {
                         Spacer()
@@ -679,27 +1409,42 @@ struct MediaCard: View {
                     }
                 }
             }
-            .frame(height: 126)
+            .frame(height: 124)
 
             VStack(alignment: .leading, spacing: 3) {
+                if let sourceNameBadge, !sourceNameBadge.isEmpty {
+                    Text(sourceNameBadge.uppercased())
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(accent)
+                        .lineLimit(1)
+                }
                 Text(item.title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(titleFont)
                     .foregroundStyle(app.theme.inkColor)
                     .lineLimit(1)
-                Text(item.subtitle)
+                Text(item.artist ?? item.subtitle)
                     .font(.caption)
                     .foregroundStyle(app.theme.secondaryInkColor)
                     .lineLimit(2)
             }
         }
-        .padding(12)
-        .liquidGlassCard(cornerRadius: 24, border: app.theme.hairlineBorderColor)
+        .padding(isMinimal ? 4 : 11)
+        .background {
+            if !isMinimal {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+                    )
+            }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(item.title), \(item.kind.accessibilityName)")
     }
 }
 
-// MARK: - Complete SDUI v2 Renderer (11 Native Block Types)
+// MARK: - Complete SDUI v2.1 Renderer (Full Creator Design Freedom + Xyris Editorial Blocks)
 
 struct SDUIView: View {
     @Environment(AppModel.self) private var app
@@ -729,12 +1474,17 @@ private struct SDUIBlock: View {
     @Binding var activeFilterTags: Set<String>
     var onOpenFilter: ([String]) -> Void
 
+    private var sourceAccent: Color {
+        source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+    }
+
     var body: some View {
         switch node {
         case .vStack(let children, let spacing):
             VStack(alignment: .leading, spacing: spacing ?? 14) {
-                ForEach(Array(children.enumerated()), id: \.offset) { _, child in
+                ForEach(Array(children.enumerated()), id: \.offset) { idx, child in
                     SDUIBlock(node: child, source: source, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter)
+                        .progressiveReveal(index: idx)
                 }
             }
         case .hStack(let children, let spacing):
@@ -765,15 +1515,28 @@ private struct SDUIBlock: View {
             Text(value)
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(app.theme.inkColor)
+        case .styledText(let value, let style, let colorHex):
+            let font: Font = {
+                switch style {
+                case "displaySerif": return .system(.title, design: .serif).weight(.medium)
+                case "eyebrowMono": return .system(.caption2, design: .monospaced).weight(.semibold)
+                case "headline": return .headline
+                case "caption": return .caption
+                default: return .body
+                }
+            }()
+            Text(value)
+                .font(font)
+                .foregroundStyle(colorHex.map(Color.init(hex:)) ?? app.theme.inkColor)
         case .symbol(let name):
             Image(systemName: name)
                 .font(.title2)
-                .foregroundStyle(app.theme.filledAccentColor)
+                .foregroundStyle(sourceAccent)
                 .accessibilityLabel(name)
         case .mediaCard(let itemID):
             if let item = source.catalog.first(where: { $0.id == itemID }), matchesActiveFilter(item) {
                 NavigationLink(value: Route.item(source.id.rawValue, item.id)) {
-                    MediaCard(sourceID: source.id, item: item)
+                    MediaCard(sourceID: source.id, item: item, design: source.design)
                 }
                 .buttonStyle(.plain)
             }
@@ -791,12 +1554,125 @@ private struct SDUIBlock: View {
                     }
                 }
             }
+        case .deckCarousel(let itemIDs):
+            let resolved: [(SourceManifest, CatalogItem)] = itemIDs.compactMap { id in
+                source.catalog.first(where: { $0.id == id }).map { (source, $0) }
+            }
+            if !resolved.isEmpty {
+                XyrisCardDeck(entries: resolved, showSourceBadge: false)
+            }
+        case .editorialHeader(let eyebrow, let title, let subtitle, let align):
+            let centered = align == "center"
+            VStack(alignment: centered ? .center : .leading, spacing: 10) {
+                if let eyebrow, !eyebrow.isEmpty {
+                    XyrisEyebrowPill(text: eyebrow, isLive: true, accent: sourceAccent)
+                }
+                Text(title)
+                    .font(.system(.largeTitle, design: .serif).weight(.regular))
+                    .foregroundStyle(app.theme.inkColor)
+                    .multilineTextAlignment(centered ? .center : .leading)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .multilineTextAlignment(centered ? .center : .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+            .padding(.vertical, 4)
+        case .sectionHeader(let indexLabel, let title, let subtitle):
+            XyrisSectionHeader(
+                indexLabel: indexLabel,
+                title: title,
+                subtitle: subtitle,
+                accent: sourceAccent,
+                ink: app.theme.inkColor,
+                secondaryInk: app.theme.secondaryInkColor
+            )
+            .scrollReveal()
+        case .trackList(let itemIDs, _):
+            let resolved = itemIDs.compactMap { id in source.catalog.first(where: { $0.id == id && matchesActiveFilter($0) }) }
+            LazyVStack(spacing: 9) {
+                ForEach(Array(resolved.enumerated()), id: \.element.id) { idx, item in
+                    NavigationLink(value: Route.item(source.id.rawValue, item.id)) {
+                        TrackRowView(index: idx + 1, sourceID: source.id, item: item, accent: sourceAccent, sourceNameBadge: nil)
+                    }
+                    .buttonStyle(.plain)
+                    .scrollReveal()
+                }
+            }
+        case .statBar(let items):
+            HStack(spacing: 10) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, stat in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(stat.label.uppercased())
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .lineLimit(1)
+                        Text(stat.value)
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(app.theme.inkColor)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .liquidGlassCard(cornerRadius: 16, border: app.theme.hairlineBorderColor)
+                }
+            }
+        case .bannerCard(let title, let subtitle, let imageURL, let badge, let itemID):
+            let content = ZStack(alignment: .bottomLeading) {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [sourceAccent.opacity(0.85), Color(hex: "#0D131A")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                if let imageURL {
+                    CachedCoverImage(urlString: imageURL, fallbackSymbol: "sparkles")
+                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    LinearGradient(colors: [.clear, .black.opacity(0.70)], startPoint: .center, endPoint: .bottom)
+                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    if let badge, !badge.isEmpty {
+                        Text(badge.uppercased())
+                            .font(.system(.caption2, design: .monospaced).weight(.bold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.white.opacity(0.20), in: Capsule())
+                    }
+                    Text(title)
+                        .font(.system(.title3, design: .serif).weight(.medium))
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption)
+                            .opacity(0.88)
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(18)
+            }
+            .frame(height: 148)
+            .scrollReveal()
+
+            if let itemID, source.catalog.contains(where: { $0.id == itemID }) {
+                NavigationLink(value: Route.item(source.id.rawValue, itemID)) {
+                    content
+                }
+                .buttonStyle(.plain)
+            } else {
+                content
+            }
         case .parallaxBanner(let itemID, let height):
             if let item = source.catalog.first(where: { $0.id == itemID }) {
                 NavigationLink(value: Route.item(source.id.rawValue, item.id)) {
                     SDUIParallaxBanner(item: item, height: CGFloat(height ?? 126))
                 }
                 .buttonStyle(.plain)
+                .scrollReveal()
             }
         case .segmentedPills(let categories):
             ScrollView(.horizontal, showsIndicators: false) {
@@ -814,7 +1690,7 @@ private struct SDUIBlock: View {
                                 .padding(.vertical, 10)
                                 .frame(minHeight: 44)
                                 .background(
-                                    selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor,
+                                    selected ? sourceAccent : app.theme.elevatedSurfaceColor,
                                     in: Capsule()
                                 )
                                 .overlay(Capsule().strokeBorder(app.theme.hairlineBorderColor, lineWidth: selected ? 0 : 0.75))
@@ -830,7 +1706,7 @@ private struct SDUIBlock: View {
             } label: {
                 Image(systemName: activeFilterTags.isEmpty ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(activeFilterTags.isEmpty ? app.theme.inkColor : app.theme.filledAccentColor)
+                    .foregroundStyle(activeFilterTags.isEmpty ? app.theme.inkColor : sourceAccent)
                     .frame(width: 44, height: 44)
                     .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
             }
@@ -846,11 +1722,13 @@ private struct SDUIBlock: View {
                 return true
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: adaptiveCols), spacing: 14) {
-                ForEach(Array(visibleChildren.enumerated()), id: \.offset) { idx, child in
+                ForEach(Array(visibleChildren.enumerated()), id: \.offset) { _, child in
                     SDUIBlock(node: child, source: source, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter)
-                        .progressiveReveal(index: idx)
+                        .scrollReveal()
                 }
             }
+        case .divider:
+            Divider().overlay(app.theme.hairlineBorderColor)
         case .spacer:
             Spacer(minLength: 8)
         case .unknown:
@@ -907,7 +1785,7 @@ private struct SDUIHero: View {
                     }
                 }
                 Text(item.title)
-                    .font(.title3.weight(.bold))
+                    .font(.system(.title3, design: .serif).weight(.semibold))
                     .lineLimit(1)
                 Text(item.subtitle)
                     .font(.caption)
@@ -952,7 +1830,7 @@ private struct SDUIParallaxBanner: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.title)
-                        .font(.headline.weight(.bold))
+                        .font(.system(.headline, design: .serif).weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
                         .lineLimit(1)
                     Text(item.subtitle)
@@ -976,7 +1854,7 @@ private struct SDUIParallaxBanner: View {
     }
 }
 
-// MARK: - Player Router
+// MARK: - Player Router (Always Hides TabBar on All 5 Native Players)
 
 struct PlayerHost: View {
     var sourceID: SourceID
@@ -998,6 +1876,7 @@ struct PlayerHost: View {
                 ShortsFeedView(sourceID: sourceID, items: shorts, startID: item.id)
             }
         }
+        .toolbar(.hidden, for: .tabBar)
         .onAppear { app.isInMediaPlayer = true }
         .onDisappear { app.isInMediaPlayer = false }
     }
@@ -1058,6 +1937,7 @@ struct VaultView: View {
                 .frame(maxWidth: .infinity)
             }
             .background(app.theme.backgroundColor.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
             .navigationTitle("Thư viện")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -1618,6 +2498,7 @@ struct RecentsView: View {
             }
             .scrollContentBackground(.hidden)
             .background(app.theme.backgroundColor.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
             .navigationTitle("Tiến trình")
             .overlay {
                 if recent.isEmpty {

@@ -95,34 +95,223 @@ enum AudioFormatSupport {
         guard let url else { return false }
         return extendedVLCExtensions.contains(url.pathExtension.lowercased())
     }
+
+    static func requiresExtendedDecoder(badge: String?, url: URL?) -> Bool {
+        if let ext = badge?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           extendedVLCExtensions.contains(ext) {
+            return true
+        }
+        return requiresExtendedDecoder(url)
+    }
+
+    /// Provides AVURLAsset MIME type hints so extensionless streams (e.g. Google Drive `?id=...`) start immediately without probe stalls.
+    static func mimeType(forBadge badge: String?, url: URL?) -> String? {
+        let ext = (badge?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 }
+            ?? url?.pathExtension.lowercased()
+            ?? ""
+        switch ext {
+        case "m4a", "alac", "mp4": return "audio/mp4"
+        case "mp3": return "audio/mpeg"
+        case "flac": return "audio/flac"
+        case "wav": return "audio/wav"
+        case "aac": return "audio/aac"
+        case "aiff", "aif": return "audio/aiff"
+        case "ogg": return "audio/ogg"
+        case "opus": return "audio/opus"
+        default: return nil
+        }
+    }
+
+    static func preferredFileExtension(forBadge badge: String?, url: URL?) -> String {
+        if let b = badge?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           LocalFolderScanner.audioExts.contains(b) {
+            return b
+        }
+        if let ext = url?.pathExtension.lowercased(), LocalFolderScanner.audioExts.contains(ext) {
+            return ext
+        }
+        return "m4a"
+    }
+}
+
+/// Fast local disk audio cache + background prefetch queue so previously played or prefetched
+/// network tracks start instantaneously (0ms) through AVAudioEngine with full 10-band EQ & ReplayGain.
+actor AudioStreamCache {
+    static let shared = AudioStreamCache()
+
+    private let maxBytes: Int64 = 450 * 1024 * 1024 // 450 MB rolling audio cache
+    private var inFlight: Set<String> = []
+
+    private var directoryURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = base.appendingPathComponent("meine-audio-cache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func fileURL(itemID: String, ext: String) -> URL {
+        let safe = itemID.replacingOccurrences(of: #"[^A-Za-z0-9._-]"#, with: "_", options: .regularExpression)
+        return directoryURL.appendingPathComponent("\(safe).\(ext)")
+    }
+
+    func cachedURL(for item: CatalogItem) -> URL? {
+        let remote = item.streamURL.flatMap(MediaLocator.url)
+        let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: remote)
+        let candidate = fileURL(itemID: item.id, ext: ext)
+        guard FileManager.default.fileExists(atPath: candidate.path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
+              let size = attrs[.size] as? Int64, size > 4096 else {
+            return nil
+        }
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: candidate.path)
+        return candidate
+    }
+
+    /// Downloads remote audio track in background without blocking streaming playback.
+    /// Guards against saving Google Drive HTML interstitial pages by verifying Content-Type & magic bytes.
+    @discardableResult
+    func cacheInBackground(item: CatalogItem) async -> URL? {
+        if let existing = cachedURL(for: item) { return existing }
+        guard let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL else { return nil }
+        guard inFlight.insert(item.id).inserted else { return nil }
+        defer { inFlight.remove(item.id) }
+
+        let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: url)
+        let destination = fileURL(itemID: item.id, ext: ext)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 120
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (tmpURL, response) = try await URLSession.shared.download(for: req)
+            defer { try? FileManager.default.removeItem(at: tmpURL) }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return nil
+            }
+            if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+               ct.contains("text/html") {
+                return nil
+            }
+            if let handle = try? FileHandle(forReadingFrom: tmpURL) {
+                let head = (try? handle.read(upToCount: 64)) ?? Data()
+                try? handle.close()
+                if let textHead = String(data: head, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   textHead.hasPrefix("<!doctype html") || textHead.hasPrefix("<html") {
+                    return nil
+                }
+            }
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: tmpURL, to: destination)
+            evictIfNeeded()
+            return destination
+        } catch {
+            return nil
+        }
+    }
+
+    /// Prefetches the next track's lyrics and audio gently in the background.
+    func prefetchNext(item: CatalogItem) async {
+        if let rawLyrics = item.lyricsURL, let lURL = MediaLocator.url(for: rawLyrics), !lURL.isFileURL {
+            let key = "lyrics:\(lURL.absoluteString)"
+            if await LRUDiskCache.shared.get(key: key) == nil,
+               let (data, resp) = try? await URLSession.shared.data(from: lURL),
+               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) {
+                try? await LRUDiskCache.shared.put(key: key, data: data)
+            }
+        }
+        _ = await cacheInBackground(item: item)
+    }
+
+    private func evictIfNeeded() {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) else {
+            return
+        }
+        var rows: [(url: URL, size: Int64, date: Date)] = []
+        var total: Int64 = 0
+        for u in urls {
+            let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let sz = Int64(vals?.fileSize ?? 0)
+            total += sz
+            rows.append((u, sz, vals?.contentModificationDate ?? .distantPast))
+        }
+        guard total > maxBytes else { return }
+        rows.sort { $0.date < $1.date }
+        for row in rows where total > maxBytes {
+            try? fm.removeItem(at: row.url)
+            total -= row.size
+        }
+    }
+}
+
+struct LyricParseResult: Equatable, Sendable {
+    var lines: [LyricLine]
+    var isSynced: Bool
 }
 
 enum LyricParser {
     static func parse(_ raw: String) -> [LyricLine] {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        parseWithMode(raw).lines
+    }
+
+    static func parseWithMode(_ raw: String) -> LyricParseResult {
+        let strippedBOM = raw.hasPrefix("\u{FEFF}") ? String(raw.dropFirst()) : raw
+        let trimmed = strippedBOM.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return LyricParseResult(lines: [], isSynced: false) }
         if trimmed.contains("<tt") || trimmed.contains("<p ") || trimmed.contains("<p>") {
             let ttml = parseTTML(trimmed)
-            if !ttml.isEmpty { return ttml }
+            if !ttml.isEmpty { return LyricParseResult(lines: ttml, isSynced: true) }
         }
         if trimmed.contains("-->") {
             let srt = parseSRT(trimmed)
-            if !srt.isEmpty { return srt }
+            if !srt.isEmpty { return LyricParseResult(lines: srt, isSynced: true) }
         }
-        return parseLRC(trimmed)
+        let lrc = parseLRC(trimmed)
+        if !lrc.isEmpty {
+            return LyricParseResult(lines: lrc, isSynced: true)
+        }
+        // Fallback: plain unsynced lyrics (embedded ©lyr / USLT or plain text LRC without timestamps)
+        let plain = parsePlainText(trimmed)
+        return LyricParseResult(lines: plain, isSynced: false)
+    }
+
+    private static func parsePlainText(_ raw: String) -> [LyricLine] {
+        // Ignore pure HTML error pages so we never show HTML markup as lyrics
+        let lower = raw.prefix(200).lowercased()
+        if lower.contains("<!doctype html") || lower.contains("<html") || lower.contains("<head>") {
+            return []
+        }
+        let rows = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !($0.hasPrefix("[") && $0.hasSuffix("]")) }
+        return rows.enumerated().map { idx, text in
+            LyricLine(id: idx, time: Double(idx) * 3.0, endTime: Double(idx + 1) * 3.0, text: text, words: [])
+        }
     }
 
     private static func parseLRC(_ raw: String) -> [LyricLine] {
         var lines: [LyricLine] = []
+        var offsetSeconds: Double = 0.0
+        let offsetRegex = try? NSRegularExpression(pattern: #"^\[offset\s*:\s*([+-]?\d+)\s*\]$"#, options: [.caseInsensitive])
         let linePattern = #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#
         let wordPattern = #"<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>([^<]*)"#
         let lineRegex = try? NSRegularExpression(pattern: linePattern)
         let wordRegex = try? NSRegularExpression(pattern: wordPattern)
 
-        for rawLine in raw.split(whereSeparator: \.isNewline) {
-            let line = String(rawLine)
+        for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
             let ns = line as NSString
             let range = NSRange(location: 0, length: ns.length)
+
+            if let om = offsetRegex?.firstMatch(in: line, range: range), om.numberOfRanges >= 2 {
+                let ms = Double(ns.substring(with: om.range(at: 1))) ?? 0
+                offsetSeconds = ms / 1000.0
+                continue
+            }
+
             let matches = lineRegex?.matches(in: line, range: range) ?? []
             guard let last = matches.last else { continue }
             let textStart = last.range.location + last.range.length
@@ -135,7 +324,7 @@ enum LyricParser {
                 let rNS = rawText as NSString
                 let wMatches = wordRegex.matches(in: rawText, range: NSRange(location: 0, length: rNS.length))
                 for wm in wMatches where wm.numberOfRanges >= 5 {
-                    let wt = parseTimestamp(ns: rNS, mRange: wm.range(at: 1), sRange: wm.range(at: 2), fRange: wm.range(at: 3))
+                    let wt = max(0, parseTimestamp(ns: rNS, mRange: wm.range(at: 1), sRange: wm.range(at: 2), fRange: wm.range(at: 3)) - offsetSeconds)
                     let wText = rNS.substring(with: wm.range(at: 4)).trimmingCharacters(in: .whitespaces)
                     if !wText.isEmpty {
                         enhancedWords.append(LyricWord(time: wt, endTime: nil, text: wText))
@@ -147,7 +336,7 @@ enum LyricParser {
                 : enhancedWords.map(\.text).joined(separator: " ")
 
             for match in matches {
-                let time = parseTimestamp(ns: ns, mRange: match.range(at: 1), sRange: match.range(at: 2), fRange: match.range(at: 3))
+                let time = max(0, parseTimestamp(ns: ns, mRange: match.range(at: 1), sRange: match.range(at: 2), fRange: match.range(at: 3)) - offsetSeconds)
                 let words = enhancedWords.isEmpty ? wordTimings(in: cleanText, lineTime: time) : enhancedWords
                 lines.append(LyricLine(id: lines.count, time: time, endTime: nil, text: cleanText, words: words))
             }

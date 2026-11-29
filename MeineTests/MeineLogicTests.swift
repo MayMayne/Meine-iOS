@@ -355,4 +355,110 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertEqual(normalSlice, 65_536)
     }
+
+    func testMediaFolderGrouperPairsLRCAndNeverCreatesStandaloneLRCItem() {
+        let entries: [MediaFolderGrouper.RemoteFileEntry] = [
+            .init(id: "gdrive-1", filename: "Anh Chưa Biết Em.m4a", url: "https://drive.usercontent.google.com/download?id=1&export=download&confirm=t", mirrorURL: nil),
+            .init(id: "gdrive-2", filename: "Anh Chưa Biết Em.lrc", url: "https://drive.usercontent.google.com/download?id=2&export=download&confirm=t", mirrorURL: nil),
+            .init(id: "gdrive-3", filename: "AMEE – Cuộc gọi lúc nửa đêm.m4a", url: "https://drive.usercontent.google.com/download?id=3&export=download&confirm=t", mirrorURL: nil),
+            .init(id: "gdrive-4", filename: "AMEE – Cuộc gọi lúc nửa đêm.vi.lrc", url: "https://drive.usercontent.google.com/download?id=4&export=download&confirm=t", mirrorURL: nil),
+            .init(id: "gdrive-5", filename: "01 - Track One.flac", url: "https://drive.usercontent.google.com/download?id=5&export=download&confirm=t", mirrorURL: nil),
+            .init(id: "gdrive-6", filename: "Track One.lrc", url: "https://drive.usercontent.google.com/download?id=6&export=download&confirm=t", mirrorURL: nil),
+            .init(id: "gdrive-7", filename: "cover.jpg", url: "https://drive.usercontent.google.com/download?id=7&export=download&confirm=t", mirrorURL: nil)
+        ]
+
+        let items = MediaFolderGrouper.group(entries: entries, seriesID: "gdrive-folder-abc", sourceLabel: "Google Drive")
+        XCTAssertEqual(items.count, 3, "LRC and cover files must never become standalone media cards")
+        XCTAssertTrue(items.allSatisfy { $0.kind == .music })
+        XCTAssertTrue(items.allSatisfy { $0.lyricsURL != nil })
+        XCTAssertTrue(items.allSatisfy { $0.coverURL == "https://drive.usercontent.google.com/download?id=7&export=download&confirm=t" })
+        XCTAssertTrue(items.allSatisfy { $0.seriesID == "gdrive-folder-abc-music" })
+
+        let amee = items.first { $0.id == "gdrive-3" }
+        XCTAssertEqual(amee?.artist, "AMEE")
+        XCTAssertEqual(amee?.title, "Cuộc gọi lúc nửa đêm")
+    }
+
+    func testMediaFolderGrouperRepairsLegacyUnpairedDriveCatalog() {
+        let legacy: [CatalogItem] = [
+            CatalogItem(
+                id: "gdrive-a",
+                title: "Anh Chưa Biết Em",
+                subtitle: "Google Drive Public · Range stream",
+                kind: .music,
+                symbol: "music.note",
+                streamURL: "https://drive.google.com/uc?export=download&id=AUDIO123",
+                badge: "M4A"
+            ),
+            CatalogItem(
+                id: "gdrive-b",
+                title: "Anh Chưa Biết Em",
+                subtitle: "Google Drive Public · Range stream",
+                kind: .cinema,
+                symbol: "film",
+                streamURL: "https://drive.google.com/uc?export=download&id=LRC456",
+                badge: "LRC"
+            )
+        ]
+        let repaired = MediaFolderGrouper.repairLegacyCatalog(legacy, sourceID: "gdrive.test")
+        XCTAssertEqual(repaired.count, 1)
+        XCTAssertEqual(repaired[0].streamURL, "https://drive.usercontent.google.com/download?id=AUDIO123&export=download&confirm=t")
+        XCTAssertEqual(repaired[0].lyricsURL, "https://drive.usercontent.google.com/download?id=LRC456&export=download&confirm=t")
+        XCTAssertEqual(repaired[0].mirrors.first, "https://drive.google.com/uc?export=download&id=AUDIO123")
+        XCTAssertEqual(repaired[0].seriesID, "gdrive.test-music")
+    }
+
+    func testLyricParserSupportsOffsetMultiTimestampAndUnsyncedPlainText() {
+        let lrc = """
+        \u{FEFF}[offset:500]
+        [00:10.50][01:20.50]Điệp khúc ngân vang
+        [00:15.50]Lời thứ hai
+        """
+        let synced = LyricParser.parseWithMode(lrc)
+        XCTAssertTrue(synced.isSynced)
+        XCTAssertEqual(synced.lines.count, 3)
+        XCTAssertEqual(synced.lines[0].time, 10.0, accuracy: 0.01)
+        XCTAssertEqual(synced.lines[2].time, 80.0, accuracy: 0.01)
+
+        let plain = LyricParser.parseWithMode("Dòng một không mốc giờ\nDòng hai êm đềm")
+        XCTAssertFalse(plain.isSynced)
+        XCTAssertEqual(plain.lines.count, 2)
+        XCTAssertEqual(plain.lines[0].text, "Dòng một không mốc giờ")
+    }
+
+    func testPKCES256AndRFC8628DeviceFlowParsing() throws {
+        // RFC 7636 Appendix B known test vector
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        XCTAssertEqual(PKCEHelper.s256Challenge(for: verifier), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+
+        let authJSON = """
+        {"device_code":"dev_123","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}
+        """
+        let parsed = try AIDeviceFlowClient.parseDeviceAuthorization(Data(authJSON.utf8))
+        XCTAssertEqual(parsed.userCode, "ABCD-1234")
+        XCTAssertEqual(parsed.openURL, "https://github.com/login/device")
+
+        XCTAssertEqual(
+            AIDeviceFlowClient.classifyPoll(data: Data(#"{"error":"authorization_pending"}"#.utf8), httpStatus: 400),
+            .pending
+        )
+        XCTAssertEqual(
+            AIDeviceFlowClient.classifyPoll(data: Data(#"{"error":"slow_down"}"#.utf8), httpStatus: 400),
+            .slowDown
+        )
+        XCTAssertEqual(
+            AIDeviceFlowClient.classifyPoll(data: Data(#"{"access_token":"tok_abc","refresh_token":"ref_xyz","expires_in":3600}"#.utf8), httpStatus: 200),
+            .success(accessToken: "tok_abc", refreshToken: "ref_xyz", expiresIn: 3600)
+        )
+    }
+
+    func testSourceManifestDesignThemeAndExtendedSDUIRoundTrip() throws {
+        let demo = SampleCatalog.bundledManifest()
+        let encoded = try JSONEncoder().encode(demo)
+        let decoded = try JSONDecoder().decode(SourceManifest.self, from: encoded)
+        XCTAssertEqual(decoded.design?.fontStyle, "editorialSerif")
+        XCTAssertEqual(decoded.design?.defaultLayout, "sdui")
+        XCTAssertNotNil(decoded.home)
+        XCTAssertEqual(decoded.id, demo.id)
+    }
 }
