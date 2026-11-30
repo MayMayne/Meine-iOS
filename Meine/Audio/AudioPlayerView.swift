@@ -8,6 +8,27 @@ import UniformTypeIdentifiers
 import VLCKitSPM
 #endif
 
+// MARK: - Unified Modal Enum (Zero Sibling .sheet Collisions!)
+
+private enum AudioPlayerModal: String, Identifiable {
+    case audioMode
+    case eq
+    case style
+    case sleep
+    case share
+    case mixStudio
+    case lyricImport
+
+    var id: String { rawValue }
+}
+
+private enum StyleDrawerSubSheet: String, Identifiable {
+    case fontPicker
+    case lyricPicker
+
+    var id: String { rawValue }
+}
+
 struct AudioPlayerView: View {
     var sourceID: SourceID
     var item: CatalogItem
@@ -31,6 +52,7 @@ struct AudioPlayerView: View {
     @State private var lyricSyncMode: LyricSyncMode = .lineSynced
     @State private var lyricFormat: LyricFormat = .lrc
     @State private var loadingLyrics = false
+    @State private var activeLyricLoadToken = UUID()
 
     @State private var embeddedArtist: String?
     @State private var embeddedTitle: String?
@@ -40,7 +62,7 @@ struct AudioPlayerView: View {
     @State private var artworkTask: Task<Void, Never>?
     @State private var dspCacheTask: Task<Void, Never>?
     @State private var scrubPreview: Double?
-    @State private var tickDate = Date()
+    @State private var sleepLeftText: String?
 
     // Player Template, Lyric & Backdrop display
     @State private var playerTemplate: AudioPlayerTemplate = .appleMusic
@@ -57,15 +79,10 @@ struct AudioPlayerView: View {
     @State private var suppressPlayTap = false
     @State private var vinylClock = VinylRotationClock()
 
-    // Contextual drawers & sheets (each child sheet is attached to its owning drawer/sheet to avoid SwiftUI collisions)
-    @State private var audioModeOpen = false
-    @State private var eqOpen = false
-    @State private var styleOpen = false
-    @State private var sleepOpen = false
-    @State private var shareOpen = false
-    @State private var mixStudioOpen = false
-    @State private var showLyricFontPicker = false
-    @State private var showLyricFilePicker = false
+    // Single Unified Modal Router (guarantees ZERO sibling .sheet collisions on iOS!)
+    @State private var activeModal: AudioPlayerModal?
+    @State private var pendingModal: AudioPlayerModal?
+    @State private var activeStyleSubSheet: StyleDrawerSubSheet?
     @State private var showDiagnosticShare = false
     @State private var diagnosticLogText = ""
 
@@ -102,7 +119,6 @@ struct AudioPlayerView: View {
                 backdropView
                 VStack(spacing: 0) {
                     if lyricsFull {
-                        // ALWAYS-VISIBLE Lyrics Header Bar: effortless 1-tap or swipe-down exit + format selector!
                         lyricsPinnedHeaderBar
                             .padding(.bottom, 6)
 
@@ -135,7 +151,7 @@ struct AudioPlayerView: View {
                                         openFullLyrics()
                                     }
                                     timeline
-                                    transport(now: tickDate)
+                                    transport
                                 }
                                 .frame(maxWidth: .infinity)
 
@@ -158,7 +174,7 @@ struct AudioPlayerView: View {
                         VStack(spacing: 10) {
                             if !isLandscape {
                                 timeline
-                                transport(now: tickDate)
+                                transport
                             }
                             bottomChrome
                         }
@@ -195,7 +211,6 @@ struct AudioPlayerView: View {
             }
         }
         .onDisappear {
-            // Keep shared audioEngine alive in background so Novel TTS 20% ducking and Now Playing mini-bar work!
             playTask?.cancel()
             artworkTask?.cancel()
             metadataTask?.cancel()
@@ -206,34 +221,83 @@ struct AudioPlayerView: View {
             app.isAudioPlayerVisible = false
             persist()
         }
-        .contextualDrawer(isPresented: $audioModeOpen) { audioModeDrawer }
-        .contextualDrawer(isPresented: $eqOpen) { eqDrawer }
-        .contextualDrawer(isPresented: $styleOpen) { styleDrawer }
-        .contextualDrawer(isPresented: $sleepOpen) { sleepDrawer }
-        .sheet(isPresented: $shareOpen) { shareCardSheet }
-        .sheet(isPresented: $mixStudioOpen) {
-            AudioMixStudioSheet(
-                currentTrack: current,
-                engine: engine,
-                spatialMode: $spatialMode,
-                speedPreset: $speedPreset,
-                vibeMode: $vibeMode,
-                ambientLayer: $ambientLayer,
-                ambientLevel: $ambientLevel,
-                bassBoost: $bassBoost,
-                bands: bands
-            ) {
-                applyAllDSPAndUpgradeIfNeeded()
+        .sheet(item: $activeModal, onDismiss: flushPendingModal) { modal in
+            switch modal {
+            case .audioMode:
+                DrawerChrome { audioModeDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(.ultraThinMaterial)
+            case .eq:
+                DrawerChrome { eqDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(.ultraThinMaterial)
+            case .style:
+                DrawerChrome { styleDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(.ultraThinMaterial)
+            case .sleep:
+                DrawerChrome { sleepDrawer }
+                    .presentationDetents([.medium])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(.ultraThinMaterial)
+            case .share:
+                shareCardSheet
+            case .mixStudio:
+                AudioMixStudioSheet(
+                    currentTrack: current,
+                    engine: engine,
+                    spatialMode: $spatialMode,
+                    speedPreset: $speedPreset,
+                    vibeMode: $vibeMode,
+                    ambientLayer: $ambientLayer,
+                    ambientLevel: $ambientLevel,
+                    bassBoost: $bassBoost,
+                    bands: bands
+                ) {
+                    applyAllDSPAndUpgradeIfNeeded()
+                }
+            case .lyricImport:
+                MultiDocumentPicker(contentTypes: [.plainText, .xml, .data, .item]) { urls in
+                    importUserLyricFiles(urls)
+                }
             }
+        }
+    }
+
+    private func flushPendingModal() {
+        guard let next = pendingModal else { return }
+        pendingModal = nil
+        activeModal = next
+    }
+
+    private func transitionModal(to next: AudioPlayerModal) {
+        if activeModal == nil {
+            activeModal = next
+        } else {
+            pendingModal = next
+            activeModal = nil
         }
     }
 
     private func playbackPollLoop() async {
         while !Task.isCancelled {
             let now = Date()
-            tickDate = now
             engine.tick(date: now, crossfade: crossfade, replayGain: replayGainEnabled)
             applySleep(now: now)
+            let nextSleep = computeSleepLeft(now: now)
+            if nextSleep != sleepLeftText {
+                sleepLeftText = nextSleep
+            }
+            if engine.needsAutoFallbackUpgrade && dspCacheTask == nil {
+                triggerLocalDSPFallbackUpgrade()
+            }
             if engine.shouldAdvance {
                 engine.shouldAdvance = false
                 advance(automatic: true)
@@ -348,7 +412,6 @@ struct AudioPlayerView: View {
                         .animation(.easeInOut(duration: 0.45), value: current.id)
                 }
 
-                // Soft readability scrim preserving visible album colors while guaranteeing >= 4.5:1 lyric contrast
                 LinearGradient(
                     colors: [
                         Color.black.opacity(lyricsFull ? 0.48 : 0.34),
@@ -418,7 +481,6 @@ struct AudioPlayerView: View {
 
     private var lyricsPinnedHeaderBar: some View {
         HStack(spacing: 12) {
-            // Tapping the mini track card immediately returns to the Music Player!
             Button {
                 closeFullLyrics()
             } label: {
@@ -441,6 +503,7 @@ struct AudioPlayerView: View {
                             .lineLimit(1)
                     }
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -448,7 +511,6 @@ struct AudioPlayerView: View {
 
             Spacer(minLength: 4)
 
-            // Multi-Format Lyric Selector Menu (always lets user pick among LRC/YRC/KRC/QRC/TTML/Embedded or import more!)
             Menu {
                 if !availableLyricOptions.isEmpty {
                     Section("Nguồn lời cho bài này (\(availableLyricOptions.count))") {
@@ -469,7 +531,7 @@ struct AudioPlayerView: View {
                 Section {
                     Button {
                         HapticTap.light()
-                        styleOpen = true
+                        activeModal = .lyricImport
                     } label: {
                         Label("Nhập thêm file lời (.lrc/.yrc/.krc/.ttml…)", systemImage: "doc.badge.plus")
                     }
@@ -483,13 +545,12 @@ struct AudioPlayerView: View {
                         .font(.system(.caption2, design: .monospaced).weight(.bold))
                 }
                 .foregroundStyle(stageInk)
-                .padding(.horizontal, 11)
-                .frame(minHeight: 38)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
                 .background(.ultraThinMaterial, in: Capsule())
             }
             .accessibilityLabel("Chọn định dạng lời bài hát")
 
-            // Unmistakable 44x44pt Back-to-Player Close Button
             Button {
                 closeFullLyrics()
             } label: {
@@ -515,7 +576,6 @@ struct AudioPlayerView: View {
 
     private var lyricsPinnedBottomBar: some View {
         VStack(spacing: 8) {
-            // Slim scrubbing timeline in lyrics view
             timeline
 
             HStack(spacing: 10) {
@@ -549,12 +609,12 @@ struct AudioPlayerView: View {
 
                 Spacer()
 
-                IconButton(systemName: "textformat.size", tooltip: "Font & Nền lời nhạc", isActive: styleOpen) {
-                    styleOpen = true
+                IconButton(systemName: "textformat.size", tooltip: "Font & Nền lời nhạc", isActive: activeModal == .style) {
+                    activeModal = .style
                 }
                 IconButton(systemName: "text.quote", tooltip: "Thiệp trích dẫn lời nhạc") {
                     sharePicks = lines.isEmpty ? [] : [activeLine]
-                    shareOpen = true
+                    activeModal = .share
                 }
             }
             .foregroundStyle(stageInk)
@@ -573,7 +633,7 @@ struct AudioPlayerView: View {
             if let dspText = activeDSPBadgeText {
                 Button {
                     HapticTap.light()
-                    audioModeOpen = true
+                    activeModal = .audioMode
                 } label: {
                     HStack(spacing: 5) {
                         Circle()
@@ -582,8 +642,8 @@ struct AudioPlayerView: View {
                         Text(dspText)
                             .font(.system(.caption2, design: .monospaced).weight(.bold))
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 44)
                     .background(.ultraThinMaterial, in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -592,18 +652,18 @@ struct AudioPlayerView: View {
             IconButton(
                 systemName: "headphones",
                 tooltip: "Chế độ âm thanh (8D / Hoà nhạc / Lo-Fi / Remix / Drill)",
-                isActive: audioModeOpen || spatialMode != .normal || speedPreset != .normal || vibeMode != .none
+                isActive: activeModal == .audioMode || spatialMode != .normal || speedPreset != .normal || vibeMode != .none
             ) {
-                audioModeOpen = true
+                activeModal = .audioMode
             }
-            IconButton(systemName: "slider.vertical.3", tooltip: "10-Band EQ & Bass Boost", isActive: eqOpen) {
-                eqOpen = true
+            IconButton(systemName: "slider.vertical.3", tooltip: "10-Band EQ & Bass Boost", isActive: activeModal == .eq) {
+                activeModal = .eq
             }
-            IconButton(systemName: "scissors", tooltip: "Phòng thu Cắt, Ghép & Tự Mix (DJ)", isActive: mixStudioOpen) {
-                mixStudioOpen = true
+            IconButton(systemName: "scissors", tooltip: "Phòng thu Cắt, Ghép & Tự Mix (DJ)", isActive: activeModal == .mixStudio) {
+                activeModal = .mixStudio
             }
-            IconButton(systemName: "paintbrush.pointed", tooltip: "Mẫu phát nhạc, Nền & Font lời", isActive: styleOpen) {
-                styleOpen = true
+            IconButton(systemName: "paintbrush.pointed", tooltip: "Mẫu phát nhạc, Nền & Font lời", isActive: activeModal == .style) {
+                activeModal = .style
             }
         }
         .foregroundStyle(stageInk)
@@ -611,7 +671,6 @@ struct AudioPlayerView: View {
 
     private var bottomChrome: some View {
         HStack(spacing: 6) {
-            // Prominent Lyrics pill button when lyrics exist (or icon when empty)
             Button {
                 HapticTap.light()
                 openFullLyrics()
@@ -623,7 +682,7 @@ struct AudioPlayerView: View {
                         .font(.caption.weight(.semibold))
                 }
                 .foregroundStyle(stageInk)
-                .padding(.horizontal, 13)
+                .padding(.horizontal, 14)
                 .frame(minHeight: 44)
                 .background(stageInk.opacity(lines.isEmpty ? 0.08 : 0.16), in: Capsule())
             }
@@ -641,7 +700,7 @@ struct AudioPlayerView: View {
 
             IconButton(systemName: "text.quote", tooltip: "Thiệp trích dẫn lời nhạc") {
                 sharePicks = lines.isEmpty ? [] : [activeLine]
-                shareOpen = true
+                activeModal = .share
             }
 
             IconButton(
@@ -657,13 +716,13 @@ struct AudioPlayerView: View {
                 tooltip: "Hẹn giờ tắt thông minh",
                 isActive: app.sleepTimer.deadline != nil || app.sleepTimer.endOfTrack
             ) {
-                sleepOpen = true
+                activeModal = .sleep
             }
         }
         .foregroundStyle(stageInk)
     }
 
-    // MARK: - Multi-Template Stage View (Apple Music / Spotify / 120Hz Vinyl / LMP / EverPlay)
+    // MARK: - Multi-Template Stage View
 
     @ViewBuilder
     private func stageView(availableWidth: CGFloat) -> some View {
@@ -689,7 +748,7 @@ struct AudioPlayerView: View {
                     availableWidth: availableWidth,
                     onTapArtwork: { openFullLyrics() },
                     onToggleBookmark: { app.toggleVault(sourceID: sourceID, item: current) },
-                    onOpenAudioMode: { audioModeOpen = true }
+                    onOpenAudioMode: { activeModal = .audioMode }
                 )
 
             case .spotify:
@@ -776,6 +835,7 @@ struct AudioPlayerView: View {
                     availableWidth: availableWidth,
                     onQuickSelectSpatial: { mode in
                         spatialMode = mode
+                        engine.clearCustomReverbOverride()
                         applyAllDSPAndUpgradeIfNeeded()
                     },
                     onQuickSelectVibe: { mode in
@@ -783,7 +843,7 @@ struct AudioPlayerView: View {
                         applyAllDSPAndUpgradeIfNeeded()
                     },
                     onOpenMixStudio: {
-                        mixStudioOpen = true
+                        activeModal = .mixStudio
                     }
                 )
             }
@@ -889,7 +949,7 @@ struct AudioPlayerView: View {
                                 .padding(.horizontal, 16)
                             Button {
                                 HapticTap.light()
-                                styleOpen = true
+                                activeModal = .lyricImport
                             } label: {
                                 Label("Nhập file lời bài hát", systemImage: "doc.badge.plus")
                                     .font(.caption.weight(.semibold))
@@ -903,9 +963,8 @@ struct AudioPlayerView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 48)
                     } else {
-                        Color.clear.frame(height: lyricsFull ? 12 : 6)
+                        Color.clear.frame(height: lyricsFull ? 10 : 6)
 
-                        // Multi-format inline quick switcher bar when >= 2 lyric files exist for this track
                         if lyricsFull && availableLyricOptions.count > 1 {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
@@ -918,8 +977,8 @@ struct AudioPlayerView: View {
                                             Text(opt.label)
                                                 .font(.caption2.weight(isPicked ? .bold : .medium))
                                                 .foregroundStyle(isPicked ? Color(hex: "#0D131A") : stageInk)
-                                                .padding(.horizontal, 12)
-                                                .frame(minHeight: 34)
+                                                .padding(.horizontal, 14)
+                                                .frame(minHeight: 44)
                                                 .background(isPicked ? stageInk : stageInk.opacity(0.12), in: Capsule())
                                         }
                                         .buttonStyle(.plain)
@@ -1063,7 +1122,7 @@ struct AudioPlayerView: View {
         }
     }
 
-    private func transport(now: Date) -> some View {
+    private var transport: some View {
         HStack(spacing: 22) {
             IconButton(systemName: repeatSymbol, tooltip: repeatTip, isActive: repeatMode != .off) {
                 cycleRepeat()
@@ -1117,7 +1176,7 @@ struct AudioPlayerView: View {
         }
         .foregroundStyle(stageInk)
         .overlay(alignment: .top) {
-            if let left = sleepLeft(now: now) {
+            if let left = sleepLeftText {
                 Text("Hẹn tắt · \(left)")
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(app.theme.primaryColor)
@@ -1199,7 +1258,7 @@ struct AudioPlayerView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Bass Boost (72Hz Low-Shelf)")
+                    Text("Bass Boost (110Hz Low-Shelf)")
                     Spacer()
                     Text("+\(Int(bassBoost)) dB").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -1247,7 +1306,7 @@ struct AudioPlayerView: View {
         }
     }
 
-    // MARK: - Drawer 2: Player Templates (5 Styles), Backdrop (Default Blurred Art), Multi-Format Lyrics & Custom Fonts
+    // MARK: - Drawer 2: 5 Player Templates, Backdrop (Default Blurred Art), Multi-Format Lyrics & Custom Fonts
 
     private var styleDrawer: some View {
         @Bindable var theme = app.theme
@@ -1319,8 +1378,8 @@ struct AudioPlayerView: View {
                                 Label(mode.title, systemImage: mode.symbol)
                                     .font(.caption.weight(selected ? .semibold : .regular))
                                     .foregroundStyle(selected ? .white : .primary)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 42)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
                                     .background(
                                         selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
                                         in: Capsule()
@@ -1355,7 +1414,6 @@ struct AudioPlayerView: View {
 
             Divider()
 
-            // Multi-format Lyrics Picker & Import
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Nguồn lời bài hát (\(availableLyricOptions.count))")
@@ -1363,11 +1421,11 @@ struct AudioPlayerView: View {
                     Spacer()
                     Button {
                         HapticTap.light()
-                        showLyricFilePicker = true
+                        activeStyleSubSheet = .lyricPicker
                     } label: {
                         Label("Nhập nhiều định dạng", systemImage: "doc.badge.plus")
                             .font(.caption.weight(.semibold))
-                            .frame(minHeight: 40)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                     .tint(app.theme.filledAccentColor)
@@ -1389,8 +1447,8 @@ struct AudioPlayerView: View {
                                     Text(opt.label)
                                         .font(.caption.weight(picked ? .semibold : .regular))
                                         .foregroundStyle(picked ? .white : .primary)
-                                        .padding(.horizontal, 13)
-                                        .frame(minHeight: 40)
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 44)
                                         .background(
                                             picked ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
                                             in: Capsule()
@@ -1405,7 +1463,6 @@ struct AudioPlayerView: View {
 
             Divider()
 
-            // Custom Lyric Fonts
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("Font chữ lời bài hát")
@@ -1413,7 +1470,7 @@ struct AudioPlayerView: View {
                     Spacer()
                     Button {
                         HapticTap.light()
-                        showLyricFontPicker = true
+                        activeStyleSubSheet = .fontPicker
                     } label: {
                         Label("Thêm .ttf/.otf", systemImage: "plus.circle")
                             .font(.caption.weight(.semibold))
@@ -1446,14 +1503,16 @@ struct AudioPlayerView: View {
                     .tint(app.theme.filledAccentColor)
             }
         }
-        .sheet(isPresented: $showLyricFontPicker) {
-            DocumentPicker(contentTypes: [.font, .data, .item]) { url in
-                importCustomLyricFont(url)
-            }
-        }
-        .sheet(isPresented: $showLyricFilePicker) {
-            MultiDocumentPicker(contentTypes: [.plainText, .xml, .data, .item]) { urls in
-                importUserLyricFiles(urls)
+        .sheet(item: $activeStyleSubSheet) { sub in
+            switch sub {
+            case .fontPicker:
+                DocumentPicker(contentTypes: [.font, .data, .item]) { url in
+                    importCustomLyricFont(url)
+                }
+            case .lyricPicker:
+                MultiDocumentPicker(contentTypes: [.plainText, .xml, .data, .item]) { urls in
+                    importUserLyricFiles(urls)
+                }
             }
         }
     }
@@ -1530,7 +1589,6 @@ struct AudioPlayerView: View {
                 .background(app.theme.primaryColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
 
-            // Spatial Audio Modes
             VStack(alignment: .leading, spacing: 8) {
                 Text("Không gian âm thanh")
                     .font(.subheadline.weight(.semibold))
@@ -1539,6 +1597,7 @@ struct AudioPlayerView: View {
                     Button {
                         HapticTap.selection()
                         spatialMode = mode
+                        engine.clearCustomReverbOverride()
                         applyAllDSPAndUpgradeIfNeeded()
                     } label: {
                         HStack(spacing: 12) {
@@ -1573,7 +1632,6 @@ struct AudioPlayerView: View {
 
             Divider()
 
-            // Sound Vibe FX (Lo-Fi, Remix, Drill, Bass Boosted)
             VStack(alignment: .leading, spacing: 10) {
                 Text("Phong cách phối (Lo-Fi · Remix · Drill)")
                     .font(.subheadline.weight(.semibold))
@@ -1607,7 +1665,6 @@ struct AudioPlayerView: View {
 
             Divider()
 
-            // Varispeed (tempo + pitch together)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Tốc độ (đổi cả cao độ)")
@@ -1625,6 +1682,7 @@ struct AudioPlayerView: View {
                             HapticTap.selection()
                             speedPreset = preset
                             engine.clearCustomVarispeedOverride()
+                            engine.clearCustomReverbOverride()
                             applyAllDSPAndUpgradeIfNeeded()
                         } label: {
                             Text(preset.title)
@@ -1646,8 +1704,7 @@ struct AudioPlayerView: View {
 
             Button {
                 HapticTap.medium()
-                audioModeOpen = false
-                mixStudioOpen = true
+                transitionModal(to: .mixStudio)
             } label: {
                 Label("Mở Phòng thu Cắt, Ghép & Tự Mix (DJ)", systemImage: "scissors")
                     .font(.subheadline.weight(.semibold))
@@ -1689,7 +1746,7 @@ struct AudioPlayerView: View {
                             endOfTrack: false,
                             fadeStarted: nil
                         )
-                        sleepOpen = false
+                        activeModal = nil
                         app.showHUD("Hẹn tắt sau \(minutes) phút")
                     }
                     .buttonStyle(.bordered)
@@ -1700,7 +1757,7 @@ struct AudioPlayerView: View {
             Button {
                 HapticTap.selection()
                 app.sleepTimer = SleepTimerState(deadline: nil, endOfTrack: true, fadeStarted: nil)
-                sleepOpen = false
+                activeModal = nil
                 app.showHUD("Tự dừng khi hết bài hiện tại")
             } label: {
                 Label("Dừng khi hết bài này", systemImage: "stop.circle")
@@ -1713,7 +1770,7 @@ struct AudioPlayerView: View {
                 Button("Tắt hẹn giờ", role: .destructive) {
                     app.sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
                     engine.setSleepGain(1.0)
-                    sleepOpen = false
+                    activeModal = nil
                 }
                 .frame(minHeight: 44)
             }
@@ -1799,7 +1856,7 @@ struct AudioPlayerView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Xong") { shareOpen = false }
+                    Button("Xong") { activeModal = nil }
                 }
             }
             .sheet(isPresented: $showSystemShare) {
@@ -1893,8 +1950,8 @@ struct AudioPlayerView: View {
             Task { await AudioSessionCoordinator.shared.request(.music) }
             loadArtworkAndColors(for: current)
             loadLyricsAndMetadata(for: current)
-            if engine.requiresLocalEngineFallback && !engine.isUsingLocalDSPEngine {
-                applyAllDSPAndUpgradeIfNeeded()
+            if engine.needsAutoFallbackUpgrade {
+                triggerLocalDSPFallbackUpgrade()
             } else {
                 updateNowPlaying()
             }
@@ -1916,7 +1973,6 @@ struct AudioPlayerView: View {
         app.audioBassBoost = bassBoost
         app.persistSoon()
 
-        // Immediately updates BOTH live AVPlayer MTAudioProcessingTap AND local AVAudioEngine (0ms latency!)
         engine.apply(bands: bands, bass: bassBoost)
         engine.applyAudioMode(
             spatial: spatialMode,
@@ -1927,30 +1983,36 @@ struct AudioPlayerView: View {
         )
         updateNowPlaying()
 
-        // If streaming tap couldn't attach (e.g. HLS) and DSP is requested, seamlessly hot-swap to local AVAudioEngine!
-        if engine.requiresLocalEngineFallback && !engine.isUsingLocalDSPEngine {
-            let track = current
-            let trackID = track.id
-            dspCacheTask?.cancel()
-            engine.preparingLocalDSP = true
-            dspCacheTask = Task {
-                let cached = await AudioStreamCache.shared.cachedURL(for: track)
-                let local: URL?
-                if let cached {
-                    local = cached
-                } else {
-                    local = await AudioStreamCache.shared.cacheInBackground(item: track)
-                }
-                guard !Task.isCancelled, current.id == trackID else { return }
-                if let local {
-                    engine.upgradeToLocalDSPIfNeeded(localURL: local, originalItem: track)
-                    updateNowPlaying()
-                } else {
-                    engine.preparingLocalDSP = false
-                }
-            }
+        if engine.needsAutoFallbackUpgrade {
+            triggerLocalDSPFallbackUpgrade()
         } else if !engine.requiresLocalEngineFallback {
             engine.preparingLocalDSP = false
+        }
+    }
+
+    private func triggerLocalDSPFallbackUpgrade() {
+        let track = current
+        let trackID = track.id
+        dspCacheTask?.cancel()
+        engine.preparingLocalDSP = true
+        dspCacheTask = Task {
+            defer {
+                if current.id == trackID { dspCacheTask = nil }
+            }
+            let cached = await AudioStreamCache.shared.cachedURL(for: track)
+            let local: URL?
+            if let cached {
+                local = cached
+            } else {
+                local = await AudioStreamCache.shared.cacheInBackground(item: track)
+            }
+            guard !Task.isCancelled, current.id == trackID else { return }
+            if let local {
+                await engine.upgradeToLocalDSPIfNeeded(localURL: local, originalItem: track)
+                updateNowPlaying()
+            } else {
+                engine.preparingLocalDSP = false
+            }
         }
     }
 
@@ -1972,7 +2034,6 @@ struct AudioPlayerView: View {
         }
     }
 
-    /// Allows importing ONE OR MULTIPLE lyric files (.lrc/.elrc/.yrc/.krc/.qrc/.ttml/.ass/.srt) and choosing freely between them!
     private func importUserLyricFiles(_ urls: [URL]) {
         let trackID = current.id
         var added: [LyricTrackOption] = []
@@ -2010,11 +2071,13 @@ struct AudioPlayerView: View {
         if let first = added.first {
             selectLyricOption(first)
         }
-        app.showHUD("Đã thêm \(added.count) định dạng lời · Bạn có thể đổi định dạng bất cứ lúc nào")
+        app.showHUD("Đã thêm \(added.count) định dạng lời · Có thể đổi định dạng bất cứ lúc nào")
     }
 
     private func selectLyricOption(_ opt: LyricTrackOption) {
         selectedLyricOptionID = opt.id
+        let loadToken = UUID()
+        activeLyricLoadToken = loadToken
         let hint = LyricFormat(rawValue: opt.formatRaw)
         if let text = opt.inlineText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let parsed = LyricParser.parseWithMode(text, formatHint: hint)
@@ -2031,13 +2094,15 @@ struct AudioPlayerView: View {
                 if let rawData = await Self.fetchLyricData(from: url) {
                     let hintName = url.lastPathComponent.isEmpty ? rawURL : url.lastPathComponent
                     let parsed = LyricParser.parseData(rawData, filenameHint: hintName, formatHint: hint)
-                    if !Task.isCancelled, current.id == trackID, selectedLyricOptionID == opt.id {
+                    if !Task.isCancelled, current.id == trackID, activeLyricLoadToken == loadToken {
                         parsedLines = parsed.lines
                         lyricSyncMode = parsed.syncMode
                         lyricFormat = parsed.format
                     }
                 }
-                if current.id == trackID { loadingLyrics = false }
+                if current.id == trackID && activeLyricLoadToken == loadToken {
+                    loadingLyrics = false
+                }
             }
         }
     }
@@ -2093,10 +2158,6 @@ struct AudioPlayerView: View {
         }
     }
 
-    /// Multi-Source Lyrics & Metadata Loader:
-    /// Discovers ALL local same-folder sidecars (`.lrc`/`.elrc`/`.yrc`/`.krc`/`.qrc`/`.ttml`/`.ass`/`.srt`),
-    /// ALL remote/grouped sidecars (`track.lyricOptions`), user-imported lyrics, AND embedded file lyrics,
-    /// presenting EVERY format in `availableLyricOptions` so the user can freely switch formats!
     private func loadLyricsAndMetadata(for track: CatalogItem) {
         metadataTask?.cancel()
         embeddedArtist = nil
@@ -2105,6 +2166,8 @@ struct AudioPlayerView: View {
         selectedLyricOptionID = nil
         parsedLines = []
         loadingLyrics = true
+        let initialToken = UUID()
+        activeLyricLoadToken = initialToken
 
         let trackID = track.id
         var collected: [LyricTrackOption] = []
@@ -2116,24 +2179,18 @@ struct AudioPlayerView: View {
             collected.append(opt)
         }
 
-        // 0) User-imported lyric files for this track
         for imp in userImportedLyricsByTrack[trackID] ?? [] {
             addOption(imp)
         }
-
-        // 1) Pre-grouped multi-format sidecars from LocalFolderScanner or MediaFolderGrouper
         for opt in track.lyricOptions {
             addOption(opt)
         }
-
-        // 2) Live same-folder local sidecar sweep (picks up any newly added .lrc/.yrc/.krc/.qrc/.ttml next to the audio file!)
         if let rawStream = track.streamURL, let audioURL = MediaLocator.url(for: rawStream), audioURL.isFileURL {
             for diskOpt in LocalFolderScanner.findAllSidecarLyrics(near: audioURL) {
                 addOption(diskOpt)
             }
         }
 
-        // 3) Legacy inline lyrics or single lyricsURL
         let tagFormatHint: LyricFormat? = {
             for tag in track.tags {
                 if let fmt = LyricFormat(rawValue: tag.lowercased()) { return fmt }
@@ -2171,12 +2228,11 @@ struct AudioPlayerView: View {
         let activeAsset = engine.activeURLAsset
         metadataTask = Task {
             defer {
-                if current.id == trackID {
+                if current.id == trackID && activeLyricLoadToken == initialToken {
                     loadingLyrics = false
                 }
             }
 
-            // Tier A: Harvested embedded lyrics cache (adds as selectable option even if sidecars exist!)
             if let cachedEmb = await LRUDiskCache.shared.get(key: "embedded-lyrics:\(track.id)"),
                let embText = TextEncodingDecoder.decode(cachedEmb),
                !embText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2193,13 +2249,12 @@ struct AudioPlayerView: View {
                     if !availableLyricOptions.contains(where: { $0.isEmbedded }) {
                         availableLyricOptions.append(embOpt)
                     }
-                    if parsedLines.isEmpty {
+                    if parsedLines.isEmpty && selectedLyricOptionID == nil {
                         selectLyricOption(embOpt)
                     }
                 }
             }
 
-            // Tier B: Live embedded metadata (lyrics + artwork + artist + title) from AVURLAsset
             let asset: AVURLAsset?
             if let activeAsset {
                 asset = activeAsset
@@ -2233,7 +2288,7 @@ struct AudioPlayerView: View {
                     if !availableLyricOptions.contains(where: { $0.isEmbedded }) {
                         availableLyricOptions.append(embOpt)
                     }
-                    if parsedLines.isEmpty {
+                    if parsedLines.isEmpty && selectedLyricOptionID == nil {
                         selectLyricOption(embOpt)
                     }
                 }
@@ -2349,6 +2404,7 @@ struct AudioPlayerView: View {
     private func playCurrent(seek: Double) {
         playTask?.cancel()
         dspCacheTask?.cancel()
+        dspCacheTask = nil
         let track = current
         let trackID = track.id
         app.activeAudioSourceID = sourceID
@@ -2386,12 +2442,12 @@ struct AudioPlayerView: View {
         let trackID = currentTrack.id
         let alreadyLocal = engine.isUsingLocalDSPEngine
         let nextTrack: CatalogItem? = nextIndex(forward: true).flatMap { queue.indices.contains($0) ? queue[$0] : nil }
-        prefetchTask = Task(priority: engine.requiresLocalEngineFallback ? .userInitiated : .utility) {
+        prefetchTask = Task(priority: .utility) {
             if !alreadyLocal {
                 let saved = await AudioStreamCache.shared.cacheInBackground(item: currentTrack)
                 guard !Task.isCancelled else { return }
-                if let saved, current.id == trackID {
-                    engine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: currentTrack)
+                if let saved, current.id == trackID, engine.requiresLocalEngineFallback {
+                    await engine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: currentTrack)
                     updateNowPlaying()
                 } else if current.id == trackID {
                     engine.preparingLocalDSP = false
@@ -2547,7 +2603,7 @@ struct AudioPlayerView: View {
         if gain <= 0 { engine.pause() }
     }
 
-    private func sleepLeft(now: Date) -> String? {
+    private func computeSleepLeft(now: Date) -> String? {
         guard let deadline = app.sleepTimer.deadline else {
             return app.sleepTimer.endOfTrack ? "Hết bài" : nil
         }
@@ -2702,7 +2758,7 @@ private struct AudioShareCard: View {
     }
 }
 
-// MARK: - Unified Studio-Grade CoreAudio DSP Engine (AVAudioSourceNode + MTAudioProcessingTap + VLCKit)
+// MARK: - Unified Studio-Grade CoreAudio DSP Engine (Zero Audio-Thread Deinit, Verified Tap Execution, Route Rebuild!)
 
 @MainActor
 @Observable
@@ -2723,6 +2779,9 @@ final class AudioPlaybackEngine {
     var ambientLayer: AmbientBeatLayer = .none
     var ambientLevel: Float = 0.35
 
+    private(set) var activeDeckBURL: URL?
+    private(set) var activeDeckBTitle: String?
+
     var isUsingLocalDSPEngine: Bool { usingEngine }
     var isLiveDSPActive: Bool { usingEngine || streamingTapActive }
 
@@ -2734,21 +2793,35 @@ final class AudioPlaybackEngine {
         customReverbMix ?? min(0.74, (spatialMode.reverbWetDryMix + speedPreset.extraReverbWetDry) / 100.0)
     }
 
-    var requiresLocalEngineFallback: Bool {
-        if usingEngine || usingVLC { return false }
-        if streamingTapActive { return false }
-        return spatialMode != .normal
+    var isAnyEffectRequested: Bool {
+        spatialMode != .normal
             || speedPreset.requiresLocalEngineDSP
             || vibeMode != .none
             || ambientLayer != .none
             || lastBass > 0.1
             || lastBands.contains { abs($0) > 0.1 }
+            || (customReverbMix ?? 0) > 0.01
     }
 
-    // Unified real-time DSP kernel shared between AVPlayer MTAudioProcessingTap AND AVAudioEngine AVAudioSourceNode!
+    /// True when streaming via AVPlayer, DSP is requested, and MTAudioProcessingTap has NOT verified live execution.
+    var requiresLocalEngineFallback: Bool {
+        guard !usingEngine, !usingVLC, player != nil else { return false }
+        guard !streamingTapActive else { return false }
+        return isAnyEffectRequested
+    }
+
+    /// True once AVPlayer has been playing for >= 0.8s without the streaming tap firing while effects are active.
+    var needsAutoFallbackUpgrade: Bool {
+        guard requiresLocalEngineFallback, playing, !isBuffering else { return false }
+        guard let started = streamPlaybackStartedAt else { return false }
+        return Date().timeIntervalSince(started) >= 0.8
+    }
+
     let dspProcessor = MeineAudioDSPProcessor()
 
     private var player: AVPlayer?
+    private var tapHandle: StreamingAudioTapBridge.TapHandle?
+    private var streamPlaybackStartedAt: Date?
     private nonisolated(unsafe) var endObserver: NSObjectProtocol?
     private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
     private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
@@ -2756,9 +2829,11 @@ final class AudioPlaybackEngine {
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var tapAttachTask: Task<Void, Never>?
+    private var localEngineStartTask: Task<Void, Never>?
 
     private var remainingMirrors: [URL] = []
     private var originalStreamURL: URL?
+    private var currentLocalEngineURL: URL?
     private var streamGeneration: UInt64 = 0
     private var engineGeneration: UInt64 = 0
 
@@ -2767,6 +2842,7 @@ final class AudioPlaybackEngine {
     private var lastReplayGain = true
     private var lastBadge: String?
     private var lastSeek: Double = 0
+    private var lastAppliedVolume: Float = -1
 
     private var customVarispeedRate: Float?
     private var customReverbMix: Float?
@@ -2793,7 +2869,7 @@ final class AudioPlaybackEngine {
     #endif
 
     init() {
-        log("INIT", "AudioPlaybackEngine v2.3 initialized (Unified DSP + MTAudioProcessingTap + RingBuffer)")
+        log("INIT", "AudioPlaybackEngine v2.3 initialized")
         policyObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("meine.audio.policy"),
             object: nil,
@@ -2844,14 +2920,14 @@ final class AudioPlaybackEngine {
         let backend: String
         if usingVLC { backend = "VLCKit" }
         else if usingEngine { backend = "AVAudioEngine (RingBuffer + Custom DSP)" }
-        else if player != nil { backend = streamingTapActive ? "AVPlayer + MTAudioProcessingTap (Live DSP)" : "AVPlayer (Streaming)" }
+        else if player != nil { backend = streamingTapActive ? "AVPlayer + Verified MTAudioProcessingTap" : "AVPlayer (Streaming)" }
         else { backend = "Idle" }
 
         var lines: [String] = [
             "=== MEINE v2.3 AUDIO DIAGNOSTIC LOG ===",
             "Generated: \(df.string(from: Date()))",
             "Track: \(track?.title ?? "None") | Artist: \(track?.artist ?? "-") | Badge: \(track?.badge ?? "-")",
-            "Backend: \(backend) | LiveDSP: \(isLiveDSPActive) | Playing: \(playing) | Buffering: \(isBuffering)",
+            "Backend: \(backend) | LiveDSP: \(isLiveDSPActive) | TapVerified: \(streamingTapActive) | Playing: \(playing)",
             "Position: \(String(format: "%.2f", seconds))s / \(String(format: "%.2f", duration))s | SampleRate: \(Int(sampleRate)) Hz",
             "Spatial: \(spatialMode.title) | Vibe: \(vibeMode.title) | Ambient: \(ambientLayer.title) (\(Int(ambientLevel * 100))%)",
             "Speed: \(speedPreset.title) (\(String(format: "%.2fx", effectiveVarispeedRate))) | Reverb: \(Int(effectiveReverbMix * 100))%",
@@ -2950,11 +3026,18 @@ final class AudioPlaybackEngine {
         syncDSPParameters()
     }
 
+    func clearCustomReverbOverride() {
+        customReverbMix = nil
+        syncDSPParameters()
+    }
+
     func setLoopRegion(start: Double, end: Double, enabled: Bool) {
         ringCore?.setLoopRegion(start: start, end: end, enabled: enabled)
     }
 
-    func configureDeckB(url: URL?, gainA: Float, gainB: Float, offsetSeconds: Double) {
+    func configureDeckB(url: URL?, title: String?, gainA: Float, gainB: Float, offsetSeconds: Double) {
+        activeDeckBURL = url
+        activeDeckBTitle = title
         ringCore?.configureDeckB(url: url, gainA: gainA, gainB: gainB, offsetSeconds: offsetSeconds)
     }
 
@@ -2962,40 +3045,55 @@ final class AudioPlaybackEngine {
         ringCore?.updateDeckMixGains(gainA: gainA, gainB: gainB)
     }
 
-    /// Forces seamless upgrade into local RingBuffer engine for Studio Loop / Deck B features.
-    func ensureLocalStudioEngine(localURL: URL, originalItem: CatalogItem) {
+    /// Ensures local RingBuffer engine is active for Studio Loop / Deck B features (prefills off MainActor).
+    func ensureLocalStudioEngine(localURL: URL, originalItem: CatalogItem) async {
         guard !usingEngine else { return }
-        hotSwapToLocalRingEngine(localURL: localURL, originalItem: originalItem)
+        await hotSwapToLocalRingEngineAsync(localURL: localURL)
     }
 
-    /// Seamlessly hot-swaps a remote AVPlayer stream into local RingBuffer AVAudioEngine when needed.
-    func upgradeToLocalDSPIfNeeded(localURL: URL, originalItem: CatalogItem) {
-        guard !usingEngine, !usingVLC, player != nil else {
+    /// Seamlessly hot-swaps a remote AVPlayer stream into local RingBuffer AVAudioEngine ONLY when tap didn't fire.
+    func upgradeToLocalDSPIfNeeded(localURL: URL, originalItem: CatalogItem) async {
+        guard requiresLocalEngineFallback else {
             preparingLocalDSP = false
             return
         }
-        // Only hot-swap if streaming tap didn't attach OR local ring-buffer is explicitly desired for DSP/reverb
-        guard requiresLocalEngineFallback || speedPreset.requiresLocalEngineDSP || spatialMode != .normal || vibeMode != .none else {
-            preparingLocalDSP = false
-            return
-        }
-        hotSwapToLocalRingEngine(localURL: localURL, originalItem: originalItem)
+        await hotSwapToLocalRingEngineAsync(localURL: localURL)
     }
 
-    private func hotSwapToLocalRingEngine(localURL: URL, originalItem: CatalogItem) {
+    private func hotSwapToLocalRingEngineAsync(localURL: URL) async {
         guard !usingEngine, !usingVLC else {
             preparingLocalDSP = false
             return
         }
+        let gen = streamGeneration
+        let livePos = currentLiveSeconds(at: Date())
+        let rgEnabled = lastReplayGain
+        let proc = dspProcessor
+        let rate = effectiveVarispeedRate
+
         do {
-            let livePos = currentLiveSeconds(at: Date())
-            let prepared = try prepareAndStartRingEngine(url: localURL, seek: livePos, replayGain: lastReplayGain)
+            // Prepare & prefill AVAudioFile + RingBuffer completely OFF MainActor (zero UI hitch!)
+            let prepared = try await prepareAndStartRingEngineAsync(
+                url: localURL,
+                seek: livePos,
+                replayGain: rgEnabled,
+                processor: proc,
+                rate: rate
+            )
+            guard !Task.isCancelled, self.streamGeneration == gen, !self.usingEngine else {
+                prepared.engine.stop()
+                prepared.core.close()
+                return
+            }
             let freshPos = currentLiveSeconds(at: Date())
             let stillPlaying = playing
+            if abs(freshPos - livePos) > 0.18 {
+                prepared.core.seek(to: freshPos)
+            }
             log("HOTSWAP", "Upgraded to local RingBuffer AVAudioEngine at \(String(format: "%.2f", freshPos))s (playing=\(stillPlaying))")
             streamGeneration &+= 1
             clearStreamPlayerAndObservers()
-            commitPreparedRingEngine(prepared, seek: freshPos, autoPlay: stillPlaying)
+            commitPreparedRingEngine(prepared, url: localURL, seek: freshPos, autoPlay: stillPlaying)
         } catch {
             preparingLocalDSP = false
             log("HOTSWAP_ERR", "Local ring engine hot-swap failed (keeping AVPlayer): \(error.localizedDescription)")
@@ -3051,13 +3149,46 @@ final class AudioPlaybackEngine {
     private func handleEngineConfigurationChange() {
         guard usingEngine, engine != nil else { return }
         let shouldResume = playing
-        log("ROUTE", "AVAudioEngineConfigurationChange (wasPlaying=\(shouldResume))")
+        let livePos = currentLiveSeconds(at: Date())
+        log("ROUTE", "AVAudioEngineConfigurationChange at \(String(format: "%.2f", livePos))s (wasPlaying=\(shouldResume))")
         if shouldResume {
             if ensureEngineRunning() {
                 ringCore?.setPlaying(true)
+            } else if let url = currentLocalEngineURL {
+                // Hardware route change invalidated node connections; cleanly rebuild graph at livePos!
+                rebuildRingEngineAfterRouteChange(url: url, seek: livePos, autoPlay: true)
             } else {
                 ringCore?.setPlaying(false)
                 playing = false
+            }
+        }
+    }
+
+    private func rebuildRingEngineAfterRouteChange(url: URL, seek: Double, autoPlay: Bool) {
+        let gen = engineGeneration
+        let rgEnabled = lastReplayGain
+        let proc = dspProcessor
+        let rate = effectiveVarispeedRate
+        localEngineStartTask?.cancel()
+        localEngineStartTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let prepared = try await prepareAndStartRingEngineAsync(
+                    url: url,
+                    seek: seek,
+                    replayGain: rgEnabled,
+                    processor: proc,
+                    rate: rate
+                )
+                guard !Task.isCancelled, self.engineGeneration == gen else {
+                    prepared.engine.stop()
+                    prepared.core.close()
+                    return
+                }
+                self.commitPreparedRingEngine(prepared, url: url, seek: seek, autoPlay: autoPlay)
+            } catch {
+                self.log("ROUTE_ERR", "Engine rebuild after route change failed: \(error.localizedDescription)")
+                self.playing = false
             }
         }
     }
@@ -3095,6 +3226,7 @@ final class AudioPlaybackEngine {
         self.lastReplayGain = replayGain
         self.lastBadge = item.badge
         self.lastSeek = seek
+        self.lastAppliedVolume = -1
         self.remainingMirrors = item.mirrors.compactMap(MediaLocator.url)
         self.measuredRMS = 0.24
         self.measuredPeak = 0.92
@@ -3123,16 +3255,41 @@ final class AudioPlaybackEngine {
 
         do {
             let localURL = try previewURL(for: item)
-            let prepared = try prepareAndStartRingEngine(url: localURL, seek: seek, replayGain: replayGain)
-            commitPreparedRingEngine(prepared, seek: seek, autoPlay: true)
-        } catch {
-            log("ENGINE_ERR", "RingEngine open failed: \(error.localizedDescription)")
-            #if canImport(VLCKitSPM)
-            if let url {
-                startVLC(url: url, seek: seek, bands: bands, bass: bass)
-                return
+            let gen = engineGeneration
+            let proc = dspProcessor
+            let rate = effectiveVarispeedRate
+            isBuffering = true
+            localEngineStartTask = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let prepared = try await prepareAndStartRingEngineAsync(
+                        url: localURL,
+                        seek: seek,
+                        replayGain: replayGain,
+                        processor: proc,
+                        rate: rate
+                    )
+                    guard !Task.isCancelled, self.engineGeneration == gen else {
+                        prepared.engine.stop()
+                        prepared.core.close()
+                        return
+                    }
+                    self.commitPreparedRingEngine(prepared, url: localURL, seek: seek, autoPlay: true)
+                } catch {
+                    guard !Task.isCancelled, self.engineGeneration == gen else { return }
+                    self.isBuffering = false
+                    self.log("ENGINE_ERR", "RingEngine open failed: \(error.localizedDescription)")
+                    #if canImport(VLCKitSPM)
+                    if let url {
+                        self.startVLC(url: url, seek: seek, bands: bands, bass: bass)
+                        return
+                    }
+                    #endif
+                    self.fallbackPlayer(seek: seek)
+                }
             }
-            #endif
+        } catch {
+            log("ENGINE_ERR", "Preview URL failed: \(error.localizedDescription)")
             hud("Chuyển sang trình phát dự phòng")
             fallbackPlayer(seek: seek)
         }
@@ -3146,6 +3303,8 @@ final class AudioPlaybackEngine {
         usingEngine = false
         usingVLC = false
         streamingTapActive = false
+        tapHandle = nil
+        streamPlaybackStartedAt = nil
         isBuffering = true
         syncDSPParameters()
 
@@ -3165,20 +3324,24 @@ final class AudioPlaybackEngine {
         player.automaticallyWaitsToMinimizeStalling = false
         self.player = player
         playing = true
-        applyVolume()
+        applyVolume(force: true)
         observeEnd(player, generation: gen)
 
-        // Attach real-time MTAudioProcessingTap immediately so EQ / 8D / Concert Hall / Lo-Fi / Remix / Drill work in 0ms!
+        // Prepare real-time MTAudioProcessingTap and ONLY attach if streamGeneration still matches!
         let proc = self.dspProcessor
         tapAttachTask?.cancel()
         tapAttachTask = Task { [weak self] in
-            let ok = await StreamingAudioTapBridge.attachTap(to: playerItem, processor: proc)
+            let preparedTap = await StreamingAudioTapBridge.prepareAudioMix(for: asset, processor: proc)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.streamGeneration == gen else { return }
-                self.streamingTapActive = ok
-                self.syncDSPParameters()
-                self.log("TAP", ok ? "MTAudioProcessingTap attached (0ms streaming DSP live!)" : "MTAudioProcessingTap unavailable; local hot-swap armed")
+                guard let self, self.streamGeneration == gen, self.player?.currentItem === playerItem else { return }
+                if let preparedTap {
+                    playerItem.audioMix = preparedTap.mix
+                    self.tapHandle = preparedTap.handle
+                    self.log("TAP", "MTAudioProcessingTap attached; awaiting live Float32 frame verification")
+                } else {
+                    self.log("TAP", "MTAudioProcessingTap unsupported for stream; local hot-swap armed")
+                }
             }
         }
 
@@ -3190,6 +3353,7 @@ final class AudioPlaybackEngine {
                 switch st {
                 case .readyToPlay:
                     self.isBuffering = false
+                    if self.streamPlaybackStartedAt == nil { self.streamPlaybackStartedAt = Date() }
                     self.log("STREAM", "AVPlayer readyToPlay")
                     if seek > 0 {
                         self.player?.seek(to: CMTime(seconds: seek, preferredTimescale: 600))
@@ -3214,6 +3378,7 @@ final class AudioPlaybackEngine {
                     self.isBuffering = false
                 } else if st == .playing {
                     self.isBuffering = false
+                    if self.streamPlaybackStartedAt == nil { self.streamPlaybackStartedAt = Date() }
                 } else {
                     self.isBuffering = (st == .waitingToPlayAtSpecifiedRate || itemStatus == .unknown)
                 }
@@ -3227,7 +3392,9 @@ final class AudioPlaybackEngine {
     private func clearStreamPlayerAndObservers() {
         tapAttachTask?.cancel()
         tapAttachTask = nil
+        tapHandle = nil
         streamingTapActive = false
+        streamPlaybackStartedAt = nil
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()
@@ -3275,7 +3442,7 @@ final class AudioPlaybackEngine {
         self.isBuffering = false
         self.preparingLocalDSP = false
         self.playing = true
-        applyVolume()
+        applyVolume(force: true)
         log("VLC", "Started VLCKit playback rate=\(effectiveVarispeedRate)x")
     }
 
@@ -3317,31 +3484,37 @@ final class AudioPlaybackEngine {
             vlcPlayer?.play()
             vlcPlayer?.rate = effectiveVarispeedRate
             playing = true
-            applyVolume()
+            applyVolume(force: true)
             return
         }
         #endif
         if usingEngine {
             guard ensureEngineRunning() else {
-                playing = false
+                if let url = currentLocalEngineURL {
+                    rebuildRingEngineAfterRouteChange(url: url, seek: seconds, autoPlay: true)
+                } else {
+                    playing = false
+                }
                 return
             }
             ringCore?.setPlaying(true)
             playing = true
-            applyVolume()
+            applyVolume(force: true)
             return
         } else {
             player?.currentItem?.audioTimePitchAlgorithm = .varispeed
             player?.playImmediately(atRate: effectiveVarispeedRate)
         }
         playing = true
-        applyVolume()
+        applyVolume(force: true)
     }
 
     func stop() {
         streamGeneration &+= 1
         engineGeneration &+= 1
         wasPlayingBeforeInterruption = false
+        localEngineStartTask?.cancel()
+        localEngineStartTask = nil
         clearStreamPlayerAndObservers()
         if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
         configChangeObserver = nil
@@ -3349,12 +3522,17 @@ final class AudioPlaybackEngine {
         vlcPlayer?.stop()
         vlcPlayer = nil
         #endif
-        ringCore?.close()
-        ringCore = nil
+        // CRITICAL (P0-4): Stop & detach AVAudioEngine/sourceNode BEFORE releasing ringCore
+        // so AudioRingBufferCore.deinit NEVER executes on the real-time CoreAudio render thread!
         engine?.stop()
         engine = nil
         sourceNode = nil
         varispeed = nil
+        ringCore?.close()
+        ringCore = nil
+        currentLocalEngineURL = nil
+        activeDeckBURL = nil
+        activeDeckBTitle = nil
         originalStreamURL = nil
         playing = false
         isBuffering = false
@@ -3429,19 +3607,22 @@ final class AudioPlaybackEngine {
             if playing, remaining < crossfade, remaining > 0 {
                 userVolume = max(0.08, Float(remaining / max(crossfade, 0.5)))
                 fading = true
-                applyVolume()
             } else if fading {
                 userVolume = 1
                 fading = false
-                applyVolume()
-            } else {
-                applyVolume()
             }
+            applyVolume()
             if core.consumeDidFinish() {
                 shouldAdvance = true
                 playing = false
             }
         } else if let item = player?.currentItem {
+            // Confirm verified live tap execution from real Float32 render callback!
+            if !streamingTapActive, let h = tapHandle, h.hasProcessedAudio {
+                streamingTapActive = true
+                preparingLocalDSP = false
+                log("TAP", "Verified live Float32 audio frames flowing through MTAudioProcessingTap!")
+            }
             let current = item.currentTime().seconds
             if current.isFinite { seconds = current }
             let length = item.duration.seconds
@@ -3450,20 +3631,17 @@ final class AudioPlaybackEngine {
             if playing, remaining < crossfade, remaining > 0 {
                 userVolume = max(0.05, Float(remaining / max(crossfade, 0.5)))
                 fading = true
-                applyVolume()
             } else if fading, remaining >= crossfade {
                 userVolume = 1
                 fading = false
-                applyVolume()
-            } else {
-                applyVolume()
             }
+            applyVolume()
         }
     }
 
-    // MARK: - Local Ring-Buffer AVAudioSourceNode Graph (Zero NSException Crashes!)
+    // MARK: - Off-MainActor Ring-Buffer AVAudioSourceNode Graph Builder
 
-    private struct PreparedRingEngine {
+    private struct PreparedRingEngine: @unchecked Sendable {
         let core: AudioRingBufferCore
         let engine: AVAudioEngine
         let sourceNode: AVAudioSourceNode
@@ -3473,54 +3651,70 @@ final class AudioPlaybackEngine {
         let replayGainLinear: Float
     }
 
-    private func prepareAndStartRingEngine(
+    private nonisolated func prepareAndStartRingEngineAsync(
         url: URL,
         seek: Double,
-        replayGain: Bool
-    ) throws -> PreparedRingEngine {
-        let loudness = Self.measureLoudness(at: url)
-        let rgLinear = replayGain ? ReplayGainDSP.linearGain(rms: loudness.rms, peak: loudness.peak) : 1.0
-        let core = try AudioRingBufferCore(url: url, processor: dspProcessor)
-        core.prefillInitial(at: seek)
+        replayGain: Bool,
+        processor: MeineAudioDSPProcessor,
+        rate: Float
+    ) async throws -> PreparedRingEngine {
+        try await Task.detached(priority: .userInitiated) {
+            let loudness = Self.measureLoudness(at: url)
+            let rgLinear = replayGain ? ReplayGainDSP.linearGain(rms: loudness.rms, peak: loudness.peak) : 1.0
+            let core = try AudioRingBufferCore(url: url, processor: processor)
+            core.startDecodeWorker(initialSeconds: seek)
 
-        guard let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: core.sampleRate, channels: 2) else {
-            throw NSError(domain: "MeineAudio", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không tạo được định dạng stereo"])
-        }
+            guard let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: core.sampleRate, channels: 2) else {
+                core.close()
+                throw NSError(domain: "MeineAudio", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không tạo được định dạng stereo"])
+            }
 
-        let audioEngine = AVAudioEngine()
-        let srcNode = AVAudioSourceNode(format: stereoFormat) { [weak core] _, _, frameCount, audioBufferList -> OSStatus in
-            guard let core else { return noErr }
-            core.render(frameCount: Int(frameCount), audioBufferList: audioBufferList)
-            return noErr
-        }
-        let speedUnit = AVAudioUnitVarispeed()
-        speedUnit.rate = effectiveVarispeedRate
+            let audioEngine = AVAudioEngine()
+            let srcNode = AVAudioSourceNode(format: stereoFormat) { [weak core] _, _, frameCount, audioBufferList -> OSStatus in
+                guard let core else { return noErr }
+                core.render(frameCount: Int(frameCount), audioBufferList: audioBufferList)
+                return noErr
+            }
+            let speedUnit = AVAudioUnitVarispeed()
+            speedUnit.rate = rate
 
-        audioEngine.attach(srcNode)
-        audioEngine.attach(speedUnit)
-        audioEngine.connect(srcNode, to: speedUnit, format: stereoFormat)
-        audioEngine.connect(speedUnit, to: audioEngine.mainMixerNode, format: stereoFormat)
+            audioEngine.attach(srcNode)
+            audioEngine.attach(speedUnit)
+            audioEngine.connect(srcNode, to: speedUnit, format: stereoFormat)
+            audioEngine.connect(speedUnit, to: audioEngine.mainMixerNode, format: stereoFormat)
 
-        audioEngine.prepare()
-        try audioEngine.start()
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+            } catch {
+                core.close()
+                throw error
+            }
 
-        return PreparedRingEngine(
-            core: core,
-            engine: audioEngine,
-            sourceNode: srcNode,
-            varispeed: speedUnit,
-            rms: loudness.rms,
-            peak: loudness.peak,
-            replayGainLinear: rgLinear
-        )
+            return PreparedRingEngine(
+                core: core,
+                engine: audioEngine,
+                sourceNode: srcNode,
+                varispeed: speedUnit,
+                rms: loudness.rms,
+                peak: loudness.peak,
+                replayGainLinear: rgLinear
+            )
+        }.value
     }
 
-    private func commitPreparedRingEngine(_ prepared: PreparedRingEngine, seek: Double, autoPlay: Bool) {
+    private func commitPreparedRingEngine(_ prepared: PreparedRingEngine, url: URL, seek: Double, autoPlay: Bool) {
         engineGeneration &+= 1
         let gen = engineGeneration
-        ringCore?.close()
+        // Stop outgoing engine BEFORE closing outgoing ringCore (P0-4 safety)
         engine?.stop()
+        engine = nil
+        sourceNode = nil
+        varispeed = nil
+        ringCore?.close()
+        ringCore = nil
 
+        self.currentLocalEngineURL = url
         self.measuredRMS = prepared.rms
         self.measuredPeak = prepared.peak
         self.replayGainLinear = prepared.replayGainLinear
@@ -3533,18 +3727,20 @@ final class AudioPlaybackEngine {
         self.seconds = seek
         self.usingEngine = true
         self.usingVLC = false
+        self.streamingTapActive = false
         self.isBuffering = false
         self.preparingLocalDSP = false
+        self.lastAppliedVolume = -1
 
         observeEngineConfigurationChange(prepared.engine, generation: gen)
         syncDSPParameters()
-        applyVolume()
+        applyVolume(force: true)
         prepared.core.setPlaying(autoPlay)
         playing = autoPlay
         log("ENGINE", "RingBuffer AVAudioEngine live sr=\(Int(sampleRate))Hz dur=\(String(format: "%.1f", duration))s rate=\(String(format: "%.2fx", effectiveVarispeedRate))")
     }
 
-    private static func measureLoudness(at url: URL) -> (rms: Float, peak: Float) {
+    private nonisolated static func measureLoudness(at url: URL) -> (rms: Float, peak: Float) {
         guard let file = try? AVAudioFile(forReading: url) else { return (0.24, 0.92) }
         let format = file.processingFormat
         let framesToRead = AVAudioFrameCount(min(file.length, 65_536))
@@ -3626,8 +3822,12 @@ final class AudioPlaybackEngine {
         if self.streamGeneration == gen, value.isFinite, value > 0 { duration = value }
     }
 
-    private func applyVolume() {
+    private func applyVolume(force: Bool = false) {
         let value = currentLinearVolume()
+        if !force && abs(value - lastAppliedVolume) < 0.002 {
+            return
+        }
+        lastAppliedVolume = value
         #if canImport(VLCKitSPM)
         if usingVLC {
             vlcPlayer?.audio?.volume = Int32(min(150, max(0, Int(value * 100))))
@@ -3640,51 +3840,5 @@ final class AudioPlaybackEngine {
         } else {
             player?.volume = min(1.0, value)
         }
-    }
-}
-
-// MARK: - Artwork Palette Extractor
-
-enum ArtworkColorExtractor {
-    static func deterministicPalette(for seed: String) -> [Color] {
-        var h: UInt64 = 5381
-        for byte in seed.utf8 { h = ((h << 5) &+ h) &+ UInt64(byte) }
-        let hue = Double(h % 360) / 360.0
-        let hue2 = (hue + 0.14).truncatingRemainder(dividingBy: 1.0)
-        let hue3 = (hue + 0.56).truncatingRemainder(dividingBy: 1.0)
-        return [
-            Color(hue: hue, saturation: 0.55, brightness: 0.28),
-            Color(hue: hue2, saturation: 0.65, brightness: 0.42),
-            Color(hue: hue3, saturation: 0.45, brightness: 0.18),
-            Color(hue: hue, saturation: 0.35, brightness: 0.14)
-        ]
-    }
-
-    static func palette(from image: UIImage, fallbackSeed: String) -> [Color] {
-        guard let cg = image.cgImage else { return deterministicPalette(for: fallbackSeed) }
-        let w = 8, h = 8
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext(
-            data: &rgba,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return deterministicPalette(for: fallbackSeed) }
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-        let sampleIndices = [9, 14, 49, 54]
-        var colors: [Color] = []
-        for idx in sampleIndices {
-            let offset = idx * 4
-            guard offset + 2 < rgba.count else { continue }
-            let r = Double(rgba[offset]) / 255.0
-            let g = Double(rgba[offset + 1]) / 255.0
-            let b = Double(rgba[offset + 2]) / 255.0
-            colors.append(Color(red: r * 0.72, green: g * 0.72, blue: b * 0.72))
-        }
-        return colors.count == 4 ? colors : deterministicPalette(for: fallbackSeed)
     }
 }

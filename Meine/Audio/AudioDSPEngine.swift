@@ -3,10 +3,54 @@ import Foundation
 import MediaToolbox
 import os
 
-// MARK: - Flat Real-Time DSP Parameter Snapshot
+// MARK: - Inline Fixed-Size 10-Band EQ Storage (Zero Heap / Zero ARC on Audio Thread)
+
+struct EQGains10: Equatable, Sendable {
+    var b0: Float = 0; var b1: Float = 0; var b2: Float = 0; var b3: Float = 0; var b4: Float = 0
+    var b5: Float = 0; var b6: Float = 0; var b7: Float = 0; var b8: Float = 0; var b9: Float = 0
+
+    init() {}
+
+    init(_ array: [Float]) {
+        if array.indices.contains(0) { b0 = array[0] }
+        if array.indices.contains(1) { b1 = array[1] }
+        if array.indices.contains(2) { b2 = array[2] }
+        if array.indices.contains(3) { b3 = array[3] }
+        if array.indices.contains(4) { b4 = array[4] }
+        if array.indices.contains(5) { b5 = array[5] }
+        if array.indices.contains(6) { b6 = array[6] }
+        if array.indices.contains(7) { b7 = array[7] }
+        if array.indices.contains(8) { b8 = array[8] }
+        if array.indices.contains(9) { b9 = array[9] }
+    }
+
+    subscript(index: Int) -> Float {
+        get {
+            switch index {
+            case 0: return b0; case 1: return b1; case 2: return b2; case 3: return b3; case 4: return b4
+            case 5: return b5; case 6: return b6; case 7: return b7; case 8: return b8; case 9: return b9
+            default: return 0
+            }
+        }
+        set {
+            switch index {
+            case 0: b0 = newValue; case 1: b1 = newValue; case 2: b2 = newValue; case 3: b3 = newValue; case 4: b4 = newValue
+            case 5: b5 = newValue; case 6: b6 = newValue; case 7: b7 = newValue; case 8: b8 = newValue; case 9: b9 = newValue
+            default: break
+            }
+        }
+    }
+
+    var hasAnyActive: Bool {
+        abs(b0) > 0.1 || abs(b1) > 0.1 || abs(b2) > 0.1 || abs(b3) > 0.1 || abs(b4) > 0.1
+            || abs(b5) > 0.1 || abs(b6) > 0.1 || abs(b7) > 0.1 || abs(b8) > 0.1 || abs(b9) > 0.1
+    }
+}
+
+// MARK: - Pure Value-Type DSP Parameter Snapshot (Zero Heap Allocations)
 
 struct AudioDSPParameters: Equatable, Sendable {
-    var eqGains: [Float] = Array(repeating: 0, count: 10)
+    var eqGains: EQGains10 = EQGains10()
     var bassBoostDB: Float = 0
     var spatialMode: SpatialAudioMode = .normal
     var vibeMode: AudioVibeMode = .none
@@ -16,8 +60,30 @@ struct AudioDSPParameters: Equatable, Sendable {
     var ambientLevel: Float = 0.35     // 0.0 ... 1.0
     var stereoWidth: Float = 1.0       // 0.5 ... 1.8
 
+    init(
+        eqGains: [Float] = [],
+        bassBoostDB: Float = 0,
+        spatialMode: SpatialAudioMode = .normal,
+        vibeMode: AudioVibeMode = .none,
+        reverbMix: Float = 0,
+        outputGain: Float = 1.0,
+        ambientLayer: AmbientBeatLayer = .none,
+        ambientLevel: Float = 0.35,
+        stereoWidth: Float = 1.0
+    ) {
+        self.eqGains = EQGains10(eqGains)
+        self.bassBoostDB = bassBoostDB
+        self.spatialMode = spatialMode
+        self.vibeMode = vibeMode
+        self.reverbMix = reverbMix
+        self.outputGain = outputGain
+        self.ambientLayer = ambientLayer
+        self.ambientLevel = ambientLevel
+        self.stereoWidth = stereoWidth
+    }
+
     var hasActiveEQ: Bool {
-        bassBoostDB > 0.1 || eqGains.contains { abs($0) > 0.1 }
+        bassBoostDB > 0.1 || eqGains.hasAnyActive
     }
 
     var isAnyEffectActive: Bool {
@@ -166,28 +232,38 @@ struct BiquadFilter {
     }
 }
 
-// MARK: - Zero-Allocation Stereo Schroeder / Freeverb Concert Hall
+// MARK: - Pre-Allocated Zero-Malloc Stereo Schroeder / Freeverb Concert Hall (Supports up to 192 kHz!)
 
 final class StereoHallReverb {
+    private static let maxRateScale: Double = 192_000.0 / 44_100.0
+    private static let baseCombs: [Int] = [1116, 1277, 1422, 1617]
+    private static let baseAllpass: [Int] = [556, 441]
+    private static let baseSpread: Int = 23
+
     private final class CombLine {
         let buffer: UnsafeMutablePointer<Float>
-        let size: Int
+        let capacity: Int
+        var activeSize: Int
         var index: Int = 0
         var filterStore: Float = 0
 
-        init(size: Int) {
-            let safe = max(16, size)
-            self.size = safe
-            self.buffer = .allocate(capacity: safe)
-            self.buffer.initialize(repeating: 0, count: safe)
+        init(capacity: Int, initialSize: Int) {
+            let cap = max(32, capacity)
+            self.capacity = cap
+            self.activeSize = min(cap, max(16, initialSize))
+            self.buffer = .allocate(capacity: cap)
+            self.buffer.initialize(repeating: 0, count: cap)
         }
 
-        deinit {
-            buffer.deallocate()
+        deinit { buffer.deallocate() }
+
+        func resizeActive(_ newSize: Int) {
+            activeSize = min(capacity, max(16, newSize))
+            if index >= activeSize { index = 0 }
         }
 
         func clear() {
-            buffer.initialize(repeating: 0, count: size)
+            buffer.initialize(repeating: 0, count: capacity)
             index = 0
             filterStore = 0
         }
@@ -199,29 +275,34 @@ final class StereoHallReverb {
             if !filterStore.isFinite { filterStore = 0 }
             buffer[index] = input + (filterStore * feedback)
             index += 1
-            if index >= size { index = 0 }
+            if index >= activeSize { index = 0 }
             return output
         }
     }
 
     private final class AllpassLine {
         let buffer: UnsafeMutablePointer<Float>
-        let size: Int
+        let capacity: Int
+        var activeSize: Int
         var index: Int = 0
 
-        init(size: Int) {
-            let safe = max(8, size)
-            self.size = safe
-            self.buffer = .allocate(capacity: safe)
-            self.buffer.initialize(repeating: 0, count: safe)
+        init(capacity: Int, initialSize: Int) {
+            let cap = max(16, capacity)
+            self.capacity = cap
+            self.activeSize = min(cap, max(8, initialSize))
+            self.buffer = .allocate(capacity: cap)
+            self.buffer.initialize(repeating: 0, count: cap)
         }
 
-        deinit {
-            buffer.deallocate()
+        deinit { buffer.deallocate() }
+
+        func resizeActive(_ newSize: Int) {
+            activeSize = min(capacity, max(8, newSize))
+            if index >= activeSize { index = 0 }
         }
 
         func clear() {
-            buffer.initialize(repeating: 0, count: size)
+            buffer.initialize(repeating: 0, count: capacity)
             index = 0
         }
 
@@ -233,29 +314,43 @@ final class StereoHallReverb {
             if !nextVal.isFinite { nextVal = 0 }
             buffer[index] = nextVal
             index += 1
-            if index >= size { index = 0 }
+            if index >= activeSize { index = 0 }
             return output
         }
     }
 
-    private var sampleRate: Double
-    private var combsL: [CombLine] = []
-    private var combsR: [CombLine] = []
-    private var allpassL: [AllpassLine] = []
-    private var allpassR: [AllpassLine] = []
-    private var preDelayL: UnsafeMutablePointer<Float>
-    private var preDelayR: UnsafeMutablePointer<Float>
-    private var preDelaySize: Int
+    private var sampleRate: Double = 44_100
+    private let combsL: [CombLine]
+    private let combsR: [CombLine]
+    private let allpassL: [AllpassLine]
+    private let allpassR: [AllpassLine]
+    private let preDelayCap: Int
+    private let preDelayL: UnsafeMutablePointer<Float>
+    private let preDelayR: UnsafeMutablePointer<Float>
+    private var preDelayActive: Int
     private var preDelayIdx: Int = 0
 
     init(sampleRate: Double = 44_100) {
-        self.sampleRate = max(8000, sampleRate)
-        self.preDelaySize = max(16, Int(self.sampleRate * 0.018))
-        self.preDelayL = .allocate(capacity: preDelaySize)
-        self.preDelayR = .allocate(capacity: preDelaySize)
-        self.preDelayL.initialize(repeating: 0, count: preDelaySize)
-        self.preDelayR.initialize(repeating: 0, count: preDelaySize)
-        buildLines(for: self.sampleRate)
+        let maxSpread = Int(ceil(Double(Self.baseSpread) * Self.maxRateScale)) + 8
+        self.combsL = Self.baseCombs.map { base in
+            CombLine(capacity: Int(ceil(Double(base) * Self.maxRateScale)) + 16, initialSize: base)
+        }
+        self.combsR = Self.baseCombs.map { base in
+            CombLine(capacity: Int(ceil(Double(base) * Self.maxRateScale)) + maxSpread + 16, initialSize: base + Self.baseSpread)
+        }
+        self.allpassL = Self.baseAllpass.map { base in
+            AllpassLine(capacity: Int(ceil(Double(base) * Self.maxRateScale)) + 16, initialSize: base)
+        }
+        self.allpassR = Self.baseAllpass.map { base in
+            AllpassLine(capacity: Int(ceil(Double(base) * Self.maxRateScale)) + maxSpread + 16, initialSize: base + Self.baseSpread)
+        }
+        self.preDelayCap = Int(ceil(192_000.0 * 0.020)) + 16
+        self.preDelayL = .allocate(capacity: preDelayCap)
+        self.preDelayR = .allocate(capacity: preDelayCap)
+        self.preDelayL.initialize(repeating: 0, count: preDelayCap)
+        self.preDelayR.initialize(repeating: 0, count: preDelayCap)
+        self.preDelayActive = max(16, Int(44_100.0 * 0.018))
+        ensureSampleRate(sampleRate)
     }
 
     deinit {
@@ -263,30 +358,25 @@ final class StereoHallReverb {
         preDelayR.deallocate()
     }
 
+    /// Adjusts active delay lengths for any sample rate up to 192 kHz with ZERO heap allocations!
     func ensureSampleRate(_ sr: Double) {
-        let clamped = max(8000, sr)
+        let clamped = min(max(8000, sr), 192_000)
         guard abs(clamped - sampleRate) > 10 else { return }
         sampleRate = clamped
-        preDelayL.deallocate()
-        preDelayR.deallocate()
-        preDelaySize = max(16, Int(sampleRate * 0.018))
-        preDelayL = .allocate(capacity: preDelaySize)
-        preDelayR = .allocate(capacity: preDelaySize)
-        preDelayL.initialize(repeating: 0, count: preDelaySize)
-        preDelayR.initialize(repeating: 0, count: preDelaySize)
-        preDelayIdx = 0
-        buildLines(for: sampleRate)
-    }
-
-    private func buildLines(for sr: Double) {
-        let scale = sr / 44_100.0
-        let spread = max(12, Int(23.0 * scale))
-        let baseCombs = [1116, 1277, 1422, 1617].map { Int(Double($0) * scale) }
-        let baseAllpass = [556, 441].map { Int(Double($0) * scale) }
-        combsL = baseCombs.map { CombLine(size: $0) }
-        combsR = baseCombs.map { CombLine(size: $0 + spread) }
-        allpassL = baseAllpass.map { AllpassLine(size: $0) }
-        allpassR = baseAllpass.map { AllpassLine(size: $0 + spread) }
+        let scale = clamped / 44_100.0
+        let spread = max(12, Int(Double(Self.baseSpread) * scale))
+        for i in 0..<Self.baseCombs.count {
+            let sz = Int(Double(Self.baseCombs[i]) * scale)
+            combsL[i].resizeActive(sz)
+            combsR[i].resizeActive(sz + spread)
+        }
+        for i in 0..<Self.baseAllpass.count {
+            let sz = Int(Double(Self.baseAllpass[i]) * scale)
+            allpassL[i].resizeActive(sz)
+            allpassR[i].resizeActive(sz + spread)
+        }
+        preDelayActive = min(preDelayCap, max(16, Int(clamped * 0.018)))
+        if preDelayIdx >= preDelayActive { preDelayIdx = 0 }
     }
 
     func reset() {
@@ -294,8 +384,8 @@ final class StereoHallReverb {
         for c in combsR { c.clear() }
         for a in allpassL { a.clear() }
         for a in allpassR { a.clear() }
-        preDelayL.initialize(repeating: 0, count: preDelaySize)
-        preDelayR.initialize(repeating: 0, count: preDelaySize)
+        preDelayL.initialize(repeating: 0, count: preDelayCap)
+        preDelayR.initialize(repeating: 0, count: preDelayCap)
         preDelayIdx = 0
     }
 
@@ -309,25 +399,23 @@ final class StereoHallReverb {
         preDelayL[preDelayIdx] = dryL
         preDelayR[preDelayIdx] = dryR
         preDelayIdx += 1
-        if preDelayIdx >= preDelaySize { preDelayIdx = 0 }
+        if preDelayIdx >= preDelayActive { preDelayIdx = 0 }
 
-        // Cross-fed diffuse hall input
         let inL = (pdL * 0.72 + pdR * 0.28) * 0.26
         let inR = (pdR * 0.72 + pdL * 0.28) * 0.26
         let damp2 = 1.0 - damping
 
         var accL: Float = 0
         var accR: Float = 0
-        for i in 0..<combsL.count {
+        for i in 0..<4 {
             accL += combsL[i].process(inL, feedback: roomFeedback, damp1: damping, damp2: damp2)
             accR += combsR[i].process(inR, feedback: roomFeedback, damp1: damping, damp2: damp2)
         }
-        for i in 0..<allpassL.count {
+        for i in 0..<2 {
             accL = allpassL[i].process(accL)
             accR = allpassR[i].process(accR)
         }
 
-        // Stereo width enhancement on wet hall reflections
         let wetMid = (accL + accR) * 0.5
         let wetSide = (accL - accR) * 0.68
         let wL = wetMid + wetSide
@@ -343,7 +431,7 @@ final class StereoHallReverb {
 // MARK: - True 360° Binaural 8D Processor (Constant-Power Orbit + Haas ITD + Rear Head-Shadow LPF)
 
 final class Binaural8DProcessor {
-    private let delayCap = 128
+    private let delayCap = 256 // supports up to 192 kHz * 0.62ms (~120 samples) with margin
     private let delayL: UnsafeMutablePointer<Float>
     private let delayR: UnsafeMutablePointer<Float>
     private var writeIdx = 0
@@ -377,14 +465,12 @@ final class Binaural8DProcessor {
 
     @inline(__always)
     func process(left: inout Float, right: inout Float, sampleRate: Double) {
-        // 1 full 360° orbit around the listener's head every 7.5 seconds
         phase += (2.0 * Double.pi) / (7.5 * max(sampleRate, 8000))
         if phase >= 2.0 * Double.pi { phase -= 2.0 * Double.pi }
 
         let azimuth = Float(sin(phase))       // -1 (Left) ... +1 (Right)
         let frontBack = Float(cos(phase))     // +1 (Front) ... -1 (Behind head)
 
-        // Stereo-preserving cross-pan so the ENTIRE song orbits from ear to ear cleanly
         let mid = (left + right) * 0.5
         let side = (left - right) * 0.5
         let theta = (Double(azimuth) * 0.90 + 1.0) * 0.25 * Double.pi
@@ -394,7 +480,6 @@ final class Binaural8DProcessor {
         let pannedL = (mid * 1.15 + side * 0.42) * gainL * 1.32
         let pannedR = (mid * 1.15 - side * 0.42) * gainR * 1.32
 
-        // Interaural Time Difference (ITD Haas effect: far ear delayed up to 0.62 ms)
         delayL[writeIdx] = pannedL
         delayR[writeIdx] = pannedR
 
@@ -408,8 +493,7 @@ final class Binaural8DProcessor {
         writeIdx += 1
         if writeIdx >= delayCap { writeIdx = 0 }
 
-        // Rear head-shadow occlusion: highs soften subtly when circling behind the head
-        let behindAmount = max(0, -frontBack) // 0 in front, 1 directly behind
+        let behindAmount = max(0, -frontBack)
         let alpha = max(0.18, 1.0 - behindAmount * 0.72)
         shadowL += alpha * (itdL - shadowL)
         shadowR += alpha * (itdR - shadowR)
@@ -431,7 +515,7 @@ final class Binaural8DProcessor {
     }
 }
 
-// MARK: - Real-Time Procedural Ambient & Beat Layer Generator (Rain / Vinyl / Lo-Fi / Drill / Club)
+// MARK: - Continuous-Envelope Procedural Ambient & Beat Synth (Rain / Vinyl / Lo-Fi / Drill 808 / Club)
 
 final class ProceduralBeatSynth {
     private var prngState: UInt64 = 0x9E3779B97F4A7C15
@@ -440,12 +524,29 @@ final class ProceduralBeatSynth {
     private var rainHPF_L: Float = 0
     private var rainHPF_R: Float = 0
     private var vinylHPF: Float = 0
-    private var sampleCounter: UInt64 = 0
+
+    // Continuous voice state (survives across 16th-note boundaries so Drill 808 glides sustain naturally!)
+    private var stepAccumulator: Double = 0
+    private var currentStep: Int = -1
+    private var kickEnv: Float = 0
+    private var kickPhase: Double = 0
+    private var kickFreq: Double = 55
+    private var sub808Env: Float = 0
+    private var sub808Phase: Double = 0
+    private var sub808Freq: Double = 49
+    private var sub808TargetFreq: Double = 49
+    private var snareEnv: Float = 0
+    private var snarePhase: Double = 0
+    private var hatEnv: Float = 0
 
     func reset() {
         rainLPF_L = 0; rainLPF_R = 0; rainHPF_L = 0; rainHPF_R = 0
         vinylHPF = 0
-        sampleCounter = 0
+        stepAccumulator = 0
+        currentStep = -1
+        kickEnv = 0; kickPhase = 0; kickFreq = 55
+        sub808Env = 0; sub808Phase = 0; sub808Freq = 49; sub808TargetFreq = 49
+        snareEnv = 0; snarePhase = 0; hatEnv = 0
     }
 
     @inline(__always)
@@ -457,7 +558,6 @@ final class ProceduralBeatSynth {
 
     @inline(__always)
     func sample(layer: AmbientBeatLayer, sampleRate: Double) -> (Float, Float) {
-        sampleCounter &+= 1
         let sr = max(sampleRate, 8000)
 
         switch layer {
@@ -495,60 +595,79 @@ final class ProceduralBeatSynth {
 
     @inline(__always)
     private func synthPattern(bpm: Double, style: Int, sr: Double) -> (Float, Float) {
-        let t = Double(sampleCounter) / sr
-        let beatDur = 60.0 / bpm
-        let stepDur = beatDur / 4.0 // 16th-note grid
-        let stepPos = t / stepDur
-        let stepIdx = Int(stepPos) % 16
-        let stepFrac = stepPos - floor(stepPos)
-        let localT = stepFrac * stepDur
+        let samplesPerStep = (60.0 / bpm / 4.0) * sr
+        let triggerNewStep: Bool
+        if currentStep < 0 {
+            currentStep = 0
+            stepAccumulator = 0
+            triggerNewStep = true
+        } else {
+            stepAccumulator += 1.0
+            if stepAccumulator >= samplesPerStep {
+                stepAccumulator -= samplesPerStep
+                currentStep = (currentStep + 1) % 16
+                triggerNewStep = true
+            } else {
+                triggerNewStep = false
+            }
+        }
 
+        if triggerNewStep {
+            let s = currentStep
+            switch style {
+            case 0: // Lo-Fi Boom-Bap (82 BPM)
+                if s == 0 || s == 7 || s == 10 { kickEnv = 0.72; kickFreq = 148 }
+                if s == 4 || s == 12 { snareEnv = 0.44 }
+                if s % 2 == 0 { hatEnv = 0.20 }
+            case 1: // UK/NY Drill (140 BPM syncopated 3-3-2 + sustaining gliding 808!)
+                if s == 0 || s == 3 || s == 10 {
+                    kickEnv = 0.70; kickFreq = 155
+                    sub808Env = 0.52
+                    sub808Freq = s == 10 ? 52.0 : 48.0
+                    sub808TargetFreq = s == 10 ? 74.0 : 48.0
+                }
+                if s == 6 || s == 14 { snareEnv = 0.48 }
+                if s == 0 || s == 3 || s == 6 || s == 8 || s == 11 || s == 14 || s == 15 { hatEnv = 0.24 }
+            default: // Club / Remix 4-on-the-floor (124 BPM)
+                if s % 4 == 0 { kickEnv = 0.76; kickFreq = 162 }
+                if s == 4 || s == 12 { snareEnv = 0.46 }
+                if s % 2 == 1 { hatEnv = 0.24 }
+            }
+        }
+
+        let invSR = 1.0 / sr
         var kick: Float = 0
-        var snare: Float = 0
-        var hat: Float = 0
+        if kickEnv > 0.0005 {
+            kickPhase += 2.0 * Double.pi * kickFreq * invSR
+            if kickPhase > 2.0 * Double.pi { kickPhase -= 2.0 * Double.pi }
+            kick = Float(sin(kickPhase)) * kickEnv
+            kickFreq = max(46.0, kickFreq - (kickFreq - 46.0) * min(1.0, 42.0 * invSR))
+            kickEnv *= Float(exp(-22.0 * invSR))
+        }
+
         var sub808: Float = 0
-
-        let kickHit: Bool
-        let snareHit: Bool
-        let hatHit: Bool
-
-        switch style {
-        case 0: // Lo-Fi Boom-Bap (82 BPM)
-            kickHit = (stepIdx == 0 || stepIdx == 7 || stepIdx == 10)
-            snareHit = (stepIdx == 4 || stepIdx == 12)
-            hatHit = (stepIdx % 2 == 0)
-        case 1: // UK/NY Drill (140 BPM syncopated 3-3-2)
-            kickHit = (stepIdx == 0 || stepIdx == 3 || stepIdx == 10)
-            snareHit = (stepIdx == 6 || stepIdx == 14)
-            hatHit = (stepIdx == 0 || stepIdx == 3 || stepIdx == 6 || stepIdx == 8 || stepIdx == 11 || stepIdx == 14 || stepIdx == 15)
-        default: // Club / Remix 4-on-the-floor (124 BPM)
-            kickHit = (stepIdx % 4 == 0)
-            snareHit = (stepIdx == 4 || stepIdx == 12)
-            hatHit = (stepIdx % 2 == 1)
+        if sub808Env > 0.0005 {
+            sub808Freq += (sub808TargetFreq - sub808Freq) * min(1.0, 9.0 * invSR)
+            sub808Phase += 2.0 * Double.pi * sub808Freq * invSR
+            if sub808Phase > 2.0 * Double.pi { sub808Phase -= 2.0 * Double.pi }
+            sub808 = Float(tanh(sin(sub808Phase) * 1.45)) * sub808Env
+            sub808Env *= Float(exp(-3.8 * invSR))
         }
 
-        if kickHit && localT < 0.14 {
-            let env = Float(exp(-localT * 24.0))
-            let freq = 48.0 + 115.0 * exp(-localT * 42.0)
-            kick = Float(sin(2.0 * Double.pi * freq * localT)) * env * 0.72
+        var snare: Float = 0
+        if snareEnv > 0.0005 {
+            snarePhase += 2.0 * Double.pi * 190.0 * invSR
+            if snarePhase > 2.0 * Double.pi { snarePhase -= 2.0 * Double.pi }
+            snare = (nextWhite() * 0.65 + Float(sin(snarePhase)) * 0.35) * snareEnv
+            snareEnv *= Float(exp(-30.0 * invSR))
         }
-        if style == 1 && (stepIdx == 0 || stepIdx == 3 || stepIdx == 10) && localT < stepDur * 2.2 {
-            // Deep gliding Drill 808 sub
-            let env = Float(exp(-localT * 4.5))
-            let glideFreq = stepIdx == 10 ? (55.0 + 18.0 * min(localT * 6.0, 1.0)) : 49.0
-            sub808 = Float(tanh(sin(2.0 * Double.pi * glideFreq * localT) * 1.45)) * env * 0.48
-        }
-        if snareHit && localT < 0.11 {
-            let env = Float(exp(-localT * 32.0))
-            let noise = nextWhite()
-            let tone = Float(sin(2.0 * Double.pi * 190.0 * localT)) * 0.35
-            snare = (noise * 0.65 + tone) * env * 0.45
-        }
-        if hatHit && localT < 0.045 {
-            let env = Float(exp(-localT * 85.0))
+
+        var hat: Float = 0
+        if hatEnv > 0.0005 {
             let w = nextWhite()
             vinylHPF += 0.55 * (w - vinylHPF)
-            hat = (w - vinylHPF) * env * 0.24
+            hat = (w - vinylHPF) * hatEnv
+            hatEnv *= Float(exp(-80.0 * invSR))
         }
 
         let l = kick + sub808 + snare * 0.92 + hat * 1.08
@@ -557,15 +676,18 @@ final class ProceduralBeatSynth {
     }
 }
 
-// MARK: - Unified Lock-Free Real-Time Audio DSP Processor (Shared by AVPlayer Tap + AVAudioEngine + Offline Export)
+// MARK: - Unified Lock-Free Real-Time Audio DSP Processor (Nanosecond Lock Hold, Zero Audio-Thread Malloc!)
 
 final class MeineAudioDSPProcessor: @unchecked Sendable {
     private let lock: UnsafeMutablePointer<os_unfair_lock>
-    private var params = AudioDSPParameters()
-    private var paramsDirty = true
-    private var configuredSampleRate: Double = 44_100
+    private var sharedParams = AudioDSPParameters()
+    private var pendingReset: Bool = false
+    private var pending8DPhase: Double? = nil
 
-    // Pre-allocated DSP filter banks (zero allocations on audio thread)
+    // Audio-thread-owned DSP state (ONLY mutated on audio thread or in offline render!)
+    private var appliedParams = AudioDSPParameters()
+    private var hasConfiguredOnce = false
+    private var configuredSampleRate: Double = 44_100
     private var eqL: [BiquadFilter] = Array(repeating: BiquadFilter(), count: 10)
     private var eqR: [BiquadFilter] = Array(repeating: BiquadFilter(), count: 10)
     private var eqActiveMask: UInt16 = 0
@@ -574,7 +696,6 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
     private var bassPunchL = BiquadFilter()
     private var bassPunchR = BiquadFilter()
 
-    // Vibe FX biquads (Lo-Fi / Remix / Drill / Bass+)
     private var vibeFilter1L = BiquadFilter()
     private var vibeFilter1R = BiquadFilter()
     private var vibeFilter2L = BiquadFilter()
@@ -588,51 +709,63 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
     private var vibePhase: Double = 0
     private var lofiNoiseSeed: UInt64 = 0xA5A5F0F012345678
 
-    // Scratch buffers for interleaved PCM conversion (zero heap allocations on render thread)
-    private let scratchCap = 4096
-    private let scratchL: UnsafeMutablePointer<Float>
-    private let scratchR: UnsafeMutablePointer<Float>
-
-    // Live 16-bar visual spectrum levels (updated from render thread, read by EverPlay UI)
-    private let meterBars: UnsafeMutablePointer<Float>
+    // Live 16-bar visual spectrum levels (published under ~10ns lock)
     private let meterCount = 16
+    private let meterBars: UnsafeMutablePointer<Float>
+    private let localMeterScratch: UnsafeMutablePointer<Float>
 
     init() {
         lock = .allocate(capacity: 1)
         lock.initialize(to: os_unfair_lock())
-        scratchL = .allocate(capacity: scratchCap)
-        scratchR = .allocate(capacity: scratchCap)
-        scratchL.initialize(repeating: 0, count: scratchCap)
-        scratchR.initialize(repeating: 0, count: scratchCap)
         meterBars = .allocate(capacity: meterCount)
         meterBars.initialize(repeating: 0.08, count: meterCount)
+        localMeterScratch = .allocate(capacity: meterCount)
+        localMeterScratch.initialize(repeating: 0.08, count: meterCount)
     }
 
     deinit {
         lock.deallocate()
-        scratchL.deallocate()
-        scratchR.deallocate()
         meterBars.deallocate()
+        localMeterScratch.deallocate()
     }
 
     func updateParameters(_ newParams: AudioDSPParameters) {
         os_unfair_lock_lock(lock)
-        if params != newParams {
-            params = newParams
-            paramsDirty = true
-        }
+        sharedParams = newParams
         os_unfair_lock_unlock(lock)
     }
 
     func currentParameters() -> AudioDSPParameters {
         os_unfair_lock_lock(lock)
-        let copy = params
+        let copy = sharedParams
         os_unfair_lock_unlock(lock)
         return copy
     }
 
+    /// Schedules a safe filter-state reset to run on the audio thread on the next render slice.
     func resetState() {
         os_unfair_lock_lock(lock)
+        pendingReset = true
+        os_unfair_lock_unlock(lock)
+    }
+
+    func set8DPhase(_ radians: Double) {
+        os_unfair_lock_lock(lock)
+        pending8DPhase = radians
+        os_unfair_lock_unlock(lock)
+    }
+
+    func snapshotSpectrumBars() -> [Float] {
+        var out = [Float](repeating: 0.08, count: meterCount)
+        os_unfair_lock_lock(lock)
+        for i in 0..<meterCount {
+            out[i] = meterBars[i]
+        }
+        os_unfair_lock_unlock(lock)
+        return out
+    }
+
+    private func resetFiltersOnAudioThread() {
         for i in 0..<10 {
             eqL[i].reset(); eqR[i].reset()
         }
@@ -645,33 +778,16 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         spatial8D.reset()
         beatSynth.reset()
         vibePhase = 0
-        paramsDirty = true
-        os_unfair_lock_unlock(lock)
-    }
-
-    func set8DPhase(_ radians: Double) {
-        os_unfair_lock_lock(lock)
-        spatial8D.setPhase(radians)
-        os_unfair_lock_unlock(lock)
-    }
-
-    /// Reads 16 normalized spectrum bar heights [0.05 ... 1.0] for real-time audio visualization.
-    func snapshotSpectrumBars() -> [Float] {
-        var out = [Float](repeating: 0.08, count: meterCount)
-        os_unfair_lock_lock(lock)
-        for i in 0..<meterCount {
-            out[i] = meterBars[i]
-        }
-        os_unfair_lock_unlock(lock)
-        return out
+        hasConfiguredOnce = false
     }
 
     private func reconfigureFiltersIfNeeded(for p: AudioDSPParameters, sampleRate: Double) {
-        let sr = max(8000, sampleRate)
+        let sr = min(max(8000, sampleRate), 192_000)
         let srChanged = abs(sr - configuredSampleRate) > 10
-        guard paramsDirty || srChanged else { return }
+        guard !hasConfiguredOnce || p != appliedParams || srChanged else { return }
+        hasConfiguredOnce = true
+        appliedParams = p
         configuredSampleRate = sr
-        paramsDirty = false
 
         hallReverb.ensureSampleRate(sr)
 
@@ -679,7 +795,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         let freqs = AudioEQBands.frequencies
         var mask: UInt16 = 0
         for i in 0..<10 {
-            let g = Double(p.eqGains.indices.contains(i) ? p.eqGains[i] : 0)
+            let g = Double(p.eqGains[i])
             if abs(g) > 0.05 { mask |= (1 << i) }
             let freq = Double(freqs[i])
             if i == 0 {
@@ -695,21 +811,19 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         }
         eqActiveMask = mask
 
-        // Dedicated Low-Shelf Bass Boost (110 Hz corner gives full shelf gain across 40-80 Hz sub-bass!)
+        // Dedicated Low-Shelf Bass Boost (110 Hz corner gives full shelf boost across 40-80 Hz sub-bass)
         let bassDB = Double(min(max(p.bassBoostDB, 0), 12))
         bassShelfL.configureLowShelf(sampleRate: sr, frequency: 110, gainDB: bassDB, slope: 0.9)
         bassShelfR.configureLowShelf(sampleRate: sr, frequency: 110, gainDB: bassDB, slope: 0.9)
         bassPunchL.configurePeaking(sampleRate: sr, frequency: 140, gainDB: bassDB * 0.25, q: 1.0)
         bassPunchR.configurePeaking(sampleRate: sr, frequency: 140, gainDB: bassDB * 0.25, q: 1.0)
 
-        // Sound Vibe FX Filter Chain
         switch p.vibeMode {
         case .none:
             vibeFilter1L.setIdentity(); vibeFilter1R.setIdentity()
             vibeFilter2L.setIdentity(); vibeFilter2R.setIdentity()
             vibeFilter3L.setIdentity(); vibeFilter3R.setIdentity()
         case .lofi:
-            // Vintage tape high-pass (115 Hz) + warm low-pass (3.4 kHz) + cozy mid bump (650 Hz)
             vibeFilter1L.configureHighPass(sampleRate: sr, frequency: 115, q: 0.72)
             vibeFilter1R.configureHighPass(sampleRate: sr, frequency: 115, q: 0.72)
             vibeFilter2L.configureLowPass(sampleRate: sr, frequency: 3400, q: 0.78)
@@ -717,7 +831,6 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             vibeFilter3L.configurePeaking(sampleRate: sr, frequency: 650, gainDB: 2.8, q: 0.9)
             vibeFilter3R.configurePeaking(sampleRate: sr, frequency: 650, gainDB: 2.8, q: 0.9)
         case .remix:
-            // Club sub-bass punch (100 Hz corner -> full 50-80 Hz kick) + crisp air (8.5 kHz) + vocal snap (2.8 kHz)
             vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 100, gainDB: 6.5, slope: 0.9)
             vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 100, gainDB: 6.5, slope: 0.9)
             vibeFilter2L.configureHighShelf(sampleRate: sr, frequency: 8500, gainDB: 4.5, slope: 0.85)
@@ -725,7 +838,6 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             vibeFilter3L.configurePeaking(sampleRate: sr, frequency: 2800, gainDB: 2.2, q: 1.2)
             vibeFilter3R.configurePeaking(sampleRate: sr, frequency: 2800, gainDB: 2.2, q: 1.2)
         case .drill:
-            // Massive 808 sub shelf (105 Hz corner -> full +9 dB @ 45-70 Hz) + 340 Hz mud scoop + 10 kHz hi-hat air
             vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 105, gainDB: 9.5, slope: 0.95)
             vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 105, gainDB: 9.5, slope: 0.95)
             vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 340, gainDB: -3.5, q: 1.0)
@@ -741,7 +853,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         }
     }
 
-    /// Processes stereo non-interleaved Float32 buffers in-place with ZERO heap allocations.
+    /// Processes stereo non-interleaved Float32 buffers in-place with ZERO heap allocations and ~15ns lock hold!
     func processStereo(
         left: UnsafeMutablePointer<Float>,
         right: UnsafeMutablePointer<Float>,
@@ -749,8 +861,18 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         sampleRate: Double
     ) {
         guard frameCount > 0 else { return }
+
+        // Nanosecond snapshot of pure value-type parameters under lock — NEVER holds lock during DSP math!
         os_unfair_lock_lock(lock)
-        let p = params
+        let p = sharedParams
+        let doReset = pendingReset
+        pendingReset = false
+        let newPhase = pending8DPhase
+        pending8DPhase = nil
+        os_unfair_lock_unlock(lock)
+
+        if doReset { resetFiltersOnAudioThread() }
+        if let newPhase { spatial8D.setPhase(newPhase) }
         reconfigureFiltersIfNeeded(for: p, sampleRate: sampleRate)
 
         let eqMask = eqActiveMask
@@ -759,11 +881,8 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         let useVibe = p.vibeMode != .none
         let use8D = p.spatialMode == .eightD
         let effectiveReverb: Float = {
-            if p.spatialMode == .concertHall {
-                return max(p.reverbMix, 0.44)
-            } else if p.spatialMode == .eightD {
-                return max(p.reverbMix, 0.16)
-            }
+            if p.spatialMode == .concertHall { return max(p.reverbMix, 0.44) }
+            if p.spatialMode == .eightD { return max(p.reverbMix, 0.16) }
             return p.reverbMix
         }()
         let useReverb = effectiveReverb > 0.01
@@ -781,7 +900,6 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             var l = left[i]
             var r = right[i]
 
-            // 1. 10-Band Equalizer
             if useEQ {
                 for b in 0..<10 where (eqMask & (1 << b)) != 0 {
                     l = eqL[b].process(l)
@@ -789,36 +907,30 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
                 }
             }
 
-            // 2. Dedicated Low-Shelf Bass Boost
             if useBass {
                 l = bassPunchL.process(bassShelfL.process(l))
                 r = bassPunchR.process(bassShelfR.process(r))
             }
 
-            // 3. Sound Vibe FX (Lo-Fi / Remix / Drill / Bass+)
             if useVibe {
                 l = vibeFilter3L.process(vibeFilter2L.process(vibeFilter1L.process(l)))
                 r = vibeFilter3R.process(vibeFilter2R.process(vibeFilter1R.process(r)))
 
                 switch p.vibeMode {
                 case .lofi:
-                    // Analog tape warmth + subtle cozy vinyl crackle
                     l = tanh(l * 1.32) / 1.18
                     r = tanh(r * 1.32) / 1.18
                     lofiNoiseSeed = lofiNoiseSeed &* 6364136223846793005 &+ 1
-                    let tick = (lofiNoiseSeed & 0x3FFF) < 5
-                    if tick {
+                    if (lofiNoiseSeed & 0x3FFF) < 5 {
                         let pop = Float(Int32(truncatingIfNeeded: lofiNoiseSeed >> 33)) / Float(Int32.max) * 0.055
                         l += pop; r += pop * 0.8
                     }
                 case .remix:
-                    // Gentle 124 BPM club sidechain breathing envelope
                     vibePhase += (124.0 / 60.0) / sr
                     if vibePhase >= 1.0 { vibePhase -= 1.0 }
                     let pump = Float(0.86 + 0.14 * min(1.0, vibePhase * 3.5))
                     l *= pump; r *= pump
                 case .drill:
-                    // Punchy asymmetric tube grit on 808 peaks
                     l = tanh(l * 1.48) * 0.88
                     r = tanh(r * 1.48) * 0.88
                 case .bassBoosted, .none:
@@ -826,7 +938,6 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
                 }
             }
 
-            // 4. Stereo Width (Mid / Side matrix)
             if abs(width - 1.0) > 0.02 {
                 let m = (l + r) * 0.5
                 let s = (l - r) * 0.5 * width
@@ -834,25 +945,21 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
                 r = m - s
             }
 
-            // 5. True 360° 8D Binaural Orbit (Cross-Pan + Haas ITD + Rear Head-Shadow)
             if use8D {
                 spatial8D.process(left: &l, right: &r, sampleRate: sr)
             }
 
-            // 6. Real Stereo Schroeder / Freeverb Concert Hall & Slowed+Reverb
             if useReverb {
                 let fb: Float = p.spatialMode == .concertHall ? 0.86 : 0.82
                 hallReverb.process(left: &l, right: &r, wetMix: effectiveReverb, roomFeedback: fb, damping: 0.25)
             }
 
-            // 7. Procedural Ambient / Beat Mix Layer (Rain / Vinyl / Lo-Fi / Drill / Club)
             if useAmbient {
                 let (aL, aR) = beatSynth.sample(layer: p.ambientLayer, sampleRate: sr)
                 l += aL * p.ambientLevel
                 r += aR * p.ambientLevel
             }
 
-            // 8. Output Gain + Soft Master Limiter (prevents harsh digital clipping when stacking FX)
             l *= gain
             r *= gain
             if abs(l) > 0.92 { l = 0.92 * tanh(l / 0.92) }
@@ -861,7 +968,6 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             left[i] = l
             right[i] = r
 
-            // Fast visual energy accumulator for EverPlay spectrum
             let mono = (l + r) * 0.5
             energyAcc += mono * mono
             let diff = mono - prevSample
@@ -870,32 +976,37 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             prevSample = mono
         }
 
-        // Update 16 smoothed spectrum bars with zero allocations
+        // Compute smoothed visual spectrum into local scratch, then publish under ~10ns lock
         let invN = 1.0 / Float(max(1, frameCount))
         let rms = min(1.0, sqrt(energyAcc * invN) * 2.6)
         let low = min(1.0, sqrt(lowAcc * invN) * 2.4)
         let high = min(1.0, sqrt(highAcc * invN) * 3.8)
         for b in 0..<meterCount {
             let frac = Float(b) / Float(meterCount - 1)
-            let eqBoost = p.eqGains.indices.contains(b * 10 / meterCount)
-                ? max(0.65, 1.0 + p.eqGains[b * 10 / meterCount] * 0.04)
-                : 1.0
+            let eqBoost = max(0.65, 1.0 + p.eqGains[b * 10 / meterCount] * 0.04)
             let shape = (1.0 - frac) * low + frac * high
             let wave = 0.72 + 0.28 * sin(Float(vibePhase * 12.0) + Float(b) * 0.85)
             let target = min(1.0, max(0.08, (shape * 0.65 + rms * 0.35) * eqBoost * wave))
-            meterBars[b] = meterBars[b] * 0.70 + target * 0.30
+            localMeterScratch[b] = localMeterScratch[b] * 0.70 + target * 0.30
         }
 
+        os_unfair_lock_lock(lock)
+        for b in 0..<meterCount {
+            meterBars[b] = localMeterScratch[b]
+        }
         os_unfair_lock_unlock(lock)
     }
 
-    /// Processes an AudioBufferList (non-interleaved stereo/mono OR interleaved Float32 stereo).
+    /// Processes an AudioBufferList using caller-owned scratch buffers (per-tap isolation + strict byte-size bounds check).
     func processAudioBufferList(
         _ bufferList: UnsafeMutablePointer<AudioBufferList>,
         frameCount: Int,
         sampleRate: Double,
         isInterleaved: Bool,
-        channels: Int
+        channels: Int,
+        scratchL: UnsafeMutablePointer<Float>,
+        scratchR: UnsafeMutablePointer<Float>,
+        scratchCap: Int
     ) {
         guard frameCount > 0 else { return }
         let abl = UnsafeMutableAudioBufferListPointer(bufferList)
@@ -903,17 +1014,24 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
 
         if !isInterleaved && abl.count >= 2,
            let lRaw = abl[0].mData, let rRaw = abl[1].mData {
+            let maxL = Int(abl[0].mDataByteSize) / MemoryLayout<Float>.size
+            let maxR = Int(abl[1].mDataByteSize) / MemoryLayout<Float>.size
+            let safeCount = min(frameCount, min(maxL, maxR))
+            guard safeCount > 0 else { return }
             let lPtr = lRaw.assumingMemoryBound(to: Float.self)
             let rPtr = rRaw.assumingMemoryBound(to: Float.self)
-            processStereo(left: lPtr, right: rPtr, frameCount: frameCount, sampleRate: sampleRate)
+            processStereo(left: lPtr, right: rPtr, frameCount: safeCount, sampleRate: sampleRate)
             return
         }
 
         if isInterleaved && channels >= 2, let raw = abl[0].mData {
+            let maxFrames = Int(abl[0].mDataByteSize) / (MemoryLayout<Float>.size * channels)
+            let safeCount = min(frameCount, maxFrames)
+            guard safeCount > 0 else { return }
             let interleaved = raw.assumingMemoryBound(to: Float.self)
             var offset = 0
-            while offset < frameCount {
-                let chunk = min(scratchCap, frameCount - offset)
+            while offset < safeCount {
+                let chunk = min(scratchCap, safeCount - offset)
                 for i in 0..<chunk {
                     let base = (offset + i) * channels
                     scratchL[i] = interleaved[base]
@@ -930,12 +1048,14 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             return
         }
 
-        // Mono fallback: duplicate into scratchL/R, process, and write mono sum back
         if let raw = abl[0].mData {
+            let maxFrames = Int(abl[0].mDataByteSize) / MemoryLayout<Float>.size
+            let safeCount = min(frameCount, maxFrames)
+            guard safeCount > 0 else { return }
             let mono = raw.assumingMemoryBound(to: Float.self)
             var offset = 0
-            while offset < frameCount {
-                let chunk = min(scratchCap, frameCount - offset)
+            while offset < safeCount {
+                let chunk = min(scratchCap, safeCount - offset)
                 for i in 0..<chunk {
                     let s = mono[offset + i]
                     scratchL[i] = s
@@ -951,38 +1071,73 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
     }
 }
 
-// MARK: - Real-Time MTAudioProcessingTap Bridge for AVPlayer Streaming (0ms Instant DSP!)
+// MARK: - Verified Real-Time MTAudioProcessingTap Bridge for AVPlayer Streaming
 
 enum StreamingAudioTapBridge {
+    /// Observable handle verifying whether CoreAudio ACTUALLY executed our tap callback on live Float32 PCM!
+    final class TapHandle: @unchecked Sendable {
+        private let lock: UnsafeMutablePointer<os_unfair_lock>
+        private var processedCount: Int64 = 0
+
+        init() {
+            lock = .allocate(capacity: 1)
+            lock.initialize(to: os_unfair_lock())
+        }
+
+        deinit { lock.deallocate() }
+
+        func recordProcessed(_ frames: Int) {
+            os_unfair_lock_lock(lock)
+            processedCount &+= Int64(frames)
+            os_unfair_lock_unlock(lock)
+        }
+
+        var hasProcessedAudio: Bool {
+            os_unfair_lock_lock(lock)
+            let ok = processedCount > 0
+            os_unfair_lock_unlock(lock)
+            return ok
+        }
+    }
+
     private final class TapBox {
         let processor: MeineAudioDSPProcessor
+        let handle: TapHandle
+        let scratchCap = 4096
+        let scratchL: UnsafeMutablePointer<Float>
+        let scratchR: UnsafeMutablePointer<Float>
         var sampleRate: Double = 44_100
         var isFloat32: Bool = false
         var isInterleaved: Bool = false
         var channels: Int = 2
         var isPrepared: Bool = false
 
-        init(processor: MeineAudioDSPProcessor) {
+        init(processor: MeineAudioDSPProcessor, handle: TapHandle) {
             self.processor = processor
+            self.handle = handle
+            self.scratchL = .allocate(capacity: scratchCap)
+            self.scratchR = .allocate(capacity: scratchCap)
+            self.scratchL.initialize(repeating: 0, count: scratchCap)
+            self.scratchR.initialize(repeating: 0, count: scratchCap)
+        }
+
+        deinit {
+            scratchL.deallocate()
+            scratchR.deallocate()
         }
     }
 
-    static func attachTap(to playerItem: AVPlayerItem, processor: MeineAudioDSPProcessor) async -> Bool {
-        guard let tracks = try? await playerItem.asset.loadTracks(withMediaType: .audio),
+    static func prepareAudioMix(for asset: AVURLAsset, processor: MeineAudioDSPProcessor) async -> (mix: AVMutableAudioMix, handle: TapHandle)? {
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio),
               let audioTrack = tracks.first else {
-            return false
+            return nil
         }
-        guard let mix = makeAudioMix(for: audioTrack, processor: processor) else {
-            return false
-        }
-        await MainActor.run {
-            playerItem.audioMix = mix
-        }
-        return true
+        return makeAudioMix(for: audioTrack, processor: processor)
     }
 
-    private static func makeAudioMix(for track: AVAssetTrack, processor: MeineAudioDSPProcessor) -> AVMutableAudioMix? {
-        let box = TapBox(processor: processor)
+    private static func makeAudioMix(for track: AVAssetTrack, processor: MeineAudioDSPProcessor) -> (mix: AVMutableAudioMix, handle: TapHandle)? {
+        let handle = TapHandle()
+        let box = TapBox(processor: processor, handle: handle)
         let clientInfo = Unmanaged.passRetained(box).toOpaque()
 
         var callbacks = MTAudioProcessingTapCallbacks(
@@ -1027,12 +1182,16 @@ enum StreamingAudioTapBridge {
                 let storage = MTAudioProcessingTapGetStorage(tap)
                 let box = Unmanaged<TapBox>.fromOpaque(storage).takeUnretainedValue()
                 guard box.isPrepared, box.isFloat32 else { return }
+                box.handle.recordProcessed(Int(framesRead))
                 box.processor.processAudioBufferList(
                     bufferListInOut,
                     frameCount: Int(framesRead),
                     sampleRate: box.sampleRate,
                     isInterleaved: box.isInterleaved,
-                    channels: box.channels
+                    channels: box.channels,
+                    scratchL: box.scratchL,
+                    scratchR: box.scratchR,
+                    scratchCap: box.scratchCap
                 )
             }
         )
@@ -1053,11 +1212,11 @@ enum StreamingAudioTapBridge {
         params.audioTapProcessor = tap
         let mix = AVMutableAudioMix()
         mix.inputParameters = [params]
-        return mix
+        return (mix, handle)
     }
 }
 
-// MARK: - Ring-Buffer AVAudioSourceNode Core (Zero-Crash Local DSP + Live Dual-Deck Mixer + Loop Trim!)
+// MARK: - Zero-Dispatch Dual-Deck Ring-Buffer Core (Instant Crossfader + Seamless Deck B Loop + A-B Trim!)
 
 final class AudioRingBufferCore: @unchecked Sendable {
     let sampleRate: Double
@@ -1067,34 +1226,49 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
     private let lock: UnsafeMutablePointer<os_unfair_lock>
     private let ringCap: Int
-    private let ringL: UnsafeMutablePointer<Float>
-    private let ringR: UnsafeMutablePointer<Float>
-    private var readPos: Int = 0
-    private var writePos: Int = 0
-    private var available: Int = 0
+    // Separate Deck A & Deck B stereo ring buffers so DJ crossfader mixes at RENDER TIME with 0ms latency!
+    private let ringAL: UnsafeMutablePointer<Float>
+    private let ringAR: UnsafeMutablePointer<Float>
+    private let ringBL: UnsafeMutablePointer<Float>
+    private let ringBR: UnsafeMutablePointer<Float>
+    private var readPosA: Int = 0
+    private var writePosA: Int = 0
+    private var availA: Int = 0
+    private var readPosB: Int = 0
+    private var writePosB: Int = 0
+    private var availB: Int = 0
 
     private var isPlayingFlag: Bool = false
-    private var eofDecoded: Bool = false
+    private var eofDecodedA: Bool = false
     private var didFinishFlag: Bool = false
     private var currentPlayedFrame: AVAudioFramePosition = 0
     private var seekGeneration: UInt64 = 0
+    private var pendingSeekFrame: AVAudioFramePosition? = nil
     private var closed: Bool = false
-    private var fillScheduled: Bool = false
 
-    // Optional A–B trim loop bounds (used by Cut/Splice Studio preview)
+    // Optional A–B trim loop bounds
     private var loopStartFrame: AVAudioFramePosition = 0
     private var loopEndFrame: AVAudioFramePosition = 0
     private var loopEnabled: Bool = false
 
-    // Optional Deck B live mix layer (second track blended in real time!)
-    private var deckBFile: AVAudioFile?
-    private var deckBGain: Float = 0
+    // Deck A/B render-time gains + Deck B pending swap command (handled on persistent decode thread)
     private var deckAGain: Float = 1.0
-    private var deckBOffsetSec: Double = 0
-    private var deckBPosition: Double = 0
+    private var deckBGain: Float = 0.0
+    private var hasDeckB: Bool = false
+    private var pendingDeckBChange: Bool = false
+    private var pendingDeckBURL: URL? = nil
+    private var pendingDeckBOffsetSec: Double = 0
 
-    private let decodeQueue = DispatchQueue(label: "meine.audio.ring.decode", qos: .userInitiated)
+    // Persistent decode thread woken via wait-free DispatchSemaphore.signal() (ZERO GCD dispatch on audio thread!)
+    private let wakeSemaphore = DispatchSemaphore(value: 0)
     private let fileA: AVAudioFile
+    private var fileB: AVAudioFile?
+    private var deckBScratch: AVAudioPCMBuffer?
+    private var deckBCarryL: Float = 0
+    private var deckBCarryR: Float = 0
+    private var deckBHasCarry: Bool = false
+    private var deckBFracCursor: Double = 0
+    private var deckBValidFrames: Int = 0
 
     init(url: URL, processor: MeineAudioDSPProcessor) throws {
         let f = try AVAudioFile(forReading: url)
@@ -1107,28 +1281,59 @@ final class AudioRingBufferCore: @unchecked Sendable {
         self.duration = Double(f.length) / self.sampleRate
         self.processor = processor
 
-        // ~3.5 seconds stereo Float32 ring buffer
-        self.ringCap = max(65_536, Int(self.sampleRate * 3.5))
-        self.ringL = .allocate(capacity: ringCap)
-        self.ringR = .allocate(capacity: ringCap)
-        self.ringL.initialize(repeating: 0, count: ringCap)
-        self.ringR.initialize(repeating: 0, count: ringCap)
+        self.ringCap = max(65_536, Int(self.sampleRate * 3.0))
+        self.ringAL = .allocate(capacity: ringCap)
+        self.ringAR = .allocate(capacity: ringCap)
+        self.ringBL = .allocate(capacity: ringCap)
+        self.ringBR = .allocate(capacity: ringCap)
+        self.ringAL.initialize(repeating: 0, count: ringCap)
+        self.ringAR.initialize(repeating: 0, count: ringCap)
+        self.ringBL.initialize(repeating: 0, count: ringCap)
+        self.ringBR.initialize(repeating: 0, count: ringCap)
 
         self.lock = .allocate(capacity: 1)
         self.lock.initialize(to: os_unfair_lock())
     }
 
     deinit {
-        ringL.deallocate()
-        ringR.deallocate()
+        ringAL.deallocate()
+        ringAR.deallocate()
+        ringBL.deallocate()
+        ringBR.deallocate()
         lock.deallocate()
+    }
+
+    /// Prefills initial ~0.5s synchronously (call OFF MainActor) and launches the persistent decode loop.
+    func startDecodeWorker(initialSeconds: Double) {
+        let clamped = min(max(0, initialSeconds), max(duration - 0.02, 0))
+        let startFrame = min(max(0, AVAudioFramePosition(clamped * sampleRate)), max(0, totalFrames - 1))
+
+        os_unfair_lock_lock(lock)
+        readPosA = 0; writePosA = 0; availA = 0
+        readPosB = 0; writePosB = 0; availB = 0
+        eofDecodedA = false
+        didFinishFlag = false
+        currentPlayedFrame = startFrame
+        os_unfair_lock_unlock(lock)
+
+        fileA.framePosition = startFrame
+        let chunkFrames: AVAudioFrameCount = 4096
+        if let pcmA = AVAudioPCMBuffer(pcmFormat: fileA.processingFormat, frameCapacity: chunkFrames) {
+            fillDeckA(using: pcmA, maxFrames: Int(sampleRate * 0.5))
+        }
+
+        // Launch ONE persistent background decode loop woken via wait-free semaphore signals
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.runDecodeLoop()
+        }
+        wakeSemaphore.signal()
     }
 
     func setPlaying(_ flag: Bool) {
         os_unfair_lock_lock(lock)
         isPlayingFlag = flag
         os_unfair_lock_unlock(lock)
-        if flag { scheduleFill() }
+        if flag { wakeSemaphore.signal() }
     }
 
     func close() {
@@ -1136,6 +1341,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
         closed = true
         isPlayingFlag = false
         os_unfair_lock_unlock(lock)
+        wakeSemaphore.signal()
     }
 
     func seek(to seconds: Double) {
@@ -1143,20 +1349,13 @@ final class AudioRingBufferCore: @unchecked Sendable {
         let targetFrame = min(max(0, AVAudioFramePosition(clamped * sampleRate)), max(0, totalFrames - 1))
         os_unfair_lock_lock(lock)
         seekGeneration &+= 1
-        let gen = seekGeneration
-        readPos = 0
-        writePos = 0
-        available = 0
-        eofDecoded = false
+        pendingSeekFrame = targetFrame
+        readPosA = 0; writePosA = 0; availA = 0
+        eofDecodedA = false
         didFinishFlag = false
         currentPlayedFrame = targetFrame
         os_unfair_lock_unlock(lock)
-
-        decodeQueue.async { [weak self] in
-            guard let self else { return }
-            self.resetFilePosition(targetFrame, expectedGen: gen)
-            self.fillRingBuffer(expectedGen: gen)
-        }
+        wakeSemaphore.signal()
     }
 
     func setLoopRegion(start: Double, end: Double, enabled: Bool) {
@@ -1170,21 +1369,16 @@ final class AudioRingBufferCore: @unchecked Sendable {
     }
 
     func configureDeckB(url: URL?, gainA: Float, gainB: Float, offsetSeconds: Double) {
-        let openedB: AVAudioFile? = url.flatMap { try? AVAudioFile(forReading: $0) }
-        decodeQueue.async { [weak self] in
-            guard let self else { return }
-            os_unfair_lock_lock(self.lock)
-            self.deckAGain = min(max(gainA, 0), 1.5)
-            self.deckBGain = min(max(gainB, 0), 1.5)
-            self.deckBOffsetSec = max(0, offsetSeconds)
-            if url == nil {
-                self.deckBFile = nil
-            } else if let openedB {
-                self.deckBFile = openedB
-                self.deckBPosition = max(0, offsetSeconds * openedB.processingFormat.sampleRate)
-            }
-            os_unfair_lock_unlock(self.lock)
-        }
+        os_unfair_lock_lock(lock)
+        deckAGain = min(max(gainA, 0), 1.5)
+        deckBGain = min(max(gainB, 0), 1.5)
+        pendingDeckBURL = url
+        pendingDeckBOffsetSec = max(0, offsetSeconds)
+        pendingDeckBChange = true
+        hasDeckB = (url != nil)
+        readPosB = 0; writePosB = 0; availB = 0
+        os_unfair_lock_unlock(lock)
+        wakeSemaphore.signal()
     }
 
     func updateDeckMixGains(gainA: Float, gainB: Float) {
@@ -1209,80 +1403,83 @@ final class AudioRingBufferCore: @unchecked Sendable {
         return done
     }
 
-    /// Synchronous initial prefill (~0.25s) so playback starts on sample 0 with zero stutter.
-    func prefillInitial(at seconds: Double) {
-        let clamped = min(max(0, seconds), max(duration - 0.02, 0))
-        let targetFrame = min(max(0, AVAudioFramePosition(clamped * sampleRate)), max(0, totalFrames - 1))
-        os_unfair_lock_lock(lock)
-        seekGeneration &+= 1
-        let gen = seekGeneration
-        readPos = 0
-        writePos = 0
-        available = 0
-        eofDecoded = false
-        didFinishFlag = false
-        currentPlayedFrame = targetFrame
-        os_unfair_lock_unlock(lock)
+    // MARK: - Persistent Background Decode Worker
 
-        decodeQueue.sync {
-            resetFilePosition(targetFrame, expectedGen: gen)
-            fillRingBuffer(expectedGen: gen, maxFramesToDecode: Int(sampleRate * 0.5))
+    private func runDecodeLoop() {
+        let chunkFrames: AVAudioFrameCount = 4096
+        guard let pcmA = AVAudioPCMBuffer(pcmFormat: fileA.processingFormat, frameCapacity: chunkFrames) else { return }
+
+        while true {
+            os_unfair_lock_lock(lock)
+            let isClosed = closed
+            let seekTarget = pendingSeekFrame
+            pendingSeekFrame = nil
+            let deckBChange = pendingDeckBChange
+            pendingDeckBChange = false
+            let nextDeckBURL = pendingDeckBURL
+            let nextDeckBOffset = pendingDeckBOffsetSec
+            os_unfair_lock_unlock(lock)
+
+            if isClosed { break }
+
+            if deckBChange {
+                applyDeckBChangeOnWorker(url: nextDeckBURL, offsetSeconds: nextDeckBOffset)
+            }
+
+            if let target = seekTarget {
+                fileA.framePosition = target
+                if let fb = fileB, fb.length > 0 {
+                    let bStart = AVAudioFramePosition((Double(target) / sampleRate + nextDeckBOffset) * fb.processingFormat.sampleRate) % fb.length
+                    fb.framePosition = max(0, bStart)
+                    deckBValidFrames = 0
+                    deckBFracCursor = 0
+                    deckBHasCarry = false
+                }
+            }
+
+            fillDeckA(using: pcmA, maxFrames: nil)
+            fillDeckB()
+
+            _ = wakeSemaphore.wait(timeout: .now() + .milliseconds(80))
         }
-        scheduleFill()
     }
 
-    private func resetFilePosition(_ frame: AVAudioFramePosition, expectedGen: UInt64) {
-        os_unfair_lock_lock(lock)
-        let valid = !closed && seekGeneration == expectedGen
-        let bFile = deckBFile
-        let bOff = deckBOffsetSec
-        os_unfair_lock_unlock(lock)
-        guard valid else { return }
-        fileA.framePosition = frame
-        if let bFile, bFile.length > 0 {
-            let bTarget = AVAudioFramePosition((Double(frame) / sampleRate + bOff) * bFile.processingFormat.sampleRate) % bFile.length
-            bFile.framePosition = max(0, bTarget)
-        }
-    }
-
-    private func scheduleFill() {
-        os_unfair_lock_lock(lock)
-        if closed || fillScheduled {
+    private func applyDeckBChangeOnWorker(url: URL?, offsetSeconds: Double) {
+        deckBScratch = nil
+        deckBValidFrames = 0
+        deckBFracCursor = 0
+        deckBCarryL = 0
+        deckBCarryR = 0
+        deckBHasCarry = false
+        guard let url, let opened = try? AVAudioFile(forReading: url), opened.length > 0 else {
+            fileB = nil
+            os_unfair_lock_lock(lock)
+            hasDeckB = false
             os_unfair_lock_unlock(lock)
             return
         }
-        fillScheduled = true
-        let gen = seekGeneration
-        os_unfair_lock_unlock(lock)
-        decodeQueue.async { [weak self] in
-            guard let self else { return }
-            self.fillRingBuffer(expectedGen: gen)
-            os_unfair_lock_lock(self.lock)
-            self.fillScheduled = false
-            os_unfair_lock_unlock(self.lock)
-        }
+        let bStart = AVAudioFramePosition(max(0, offsetSeconds) * opened.processingFormat.sampleRate) % opened.length
+        opened.framePosition = max(0, bStart)
+        fileB = opened
+        deckBScratch = AVAudioPCMBuffer(pcmFormat: opened.processingFormat, frameCapacity: 8192)
     }
 
-    private func fillRingBuffer(expectedGen: UInt64, maxFramesToDecode: Int? = nil) {
+    private func fillDeckA(using pcm: AVAudioPCMBuffer, maxFrames: Int?) {
         let chunkFrames: AVAudioFrameCount = 4096
-        guard let pcm = AVAudioPCMBuffer(pcmFormat: fileA.processingFormat, frameCapacity: chunkFrames) else { return }
         var decodedTotal = 0
 
         while true {
             os_unfair_lock_lock(lock)
-            let stillValid = !closed && seekGeneration == expectedGen
-            let freeSpace = ringCap - available
+            let stopNow = closed || pendingSeekFrame != nil
+            let freeA = ringCap - availA
             let isLoop = loopEnabled
             let lStart = loopStartFrame
             let lEnd = loopEndFrame
-            let gainA = deckAGain
-            let gainB = deckBGain
-            let bFile = deckBFile
+            let gen = seekGeneration
             os_unfair_lock_unlock(lock)
 
-            guard stillValid else { return }
-            if freeSpace < Int(chunkFrames) { return }
-            if let limit = maxFramesToDecode, decodedTotal >= limit { return }
+            if stopNow || freeA < Int(chunkFrames) { return }
+            if let limit = maxFrames, decodedTotal >= limit { return }
 
             let activeEnd = isLoop ? min(lEnd, fileA.length) : fileA.length
             let remaining = activeEnd - fileA.framePosition
@@ -1292,7 +1489,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
                     continue
                 } else {
                     os_unfair_lock_lock(lock)
-                    if seekGeneration == expectedGen { eofDecoded = true }
+                    if seekGeneration == gen { eofDecodedA = true }
                     os_unfair_lock_unlock(lock)
                     return
                 }
@@ -1304,7 +1501,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
                 try fileA.read(into: pcm, frameCount: toRead)
             } catch {
                 os_unfair_lock_lock(lock)
-                if seekGeneration == expectedGen { eofDecoded = true }
+                if seekGeneration == gen { eofDecodedA = true }
                 os_unfair_lock_unlock(lock)
                 return
             }
@@ -1312,68 +1509,116 @@ final class AudioRingBufferCore: @unchecked Sendable {
             let count = Int(pcm.frameLength)
             guard count > 0, let channels = pcm.floatChannelData else {
                 os_unfair_lock_lock(lock)
-                if seekGeneration == expectedGen { eofDecoded = true }
+                if seekGeneration == gen { eofDecodedA = true }
                 os_unfair_lock_unlock(lock)
                 return
             }
 
-            let chCount = Int(pcm.format.channelCount)
             let srcL = channels[0]
-            let srcR = chCount > 1 ? channels[1] : channels[0]
-
-            // Optional Deck B live blend (auto-looping & rate-matched)
-            var bL: [Float]? = nil
-            var bR: [Float]? = nil
-            if let bFile, gainB > 0.005, bFile.length > 0 {
-                let ratio = bFile.processingFormat.sampleRate / sampleRate
-                let neededB = max(1, Int(ceil(Double(count) * ratio)) + 2)
-                if let pcmB = AVAudioPCMBuffer(pcmFormat: bFile.processingFormat, frameCapacity: AVAudioFrameCount(neededB)) {
-                    var tmpL = [Float](repeating: 0, count: count)
-                    var tmpR = [Float](repeating: 0, count: count)
-                    if bFile.framePosition >= bFile.length - 1 { bFile.framePosition = 0 }
-                    let availB = min(AVAudioFramePosition(neededB), bFile.length - bFile.framePosition)
-                    if availB > 0 {
-                        try? bFile.read(into: pcmB, frameCount: AVAudioFrameCount(availB))
-                        if let chB = pcmB.floatChannelData, pcmB.frameLength > 0 {
-                            let bLen = Int(pcmB.frameLength)
-                            let bSrcL = chB[0]
-                            let bSrcR = pcmB.format.channelCount > 1 ? chB[1] : chB[0]
-                            for i in 0..<count {
-                                let idx = min(bLen - 1, Int(Double(i) * ratio))
-                                tmpL[i] = bSrcL[idx] * gainB
-                                tmpR[i] = bSrcR[idx] * gainB
-                            }
-                            bL = tmpL; bR = tmpR
-                        }
-                    }
-                }
-            }
+            let srcR = pcm.format.channelCount > 1 ? channels[1] : channels[0]
 
             os_unfair_lock_lock(lock)
-            guard !closed, seekGeneration == expectedGen else {
+            guard !closed, seekGeneration == gen else {
                 os_unfair_lock_unlock(lock)
                 return
             }
             for i in 0..<count {
-                var sL = srcL[i] * gainA
-                var sR = srcR[i] * gainA
-                if let bL, let bR {
-                    sL += bL[i]
-                    sR += bR[i]
-                }
-                ringL[writePos] = sL
-                ringR[writePos] = sR
-                writePos += 1
-                if writePos >= ringCap { writePos = 0 }
+                ringAL[writePosA] = srcL[i]
+                ringAR[writePosA] = srcR[i]
+                writePosA += 1
+                if writePosA >= ringCap { writePosA = 0 }
             }
-            available += count
+            availA += count
             os_unfair_lock_unlock(lock)
-
             decodedTotal += count
         }
     }
 
-    /// Real-time CoreAudio render callback invoked by AVAudioSourceNode. Zero allocations!
+    /// Smooth linear-interpolated, wrap-around Deck B decoder with 1-sample boundary carry (ZERO pops at chunk/EOF!).
+    private func fillDeckB() {
+        guard let fb = fileB, let pcmB = deckBScratch, fb.length >= 2 else { return }
+        let ratio = fb.processingFormat.sampleRate / sampleRate
+        let outChunk = 2048
+
+        while true {
+            os_unfair_lock_lock(lock)
+            let stopNow = closed || pendingDeckBChange
+            let freeB = ringCap - availB
+            os_unfair_lock_unlock(lock)
+            if stopNow || freeB < outChunk { return }
+
+            var written = 0
+            while written < outChunk {
+                var totalWindow = (deckBHasCarry ? 1 : 0) + deckBValidFrames
+                // Refill scratch from Deck B with 1-sample overlap carry & seamless wrap-around at EOF
+                if Int(deckBFracCursor) + 1 >= totalWindow {
+                    if deckBValidFrames > 0, let chPrev = pcmB.floatChannelData {
+                        let lastIdx = deckBValidFrames - 1
+                        deckBCarryL = chPrev[0][lastIdx]
+                        deckBCarryR = (pcmB.format.channelCount > 1 ? chPrev[1] : chPrev[0])[lastIdx]
+                        deckBFracCursor = max(0, deckBFracCursor - Double(max(1, totalWindow - 1)))
+                        deckBHasCarry = true
+                    } else {
+                        deckBFracCursor = 0
+                        deckBHasCarry = false
+                    }
+
+                    if fb.framePosition >= fb.length { fb.framePosition = 0 }
+                    let remain = fb.length - fb.framePosition
+                    let toRead = AVAudioFrameCount(min(AVAudioFramePosition(pcmB.frameCapacity), max(1, remain)))
+                    pcmB.frameLength = 0
+                    if (try? fb.read(into: pcmB, frameCount: toRead)) == nil || pcmB.frameLength == 0 {
+                        fb.framePosition = 0
+                        deckBValidFrames = 0
+                        deckBFracCursor = 0
+                        deckBHasCarry = false
+                        return
+                    }
+                    deckBValidFrames = Int(pcmB.frameLength)
+                    totalWindow = (deckBHasCarry ? 1 : 0) + deckBValidFrames
+                    if totalWindow < 2 {
+                        continue
+                    }
+                    if Int(deckBFracCursor) + 1 >= totalWindow {
+                        deckBFracCursor = 0
+                    }
+                }
+
+                guard let chB = pcmB.floatChannelData, totalWindow >= 2 else { return }
+                let bSrcL = chB[0]
+                let bSrcR = pcmB.format.channelCount > 1 ? chB[1] : chB[0]
+                let hasCarry = deckBHasCarry
+                let carryL = deckBCarryL
+                let carryR = deckBCarryR
+
+                os_unfair_lock_lock(lock)
+                guard !closed, !pendingDeckBChange else {
+                    os_unfair_lock_unlock(lock)
+                    return
+                }
+                while written < outChunk && Int(deckBFracCursor) + 1 < totalWindow {
+                    let i0 = Int(deckBFracCursor)
+                    let i1 = i0 + 1
+                    let frac = Float(deckBFracCursor - Double(i0))
+                    let s0L = hasCarry ? (i0 == 0 ? carryL : bSrcL[i0 - 1]) : bSrcL[i0]
+                    let s1L = hasCarry ? bSrcL[i1 - 1] : bSrcL[i1]
+                    let s0R = hasCarry ? (i0 == 0 ? carryR : bSrcR[i0 - 1]) : bSrcR[i0]
+                    let s1R = hasCarry ? bSrcR[i1 - 1] : bSrcR[i1]
+                    ringBL[writePosB] = s0L * (1.0 - frac) + s1L * frac
+                    ringBR[writePosB] = s0R * (1.0 - frac) + s1R * frac
+                    writePosB += 1
+                    if writePosB >= ringCap { writePosB = 0 }
+                    availB += 1
+                    written += 1
+                    deckBFracCursor += ratio
+                }
+                os_unfair_lock_unlock(lock)
+            }
+        }
+    }
+
+    // MARK: - Real-Time CoreAudio Render Callback (Zero Allocations, Zero GCD Dispatch, Instant Crossfader!)
+
     func render(frameCount: Int, audioBufferList: UnsafeMutablePointer<AudioBufferList>) {
         let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
         guard abl.count >= 2,
@@ -1391,42 +1636,60 @@ final class AudioRingBufferCore: @unchecked Sendable {
             return
         }
 
-        let toCopy = min(frameCount, available)
-        for i in 0..<toCopy {
-            outL[i] = ringL[readPos]
-            outR[i] = ringR[readPos]
-            readPos += 1
-            if readPos >= ringCap { readPos = 0 }
+        let gA = deckAGain
+        let gB = deckBGain
+        let mixB = hasDeckB && gB > 0.002
+
+        let toCopyA = min(frameCount, availA)
+        for i in 0..<toCopyA {
+            outL[i] = ringAL[readPosA] * gA
+            outR[i] = ringAR[readPosA] * gA
+            readPosA += 1
+            if readPosA >= ringCap { readPosA = 0 }
         }
-        available -= toCopy
+        availA -= toCopyA
+
+        if toCopyA < frameCount {
+            (outL + toCopyA).initialize(repeating: 0, count: frameCount - toCopyA)
+            (outR + toCopyA).initialize(repeating: 0, count: frameCount - toCopyA)
+        }
+
+        // Instant render-time Deck B crossfade blend (0ms slider latency!)
+        var needsRefillB = false
+        if mixB {
+            let toCopyB = min(frameCount, availB)
+            for i in 0..<toCopyB {
+                outL[i] += ringBL[readPosB] * gB
+                outR[i] += ringBR[readPosB] * gB
+                readPosB += 1
+                if readPosB >= ringCap { readPosB = 0 }
+            }
+            availB -= toCopyB
+            needsRefillB = availB < (ringCap / 2)
+        }
+
         if loopEnabled && loopEndFrame > loopStartFrame {
-            currentPlayedFrame += AVAudioFramePosition(toCopy)
+            currentPlayedFrame += AVAudioFramePosition(toCopyA)
             if currentPlayedFrame >= loopEndFrame {
                 currentPlayedFrame = loopStartFrame + ((currentPlayedFrame - loopStartFrame) % max(1, loopEndFrame - loopStartFrame))
             }
         } else {
-            currentPlayedFrame = min(totalFrames, currentPlayedFrame + AVAudioFramePosition(toCopy))
+            currentPlayedFrame = min(totalFrames, currentPlayedFrame + AVAudioFramePosition(toCopyA))
         }
 
-        let needsRefill = available < (ringCap / 2) && !eofDecoded
-        let finishedNow = eofDecoded && available == 0 && toCopy == 0
+        let needsRefillA = availA < (ringCap / 2) && !eofDecodedA
+        let finishedNow = eofDecodedA && availA == 0 && toCopyA == 0
         if finishedNow {
             didFinishFlag = true
             isPlayingFlag = false
         }
         os_unfair_lock_unlock(lock)
 
-        if toCopy < frameCount {
-            (outL + toCopy).initialize(repeating: 0, count: frameCount - toCopy)
-            (outR + toCopy).initialize(repeating: 0, count: frameCount - toCopy)
-        }
+        // Always process DSP while active so reverb tails decay naturally and ambient beats never stutter on seek!
+        processor.processStereo(left: outL, right: outR, frameCount: frameCount, sampleRate: sampleRate)
 
-        if toCopy > 0 {
-            processor.processStereo(left: outL, right: outR, frameCount: frameCount, sampleRate: sampleRate)
-        }
-
-        if needsRefill {
-            scheduleFill()
+        if needsRefillA || needsRefillB {
+            wakeSemaphore.signal()
         }
     }
 }

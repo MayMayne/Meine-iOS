@@ -629,9 +629,18 @@ enum MediaFolderGrouper {
             let matchedLyric = allMusicSidecars.first
             let lyricOptions: [LyricTrackOption] = allMusicSidecars.map { pair in
                 let fmt = LyricParser.formatFromFilename(pair.entry.filename) ?? .lrc
+                let nameNoExt = (pair.entry.filename as NSString).deletingPathExtension.lowercased()
+                let suffixTag: String
+                if nameNoExt.hasSuffix(".vi") || nameNoExt.hasSuffix(".vie") {
+                    suffixTag = " (VI)"
+                } else if nameNoExt.hasSuffix(".en") || nameNoExt.hasSuffix(".eng") {
+                    suffixTag = " (EN)"
+                } else {
+                    suffixTag = ""
+                }
                 return LyricTrackOption(
                     id: "remote:\(pair.entry.id)",
-                    label: "\(fmt.badge) · \(sourceLabel)",
+                    label: "\(fmt.badge)\(suffixTag) · \(sourceLabel)",
                     formatRaw: fmt.rawValue,
                     url: pair.entry.url,
                     inlineText: nil,

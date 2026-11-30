@@ -274,7 +274,7 @@ final class AppModel {
                 if let saved {
                     await MainActor.run { [weak self] in
                         guard let self, self.activeAudioItem?.id == trackID else { return }
-                        self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: track)
+                        await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: track)
                     }
                 }
                 if let following, following.id != track.id {
@@ -720,7 +720,7 @@ final class AppModel {
             subtitle: artist,
             kind: .music,
             symbol: "waveform.badge.plus",
-            streamURL: url.absoluteString,
+            streamURL: "meine-studio://\(url.lastPathComponent)",
             coverURL: coverURL,
             badge: "M4A",
             tags: ["Nhạc", "STUDIO", "MIX"],

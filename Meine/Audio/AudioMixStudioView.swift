@@ -2,7 +2,7 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Studio Models & Offline Processing Engine
+// MARK: - Studio Models & Zero-Click Offline Processing Engine
 
 struct AudioClipSegment: Identifiable, Hashable, Sendable {
     let id = UUID()
@@ -13,6 +13,96 @@ struct AudioClipSegment: Identifiable, Hashable, Sendable {
     var totalDuration: Double
 
     var clipDuration: Double { max(0.2, endSeconds - startSeconds) }
+}
+
+/// Seamless continuous fractional-phase linear resampler for AVAudioFile (zero chunk-boundary clicks or EOF pops!).
+private final class SeamlessPCMReader {
+    private let file: AVAudioFile
+    private let endFrame: AVAudioFramePosition
+    private let loop: Bool
+    private let chunkCapacity: AVAudioFrameCount = 8192
+    private let buffer: AVAudioPCMBuffer
+    private var bufL: [Float] = []
+    private var bufR: [Float] = []
+    private var cursor: Double = 0
+    private(set) var finished: Bool = false
+
+    init(file: AVAudioFile, startFrame: AVAudioFramePosition, endFrame: AVAudioFramePosition, loop: Bool) throws {
+        self.file = file
+        self.endFrame = min(file.length, max(startFrame + 1, endFrame))
+        self.loop = loop
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunkCapacity) else {
+            throw NSError(domain: "MeineStudio", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không cấp phát được bộ đệm đọc PCM"])
+        }
+        self.buffer = pcm
+        self.file.framePosition = min(max(0, startFrame), max(0, file.length - 1))
+        self.bufL.reserveCapacity(Int(chunkCapacity) + 4)
+        self.bufR.reserveCapacity(Int(chunkCapacity) + 4)
+        refillIfNeeded()
+    }
+
+    /// Reads the next linearly interpolated stereo sample and advances fractional cursor by `step`.
+    @inline(__always)
+    func nextSample(step: Double) -> (Float, Float)? {
+        if finished { return nil }
+        if Int(cursor) + 1 >= bufL.count {
+            refillIfNeeded()
+            if finished || bufL.isEmpty { return nil }
+        }
+        let i0 = min(Int(cursor), bufL.count - 1)
+        let i1 = min(i0 + 1, bufL.count - 1)
+        let frac = Float(max(0, cursor - Double(i0)))
+        let l = bufL[i0] * (1.0 - frac) + bufL[i1] * frac
+        let r = bufR[i0] * (1.0 - frac) + bufR[i1] * frac
+        cursor += step
+        return (l, r)
+    }
+
+    private func refillIfNeeded() {
+        while Int(cursor) + 1 >= bufL.count {
+            // Preserve the last tail sample(s) so interpolation across chunk boundaries is 100% seamless!
+            let dropCount = min(Int(cursor), max(0, bufL.count - 1))
+            if dropCount > 0 {
+                bufL.removeFirst(dropCount)
+                bufR.removeFirst(dropCount)
+                cursor -= Double(dropCount)
+            }
+
+            if file.framePosition >= endFrame {
+                if loop && file.length > 0 {
+                    file.framePosition = 0
+                } else {
+                    if Int(cursor) >= bufL.count { finished = true }
+                    return
+                }
+            }
+
+            let remain = endFrame - file.framePosition
+            let toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkCapacity), max(1, remain)))
+            buffer.frameLength = 0
+            do {
+                try file.read(into: buffer, frameCount: toRead)
+            } catch {
+                finished = true
+                return
+            }
+            let count = Int(buffer.frameLength)
+            guard count > 0, let ch = buffer.floatChannelData else {
+                if loop && file.length > 0 {
+                    file.framePosition = 0
+                    continue
+                }
+                finished = true
+                return
+            }
+            let srcL = ch[0]
+            let srcR = buffer.format.channelCount > 1 ? ch[1] : ch[0]
+            for i in 0..<count {
+                bufL.append(srcL[i])
+                bufR.append(srcR[i])
+            }
+        }
+    }
 }
 
 enum AudioStudioEngine {
@@ -27,6 +117,8 @@ enum AudioStudioEngine {
     /// Reads real RMS peak buckets from an audio file to draw an accurate interactive waveform.
     static func extractWaveform(url: URL, bucketCount: Int = 64) async -> [Float] {
         await Task.detached(priority: .utility) {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             guard let file = try? AVAudioFile(forReading: url), file.length > 0 else {
                 return Array(repeating: 0.25, count: bucketCount)
             }
@@ -64,6 +156,8 @@ enum AudioStudioEngine {
     }
 
     static func probeDuration(url: URL) async -> Double {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         let asset = AVURLAsset(url: url)
         if let dur = try? await asset.load(.duration), dur.seconds.isFinite, dur.seconds > 0 {
             return dur.seconds
@@ -84,6 +178,11 @@ enum AudioStudioEngine {
             throw NSError(domain: "MeineStudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Chưa có đoạn nhạc nào để xuất"])
         }
 
+        let accessedURLs: [URL] = clips.map(\.fileURL).filter { $0.startAccessingSecurityScopedResource() }
+        defer {
+            for u in accessedURLs { u.stopAccessingSecurityScopedResource() }
+        }
+
         let composition = AVMutableComposition()
         guard let trackA = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid),
               let trackB = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -94,13 +193,15 @@ enum AudioStudioEngine {
         let paramsB = AVMutableAudioMixInputParameters(track: trackB)
         var cursor = CMTime.zero
         let requestedFade = max(0, min(crossfadeSeconds, 5.0))
+        var insertedCount = 0
 
-        for (index, clip) in clips.enumerated() {
+        for clip in clips {
             let asset = AVURLAsset(url: clip.fileURL)
             let tracks = try await asset.loadTracks(withMediaType: .audio)
             guard let sourceTrack = tracks.first else { continue }
             let assetDur = try await asset.load(.duration)
             let totalSec = assetDur.seconds.isFinite && assetDur.seconds > 0 ? assetDur.seconds : clip.totalDuration
+            guard totalSec > 0.1 else { continue }
 
             let startSec = min(max(0, clip.startSeconds), max(0, totalSec - 0.1))
             let endSec = min(max(startSec + 0.1, clip.endSeconds), totalSec)
@@ -110,12 +211,12 @@ enum AudioStudioEngine {
             let segDur = CMTime(seconds: segDurationSec, preferredTimescale: 600)
             let sourceRange = CMTimeRange(start: startTime, duration: segDur)
 
-            let useTrackA = (index % 2 == 0)
+            let useTrackA = (insertedCount % 2 == 0)
             let targetTrack = useTrackA ? trackA : trackB
             let targetParams = useTrackA ? paramsA : paramsB
             let prevParams = useTrackA ? paramsB : paramsA
 
-            let effectiveFade = index > 0 ? min(requestedFade, segDurationSec * 0.45, cursor.seconds * 0.45) : 0
+            let effectiveFade = insertedCount > 0 ? min(requestedFade, segDurationSec * 0.45, cursor.seconds * 0.45) : 0
             let insertAt = effectiveFade > 0.05
                 ? CMTimeSubtract(cursor, CMTime(seconds: effectiveFade, preferredTimescale: 600))
                 : cursor
@@ -130,6 +231,11 @@ enum AudioStudioEngine {
                 targetParams.setVolume(1.0, at: insertAt)
             }
             cursor = CMTimeAdd(insertAt, segDur)
+            insertedCount += 1
+        }
+
+        guard insertedCount > 0 else {
+            throw NSError(domain: "MeineStudio", code: 7, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy track âm thanh hợp lệ trong các đoạn đã chọn"])
         }
 
         let audioMix = AVMutableAudioMix()
@@ -146,7 +252,8 @@ enum AudioStudioEngine {
         return destURL
     }
 
-    /// Renders a custom live mix (Deck A + optional Deck B + Procedural Beat Layer + Full DSP FX + Varispeed) offline to `.m4a`.
+    /// Renders a custom live mix (Deck A + optional Deck B + Procedural Beat Layer + Full DSP FX + Varispeed) offline to `.m4a`
+    /// using continuous fractional-phase resampling (zero chunk-boundary clicks or Deck B pops!).
     static func exportCustomMix(
         deckAURL: URL,
         deckBURL: URL?,
@@ -164,6 +271,13 @@ enum AudioStudioEngine {
         defer { try? FileManager.default.removeItem(at: tempCAF) }
 
         try await Task.detached(priority: .userInitiated) {
+            let accA = deckAURL.startAccessingSecurityScopedResource()
+            let accB = deckBURL?.startAccessingSecurityScopedResource() ?? false
+            defer {
+                if accA { deckAURL.stopAccessingSecurityScopedResource() }
+                if accB, let deckBURL { deckBURL.stopAccessingSecurityScopedResource() }
+            }
+
             let fileA = try AVAudioFile(forReading: deckAURL)
             let sr = max(8000, fileA.processingFormat.sampleRate)
             let totalSec = Double(fileA.length) / sr
@@ -171,13 +285,15 @@ enum AudioStudioEngine {
             let endSec = min(max(startSec + 0.2, trimEnd), totalSec)
             let startFrame = AVAudioFramePosition(startSec * sr)
             let endFrame = min(fileA.length, AVAudioFramePosition(endSec * sr))
-            let srcFramesTotal = max(AVAudioFramePosition(1), endFrame - startFrame)
-            fileA.framePosition = startFrame
+            let readerA = try SeamlessPCMReader(file: fileA, startFrame: startFrame, endFrame: endFrame, loop: false)
 
-            let fileB: AVAudioFile? = deckBURL.flatMap { try? AVAudioFile(forReading: $0) }
-            if let fileB, fileB.length > 0 {
+            let rate = Double(min(max(speedRate, 0.55), 1.65))
+            var readerB: SeamlessPCMReader? = nil
+            var stepB: Double = rate
+            if let deckBURL, deckBGain > 0.005, let fileB = try? AVAudioFile(forReading: deckBURL), fileB.length > 0 {
                 let bStart = AVAudioFramePosition(max(0, deckBOffset) * fileB.processingFormat.sampleRate) % fileB.length
-                fileB.framePosition = max(0, bStart)
+                readerB = try? SeamlessPCMReader(file: fileB, startFrame: max(0, bStart), endFrame: fileB.length, loop: true)
+                stepB = (fileB.processingFormat.sampleRate / sr) * rate
             }
 
             guard let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2) else {
@@ -190,75 +306,32 @@ enum AudioStudioEngine {
             offlineParams.outputGain = 1.0
             processor.updateParameters(offlineParams)
 
-            let rate = Double(min(max(speedRate, 0.55), 1.65))
             let chunkSize = 4096
-            guard let inBufA = AVAudioPCMBuffer(pcmFormat: fileA.processingFormat, frameCapacity: AVAudioFrameCount(chunkSize * 2)),
-                  let outBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: AVAudioFrameCount(chunkSize)) else {
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: AVAudioFrameCount(chunkSize)),
+                  let outCh = outBuf.floatChannelData else {
                 throw NSError(domain: "MeineStudio", code: 5, userInfo: [NSLocalizedDescriptionKey: "Không cấp phát được bộ đệm xuất"])
             }
+            let dstL = outCh[0]
+            let dstR = outCh[1]
 
-            var renderedSourceFrames: Double = 0
-            let maxSourceFrames = Double(srcFramesTotal)
-
-            while renderedSourceFrames < maxSourceFrames {
-                let remainingSrc = maxSourceFrames - renderedSourceFrames
-                let neededSrcInt = min(Int(ceil(Double(chunkSize) * rate)) + 2, Int(ceil(remainingSrc)))
-                guard neededSrcInt > 0 else { break }
-
-                inBufA.frameLength = 0
-                let canReadA = min(AVAudioFramePosition(neededSrcInt), fileA.length - fileA.framePosition)
-                guard canReadA > 0 else { break }
-                try fileA.read(into: inBufA, frameCount: AVAudioFrameCount(canReadA))
-                guard let chA = inBufA.floatChannelData, inBufA.frameLength > 0 else { break }
-
-                let readLenA = Int(inBufA.frameLength)
-                let srcAL = chA[0]
-                let srcAR = inBufA.format.channelCount > 1 ? chA[1] : chA[0]
-                let outCount = min(chunkSize, max(1, Int(Double(readLenA) / rate)))
-                outBuf.frameLength = AVAudioFrameCount(outCount)
-                guard let outCh = outBuf.floatChannelData else { break }
-                let dstL = outCh[0]
-                let dstR = outCh[1]
-
-                // Linear varispeed resampling of Deck A
-                for i in 0..<outCount {
-                    let pos = Double(i) * rate
-                    let i0 = min(readLenA - 1, Int(pos))
-                    let i1 = min(readLenA - 1, i0 + 1)
-                    let frac = Float(pos - Double(i0))
-                    let sL = srcAL[i0] * (1.0 - frac) + srcAL[i1] * frac
-                    let sR = srcAR[i0] * (1.0 - frac) + srcAR[i1] * frac
-                    dstL[i] = sL * deckAGain
-                    dstR[i] = sR * deckAGain
-                }
-
-                // Optional Deck B blend (auto-looped, rate-matched)
-                if let fileB, deckBGain > 0.005, fileB.length > 0 {
-                    let bRatio = (fileB.processingFormat.sampleRate / sr) * rate
-                    let needB = max(1, Int(ceil(Double(outCount) * bRatio)) + 2)
-                    if let inBufB = AVAudioPCMBuffer(pcmFormat: fileB.processingFormat, frameCapacity: AVAudioFrameCount(needB)) {
-                        if fileB.framePosition >= fileB.length - 1 { fileB.framePosition = 0 }
-                        let canReadB = min(AVAudioFramePosition(needB), fileB.length - fileB.framePosition)
-                        if canReadB > 0 {
-                            try? fileB.read(into: inBufB, frameCount: AVAudioFrameCount(canReadB))
-                            if let chB = inBufB.floatChannelData, inBufB.frameLength > 0 {
-                                let lenB = Int(inBufB.frameLength)
-                                let bL = chB[0]
-                                let bR = inBufB.format.channelCount > 1 ? chB[1] : chB[0]
-                                for i in 0..<outCount {
-                                    let idx = min(lenB - 1, Int(Double(i) * bRatio))
-                                    dstL[i] += bL[idx] * deckBGain
-                                    dstR[i] += bR[idx] * deckBGain
-                                }
-                            }
-                        }
+            while !readerA.finished {
+                var produced = 0
+                for i in 0..<chunkSize {
+                    guard let (aL, aR) = readerA.nextSample(step: rate) else { break }
+                    var l = aL * deckAGain
+                    var r = aR * deckAGain
+                    if let rb = readerB, let (bL, bR) = rb.nextSample(step: stepB) {
+                        l += bL * deckBGain
+                        r += bR * deckBGain
                     }
+                    dstL[i] = l
+                    dstR[i] = r
+                    produced += 1
                 }
-
-                // Run the EXACT real-time DSP kernel (EQ, Bass, 8D, Concert Hall, Lo-Fi/Remix/Drill, Ambient Beat!)
-                processor.processStereo(left: dstL, right: dstR, frameCount: outCount, sampleRate: sr)
+                guard produced > 0 else { break }
+                outBuf.frameLength = AVAudioFrameCount(produced)
+                processor.processStereo(left: dstL, right: dstR, frameCount: produced, sampleRate: sr)
                 try outFile.write(from: outBuf)
-                renderedSourceFrames += Double(readLenA)
             }
         }.value
 
@@ -284,7 +357,7 @@ enum AudioStudioEngine {
     }
 }
 
-// MARK: - Interactive Cut, Splice & DJ Mix Studio Sheet
+// MARK: - Interactive Cut, Splice & DJ Mix Studio Sheet (Single Unified .sheet(item:), Zero Collisions!)
 
 struct AudioMixStudioSheet: View {
     var currentTrack: CatalogItem
@@ -307,9 +380,29 @@ struct AudioMixStudioSheet: View {
         var id: String { rawValue }
     }
 
+    enum ActiveSubSheet: Identifiable {
+        case addClipFile
+        case addClipLibrary
+        case deckBFile
+        case deckBLibrary
+        case shareExport(URL)
+
+        var id: String {
+            switch self {
+            case .addClipFile: return "addClipFile"
+            case .addClipLibrary: return "addClipLibrary"
+            case .deckBFile: return "deckBFile"
+            case .deckBLibrary: return "deckBLibrary"
+            case .shareExport(let u): return "share:\(u.lastPathComponent)"
+            }
+        }
+    }
+
     @State private var activeTab: StudioTab = .cutSplice
+    @State private var activeSubSheet: ActiveSubSheet?
     @State private var localTrackURL: URL?
     @State private var loadingLocal = true
+    @State private var loadErrorMessage: String?
     @State private var waveform: [Float] = Array(repeating: 0.25, count: 64)
     @State private var trackDuration: Double = 30
 
@@ -320,31 +413,28 @@ struct AudioMixStudioSheet: View {
     @State private var clips: [AudioClipSegment] = []
     @State private var spliceCrossfade: Double = 1.5
     @State private var outputName: String = ""
-    @State private var showAddTrackPicker = false
-    @State private var showLibraryPicker = false
 
-    // Live DJ Mix state
+    // Live DJ Mix state (synchronized with engine on appear so Deck B persists across reopens)
     @State private var deckBURL: URL?
     @State private var deckBTitle: String = "Chưa chọn bài Deck B"
     @State private var deckAGain: Float = 1.0
     @State private var deckBGain: Float = 0.65
-    @State private var crossfader: Double = 0.35 // 0 = full A, 1 = full B
+    @State private var crossfader: Double = 0.35
     @State private var deckBOffset: Double = 0
     @State private var customRate: Double = 1.0
     @State private var customReverb: Double = 0.0
-    @State private var showDeckBFilePicker = false
-    @State private var showDeckBLibraryPicker = false
 
     // Export state
     @State private var exporting = false
     @State private var exportedURL: URL?
-    @State private var showExportShare = false
     @State private var statusBanner: String?
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    SheetFeedbackBanner()
+
                     Picker("Chế độ Studio", selection: $activeTab) {
                         ForEach(StudioTab.allCases) { tab in
                             Text(tab.rawValue).tag(tab)
@@ -374,6 +464,22 @@ struct AudioMixStudioSheet: View {
                         .padding(16)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    } else if let errMsg = loadErrorMessage, localTrackURL == nil {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Label(errMsg, systemImage: "exclamationmark.triangle.fill")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.orange)
+                            Button {
+                                Task { await prepareLocalAudio() }
+                            } label: {
+                                Label("Thử tải lại tệp âm thanh", systemImage: "arrow.clockwise")
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(app.theme.filledAccentColor)
+                        }
+                        .padding(16)
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     } else if activeTab == .cutSplice {
                         cutAndSpliceSection
                     } else {
@@ -392,31 +498,28 @@ struct AudioMixStudioSheet: View {
                     }
                 }
             }
-            .sheet(isPresented: $showAddTrackPicker) {
-                DocumentPicker(contentTypes: [.audio, .data, .item]) { url in
-                    Task { await appendExternalClip(url: url) }
-                }
-            }
-            .sheet(isPresented: $showDeckBFilePicker) {
-                DocumentPicker(contentTypes: [.audio, .data, .item]) { url in
-                    deckBURL = url
-                    deckBTitle = url.deletingPathExtension().lastPathComponent
-                    applyLiveDeckB()
-                }
-            }
-            .sheet(isPresented: $showLibraryPicker) {
-                LibraryMusicPickerSheet(title: "Thêm bài vào chuỗi ghép") { chosen in
-                    Task { await appendLibraryClip(chosen) }
-                }
-            }
-            .sheet(isPresented: $showDeckBLibraryPicker) {
-                LibraryMusicPickerSheet(title: "Chọn bài cho Deck B") { chosen in
-                    Task { await attachLibraryDeckB(chosen) }
-                }
-            }
-            .sheet(isPresented: $showExportShare) {
-                if let exportedURL {
-                    ShareSheet(items: [exportedURL])
+            .sheet(item: $activeSubSheet) { sheet in
+                switch sheet {
+                case .addClipFile:
+                    DocumentPicker(contentTypes: [.audio, .data, .item]) { url in
+                        Task { await appendExternalClip(url: url) }
+                    }
+                case .addClipLibrary:
+                    LibraryMusicPickerSheet(title: "Thêm bài vào chuỗi ghép") { chosen in
+                        Task { await appendLibraryClip(chosen) }
+                    }
+                case .deckBFile:
+                    DocumentPicker(contentTypes: [.audio, .data, .item]) { url in
+                        deckBURL = url
+                        deckBTitle = url.deletingPathExtension().lastPathComponent
+                        applyLiveDeckB()
+                    }
+                case .deckBLibrary:
+                    LibraryMusicPickerSheet(title: "Chọn bài cho Deck B") { chosen in
+                        Task { await attachLibraryDeckB(chosen) }
+                    }
+                case .shareExport(let url):
+                    ShareSheet(items: [url])
                 }
             }
         }
@@ -445,7 +548,6 @@ struct AudioMixStudioSheet: View {
                         .background(app.theme.primaryColor.opacity(0.16), in: Capsule())
                 }
 
-                // Interactive Waveform Preview
                 waveformCanvas
                     .frame(height: 82)
                     .padding(.vertical, 6)
@@ -463,36 +565,35 @@ struct AudioMixStudioSheet: View {
                     Slider(
                         value: Binding(
                             get: { trimStart },
-                            set: { v in
-                                trimStart = min(v, max(0, trimEnd - 0.5))
-                                if loopPreviewActive { syncLoopPreview() }
-                            }
+                            set: { trimStart = min($0, max(0, trimEnd - 0.5)) }
                         ),
-                        in: 0...max(trackDuration, 1)
+                        in: 0...max(trackDuration, 1),
+                        onEditingChanged: { editing in
+                            if !editing && loopPreviewActive { syncLoopPreview() }
+                        }
                     )
                     .tint(app.theme.filledAccentColor)
 
                     Slider(
                         value: Binding(
                             get: { trimEnd },
-                            set: { v in
-                                trimEnd = max(v, min(trackDuration, trimStart + 0.5))
-                                if loopPreviewActive { syncLoopPreview() }
-                            }
+                            set: { trimEnd = max($0, min(trackDuration, trimStart + 0.5)) }
                         ),
-                        in: 0...max(trackDuration, 1)
+                        in: 0...max(trackDuration, 1),
+                        onEditingChanged: { editing in
+                            if !editing && loopPreviewActive { syncLoopPreview() }
+                        }
                     )
                     .tint(.orange)
                 }
 
-                // Quick Trim Presets
                 HStack(spacing: 8) {
                     quickTrimChip("30s đầu") {
                         trimStart = 0
                         trimEnd = min(trackDuration, 30)
                         if loopPreviewActive { syncLoopPreview() }
                     }
-                    quickTrimChip("Điệp khúc giữa") {
+                    quickTrimChip("Điệp khúc") {
                         trimStart = trackDuration * 0.30
                         trimEnd = min(trackDuration, trackDuration * 0.65)
                         if loopPreviewActive { syncLoopPreview() }
@@ -511,7 +612,7 @@ struct AudioMixStudioSheet: View {
                         syncLoopPreview()
                     } label: {
                         Label(
-                            loopPreviewActive ? "Dừng nghe thử đoạn" : "Nghe thử vòng lặp",
+                            loopPreviewActive ? "Dừng nghe thử" : "Nghe vòng lặp",
                             systemImage: loopPreviewActive ? "stop.circle.fill" : "repeat.circle.fill"
                         )
                         .font(.subheadline.weight(.semibold))
@@ -544,7 +645,6 @@ struct AudioMixStudioSheet: View {
             .padding(16)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
 
-            // Multi-Clip Splice Queue
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("Chuỗi ghép (\(clips.count) đoạn)")
@@ -552,18 +652,21 @@ struct AudioMixStudioSheet: View {
                     Spacer()
                     Menu {
                         Button {
-                            showLibraryPicker = true
+                            activeSubSheet = .addClipLibrary
                         } label: {
                             Label("Chọn từ Thư viện nhạc", systemImage: "music.note.list")
                         }
                         Button {
-                            showAddTrackPicker = true
+                            activeSubSheet = .addClipFile
                         } label: {
                             Label("Nhập tệp âm thanh (Tệp)", systemImage: "folder")
                         }
                     } label: {
                         Label("Ghép thêm bài", systemImage: "plus.circle.fill")
                             .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(app.theme.primaryColor.opacity(0.16), in: Capsule())
                     }
                 }
 
@@ -591,11 +694,14 @@ struct AudioMixStudioSheet: View {
                                 clips.remove(at: idx)
                             } label: {
                                 Image(systemName: "trash")
-                                    .frame(width: 36, height: 36)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Xoá đoạn \(seg.title)")
                         }
-                        .padding(10)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                         .background(app.theme.elevatedSurfaceColor.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
@@ -625,23 +731,23 @@ struct AudioMixStudioSheet: View {
 
     private var liveDJMixSection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            // Vibe FX Picker (Original / Lo-Fi / Remix / Drill / Bass+)
             VStack(alignment: .leading, spacing: 10) {
                 Text("Phong cách phối (Vibe FX)")
                     .font(.subheadline.weight(.semibold))
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 102), spacing: 8)], spacing: 8) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 8)], spacing: 8) {
                     ForEach(AudioVibeMode.allCases) { mode in
                         let selected = vibeMode == mode
                         Button {
                             HapticTap.selection()
+                            let wasLofi = (vibeMode == .lofi)
                             vibeMode = mode
-                            if mode == .lofi && customRate == 1.0 {
+                            if mode == .lofi && abs(customRate - 1.0) < 0.02 {
                                 customRate = 0.93
                                 engine.setCustomVarispeedRate(Float(customRate))
-                            } else if mode == .none {
+                            } else if wasLofi && mode != .lofi && abs(customRate - 0.93) < 0.02 {
                                 customRate = Double(speedPreset.varispeedRate)
-                                engine.setCustomVarispeedRate(Float(customRate))
+                                engine.clearCustomVarispeedOverride()
                             }
                             onApplyLiveDSP()
                         } label: {
@@ -664,7 +770,6 @@ struct AudioMixStudioSheet: View {
             .padding(16)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
 
-            // Ambient / Beat Layer Synth (Rain, Vinyl, Lo-Fi Beat, Drill 808 Beat, Club Beat)
             VStack(alignment: .leading, spacing: 10) {
                 Text("Lớp nhịp trống & không khí (Mix trực tiếp)")
                     .font(.subheadline.weight(.semibold))
@@ -715,7 +820,6 @@ struct AudioMixStudioSheet: View {
             .padding(16)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
 
-            // Dual-Deck DJ Mashup (Deck A + Deck B)
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("Phối 2 bài cùng lúc (Deck A + Deck B)")
@@ -727,7 +831,8 @@ struct AudioMixStudioSheet: View {
                             deckBTitle = "Chưa chọn bài Deck B"
                             applyLiveDeckB()
                         }
-                        .font(.caption)
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 44)
                     }
                 }
 
@@ -740,18 +845,18 @@ struct AudioMixStudioSheet: View {
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
                     .background(app.theme.primaryColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     Menu {
                         Button {
-                            showDeckBLibraryPicker = true
+                            activeSubSheet = .deckBLibrary
                         } label: {
                             Label("Chọn từ Thư viện nhạc", systemImage: "music.note.list")
                         }
                         Button {
-                            showDeckBFilePicker = true
+                            activeSubSheet = .deckBFile
                         } label: {
                             Label("Chọn từ ứng dụng Tệp", systemImage: "folder")
                         }
@@ -765,8 +870,8 @@ struct AudioMixStudioSheet: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                         }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
                         .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
@@ -774,7 +879,7 @@ struct AudioMixStudioSheet: View {
                 if deckBURL != nil {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Crossfader (Deck A ⇄ Deck B)")
+                            Text("Crossfader tức thì (Deck A ⇄ Deck B)")
                                 .font(.caption)
                             Spacer()
                             Text("A \(Int(deckAGain * 100))% · B \(Int(deckBGain * 100))%")
@@ -793,7 +898,6 @@ struct AudioMixStudioSheet: View {
 
                 Divider()
 
-                // Master Pitch/Speed, Reverb & Bass Fine Tuning
                 HStack {
                     Text("Tốc độ & Cao độ (Varispeed)")
                         .font(.caption)
@@ -823,7 +927,7 @@ struct AudioMixStudioSheet: View {
                     }
 
                 HStack {
-                    Text("Bass Boost (72Hz Low-Shelf)")
+                    Text("Bass Boost (110Hz Low-Shelf)")
                         .font(.caption)
                     Spacer()
                     Text("+\(Int(bassBoost)) dB")
@@ -873,7 +977,6 @@ struct AudioMixStudioSheet: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Trim selection frame overlay
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(app.theme.filledAccentColor, lineWidth: 2)
                     .background(app.theme.filledAccentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -890,7 +993,7 @@ struct AudioMixStudioSheet: View {
         } label: {
             Text(label)
                 .font(.caption.weight(.medium))
-                .frame(maxWidth: .infinity, minHeight: 36)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .background(app.theme.elevatedSurfaceColor.opacity(0.70), in: Capsule())
         }
         .buttonStyle(.plain)
@@ -916,14 +1019,15 @@ struct AudioMixStudioSheet: View {
             .tint(app.theme.filledAccentColor)
             .disabled(exporting || localTrackURL == nil)
 
-            if exportedURL != nil {
+            if let exportedURL {
                 Button {
-                    showExportShare = true
+                    activeSubSheet = .shareExport(exportedURL)
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                         .frame(width: 48, height: 48)
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("Chia sẻ tệp vừa xuất")
             }
         }
     }
@@ -932,9 +1036,14 @@ struct AudioMixStudioSheet: View {
 
     private func prepareLocalAudio() async {
         loadingLocal = true
+        loadErrorMessage = nil
         outputName = "\(currentTrack.title) (\(activeTab == .liveMix ? "Mix" : "Cut"))"
         customRate = Double(engine.effectiveVarispeedRate)
         customReverb = Double(engine.effectiveReverbMix)
+        if let activeB = engine.activeDeckBURL {
+            deckBURL = activeB
+            deckBTitle = engine.activeDeckBTitle ?? activeB.deletingPathExtension().lastPathComponent
+        }
 
         let resolved: URL?
         if let raw = currentTrack.streamURL, let url = MediaLocator.url(for: raw), url.isFileURL {
@@ -952,8 +1061,9 @@ struct AudioMixStudioSheet: View {
             trimStart = 0
             trimEnd = trackDuration
             waveform = await AudioStudioEngine.extractWaveform(url: resolved, bucketCount: 64)
-            // Ensure engine is on local ring-buffer mode so Loop & Deck B work live!
-            engine.ensureLocalStudioEngine(localURL: resolved, originalItem: currentTrack)
+            await engine.ensureLocalStudioEngine(localURL: resolved, originalItem: currentTrack)
+        } else {
+            loadErrorMessage = "Không tải được tệp âm thanh gốc để xử lý. Kiểm tra kết nối mạng hoặc thử lại."
         }
         loadingLocal = false
     }
@@ -967,7 +1077,13 @@ struct AudioMixStudioSheet: View {
     }
 
     private func applyLiveDeckB() {
-        engine.configureDeckB(url: deckBURL, gainA: deckAGain, gainB: deckBGain, offsetSeconds: deckBOffset)
+        engine.configureDeckB(
+            url: deckBURL,
+            title: deckBURL == nil ? nil : deckBTitle,
+            gainA: deckBURL == nil ? 1.0 : deckAGain,
+            gainB: deckBURL == nil ? 0 : deckBGain,
+            offsetSeconds: deckBOffset
+        )
     }
 
     private func appendExternalClip(url: URL) async {
@@ -1130,6 +1246,7 @@ private struct LibraryMusicPickerSheet: View {
                                 .lineLimit(1)
                         }
                     }
+                    .frame(minHeight: 44)
                 }
             }
             .searchable(text: $query, prompt: "Tìm bài hát trong thư viện")

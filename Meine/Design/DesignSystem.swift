@@ -478,7 +478,7 @@ extension View {
     }
 }
 
-private struct DrawerChrome<C: View>: View {
+struct DrawerChrome<C: View>: View {
     @Environment(AppModel.self) private var app
     @ViewBuilder var content: () -> C
 
@@ -1041,6 +1041,11 @@ enum MediaLocator {
     static func url(for string: String) -> URL? {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
+        if trimmed.hasPrefix("meine-studio://") {
+            let filename = String(trimmed.dropFirst("meine-studio://".count))
+            guard !filename.isEmpty else { return nil }
+            return AudioStudioEngine.studioExportsDirectory().appendingPathComponent(filename)
+        }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.hasPrefix("file://") {
             return URL(string: trimmed)
         }

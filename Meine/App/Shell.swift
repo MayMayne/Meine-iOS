@@ -93,8 +93,7 @@ struct RootTabView: View {
             guard app.audioEngine.playing && !app.isAudioPlayerVisible else { return }
             while !Task.isCancelled && app.audioEngine.playing && !app.isAudioPlayerVisible {
                 app.tickBackgroundAudio(now: Date())
-                let sleepNS: UInt64 = app.audioSpatialMode == .eightD ? 45_000_000 : 250_000_000
-                try? await Task.sleep(nanoseconds: sleepNS)
+                try? await Task.sleep(nanoseconds: 250_000_000)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -465,7 +464,7 @@ struct HomeView: View {
                         .shadow(color: accent.opacity(0.22), radius: 6, y: 2)
                     Text(source.name)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(ink.opacity(0.75))
+                        .foregroundStyle(app.theme.inkColor.opacity(0.75))
                         .lineLimit(1)
                     Spacer()
                     Button {

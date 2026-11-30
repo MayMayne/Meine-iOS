@@ -479,7 +479,7 @@ enum LocalFolderScanner {
                 label: "\(fmt.badge)\(suffixTag) · Cùng thư mục",
                 formatRaw: fmt.rawValue,
                 url: candidate.absoluteString,
-                inlineText: text,
+                inlineText: nil,
                 isEmbedded: false
             )
             found.append((prio, opt))

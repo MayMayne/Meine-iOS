@@ -142,7 +142,7 @@ struct AppleMusicStageView: View {
                     Image(systemName: isBookmarked ? "star.fill" : "star")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(isBookmarked ? accent : stageInk)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                         .background(stageInk.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -155,7 +155,7 @@ struct AppleMusicStageView: View {
                     Image(systemName: "waveform.and.magnifyingglass")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(stageInk)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                         .background(stageInk.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -320,6 +320,7 @@ struct VinylTurntableStageView: View {
                 TimelineView(.animation(paused: !isPlaying || reduceMotion)) { ctx in
                     let angle = reduceMotion ? 0 : rotationClock.degrees(at: ctx.date, isPlaying: isPlaying, speedRate: speedRate)
                     vinylPlatter
+                        .drawingGroup()
                         .rotationEffect(.degrees(angle))
                 }
                 .shadow(color: Color.black.opacity(0.42), radius: 26, y: 14)
@@ -624,8 +625,8 @@ struct EverPlayStudioStageView: View {
                         Label("Cắt & Mix", systemImage: "scissors")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 36)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
                             .background(Color.orange.opacity(0.85), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -645,8 +646,8 @@ struct EverPlayStudioStageView: View {
             Text(label)
                 .font(.caption.weight(active ? .bold : .medium))
                 .foregroundStyle(active ? Color(hex: "#0B111A") : stageInk)
-                .padding(.horizontal, 13)
-                .frame(minHeight: 36)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
                 .background(active ? stageInk : stageInk.opacity(0.12), in: Capsule())
         }
         .buttonStyle(.plain)
