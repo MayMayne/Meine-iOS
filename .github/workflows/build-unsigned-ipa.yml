@@ -48,7 +48,15 @@ jobs:
       - name: Install iOS platform
         run: |
           set -euo pipefail
-          xcodebuild -downloadPlatform iOS || true
+          for attempt in 1 2 3; do
+            echo "Install iOS platform attempt $attempt..."
+            if xcodebuild -downloadPlatform iOS; then
+              break
+            fi
+            echo "downloadPlatform iOS failed on attempt $attempt; running first launch & retrying..."
+            xcodebuild -runFirstLaunch || true
+            sleep 8
+          done
 
       - name: Resolve Swift Package Dependencies (VLCKitSPM)
         run: |

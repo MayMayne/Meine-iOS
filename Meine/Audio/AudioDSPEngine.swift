@@ -1440,7 +1440,17 @@ final class AudioRingBufferCore: @unchecked Sendable {
             fillDeckA(using: pcmA, maxFrames: nil)
             fillDeckB()
 
-            _ = wakeSemaphore.wait(timeout: .now() + .milliseconds(80))
+            os_unfair_lock_lock(lock)
+            let idlePaused = !closed && !isPlayingFlag && pendingSeekFrame == nil && !pendingDeckBChange
+            let hasImmediateWork = closed || pendingSeekFrame != nil || pendingDeckBChange
+            os_unfair_lock_unlock(lock)
+
+            if hasImmediateWork { continue }
+            if idlePaused {
+                wakeSemaphore.wait()
+            } else {
+                _ = wakeSemaphore.wait(timeout: .now() + .milliseconds(120))
+            }
         }
     }
 

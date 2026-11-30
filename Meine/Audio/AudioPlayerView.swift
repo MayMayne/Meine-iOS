@@ -1993,6 +1993,7 @@ struct AudioPlayerView: View {
     private func triggerLocalDSPFallbackUpgrade() {
         let track = current
         let trackID = track.id
+        engine.markFallbackAttempted()
         dspCacheTask?.cancel()
         engine.preparingLocalDSP = true
         dspCacheTask = Task {
@@ -2309,6 +2310,8 @@ struct AudioPlayerView: View {
 
     private static func fetchLyricData(from url: URL) async -> Data? {
         if url.isFileURL {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             return try? Data(contentsOf: url)
         }
         let cacheKey = "lyrics:\(url.absoluteString)"
@@ -2810,11 +2813,16 @@ final class AudioPlaybackEngine {
         return isAnyEffectRequested
     }
 
-    /// True once AVPlayer has been playing for >= 0.8s without the streaming tap firing while effects are active.
+    /// True once AVPlayer has been playing for >= 0.8s without the streaming tap firing while effects are active (at most once per stream generation).
     var needsAutoFallbackUpgrade: Bool {
         guard requiresLocalEngineFallback, playing, !isBuffering else { return false }
+        guard fallbackAttemptedStreamGen != streamGeneration else { return false }
         guard let started = streamPlaybackStartedAt else { return false }
         return Date().timeIntervalSince(started) >= 0.8
+    }
+
+    func markFallbackAttempted() {
+        fallbackAttemptedStreamGen = streamGeneration
     }
 
     let dspProcessor = MeineAudioDSPProcessor()
@@ -2822,6 +2830,7 @@ final class AudioPlaybackEngine {
     private var player: AVPlayer?
     private var tapHandle: StreamingAudioTapBridge.TapHandle?
     private var streamPlaybackStartedAt: Date?
+    private var fallbackAttemptedStreamGen: UInt64?
     private nonisolated(unsafe) var endObserver: NSObjectProtocol?
     private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
     private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
@@ -2836,6 +2845,9 @@ final class AudioPlaybackEngine {
     private var currentLocalEngineURL: URL?
     private var streamGeneration: UInt64 = 0
     private var engineGeneration: UInt64 = 0
+    private var lastDeckBGainA: Float = 1.0
+    private var lastDeckBGainB: Float = 0.0
+    private var lastDeckBOffset: Double = 0
 
     private var lastBands: [Float] = Array(repeating: 0, count: 10)
     private var lastBass: Float = 0
@@ -3038,10 +3050,15 @@ final class AudioPlaybackEngine {
     func configureDeckB(url: URL?, title: String?, gainA: Float, gainB: Float, offsetSeconds: Double) {
         activeDeckBURL = url
         activeDeckBTitle = title
+        lastDeckBGainA = gainA
+        lastDeckBGainB = gainB
+        lastDeckBOffset = offsetSeconds
         ringCore?.configureDeckB(url: url, gainA: gainA, gainB: gainB, offsetSeconds: offsetSeconds)
     }
 
     func updateDeckMixGains(gainA: Float, gainB: Float) {
+        lastDeckBGainA = gainA
+        lastDeckBGainB = gainB
         ringCore?.updateDeckMixGains(gainA: gainA, gainB: gainB)
     }
 
@@ -3066,6 +3083,7 @@ final class AudioPlaybackEngine {
             return
         }
         let gen = streamGeneration
+        fallbackAttemptedStreamGen = gen
         let livePos = currentLiveSeconds(at: Date())
         let rgEnabled = lastReplayGain
         let proc = dspProcessor
@@ -3186,6 +3204,14 @@ final class AudioPlaybackEngine {
                     return
                 }
                 self.commitPreparedRingEngine(prepared, url: url, seek: seek, autoPlay: autoPlay)
+                if let bURL = self.activeDeckBURL {
+                    self.ringCore?.configureDeckB(
+                        url: bURL,
+                        gainA: self.lastDeckBGainA,
+                        gainB: self.lastDeckBGainB,
+                        offsetSeconds: self.lastDeckBOffset
+                    )
+                }
             } catch {
                 self.log("ROUTE_ERR", "Engine rebuild after route change failed: \(error.localizedDescription)")
                 self.playing = false
@@ -3395,6 +3421,7 @@ final class AudioPlaybackEngine {
         tapHandle = nil
         streamingTapActive = false
         streamPlaybackStartedAt = nil
+        fallbackAttemptedStreamGen = nil
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()
@@ -3533,6 +3560,9 @@ final class AudioPlaybackEngine {
         currentLocalEngineURL = nil
         activeDeckBURL = nil
         activeDeckBTitle = nil
+        lastDeckBGainA = 1.0
+        lastDeckBGainB = 0.0
+        lastDeckBOffset = 0
         originalStreamURL = nil
         playing = false
         isBuffering = false

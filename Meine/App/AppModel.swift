@@ -272,10 +272,10 @@ final class AppModel {
             Task.detached(priority: .utility) { [weak self] in
                 let saved = await AudioStreamCache.shared.cacheInBackground(item: track)
                 if let saved {
-                    await MainActor.run { [weak self] in
+                    await Task { @MainActor [weak self] in
                         guard let self, self.activeAudioItem?.id == trackID else { return }
                         await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: track)
-                    }
+                    }.value
                 }
                 if let following, following.id != track.id {
                     await AudioStreamCache.shared.prefetchNext(item: following)
