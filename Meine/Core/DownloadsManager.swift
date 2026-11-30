@@ -353,20 +353,23 @@ final class OfflineDownloadManager {
             return (item.kind == .cinema || item.kind == .shortFilm || item.kind == .shorts) ? "mp4" : "bin"
         }()
 
-        var candidates: [URL] = [primaryURL]
-        for mirror in item.mirrors {
-            if let mURL = MediaLocator.url(for: mirror), !candidates.contains(mURL) {
-                candidates.append(mURL)
+        let candidates: [URL] = {
+            var list: [URL] = [primaryURL]
+            for mirror in item.mirrors {
+                if let mURL = MediaLocator.url(for: mirror), !list.contains(mURL) {
+                    list.append(mURL)
+                }
             }
-        }
-        if let fileID = DrivePublicResolver.extractFileID(from: primaryURL) {
-            if let alt1 = DrivePublicResolver.directDownload(fileID: fileID), !candidates.contains(alt1) {
-                candidates.append(alt1)
+            if let fileID = DrivePublicResolver.extractFileID(from: primaryURL) {
+                if let alt1 = DrivePublicResolver.directDownload(fileID: fileID), !list.contains(alt1) {
+                    list.append(alt1)
+                }
+                if let alt2 = DrivePublicResolver.legacyFallbackDownload(fileID: fileID), !list.contains(alt2) {
+                    list.append(alt2)
+                }
             }
-            if let alt2 = DrivePublicResolver.legacyFallbackDownload(fileID: fileID), !candidates.contains(alt2) {
-                candidates.append(alt2)
-            }
-        }
+            return list
+        }()
 
         let lyricURLString = item.lyricOptions.first(where: { $0.url != nil })?.url ?? item.lyricsURL
         let lyricFormatExt = item.lyricOptions.first(where: { $0.url != nil })?.formatRaw

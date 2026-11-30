@@ -1197,11 +1197,13 @@ struct CachedCoverImage: View {
                     }
                     .clipped()
                     .transition(.opacity)
-            } else {
+            } else if !fallbackSymbol.isEmpty {
                 Image(systemName: fallbackSymbol)
                     .font(.system(size: 26, weight: .light))
                     .foregroundStyle(.white.opacity(0.90))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Color.clear
             }
         }
         .animation(.easeOut(duration: 0.28), value: image != nil)

@@ -508,7 +508,7 @@ struct AudioPlayerView: View {
                 fallbackSymbol: current.symbol,
                 palette: meshColors,
                 size: artSide,
-                cornerRadius: playerTemplate == .vinyl || playerTemplate == .vinylGold ? artSide / 2 : 16
+                cornerRadius: (playerTemplate == .vinyl || playerTemplate == .cdCrystal) ? artSide / 2 : 16
             )
             .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
 
@@ -3340,8 +3340,7 @@ struct AudioPlayerView: View {
     }
 
     private func selectLyricOption(_ opt: LyricTrackOption, triedIDs: Set<String> = []) {
-        var nextTried = triedIDs
-        nextTried.insert(opt.id)
+        let nextTried = triedIDs.union([opt.id])
         selectedLyricOptionID = opt.id
         aiTranslatedLines = [:]
         lyricTranslationError = nil
