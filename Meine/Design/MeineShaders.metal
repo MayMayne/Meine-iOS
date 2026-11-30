@@ -182,4 +182,150 @@ static inline float meineSilkHeight(float2 q, float t) {
     return half4(half3(clamp(col, 0.03, 0.99)), 1.0h);
 }
 
+static inline float meineHash21(float2 p) {
+    p = fract(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+/// 120fps GPU Matrix Digital Rain Shader (crisp procedural 5x5 glyph columns + phosphor glowing heads + subtle CRT scanlines).
+[[ stitchable ]] half4 meineMatrixRain(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 headCol,
+    half4 trailCol
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float cell = 13.0;
+    float2 grid = position / cell;
+    float2 colId = floor(grid);
+    float2 local = fract(grid);
+
+    float colSeed = meineHash21(float2(colId.x, 19.73));
+    float speed = 4.2 + colSeed * 7.8;
+    float cycleLen = 20.0 + floor(meineHash21(float2(colId.x, 73.11)) * 22.0);
+    float yStream = grid.y - time * speed - colSeed * 41.0;
+    float streamPos = fract(-yStream / cycleLen);
+
+    // Distance behind bright leading rain drop (0 = bright phosphor head, 1 = faded tail)
+    float tail = clamp(streamPos, 0.0, 1.0);
+    float headGlow = smoothstep(0.08, 0.0, tail);
+    float trailFade = pow(max(1.0 - tail, 1e-4), 2.35) * smoothstep(0.95, 0.05, tail);
+
+    // Procedural 5x5 digital cyber glyph inside each cell (mutates subtly over time)
+    float2 sub = floor(local * 5.0);
+    float margin = step(0.10, local.x) * step(local.x, 0.90) * step(0.08, local.y) * step(local.y, 0.92);
+    float tick = floor(time * (3.0 + colSeed * 4.5) + colId.y * 0.37);
+    float glyphSeed = meineHash21(float2(colId.x * 17.0 + sub.x * 3.1, colId.y * 31.0 + sub.y * 5.7 + tick * 0.13));
+    float glyphOn = step(0.46, glyphSeed) * margin;
+
+    // Subtle dark obsidian backdrop with soft column bloom + CRT scanline depth
+    float scanline = 0.90 + 0.10 * sin(position.y * 1.65);
+    float3 baseBg = float3(0.014, 0.024, 0.022) + float3(trailCol.rgb) * trailFade * 0.10;
+    float3 glyphRGB = mix(float3(trailCol.rgb), float3(headCol.rgb), headGlow);
+    float3 col = baseBg + glyphRGB * glyphOn * (trailFade * 0.92 + headGlow * 1.15);
+    col += float3(headCol.rgb) * headGlow * 0.24;
+
+    // Soft center vignette keeps foreground templates & lyrics crisp and legible
+    float2 uv = position / safeSize;
+    float centerDist = length((uv - 0.5) * float2(1.0, 1.2));
+    float vignette = mix(0.62, 1.0, smoothstep(0.18, 0.78, centerDist));
+    col *= vignette * scanline;
+
+    return half4(half3(clamp(col, 0.01, 0.98)), 1.0h);
+}
+
+/// 120fps Hollow Gradient Aura Shader (deep obsidian hollow core framed by breathing iridescent orbital halo & edge glow).
+[[ stitchable ]] half4 meineHollowGradient(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 c0,
+    half4 c1,
+    half4 c2
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+    float2 centered = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+
+    float t = time * 0.42;
+    float angle = atan2(centered.y, centered.x);
+    float radial = length(centered);
+
+    // Organic breathing wobble around the hollow ring perimeter
+    float wobble = 0.028 * sin(angle * 3.0 + t * 1.4) + 0.018 * cos(angle * 5.0 - t * 1.1);
+    float ringRadius = 0.36 + 0.02 * sin(t * 0.9) + wobble;
+    float ringDist = abs(radial - ringRadius);
+    float hollowRing = exp(-pow(max(ringDist / 0.085, 1e-4), 1.85));
+
+    // Outer viewport hollow edge aura (bright along edges, deeply hollow in center)
+    float2 edgeUV = abs(uv - 0.5) * 2.0;
+    float boxDist = length(max(edgeUV - float2(0.42, 0.52), float2(0.0)));
+    float perimeterAura = smoothstep(0.08, 0.82, boxDist);
+
+    // Smooth tri-color orbital gradient sweep
+    float sweep = 0.5 + 0.5 * sin(angle + t * 0.85 + radial * 2.4);
+    float sweep2 = 0.5 + 0.5 * cos(angle * 1.5 - t * 0.65);
+    float3 grad = mix(float3(c0.rgb), float3(c1.rgb), sweep);
+    grad = mix(grad, float3(c2.rgb), sweep2 * 0.62);
+
+    // Crisp luminous hollow crest highlight
+    float coreDark = smoothstep(0.14, 0.34, radial);
+    float3 voidBg = float3(0.020, 0.024, 0.038);
+    float3 col = voidBg + grad * (hollowRing * 0.78 + perimeterAura * 0.56) * (0.28 + 0.72 * coreDark);
+    col += float3(1.0, 0.98, 1.0) * exp(-pow(max(ringDist / 0.018, 1e-4), 1.6)) * 0.24;
+
+    return half4(half3(clamp(col, 0.015, 0.98)), 1.0h);
+}
+
+/// 120fps Aurora Starfield Halo Shader (drifting northern-lights silk ribbons + twinkling night micro-stars).
+[[ stitchable ]] half4 meineAuroraHalo(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 c0,
+    half4 c1,
+    half4 c2
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float t = time * 0.26;
+
+    float3 nightSky = mix(float3(0.024, 0.032, 0.068), float3(0.012, 0.016, 0.030), uv.y);
+
+    // Two flowing aurora curtains (exact symmetric Gaussian bands)
+    float wave1 = 0.32 + 0.14 * sin(uv.x * 3.4 + t * 1.1) + 0.06 * cos(uv.x * 7.2 - t * 0.8);
+    float d1 = (uv.y - wave1) / 0.15;
+    float band1 = exp(-(d1 * d1));
+    float curtain1 = 0.55 + 0.45 * sin(uv.x * 11.0 + t * 1.6 + uv.y * 4.0);
+
+    float wave2 = 0.58 + 0.12 * cos(uv.x * 2.8 - t * 0.9) + 0.05 * sin(uv.x * 6.0 + t * 1.2);
+    float d2 = (uv.y - wave2) / 0.19;
+    float band2 = exp(-(d2 * d2));
+    float curtain2 = 0.55 + 0.45 * cos(uv.x * 8.5 - t * 1.3 - uv.y * 3.0);
+
+    float3 col = nightSky;
+    col += mix(float3(c0.rgb), float3(c1.rgb), uv.x) * band1 * curtain1 * 0.58;
+    col += mix(float3(c1.rgb), float3(c2.rgb), 1.0 - uv.x) * band2 * curtain2 * 0.42;
+
+    // Gentle twinkling micro-stars
+    float2 starCell = floor(position / 26.0);
+    float starRnd = meineHash21(starCell);
+    if (starRnd > 0.90) {
+        float2 localStar = fract(position / 26.0) - float2(0.5);
+        float d = length(localStar);
+        float twinkle = 0.45 + 0.55 * sin(time * (1.8 + starRnd * 3.0) + starRnd * 62.8);
+        float star = smoothstep(0.14, 0.01, d) * twinkle;
+        col += float3(0.92, 0.96, 1.0) * star * 0.85;
+    }
+
+    return half4(half3(clamp(col, 0.012, 0.98)), 1.0h);
+}
+
+
 

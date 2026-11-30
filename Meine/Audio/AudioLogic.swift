@@ -72,6 +72,8 @@ enum SpatialAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case normal
     case eightD
     case concertHall
+    case stadiumLive
+    case intimateStudio
 
     var id: String { rawValue }
 
@@ -80,6 +82,18 @@ enum SpatialAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .normal: return "Bình thường"
         case .eightD: return "8D (xoay quanh đầu)"
         case .concertHall: return "Phòng hoà nhạc"
+        case .stadiumLive: return "Sân vận động Live"
+        case .intimateStudio: return "Phòng thu ấm"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .normal: return "Gốc"
+        case .eightD: return "8D"
+        case .concertHall: return "HALL"
+        case .stadiumLive: return "LIVE"
+        case .intimateStudio: return "STUDIO"
         }
     }
 
@@ -88,14 +102,18 @@ enum SpatialAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .normal: return "music.note"
         case .eightD: return "arrow.triangle.2.circlepath"
         case .concertHall: return "building.columns"
+        case .stadiumLive: return "sportscourt"
+        case .intimateStudio: return "mic.and.signal.meter"
         }
     }
 
     var reverbWetDryMix: Float {
         switch self {
         case .normal: return 0
-        case .eightD: return 16
+        case .eightD: return 14
         case .concertHall: return 42
+        case .stadiumLive: return 54
+        case .intimateStudio: return 18
         }
     }
 }
@@ -145,6 +163,11 @@ enum AudioVibeMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case remix
     case drill
     case bassBoosted
+    case vinahouse
+    case phonk
+    case vocalStudio
+    case cinemaDolby
+    case vintageRadio
 
     var id: String { rawValue }
 
@@ -155,6 +178,11 @@ enum AudioVibeMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .remix: return "Remix Club"
         case .drill: return "Drill 808"
         case .bassBoosted: return "Bass Đậm"
+        case .vinahouse: return "Vinahouse"
+        case .phonk: return "Phonk Drift"
+        case .vocalStudio: return "Vocal Sáng"
+        case .cinemaDolby: return "Dolby Rạp"
+        case .vintageRadio: return "Radio Cổ"
         }
     }
 
@@ -165,16 +193,26 @@ enum AudioVibeMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .remix: return "REMIX"
         case .drill: return "DRILL"
         case .bassBoosted: return "BASS+"
+        case .vinahouse: return "VINA"
+        case .phonk: return "PHONK"
+        case .vocalStudio: return "VOCAL"
+        case .cinemaDolby: return "DOLBY"
+        case .vintageRadio: return "RADIO"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .none: return "Âm thanh trung thực gốc"
-        case .lofi: return "Âm ấm kiểu băng từ · lọc cao êm dịu + vinyl nhẹ"
-        case .remix: return "Sub-bass căng · stereo rộng · nhịp đẩy club 124 BPM"
-        case .drill: return "808 siêu trầm 55Hz · tách mid · hi-hat sắc + analog grit"
-        case .bassBoosted: return "Tăng âm trầm 70Hz sâu chắc không vỡ tiếng"
+        case .none: return "Âm thanh trung thực nguyên bản"
+        case .lofi: return "Ấm áp kiểu băng từ analog · lọc cao dịu mượt 5.8kHz"
+        case .remix: return "Sub-bass gọn chắc · không gian stereo rộng · treble sáng"
+        case .drill: return "808 siêu trầm sâu · gọt 290Hz gọn tiếng · hi-hat sắc nét"
+        case .bassBoosted: return "Nâng dải trầm 96Hz chắc lực không ù vỡ tiếng"
+        case .vinahouse: return "Kick đánh lực 65/125Hz · tách mid thoáng · stereo club rộng"
+        case .phonk: return "Bass Memphis 808 nặng · nhấn cowbell 1.6kHz · chất băng tối"
+        case .vocalStudio: return "Làm nổi giọng hát 2.9kHz · giảm ù 180Hz · thoáng âm acoustic"
+        case .cinemaDolby: return "Âm trường rạp chiếu siêu rộng 1.42x + vang sâu điện ảnh"
+        case .vintageRadio: return "Chất âm đài FM/AM cổ điển ấm áp (260Hz – 3.6kHz)"
         }
     }
 
@@ -185,6 +223,11 @@ enum AudioVibeMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .remix: return "sparkles"
         case .drill: return "bolt.fill"
         case .bassBoosted: return "speaker.wave.3.fill"
+        case .vinahouse: return "dial.high.fill"
+        case .phonk: return "flame.fill"
+        case .vocalStudio: return "mic.fill"
+        case .cinemaDolby: return "film.fill"
+        case .vintageRadio: return "radio.fill"
         }
     }
 }
@@ -224,8 +267,13 @@ enum AmbientBeatLayer: String, Codable, CaseIterable, Identifiable, Sendable {
 
 enum AudioPlayerTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     case appleMusic
-    case spotify
     case vinyl
+    case cdCrystal
+    case airpods
+    case musicPlayer
+    case cassette
+    case hifiSpeaker
+    case spotify
     case lmp
     case everPlay
 
@@ -233,30 +281,60 @@ enum AudioPlayerTemplate: String, Codable, CaseIterable, Identifiable, Sendable 
 
     var title: String {
         switch self {
-        case .appleMusic: return "Apple Music"
-        case .spotify: return "Spotify"
-        case .vinyl: return "Đĩa than 120Hz"
-        case .lmp: return "LMP Minimal"
+        case .appleMusic: return "Cơ bản · Bìa Album"
+        case .vinyl: return "Đĩa 1 · Đĩa Than"
+        case .cdCrystal: return "Đĩa 2 · CD Pha Lê"
+        case .airpods: return "AirPods Spatial"
+        case .musicPlayer: return "Máy Phát Nhạc DAP"
+        case .cassette: return "Băng Cassette"
+        case .hifiSpeaker: return "Loa Hi-Fi Studio"
+        case .spotify: return "Thẻ Lời Nổi"
+        case .lmp: return "LMP Audiophile"
         case .everPlay: return "EverPlay Studio"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .appleMusic: return "Bìa"
+        case .vinyl: return "Đĩa 1"
+        case .cdCrystal: return "Đĩa 2"
+        case .airpods: return "AirPods"
+        case .musicPlayer: return "Máy nhạc"
+        case .cassette: return "Cassette"
+        case .hifiSpeaker: return "Loa"
+        case .spotify: return "Thẻ lời"
+        case .lmp: return "LMP"
+        case .everPlay: return "Studio"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .appleMusic: return "Bìa album lớn co giãn vật lý, điều khiển tinh gọn chuẩn iOS"
-        case .spotify: return "Ảnh bìa rực rỡ kèm thẻ lời bài hát nổi ngay dưới thanh phát"
-        case .vinyl: return "Đĩa than xoay mượt 120fps kèm cần kim & lời nửa màn hình"
-        case .lmp: return "Tối giản Audiophile · nhãn chuẩn âm thanh & dải lời tinh tế"
-        case .everPlay: return "Sóng nhạc thời gian thực & nút bật nhanh Lo-Fi / 8D / Drill"
+        case .appleMusic: return "Bìa album tối giản, gọn gàng, co giãn mượt chuẩn iOS"
+        case .vinyl: return "Đĩa than cổ điển xoay 120Hz kèm tay cần kim vật lý"
+        case .cdCrystal: return "Đĩa CD/MiniDisc trong suốt ánh cầu vồng xoay mượt 120Hz"
+        case .airpods: return "Hộp AirPods mở nắp động + sóng âm Spatial nhảy theo nhạc"
+        case .musicPlayer: return "Máy nghe nhạc iPod / DAP kim loại kèm vòng xoay bấm thật"
+        case .cassette: return "Băng từ Walkman 2 cuộn quay đồng bộ theo tiến độ bài hát"
+        case .hifiSpeaker: return "Loa kiểm âm phòng thu có màng bass rung thật theo nhịp"
+        case .spotify: return "Ảnh bìa kèm thẻ lời đồng bộ nổi ngay trên màn hình"
+        case .lmp: return "Tối giản Audiophile · nhãn chuẩn âm thanh & câu hát hiện tại"
+        case .everPlay: return "Cột sóng nhạc 16 dải thời gian thực & nút bật nhanh FX"
         }
     }
 
     var symbol: String {
         switch self {
-        case .appleMusic: return "music.note.house.fill"
-        case .spotify: return "waveform.circle.fill"
+        case .appleMusic: return "square.stack.fill"
         case .vinyl: return "opticaldisc.fill"
-        case .lmp: return "hifispeaker.fill"
+        case .cdCrystal: return "opticaldisc"
+        case .airpods: return "airpodspro"
+        case .musicPlayer: return "ipod"
+        case .cassette: return "recordingtape"
+        case .hifiSpeaker: return "hifispeaker.fill"
+        case .spotify: return "text.quote"
+        case .lmp: return "waveform.circle.fill"
         case .everPlay: return "slider.horizontal.below.square.filled.and.square"
         }
     }
@@ -271,28 +349,113 @@ struct AudioDiagnosticEntry: Identifiable, Sendable {
 
 enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case blurredArtwork
+    case hollowGradient
+    case matrixRain
     case metallicSilk
+    case auroraHalo
     case fluidMesh
-    case solidHSB
     case personalPhoto
+    case solidHSB
 
     var id: String { rawValue }
     var symbol: String {
         switch self {
         case .blurredArtwork: return "photo.artframe"
+        case .hollowGradient: return "circle.dashed"
+        case .matrixRain: return "chevron.left.forwardslash.chevron.right"
         case .metallicSilk: return "sparkles"
+        case .auroraHalo: return "moon.stars.fill"
         case .fluidMesh: return "water.waves"
-        case .solidHSB: return "paintpalette"
         case .personalPhoto: return "photo.on.rectangle"
+        case .solidHSB: return "paintpalette"
         }
     }
     var title: String {
         switch self {
         case .blurredArtwork: return "Ảnh bìa mờ nhẹ"
+        case .hollowGradient: return "Hollow Gradient"
+        case .matrixRain: return "Matrix Rain"
         case .metallicSilk: return "Lụa Ánh Kim"
+        case .auroraHalo: return "Cực Quang"
         case .fluidMesh: return "Sóng màu 120fps"
+        case .personalPhoto: return "Ảnh tự chọn"
         case .solidHSB: return "Đơn sắc HSB"
-        case .personalPhoto: return "Ảnh cá nhân"
+        }
+    }
+}
+
+enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case standard
+    case fullScreenFlow
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return "Bình thường"
+        case .fullScreenFlow: return "Toàn màn hình"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .standard: return "text.alignleft"
+        case .fullScreenFlow: return "arrow.up.left.and.arrow.down.right"
+        }
+    }
+}
+
+enum AudioEffectPalette: String, Codable, CaseIterable, Identifiable, Sendable {
+    case albumAuto
+    case matrixEmerald
+    case cyberViolet
+    case champagneGold
+    case iceCyan
+    case rosePlasma
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .albumAuto: return "Theo bìa nhạc"
+        case .matrixEmerald: return "Matrix Xanh"
+        case .cyberViolet: return "Tím Hollow"
+        case .champagneGold: return "Vàng Ánh Kim"
+        case .iceCyan: return "Băng Lam"
+        case .rosePlasma: return "Hồng Plasma"
+        }
+    }
+
+    var primaryHex: String {
+        switch self {
+        case .albumAuto: return "#22D3EE"
+        case .matrixEmerald: return "#00FF66"
+        case .cyberViolet: return "#A855F7"
+        case .champagneGold: return "#F5D08A"
+        case .iceCyan: return "#38BDF8"
+        case .rosePlasma: return "#F472B6"
+        }
+    }
+
+    var secondaryHex: String {
+        switch self {
+        case .albumAuto: return "#6366F1"
+        case .matrixEmerald: return "#10B981"
+        case .cyberViolet: return "#EC4899"
+        case .champagneGold: return "#D97706"
+        case .iceCyan: return "#818CF8"
+        case .rosePlasma: return "#C084FC"
+        }
+    }
+
+    var tertiaryHex: String {
+        switch self {
+        case .albumAuto: return "#38BDF8"
+        case .matrixEmerald: return "#A7F3D0"
+        case .cyberViolet: return "#38BDF8"
+        case .champagneGold: return "#FEF3C7"
+        case .iceCyan: return "#E0F2FE"
+        case .rosePlasma: return "#FB7185"
         }
     }
 }
@@ -1874,5 +2037,79 @@ enum FastEmbeddedLyricReader {
         return Int(data[i]) | (Int(data[i + 1]) << 8) | (Int(data[i + 2]) << 16) | (Int(data[i + 3]) << 24)
     }
 }
+
+extension LyricParser {
+    /// Exact O(log n) active lyric index lookup synchronized with playback time.
+    /// Returns `-1` during instrumental intros before the first lyric line starts so line 0 never highlights prematurely.
+    static func activeLineIndex(in lines: [LyricLine], at seconds: Double, visualLead: Double = 0.04) -> Int {
+        guard !lines.isEmpty else { return -1 }
+        let t = seconds + visualLead
+        if t < lines[0].time - 0.12 {
+            return -1
+        }
+        var lo = 0
+        var hi = lines.count - 1
+        var best = 0
+        while lo <= hi {
+            let mid = (lo + hi) >> 1
+            if lines[mid].time <= t {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
+    }
+}
+
+/// Persists user-picked custom player background and custom cover images cleanly inside Application Support.
+enum PlayerCustomArtStore {
+    private static func folderURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = base.appendingPathComponent("Meine/CustomPlayerArt", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func safeKey(_ raw: String) -> String {
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func backdropURL() -> URL {
+        folderURL().appendingPathComponent("player_backdrop.jpg")
+    }
+
+    static func coverURL(for trackID: String) -> URL {
+        folderURL().appendingPathComponent("cover_\(safeKey(trackID)).jpg")
+    }
+
+    static func saveBackdropData(_ data: Data) {
+        try? data.write(to: backdropURL(), options: .atomic)
+    }
+
+    static func loadBackdropData() -> Data? {
+        try? Data(contentsOf: backdropURL())
+    }
+
+    static func clearBackdrop() {
+        try? FileManager.default.removeItem(at: backdropURL())
+    }
+
+    static func saveCoverData(_ data: Data, for trackID: String) {
+        try? data.write(to: coverURL(for: trackID), options: .atomic)
+    }
+
+    static func loadCoverData(for trackID: String) -> Data? {
+        try? Data(contentsOf: coverURL(for: trackID))
+    }
+
+    static func clearCover(for trackID: String) {
+        try? FileManager.default.removeItem(at: coverURL(for: trackID))
+    }
+}
+
 
 

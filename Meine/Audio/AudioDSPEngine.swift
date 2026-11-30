@@ -915,6 +915,11 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         case .remix: vibeBoostDB = 4.8
         case .drill: vibeBoostDB = 6.8
         case .bassBoosted: vibeBoostDB = 5.8
+        case .vinahouse: vibeBoostDB = 6.2
+        case .phonk: vibeBoostDB = 6.6
+        case .vocalStudio: vibeBoostDB = 3.6
+        case .cinemaDolby: vibeBoostDB = 4.2
+        case .vintageRadio: vibeBoostDB = 2.0
         }
         let widthDB: Double = p.stereoWidth > 1.05 ? Double(p.stereoWidth - 1.0) * 3.0 : 0
         let totalPositiveBoost = maxEQBoost + bassDB * 0.85 + vibeBoostDB * 0.85 + widthDB
@@ -1044,6 +1049,46 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 145, gainDB: 1.8, q: 1.05)
             vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 145, gainDB: 1.8, q: 1.05)
             vibeFilter3L.setIdentity(); vibeFilter3R.setIdentity()
+        case .vinahouse:
+            // Punchy Vietnamese club kick (115Hz chest slam + 68Hz sub body + clean 420Hz dip + 11kHz shimmer)
+            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 88, gainDB: 6.2, slope: 0.86)
+            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 88, gainDB: 6.2, slope: 0.86)
+            vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 420, gainDB: -2.6, q: 1.05)
+            vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 420, gainDB: -2.6, q: 1.05)
+            vibeFilter3L.configureHighShelf(sampleRate: sr, frequency: 10800, gainDB: 3.4, slope: 0.82)
+            vibeFilter3R.configureHighShelf(sampleRate: sr, frequency: 10800, gainDB: 3.4, slope: 0.82)
+        case .phonk:
+            // Memphis drift Phonk: heavy 82Hz 808 + gritty 1.65kHz cowbell bite + dark 8.2kHz tape warmth
+            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 82, gainDB: 7.4, slope: 0.88)
+            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 82, gainDB: 7.4, slope: 0.88)
+            vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 1650, gainDB: 3.2, q: 1.20)
+            vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 1650, gainDB: 3.2, q: 1.20)
+            vibeFilter3L.configureLowPass(sampleRate: sr, frequency: 8200, q: 0.70)
+            vibeFilter3R.configureLowPass(sampleRate: sr, frequency: 8200, q: 0.70)
+        case .vocalStudio:
+            // Crystal-clear studio vocals & acoustic guitars: cut 185Hz mud + lift 2.9kHz presence + 11.5kHz air
+            vibeFilter1L.configurePeaking(sampleRate: sr, frequency: 185, gainDB: -2.6, q: 0.95)
+            vibeFilter1R.configurePeaking(sampleRate: sr, frequency: 185, gainDB: -2.6, q: 0.95)
+            vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 2900, gainDB: 3.8, q: 1.05)
+            vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 2900, gainDB: 3.8, q: 1.05)
+            vibeFilter3L.configureHighShelf(sampleRate: sr, frequency: 11500, gainDB: 2.8, slope: 0.80)
+            vibeFilter3R.configureHighShelf(sampleRate: sr, frequency: 11500, gainDB: 2.8, slope: 0.80)
+        case .cinemaDolby:
+            // Expansive cinema soundstage: warm 85Hz sub extension + 3.4kHz dialogue clarity + airy 12kHz sheen
+            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 85, gainDB: 4.0, slope: 0.84)
+            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 85, gainDB: 4.0, slope: 0.84)
+            vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 3400, gainDB: 2.0, q: 1.10)
+            vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 3400, gainDB: 2.0, q: 1.10)
+            vibeFilter3L.configureHighShelf(sampleRate: sr, frequency: 12000, gainDB: 2.2, slope: 0.82)
+            vibeFilter3R.configureHighShelf(sampleRate: sr, frequency: 12000, gainDB: 2.2, slope: 0.82)
+        case .vintageRadio:
+            // Warm nostalgic AM/FM table radio bandpass (260Hz HPF + 3.6kHz LPF + 1.2kHz body)
+            vibeFilter1L.configureHighPass(sampleRate: sr, frequency: 260, q: 0.72)
+            vibeFilter1R.configureHighPass(sampleRate: sr, frequency: 260, q: 0.72)
+            vibeFilter2L.configureLowPass(sampleRate: sr, frequency: 3600, q: 0.72)
+            vibeFilter2R.configureLowPass(sampleRate: sr, frequency: 3600, q: 0.72)
+            vibeFilter3L.configurePeaking(sampleRate: sr, frequency: 1200, gainDB: 2.4, q: 0.90)
+            vibeFilter3R.configurePeaking(sampleRate: sr, frequency: 1200, gainDB: 2.4, q: 0.90)
         }
     }
 
@@ -1077,14 +1122,31 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         let useSubsonicGuard = useEQ || useBass || useVibe
         let use8D = p.spatialMode == .eightD
         let targetReverb: Float = {
-            if p.spatialMode == .concertHall { return max(p.reverbMix, 0.42) }
-            if p.spatialMode == .eightD { return max(p.reverbMix, 0.14) }
-            return p.reverbMix
+            var mix = p.reverbMix
+            switch p.spatialMode {
+            case .normal: break
+            case .eightD: mix = max(mix, 0.14)
+            case .concertHall: mix = max(mix, 0.42)
+            case .stadiumLive: mix = max(mix, 0.54)
+            case .intimateStudio: mix = max(mix, 0.18)
+            }
+            if p.vibeMode == .cinemaDolby {
+                mix = max(mix, 0.22)
+            }
+            return min(mix, 0.76)
         }()
         let targetAmbient: Float = p.ambientLayer != .none ? p.ambientLevel : 0
         let targetPreamp = autoPreampTarget
         let targetGain = p.outputGain
-        let targetWidth: Float = p.vibeMode == .remix ? max(p.stereoWidth, 1.28) : p.stereoWidth
+        let targetWidth: Float = {
+            var w = p.stereoWidth
+            if p.vibeMode == .remix { w = max(w, 1.28) }
+            else if p.vibeMode == .vinahouse { w = max(w, 1.32) }
+            else if p.vibeMode == .cinemaDolby { w = max(w, 1.42) }
+            else if p.vibeMode == .vintageRadio { w = min(w, 0.55) }
+            if p.spatialMode == .stadiumLive { w = max(w, 1.34) }
+            return w
+        }()
         let sr = max(sampleRate, 8000)
 
         if !smootherInitialized {
@@ -1147,8 +1209,16 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             }
 
             if smoothedReverb > 0.005 {
-                let fb: Float = p.spatialMode == .concertHall ? 0.84 : 0.80
-                hallReverb.process(left: &l, right: &r, wetMix: smoothedReverb, roomFeedback: fb, damping: 0.38)
+                let fb: Float = {
+                    switch p.spatialMode {
+                    case .stadiumLive: return 0.87
+                    case .concertHall: return 0.84
+                    case .intimateStudio: return 0.70
+                    default: return 0.80
+                    }
+                }()
+                let damp: Float = p.spatialMode == .intimateStudio ? 0.50 : 0.38
+                hallReverb.process(left: &l, right: &r, wetMix: smoothedReverb, roomFeedback: fb, damping: damp)
             }
 
             if smoothedAmbient > 0.005 && p.ambientLayer != .none {
@@ -1421,6 +1491,7 @@ enum StreamingAudioTapBridge {
 
 final class AudioRingBufferCore: @unchecked Sendable {
     let sampleRate: Double
+    let fileSampleRate: Double
     let totalFrames: AVAudioFramePosition
     let duration: Double
     let processor: MeineAudioDSPProcessor
@@ -1444,10 +1515,10 @@ final class AudioRingBufferCore: @unchecked Sendable {
     private var didFinishFlag: Bool = false
     private var currentPlayedFrame: AVAudioFramePosition = 0
     private var seekGeneration: UInt64 = 0
-    private var pendingSeekFrame: AVAudioFramePosition? = nil
+    private var pendingSeekSeconds: Double? = nil
     private var closed: Bool = false
 
-    // Optional A–B trim loop bounds
+    // Optional A–B trim loop bounds (expressed in processingFormat frames)
     private var loopStartFrame: AVAudioFramePosition = 0
     private var loopEndFrame: AVAudioFramePosition = 0
     private var loopEnabled: Bool = false
@@ -1479,15 +1550,24 @@ final class AudioRingBufferCore: @unchecked Sendable {
     private var deckBFracCursor: Double = 0
     private var deckBValidFrames: Int = 0
 
-    init(url: URL, processor: MeineAudioDSPProcessor) throws {
+    init(url: URL, processor: MeineAudioDSPProcessor, exactDuration: Double? = nil) throws {
         let f = try AVAudioFile(forReading: url)
         guard f.length > 0 else {
             throw NSError(domain: "MeineAudio", code: -1, userInfo: [NSLocalizedDescriptionKey: "Tệp âm thanh trống"])
         }
         self.fileA = f
-        self.sampleRate = max(8000, f.processingFormat.sampleRate)
-        self.totalFrames = f.length
-        self.duration = Double(f.length) / self.sampleRate
+        let procSR = max(8000, f.processingFormat.sampleRate)
+        let rawFileSR = f.fileFormat.sampleRate > 0 ? max(8000, f.fileFormat.sampleRate) : procSR
+        self.sampleRate = procSR
+        self.fileSampleRate = rawFileSR
+        // Prefer AVURLAsset exact duration (accurate on VBR MP3 & HE-AAC where AVAudioFile.length can drift!)
+        let fileEstimatedDuration = Double(f.length) / rawFileSR
+        if let exactDuration, exactDuration.isFinite, exactDuration > 0.5 {
+            self.duration = exactDuration
+        } else {
+            self.duration = max(0.1, fileEstimatedDuration)
+        }
+        self.totalFrames = max(1, AVAudioFramePosition((self.duration * procSR).rounded()))
         self.processor = processor
 
         self.ringCap = max(65_536, Int(self.sampleRate * 3.0))
@@ -1512,20 +1592,33 @@ final class AudioRingBufferCore: @unchecked Sendable {
         lock.deallocate()
     }
 
+    private func fileFramePosition(forSeconds seconds: Double) -> AVAudioFramePosition {
+        let clamped = min(max(0, seconds), max(duration - 0.02, 0))
+        let maxFileFrame = max(0, fileA.length - 1)
+        let fileDur = Double(fileA.length) / fileSampleRate
+        // If AVAudioFile.length matches real duration closely, map directly via fileSampleRate;
+        // on VBR MP3 where fileA.length diverges from AVURLAsset duration, map proportionally so seeks hit the right section!
+        if abs(fileDur - duration) > 1.5 && duration > 1.0 {
+            let ratio = clamped / duration
+            return min(max(0, AVAudioFramePosition((ratio * Double(fileA.length)).rounded())), maxFileFrame)
+        }
+        return min(max(0, AVAudioFramePosition((clamped * fileSampleRate).rounded())), maxFileFrame)
+    }
+
     /// Prefills initial ~0.5s synchronously (call OFF MainActor) and launches the persistent decode loop.
     func startDecodeWorker(initialSeconds: Double) {
         let clamped = min(max(0, initialSeconds), max(duration - 0.02, 0))
-        let startFrame = min(max(0, AVAudioFramePosition(clamped * sampleRate)), max(0, totalFrames - 1))
+        let startProcFrame = min(max(0, AVAudioFramePosition((clamped * sampleRate).rounded())), max(0, totalFrames - 1))
 
         os_unfair_lock_lock(lock)
         readPosA = 0; writePosA = 0; availA = 0
         readPosB = 0; writePosB = 0; availB = 0
         eofDecodedA = false
         didFinishFlag = false
-        currentPlayedFrame = startFrame
+        currentPlayedFrame = startProcFrame
         os_unfair_lock_unlock(lock)
 
-        fileA.framePosition = startFrame
+        fileA.framePosition = fileFramePosition(forSeconds: clamped)
         let chunkFrames: AVAudioFrameCount = 4096
         if let pcmA = AVAudioPCMBuffer(pcmFormat: fileA.processingFormat, frameCapacity: chunkFrames) {
             fillDeckA(using: pcmA, maxFrames: Int(sampleRate * 0.5))
@@ -1554,11 +1647,11 @@ final class AudioRingBufferCore: @unchecked Sendable {
     }
 
     func seek(to seconds: Double) {
-        let clamped = min(max(0, seconds), max(duration - 0.02, 0))
-        let targetFrame = min(max(0, AVAudioFramePosition(clamped * sampleRate)), max(0, totalFrames - 1))
+        let clamped = min(max(0, seconds), max(effectiveDuration() - 0.02, 0))
+        let targetProcFrame = max(0, AVAudioFramePosition((clamped * sampleRate).rounded()))
         os_unfair_lock_lock(lock)
         seekGeneration &+= 1
-        pendingSeekFrame = targetFrame
+        pendingSeekSeconds = clamped
         readPosA = 0; writePosA = 0; availA = 0
         eofDecodedA = false
         didFinishFlag = false
@@ -1575,7 +1668,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
             pendingDeckBChange = true
             readPosB = 0; writePosB = 0; availB = 0
         }
-        currentPlayedFrame = targetFrame
+        currentPlayedFrame = targetProcFrame
         os_unfair_lock_unlock(lock)
         wakeSemaphore.signal()
     }
@@ -1677,11 +1770,21 @@ final class AudioRingBufferCore: @unchecked Sendable {
         return (done, elapsed)
     }
 
-    func currentSeconds() -> Double {
+    func effectiveDuration() -> Double {
         os_unfair_lock_lock(lock)
         let f = currentPlayedFrame
         os_unfair_lock_unlock(lock)
-        return min(duration, Double(f) / sampleRate)
+        return max(duration, Double(f) / sampleRate)
+    }
+
+    func currentSeconds(latencyCompensationSeconds: Double = 0) -> Double {
+        os_unfair_lock_lock(lock)
+        let f = currentPlayedFrame
+        let playingNow = isPlayingFlag
+        os_unfair_lock_unlock(lock)
+        let rawSec = Double(f) / sampleRate
+        let compensated = playingNow ? max(0, rawSec - max(0, latencyCompensationSeconds)) : rawSec
+        return min(max(duration, rawSec), compensated)
     }
 
     func consumeDidFinish() -> Bool {
@@ -1701,8 +1804,8 @@ final class AudioRingBufferCore: @unchecked Sendable {
         while true {
             os_unfair_lock_lock(lock)
             let isClosed = closed
-            let seekTarget = pendingSeekFrame
-            pendingSeekFrame = nil
+            let seekSec = pendingSeekSeconds
+            pendingSeekSeconds = nil
             let deckBChange = pendingDeckBChange
             pendingDeckBChange = false
             let nextDeckBURL = pendingDeckBURL
@@ -1715,10 +1818,11 @@ final class AudioRingBufferCore: @unchecked Sendable {
                 applyDeckBChangeOnWorker(url: nextDeckBURL, offsetSeconds: nextDeckBOffset)
             }
 
-            if let target = seekTarget {
-                fileA.framePosition = target
+            if let seekSec {
+                fileA.framePosition = fileFramePosition(forSeconds: seekSec)
                 if let fb = fileB, fb.length > 0 {
-                    let bStart = AVAudioFramePosition((Double(target) / sampleRate + nextDeckBOffset) * fb.processingFormat.sampleRate) % fb.length
+                    let fbSR = fb.fileFormat.sampleRate > 0 ? fb.fileFormat.sampleRate : fb.processingFormat.sampleRate
+                    let bStart = AVAudioFramePosition((seekSec + nextDeckBOffset) * fbSR) % fb.length
                     fb.framePosition = max(0, bStart)
                     deckBValidFrames = 0
                     deckBFracCursor = 0
@@ -1730,8 +1834,8 @@ final class AudioRingBufferCore: @unchecked Sendable {
             fillDeckB()
 
             os_unfair_lock_lock(lock)
-            let idlePaused = !closed && !isPlayingFlag && pendingSeekFrame == nil && !pendingDeckBChange
-            let hasImmediateWork = closed || pendingSeekFrame != nil || pendingDeckBChange
+            let idlePaused = !closed && !isPlayingFlag && pendingSeekSeconds == nil && !pendingDeckBChange
+            let hasImmediateWork = closed || pendingSeekSeconds != nil || pendingDeckBChange
             os_unfair_lock_unlock(lock)
 
             if hasImmediateWork { continue }
@@ -1766,7 +1870,8 @@ final class AudioRingBufferCore: @unchecked Sendable {
             os_unfair_lock_unlock(lock)
             return
         }
-        let bStart = AVAudioFramePosition(max(0, offsetSeconds) * opened.processingFormat.sampleRate) % opened.length
+        let fbSR = opened.fileFormat.sampleRate > 0 ? opened.fileFormat.sampleRate : opened.processingFormat.sampleRate
+        let bStart = AVAudioFramePosition(max(0, offsetSeconds) * fbSR) % opened.length
         opened.framePosition = max(0, bStart)
         fileB = opened
         deckBScratch = AVAudioPCMBuffer(pcmFormat: opened.processingFormat, frameCapacity: 8192)
@@ -1778,7 +1883,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
         while true {
             os_unfair_lock_lock(lock)
-            let stopNow = closed || pendingSeekFrame != nil
+            let stopNow = closed || pendingSeekSeconds != nil
             let freeA = ringCap - availA
             let isLoop = loopEnabled
             let lStart = loopStartFrame
@@ -1789,21 +1894,21 @@ final class AudioRingBufferCore: @unchecked Sendable {
             if stopNow || freeA < Int(chunkFrames) { return }
             if let limit = maxFrames, decodedTotal >= limit { return }
 
-            let activeEnd = isLoop ? min(lEnd, fileA.length) : fileA.length
-            let remaining = activeEnd - fileA.framePosition
-            if remaining <= 0 {
-                if isLoop {
-                    fileA.framePosition = min(lStart, max(0, fileA.length - 1))
+            let toRead: AVAudioFrameCount
+            if isLoop {
+                let loopEndFile = fileFramePosition(forSeconds: Double(lEnd) / sampleRate)
+                let loopStartFile = fileFramePosition(forSeconds: Double(lStart) / sampleRate)
+                let remaining = loopEndFile - fileA.framePosition
+                if remaining <= 0 {
+                    fileA.framePosition = min(loopStartFile, max(0, fileA.length - 1))
                     continue
-                } else {
-                    os_unfair_lock_lock(lock)
-                    if seekGeneration == gen { eofDecodedA = true }
-                    os_unfair_lock_unlock(lock)
-                    return
                 }
+                toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkFrames), remaining))
+            } else {
+                // Decode directly until true codec EOF so underestimated VBR MP3 fileA.length NEVER truncates playback!
+                toRead = chunkFrames
             }
 
-            let toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkFrames), remaining))
             pcm.frameLength = 0
             do {
                 try fileA.read(into: pcm, frameCount: toRead)
@@ -1816,6 +1921,11 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
             let count = Int(pcm.frameLength)
             guard count > 0, let channels = pcm.floatChannelData else {
+                if isLoop {
+                    let loopStartFile = fileFramePosition(forSeconds: Double(lStart) / sampleRate)
+                    fileA.framePosition = min(loopStartFile, max(0, fileA.length - 1))
+                    continue
+                }
                 os_unfair_lock_lock(lock)
                 if seekGeneration == gen { eofDecodedA = true }
                 os_unfair_lock_unlock(lock)
@@ -2036,7 +2146,7 @@ final class AudioRingBufferCore: @unchecked Sendable {
                 currentPlayedFrame = loopStartFrame + ((currentPlayedFrame - loopStartFrame) % max(1, loopEndFrame - loopStartFrame))
             }
         } else {
-            currentPlayedFrame = min(totalFrames, currentPlayedFrame + AVAudioFramePosition(toCopyA))
+            currentPlayedFrame += AVAudioFramePosition(toCopyA)
         }
 
         let needsRefillA = availA < (ringCap / 2) && !eofDecodedA

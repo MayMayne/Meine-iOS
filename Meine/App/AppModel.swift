@@ -168,6 +168,9 @@ final class AppModel {
     var audioAmbientLevel: Float = 0.35
     var audioPlayerTemplate: AudioPlayerTemplate = .appleMusic
     var audioBackdropMode: AudioBackdropMode = .blurredArtwork
+    var audioLyricDisplayStyle: LyricDisplayStyle = .standard
+    var audioEffectPalette: AudioEffectPalette = .albumAuto
+    var audioLyricOffset: Double = 0
     var audioAutomixEnabled: Bool = false
     var audioAutomixDuration: Double = 7.0
     var lyricTranslationLanguage: LyricTranslationLanguage = .vi
@@ -399,9 +402,9 @@ final class AppModel {
         let info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist ?? track.subtitle,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: audioEngine.seconds,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: audioEngine.effectiveAudioSeconds,
             MPMediaItemPropertyPlaybackDuration: audioEngine.duration,
-            MPNowPlayingInfoPropertyPlaybackRate: audioEngine.playing ? Double(audioSpeedPreset.varispeedRate) : 0.0
+            MPNowPlayingInfoPropertyPlaybackRate: audioEngine.playing ? Double(audioEngine.effectiveVarispeedRate) : 0.0
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
@@ -1401,6 +1404,9 @@ final class AppModel {
             if let vibe = blob.audioVibeMode { audioVibeMode = vibe }
             if let tpl = blob.audioPlayerTemplate { audioPlayerTemplate = tpl }
             if let bg = blob.audioBackdropMode { audioBackdropMode = bg }
+            if let lds = blob.audioLyricDisplayStyle { audioLyricDisplayStyle = lds }
+            if let ep = blob.audioEffectPalette { audioEffectPalette = ep }
+            if let lo = blob.audioLyricOffset { audioLyricOffset = min(max(lo, -5.0), 5.0) }
             if let savedBands = blob.audioBands, savedBands.count == 10 { audioBands = savedBands }
             if let savedBass = blob.audioBassBoost { audioBassBoost = savedBass }
             if let am = blob.audioAutomixEnabled { audioAutomixEnabled = am }
@@ -1528,6 +1534,9 @@ final class AppModel {
             audioVibeMode: audioVibeMode,
             audioPlayerTemplate: audioPlayerTemplate,
             audioBackdropMode: audioBackdropMode,
+            audioLyricDisplayStyle: audioLyricDisplayStyle,
+            audioEffectPalette: audioEffectPalette,
+            audioLyricOffset: audioLyricOffset,
             audioBands: audioBands,
             audioBassBoost: audioBassBoost,
             audioAutomixEnabled: audioAutomixEnabled,
@@ -1649,6 +1658,9 @@ struct LibraryBlob: Codable {
     var audioVibeMode: AudioVibeMode?
     var audioPlayerTemplate: AudioPlayerTemplate?
     var audioBackdropMode: AudioBackdropMode?
+    var audioLyricDisplayStyle: LyricDisplayStyle?
+    var audioEffectPalette: AudioEffectPalette?
+    var audioLyricOffset: Double?
     var audioBands: [Float]?
     var audioBassBoost: Float?
     var audioAutomixEnabled: Bool?

@@ -75,21 +75,30 @@ struct AudioPlayerView: View {
     @State private var automixArmedTrackID: String?
     @State private var scrubPreview: Double?
     @State private var sleepLeftText: String?
+    @State private var lastSleepTick = Date.distantPast
 
-    // Player Template, Lyric & Backdrop display
+    // Player Template, 2-Mode Lyrics & Custom Backdrop display
     @State private var playerTemplate: AudioPlayerTemplate = .appleMusic
     @State private var lyricsFull = false
+    @State private var lyricViewStyle: LyricDisplayStyle = .standard
+    @State private var showFullScreenExitHint = false
+    @State private var fullScreenHintTask: Task<Void, Never>?
     @State private var showHalfLyrics = false
     @State private var lyricFontScale: Double = 1.0
+    @State private var lyricTimeOffset: Double = 0
     @State private var backdropMode: AudioBackdropMode = .blurredArtwork
+    @State private var effectPalette: AudioEffectPalette = .albumAuto
     @State private var customPhotoItem: PhotosPickerItem?
     @State private var customPhotoImage: UIImage?
+    @State private var customCoverItem: PhotosPickerItem?
+    @State private var customCoverImage: UIImage?
     @State private var artworkImage: UIImage?
     @State private var meshColors: [Color] = ArtworkColorExtractor.deterministicPalette(for: "meine")
     @State private var showQueue = false
     @State private var showPlayTip = false
     @State private var suppressPlayTap = false
     @State private var vinylClock = VinylRotationClock()
+    @Namespace private var lyricModeNS
 
     // Single Unified Modal Router (guarantees ZERO sibling .sheet collisions on iOS!)
     @State private var activeModal: AudioPlayerModal?
@@ -123,6 +132,7 @@ struct AudioPlayerView: View {
 
     private var engine: AudioPlaybackEngine { app.audioEngine }
     private var lyricsAreSynced: Bool { lyricSyncMode != .unsynced }
+    private var displayedArtwork: UIImage? { customCoverImage ?? artworkImage }
     private var queue: [CatalogItem] { queueEntries.map(\.item) }
     private var currentSourceID: SourceID {
         guard queueEntries.indices.contains(queueIndex) else { return sourceID }
@@ -134,94 +144,125 @@ struct AudioPlayerView: View {
             let isLandscape = geo.size.width > geo.size.height
             let contentWidth = max(geo.size.width - 44, 240)
 
-            VStack(spacing: 0) {
-                if lyricsFull {
-                    lyricsPinnedHeaderBar
-                        .padding(.bottom, 6)
+            ZStack {
+                if lyricsFull && lyricViewStyle == .fullScreenFlow {
+                    // MODE 2: Immersive Edge-to-Edge Full-Screen Continuous Lyrics — tap anywhere to return to player!
+                    ZStack(alignment: .bottom) {
+                        dynamicLyricsList(centered: true, fullScreenFlow: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if let lyricTranslationError {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(lyricTranslationError)
-                                .font(.caption)
-                                .foregroundStyle(stageInk)
-                                .lineLimit(2)
-                            Spacer()
-                            Button {
-                                self.lyricTranslationError = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(stageSecondaryInk)
-                            }
-                            .buttonStyle(.plain)
+                        if showFullScreenExitHint {
+                            Text("Chạm màn hình để về trình phát nhạc")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(stageInk.opacity(0.86))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .padding(.bottom, 18)
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                .allowsHitTesting(false)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .padding(.bottom, 6)
                     }
-
-                    dynamicLyricsList(centered: false)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    lyricsPinnedBottomBar
-                        .padding(.top, 8)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        closeFullLyrics()
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
                 } else {
-                    topChrome
+                    VStack(spacing: 0) {
+                        if lyricsFull {
+                            // MODE 1: Standard Interactive Lyrics View (with 1-tap Full-Screen Flow switch)
+                            lyricsPinnedHeaderBar
+                                .padding(.bottom, 6)
 
-                    if isLandscape {
-                        HStack(spacing: 22) {
-                            VStack(spacing: 12) {
-                                VinylTurntableStageView(
-                                    title: embeddedTitle ?? current.title,
-                                    subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                                    statusText: playbackStatusText,
-                                    artwork: artworkImage,
-                                    palette: meshColors,
-                                    discSize: 136,
-                                    isPlaying: engine.playing,
-                                    speedRate: engine.effectiveVarispeedRate,
-                                    rotationClock: vinylClock,
-                                    stageInk: stageInk,
-                                    secondaryInk: stageSecondaryInk,
-                                    accent: app.theme.primaryColor,
-                                    reduceMotion: reduceMotion
-                                ) {
-                                    openFullLyrics()
+                            if let lyricTranslationError {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                    Text(lyricTranslationError)
+                                        .font(.caption)
+                                        .foregroundStyle(stageInk)
+                                        .lineLimit(2)
+                                    Spacer()
+                                    Button {
+                                        self.lyricTranslationError = nil
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(stageSecondaryInk)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                timeline
-                                transport
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .padding(.bottom, 6)
                             }
-                            .frame(maxWidth: .infinity)
 
-                            Group {
-                                if showQueue {
-                                    queuePanel
-                                } else {
-                                    dynamicLyricsList(centered: false)
+                            dynamicLyricsList(centered: false, fullScreenFlow: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                            lyricsPinnedBottomBar
+                                .padding(.top, 8)
+                        } else {
+                            topChrome
+
+                            if isLandscape {
+                                HStack(spacing: 22) {
+                                    VStack(spacing: 12) {
+                                        VinylTurntableStageView(
+                                            title: embeddedTitle ?? current.title,
+                                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                                            statusText: playbackStatusText,
+                                            artwork: displayedArtwork,
+                                            palette: meshColors,
+                                            discSize: 136,
+                                            isPlaying: engine.playing,
+                                            speedRate: engine.effectiveVarispeedRate,
+                                            rotationClock: vinylClock,
+                                            stageInk: stageInk,
+                                            secondaryInk: stageSecondaryInk,
+                                            accent: app.theme.primaryColor,
+                                            reduceMotion: reduceMotion
+                                        ) {
+                                            openLyrics(style: lyricViewStyle)
+                                        }
+                                        timeline
+                                        transport
+                                    }
+                                    .frame(maxWidth: .infinity)
+
+                                    Group {
+                                        if showQueue {
+                                            queuePanel
+                                        } else {
+                                            dynamicLyricsList(centered: false, fullScreenFlow: false)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .padding(.vertical, 4)
+                            } else {
+                                stageView(availableWidth: contentWidth)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(.vertical, 4)
-                    } else {
-                        stageView(availableWidth: contentWidth)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
 
-                    VStack(spacing: 10) {
-                        if !isLandscape {
-                            timeline
-                            transport
+                            VStack(spacing: 10) {
+                                if !isLandscape {
+                                    timeline
+                                    transport
+                                }
+                                bottomChrome
+                            }
                         }
-                        bottomChrome
                     }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 10)
+                    .transition(.opacity)
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 10)
             .frame(width: geo.size.width, height: geo.size.height)
             .background {
                 backdropView(size: geo.size)
@@ -247,13 +288,38 @@ struct AudioPlayerView: View {
             if !nowPlaying { vinylClock.pause() }
         }
         .onChange(of: customPhotoItem) { _, picked in
+            guard let picked else { return }
             Task {
-                if let data = try? await picked?.loadTransferable(type: Data.self),
+                if let data = try? await picked.loadTransferable(type: Data.self),
                    let img = UIImage(data: data) {
+                    let jpeg = img.jpegData(compressionQuality: 0.86) ?? data
+                    await Task.detached(priority: .utility) {
+                        PlayerCustomArtStore.saveBackdropData(jpeg)
+                    }.value
                     customPhotoImage = img
                     backdropMode = .personalPhoto
                     app.audioBackdropMode = .personalPhoto
                     app.persistSoon()
+                    app.showHUD("Đã đổi ảnh nền trình phát")
+                }
+            }
+        }
+        .onChange(of: customCoverItem) { _, picked in
+            guard let picked else { return }
+            let trackID = current.id
+            let fallbackSeed = current.title
+            Task {
+                if let data = try? await picked.loadTransferable(type: Data.self),
+                   let img = UIImage(data: data) {
+                    let jpeg = img.jpegData(compressionQuality: 0.88) ?? data
+                    await Task.detached(priority: .utility) {
+                        PlayerCustomArtStore.saveCoverData(jpeg, for: trackID)
+                    }.value
+                    guard current.id == trackID else { return }
+                    customCoverImage = img
+                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                    updateNowPlaying()
+                    app.showHUD("Đã đổi ảnh bìa bài hát")
                 }
             }
         }
@@ -267,6 +333,7 @@ struct AudioPlayerView: View {
             dspCacheTask = nil
             automixPrepTask?.cancel()
             lyricTranslationTask?.cancel()
+            fullScreenHintTask?.cancel()
             translatingLyrics = false
             engine.preparingLocalDSP = false
             app.isAudioPlayerVisible = false
@@ -345,10 +412,13 @@ struct AudioPlayerView: View {
             let effectiveCrossfade = app.audioAutomixEnabled ? 0 : crossfade
             engine.tick(date: now, crossfade: effectiveCrossfade, replayGain: replayGainEnabled)
             engine.syncAutomixState()
-            applySleep(now: now)
-            let nextSleep = computeSleepLeft(now: now)
-            if nextSleep != sleepLeftText {
-                sleepLeftText = nextSleep
+            if now.timeIntervalSince(lastSleepTick) >= 0.25 {
+                lastSleepTick = now
+                applySleep(now: now)
+                let nextSleep = computeSleepLeft(now: now)
+                if nextSleep != sleepLeftText {
+                    sleepLeftText = nextSleep
+                }
             }
             if engine.needsAutoFallbackUpgrade && dspCacheTask == nil {
                 triggerLocalDSPFallbackUpgrade()
@@ -384,7 +454,7 @@ struct AudioPlayerView: View {
                 persist()
                 lastSaved = now
             }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 40_000_000) // 25 Hz millisecond-locked scrubber & lyrics sync
         }
     }
 
@@ -398,23 +468,24 @@ struct AudioPlayerView: View {
     private var lines: [LyricLine] { parsedLines }
 
     private var activeLine: Int {
-        let t = scrubPreview ?? engine.seconds
-        var idx = 0
-        for (offset, line) in lines.enumerated() where line.time <= t {
-            idx = offset
-        }
-        return idx
+        let livePos = (scrubPreview ?? engine.effectiveAudioSeconds) + lyricTimeOffset
+        return LyricParser.activeLineIndex(in: lines, at: livePos)
     }
 
     private var currentLyricText: String? {
-        guard lines.indices.contains(activeLine) else { return nil }
+        guard activeLine >= 0, lines.indices.contains(activeLine) else { return nil }
         return lines[activeLine].text
     }
 
     private var nextLyricText: String? {
         let nxt = activeLine + 1
-        guard lines.indices.contains(nxt) else { return nil }
+        guard nxt >= 0, lines.indices.contains(nxt) else { return nil }
         return lines[nxt].text
+    }
+
+    private var playbackProgress: Double {
+        let dur = max(engine.duration, 1.0)
+        return min(max((scrubPreview ?? engine.effectiveAudioSeconds) / dur, 0), 1)
     }
 
     private var stageInk: Color {
@@ -448,8 +519,7 @@ struct AudioPlayerView: View {
     private var activeDSPBadgeText: String? {
         var parts: [String] = []
         if app.audioAutomixEnabled { parts.append("AUTOMIX") }
-        if spatialMode == .eightD { parts.append("8D") }
-        else if spatialMode == .concertHall { parts.append("HALL") }
+        if spatialMode != .normal { parts.append(spatialMode.shortLabel) }
         if vibeMode != .none { parts.append(vibeMode.shortLabel) }
         if speedPreset != .normal {
             parts.append(String(format: "%.2gx", speedPreset.varispeedRate))
@@ -469,20 +539,73 @@ struct AudioPlayerView: View {
         return Array(list.prefix(3))
     }
 
-    private func openFullLyrics() {
+    private func openLyrics(style: LyricDisplayStyle? = nil) {
+        let targetStyle = style ?? lyricViewStyle
         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+            lyricViewStyle = targetStyle
             lyricsFull = true
+        }
+        if targetStyle == .fullScreenFlow {
+            scheduleFullScreenExitHint()
+        }
+    }
+
+    private func openFullLyrics() {
+        openLyrics(style: lyricViewStyle)
+    }
+
+    private func switchLyricStyle(to style: LyricDisplayStyle) {
+        HapticTap.selection()
+        app.audioLyricDisplayStyle = style
+        app.persistSoon()
+        withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.42, dampingFraction: 0.82)) {
+            lyricViewStyle = style
+            lyricsFull = true
+        }
+        if style == .fullScreenFlow {
+            scheduleFullScreenExitHint()
+        } else {
+            fullScreenHintTask?.cancel()
+            showFullScreenExitHint = false
+        }
+    }
+
+    private func scheduleFullScreenExitHint() {
+        fullScreenHintTask?.cancel()
+        showFullScreenExitHint = true
+        fullScreenHintTask = Task {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.55)) {
+                showFullScreenExitHint = false
+            }
         }
     }
 
     private func closeFullLyrics() {
         HapticTap.light()
+        fullScreenHintTask?.cancel()
+        showFullScreenExitHint = false
         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
             lyricsFull = false
         }
     }
 
-    // MARK: - 5 Strictly-Bounded Backdrops (Zero Layout Overflow on Any Aspect Ratio!)
+    // MARK: - 8 GPU-Accelerated & Custom Backdrops (Blurred Art, Hollow Gradient, Matrix Rain, Metallic Silk, Aurora, Photo...)
+
+    private func resolvedEffectTriColors() -> (Color, Color, Color) {
+        if effectPalette == .albumAuto {
+            let c0 = meshColors.indices.contains(0) ? meshColors[0] : Color(hex: "#22D3EE")
+            let c1 = meshColors.indices.contains(1) ? meshColors[1] : Color(hex: "#6366F1")
+            let c2 = meshColors.indices.contains(2) ? meshColors[2] : Color(hex: "#38BDF8")
+            return (c0, c1, c2)
+        }
+        return (
+            Color(hex: effectPalette.primaryHex),
+            Color(hex: effectPalette.secondaryHex),
+            Color(hex: effectPalette.tertiaryHex)
+        )
+    }
 
     @ViewBuilder
     private func backdropView(size: CGSize) -> some View {
@@ -494,10 +617,10 @@ struct AudioPlayerView: View {
             ZStack {
                 LinearGradient(colors: [c0, c1.opacity(0.65), c2], startPoint: .topLeading, endPoint: .bottomTrailing)
 
-                if let artworkImage {
+                if let art = displayedArtwork {
                     Color.clear
                         .overlay {
-                            Image(uiImage: artworkImage)
+                            Image(uiImage: art)
                                 .resizable()
                                 .scaledToFill()
                                 .scaleEffect(1.14)
@@ -522,6 +645,72 @@ struct AudioPlayerView: View {
             .ignoresSafeArea()
             .allowsHitTesting(false)
 
+        case .hollowGradient:
+            let (c0, c1, c2) = resolvedEffectTriColors()
+            if reduceMotion {
+                ZStack {
+                    Color(hex: "#05070E")
+                    RadialGradient(
+                        colors: [Color.clear, c0.opacity(0.35), c1.opacity(0.45)],
+                        center: .center,
+                        startRadius: min(size.width, size.height) * 0.24,
+                        endRadius: max(size.width, size.height) * 0.65
+                    )
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            } else {
+                GeometryReader { bgGeo in
+                    TimelineView(.animation(paused: !engine.playing)) { context in
+                        let elapsed = Float(context.date.timeIntervalSince(startTime))
+                        Rectangle()
+                            .fill(.black)
+                            .colorEffect(
+                                ShaderLibrary.meineHollowGradient(
+                                    .float2(Float(max(bgGeo.size.width, 1)), Float(max(bgGeo.size.height, 1))),
+                                    .float(elapsed),
+                                    .color(c0),
+                                    .color(c1),
+                                    .color(c2)
+                                )
+                            )
+                    }
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+
+        case .matrixRain:
+            let headCol: Color = effectPalette == .albumAuto ? Color(hex: "#B7FFCF") : Color(hex: effectPalette.tertiaryHex)
+            let trailCol: Color = effectPalette == .albumAuto ? Color(hex: "#00E65A") : Color(hex: effectPalette.primaryHex)
+            if reduceMotion {
+                LinearGradient(
+                    colors: [Color(hex: "#030B06"), trailCol.opacity(0.24), Color(hex: "#020604")],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            } else {
+                GeometryReader { bgGeo in
+                    TimelineView(.animation(paused: !engine.playing)) { context in
+                        let elapsed = Float(context.date.timeIntervalSince(startTime))
+                        Rectangle()
+                            .fill(.black)
+                            .colorEffect(
+                                ShaderLibrary.meineMatrixRain(
+                                    .float2(Float(max(bgGeo.size.width, 1)), Float(max(bgGeo.size.height, 1))),
+                                    .float(elapsed),
+                                    .color(headCol),
+                                    .color(trailCol)
+                                )
+                            )
+                    }
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+
         case .metallicSilk:
             let chosenFinish = app.theme.metallicFinish == .none ? .pearlOpal : app.theme.metallicFinish
             ZStack {
@@ -535,6 +724,33 @@ struct AudioPlayerView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
             .allowsHitTesting(false)
+
+        case .auroraHalo:
+            let (c0, c1, c2) = resolvedEffectTriColors()
+            if reduceMotion {
+                LinearGradient(colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            } else {
+                GeometryReader { bgGeo in
+                    TimelineView(.animation(paused: !engine.playing)) { context in
+                        let elapsed = Float(context.date.timeIntervalSince(startTime))
+                        Rectangle()
+                            .fill(.black)
+                            .colorEffect(
+                                ShaderLibrary.meineAuroraHalo(
+                                    .float2(Float(max(bgGeo.size.width, 1)), Float(max(bgGeo.size.height, 1))),
+                                    .float(elapsed),
+                                    .color(c0),
+                                    .color(c1),
+                                    .color(c2)
+                                )
+                            )
+                    }
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
 
         case .fluidMesh:
             let c0 = meshColors.indices.contains(0) ? meshColors[0] : Color(hex: "#16324F")
@@ -575,10 +791,10 @@ struct AudioPlayerView: View {
                             Image(uiImage: customPhotoImage)
                                 .resizable()
                                 .scaledToFill()
-                                .blur(radius: 5)
+                                .blur(radius: lyricsFull ? 10 : 4)
                         }
                         .clipped()
-                    Color.black.opacity(0.46)
+                    Color.black.opacity(lyricsFull ? 0.52 : 0.42)
                 } else {
                     LinearGradient(
                         colors: [Color(hex: "#1A2634"), Color(hex: "#0D131A")],
@@ -593,16 +809,16 @@ struct AudioPlayerView: View {
         }
     }
 
-    // MARK: - Pinned Full-Screen Lyrics Header & Bottom Controls (Effortless Exit + Format Switcher!)
+    // MARK: - Pinned Standard Lyrics Header & Bottom Controls (With 1-Tap Full-Screen Flow Mode!)
 
     private var lyricsPinnedHeaderBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Button {
                 closeFullLyrics()
             } label: {
                 HStack(spacing: 10) {
                     PlayerCoverArtView(
-                        artwork: artworkImage,
+                        artwork: displayedArtwork,
                         fallbackSymbol: current.symbol,
                         palette: meshColors,
                         size: 40,
@@ -627,7 +843,52 @@ struct AudioPlayerView: View {
 
             Spacer(minLength: 4)
 
+            // 1-Tap Switch to Full-Screen Continuous Lyrics Flow
+            Button {
+                switchLyricStyle(to: .fullScreenFlow)
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(stageInk)
+                    .frame(width: 44, height: 44)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Xem lời toàn màn hình chạy xuyên suốt")
+
             Menu {
+                Section("Kiểu hiển thị lời") {
+                    ForEach(LyricDisplayStyle.allCases) { style in
+                        Button {
+                            switchLyricStyle(to: style)
+                        } label: {
+                            if lyricViewStyle == style {
+                                Label(style.title, systemImage: "checkmark")
+                            } else {
+                                Label(style.title, systemImage: style.symbol)
+                            }
+                        }
+                    }
+                }
+                Section("Cân chỉnh nhịp lời (\(String(format: "%+.1fs", lyricTimeOffset)))") {
+                    Button {
+                        adjustLyricOffset(by: -0.2)
+                    } label: {
+                        Label("Sớm hơn 0.2 giây", systemImage: "backward")
+                    }
+                    Button {
+                        adjustLyricOffset(by: 0.2)
+                    } label: {
+                        Label("Muộn hơn 0.2 giây", systemImage: "forward")
+                    }
+                    if abs(lyricTimeOffset) > 0.01 {
+                        Button {
+                            setLyricOffset(0)
+                        } label: {
+                            Label("Đặt lại 0.0 giây", systemImage: "arrow.counterclockwise")
+                        }
+                    }
+                }
                 if !availableLyricOptions.isEmpty {
                     Section("Nguồn lời cho bài này (\(availableLyricOptions.count))") {
                         ForEach(availableLyricOptions) { opt in
@@ -684,11 +945,11 @@ struct AudioPlayerView: View {
                         .font(.system(.caption2, design: .monospaced).weight(.bold))
                 }
                 .foregroundStyle(stageInk)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 11)
                 .frame(minHeight: 44)
                 .background(.ultraThinMaterial, in: Capsule())
             }
-            .accessibilityLabel("Chọn định dạng lời & dịch AI")
+            .accessibilityLabel("Chọn định dạng lời, cân chỉnh & dịch AI")
 
             Button {
                 closeFullLyrics()
@@ -711,6 +972,17 @@ struct AudioPlayerView: View {
                     }
                 }
         )
+    }
+
+    private func adjustLyricOffset(by delta: Double) {
+        setLyricOffset(min(max(lyricTimeOffset + delta, -5.0), 5.0))
+    }
+
+    private func setLyricOffset(_ value: Double) {
+        let rounded = (value * 10.0).rounded() / 10.0
+        lyricTimeOffset = rounded
+        app.audioLyricOffset = rounded
+        app.persistSoon()
     }
 
     private var lyricsPinnedBottomBar: some View {
@@ -777,6 +1049,7 @@ struct AudioPlayerView: View {
                 } label: {
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                         .font(.headline.weight(.bold))
+                        .contentTransition(.symbolEffect(.replace))
                         .foregroundStyle(stageInverseInk)
                         .frame(width: 46, height: 46)
                         .background(stageInk, in: Circle())
@@ -785,7 +1058,7 @@ struct AudioPlayerView: View {
                 .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
 
                 IconButton(systemName: "text.quote", tooltip: "Thiệp trích dẫn lời nhạc") {
-                    sharePicks = lines.isEmpty ? [] : [activeLine]
+                    sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
                     activeModal = .share
                 }
             }
@@ -793,7 +1066,7 @@ struct AudioPlayerView: View {
         }
     }
 
-    // MARK: - Ergonomic Apple-HIG Top & Bottom Player Chrome
+    // MARK: - Basic, Clean Apple-HIG Top & Bottom Chrome with Smooth Animated Template Icons
 
     private var topChrome: some View {
         HStack(spacing: 6) {
@@ -802,41 +1075,35 @@ struct AudioPlayerView: View {
                 dismiss()
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
-            if let dspText = activeDSPBadgeText {
-                Button {
-                    HapticTap.light()
-                    activeModal = .audioMode
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(engine.isLiveDSPActive || app.audioAutomixEnabled ? Color.green : Color.orange)
-                            .frame(width: 6, height: 6)
-                        Text(dspText)
-                            .font(.system(.caption2, design: .monospaced).weight(.bold))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 11)
-                    .frame(minHeight: 38)
-                    .background(.ultraThinMaterial, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Chế độ âm thanh đang bật: \(dspText)")
+            AnimatedTemplateIconStrip(
+                selected: playerTemplate,
+                stageInk: stageInk,
+                stageInverseInk: stageInverseInk,
+                reduceMotion: reduceMotion
+            ) { tpl in
+                playerTemplate = tpl
+                app.audioPlayerTemplate = tpl
+                app.persistSoon()
             }
 
-            Spacer(minLength: 4)
-
-            IconButton(systemName: "text.badge.plus", tooltip: "Thêm vào Playlist") {
-                activeModal = .addToPlaylist
-            }
+            Spacer(minLength: 2)
 
             Menu {
                 Section("Âm thanh & Phòng thu") {
                     Button {
                         activeModal = .audioMode
                     } label: {
-                        Label("8D · Hoà nhạc · Lo-Fi · Remix · Drill", systemImage: "headphones")
+                        Label("Chế độ nhạc (8D · Vinahouse · Phonk · Dolby…)", systemImage: "headphones")
+                    }
+                    Button {
+                        toggleAutomix()
+                    } label: {
+                        Label(
+                            app.audioAutomixEnabled ? "Tắt DJ Automix" : "Bật DJ Automix (nối bài mượt)",
+                            systemImage: "infinity"
+                        )
                     }
                     Button {
                         activeModal = .eq
@@ -849,14 +1116,19 @@ struct AudioPlayerView: View {
                         Label("Phòng thu Cắt, Ghép & Tự Mix (DJ)", systemImage: "scissors")
                     }
                 }
-                Section("Giao diện & Lời bài hát") {
+                Section("Tuỳ chỉnh & Lời bài hát") {
                     Button {
                         activeModal = .style
                     } label: {
-                        Label("Mẫu phát nhạc, Nền Ánh Kim & Font lời", systemImage: "paintbrush.pointed")
+                        Label("Đổi hình · Matrix · Hollow Gradient · Mẫu phát", systemImage: "paintbrush.pointed")
                     }
                     Button {
-                        sharePicks = lines.isEmpty ? [] : [activeLine]
+                        openLyrics(style: .fullScreenFlow)
+                    } label: {
+                        Label("Xem lời toàn màn hình xuyên suốt", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                    Button {
+                        sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
                         activeModal = .share
                     } label: {
                         Label("Tạo thiệp trích dẫn lời nhạc", systemImage: "text.quote")
@@ -867,7 +1139,12 @@ struct AudioPlayerView: View {
                         Label("Nhập tệp lời bài hát", systemImage: "doc.badge.plus")
                     }
                 }
-                Section("Tiện ích") {
+                Section("Danh sách & Tiện ích") {
+                    Button {
+                        activeModal = .addToPlaylist
+                    } label: {
+                        Label("Thêm vào Playlist", systemImage: "text.badge.plus")
+                    }
                     Button {
                         app.toggleVault(sourceID: currentSourceID, item: current)
                     } label: {
@@ -898,26 +1175,26 @@ struct AudioPlayerView: View {
         HStack(spacing: 8) {
             bottomDockButton(
                 symbol: "quote.bubble.fill",
-                label: lines.isEmpty ? "Lời" : "Lời · \(lyricFormat.badge)",
+                label: "Lời",
                 active: !lines.isEmpty
             ) {
-                openFullLyrics()
+                openLyrics(style: app.audioLyricDisplayStyle)
             }
 
             bottomDockButton(
                 symbol: "waveform.circle.fill",
-                label: "Âm thanh",
-                active: spatialMode != .normal || vibeMode != .none || bassBoost > 0.5 || bands.contains(where: { abs($0) > 0.5 })
+                label: activeDSPBadgeText ?? "Chế độ",
+                active: spatialMode != .normal || vibeMode != .none || app.audioAutomixEnabled || bassBoost > 0.5 || bands.contains(where: { abs($0) > 0.5 })
             ) {
                 activeModal = .audioMode
             }
 
             bottomDockButton(
-                symbol: "infinity",
-                label: "Automix",
-                active: app.audioAutomixEnabled
+                symbol: "sparkles",
+                label: "Tuỳ chỉnh",
+                active: backdropMode == .matrixRain || backdropMode == .hollowGradient || backdropMode == .auroraHalo || customCoverImage != nil || backdropMode == .personalPhoto
             ) {
-                toggleAutomix()
+                activeModal = .style
             }
 
             bottomDockButton(
@@ -946,148 +1223,266 @@ struct AudioPlayerView: View {
             VStack(spacing: 4) {
                 Image(systemName: symbol)
                     .font(.body.weight(.semibold))
+                    .symbolEffect(.bounce, value: active)
                 Text(label)
                     .font(.caption2.weight(active ? .bold : .medium))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(0.80)
             }
-            .foregroundStyle(active ? app.theme.filledAccentInkColor : stageInk.opacity(0.88))
-            .frame(maxWidth: .infinity, minHeight: 48)
+            .foregroundStyle(active ? app.theme.filledAccentInkColor : stageInk.opacity(0.86))
+            .frame(maxWidth: .infinity, minHeight: 46)
             .padding(.horizontal, 6)
             .background(
-                active ? app.theme.filledAccentColor.opacity(0.92) : stageInk.opacity(0.11),
+                active ? app.theme.filledAccentColor.opacity(0.92) : stageInk.opacity(0.10),
                 in: RoundedRectangle(cornerRadius: 15, style: .continuous)
             )
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Multi-Template Stage View
+    // MARK: - 10 Multi-Template Stage View with Smooth Morphing Transitions
 
     @ViewBuilder
     private func stageView(availableWidth: CGFloat) -> some View {
         if showQueue {
             queuePanel
                 .padding(.vertical, 8)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
         } else {
-            switch playerTemplate {
-            case .appleMusic:
-                AppleMusicStageView(
-                    title: embeddedTitle ?? current.title,
-                    subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                    statusText: playbackStatusText,
-                    artwork: artworkImage,
-                    fallbackSymbol: current.symbol,
-                    palette: meshColors,
-                    isPlaying: engine.playing,
-                    isBookmarked: app.inVault(sourceID: currentSourceID, item: current),
-                    stageInk: stageInk,
-                    secondaryInk: stageSecondaryInk,
-                    accent: app.theme.primaryColor,
-                    reduceMotion: reduceMotion,
-                    availableWidth: availableWidth,
-                    onTapArtwork: { openFullLyrics() },
-                    onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
-                    onOpenAudioMode: { activeModal = .audioMode }
-                )
+            ZStack {
+                Group {
+                    switch playerTemplate {
+                    case .appleMusic:
+                        AppleMusicStageView(
+                            title: embeddedTitle ?? current.title,
+                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                            statusText: playbackStatusText,
+                            artwork: displayedArtwork,
+                            fallbackSymbol: current.symbol,
+                            palette: meshColors,
+                            isPlaying: engine.playing,
+                            isBookmarked: app.inVault(sourceID: currentSourceID, item: current),
+                            stageInk: stageInk,
+                            secondaryInk: stageSecondaryInk,
+                            accent: app.theme.primaryColor,
+                            reduceMotion: reduceMotion,
+                            availableWidth: availableWidth,
+                            onTapArtwork: { openLyrics(style: app.audioLyricDisplayStyle) },
+                            onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
+                            onOpenAudioMode: { activeModal = .audioMode }
+                        )
 
-            case .spotify:
-                SpotifyStageView(
-                    title: embeddedTitle ?? current.title,
-                    subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                    statusText: playbackStatusText,
-                    artwork: artworkImage,
-                    fallbackSymbol: current.symbol,
-                    palette: meshColors,
-                    isBookmarked: app.inVault(sourceID: currentSourceID, item: current),
-                    currentLyric: currentLyricText,
-                    nextLyric: nextLyricText,
-                    lyricBadge: lines.isEmpty ? nil : lyricFormat.badge,
-                    stageInk: stageInk,
-                    secondaryInk: stageSecondaryInk,
-                    accent: app.theme.primaryColor,
-                    availableWidth: availableWidth,
-                    onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
-                    onOpenFullLyrics: { openFullLyrics() }
-                )
-
-            case .vinyl:
-                VStack(spacing: 14) {
-                    if showHalfLyrics && !lines.isEmpty {
-                        dynamicLyricsList(centered: true)
-                            .frame(maxHeight: 220)
-                    }
-                    VinylTurntableStageView(
-                        title: embeddedTitle ?? current.title,
-                        subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                        statusText: playbackStatusText,
-                        artwork: artworkImage,
-                        palette: meshColors,
-                        discSize: (showHalfLyrics && !lines.isEmpty) ? 168 : min(availableWidth - 36, 252),
-                        isPlaying: engine.playing,
-                        speedRate: engine.effectiveVarispeedRate,
-                        rotationClock: vinylClock,
-                        stageInk: stageInk,
-                        secondaryInk: stageSecondaryInk,
-                        accent: app.theme.primaryColor,
-                        reduceMotion: reduceMotion
-                    ) {
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-                            showHalfLyrics.toggle()
+                    case .vinyl:
+                        VStack(spacing: 14) {
+                            if showHalfLyrics && !lines.isEmpty {
+                                dynamicLyricsList(centered: true, fullScreenFlow: false)
+                                    .frame(maxHeight: 210)
+                            }
+                            VinylTurntableStageView(
+                                title: embeddedTitle ?? current.title,
+                                subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                                statusText: playbackStatusText,
+                                artwork: displayedArtwork,
+                                palette: meshColors,
+                                discSize: (showHalfLyrics && !lines.isEmpty) ? 168 : min(availableWidth - 36, 252),
+                                isPlaying: engine.playing,
+                                speedRate: engine.effectiveVarispeedRate,
+                                rotationClock: vinylClock,
+                                stageInk: stageInk,
+                                secondaryInk: stageSecondaryInk,
+                                accent: app.theme.primaryColor,
+                                reduceMotion: reduceMotion
+                            ) {
+                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                                    showHalfLyrics.toggle()
+                                }
+                            }
                         }
+                        .padding(.vertical, 8)
+
+                    case .cdCrystal:
+                        CDCrystalStageView(
+                            title: embeddedTitle ?? current.title,
+                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                            statusText: playbackStatusText,
+                            artwork: displayedArtwork,
+                            palette: meshColors,
+                            discSize: min(availableWidth - 48, 256),
+                            isPlaying: engine.playing,
+                            speedRate: engine.effectiveVarispeedRate,
+                            rotationClock: vinylClock,
+                            stageInk: stageInk,
+                            secondaryInk: stageSecondaryInk,
+                            accent: app.theme.primaryColor,
+                            reduceMotion: reduceMotion
+                        ) {
+                            openLyrics(style: app.audioLyricDisplayStyle)
+                        }
+
+                    case .airpods:
+                        AirPodsSpatialStageView(
+                            title: embeddedTitle ?? current.title,
+                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                            statusText: playbackStatusText,
+                            artwork: displayedArtwork,
+                            fallbackSymbol: current.symbol,
+                            palette: meshColors,
+                            isPlaying: engine.playing,
+                            engine: engine,
+                            stageInk: stageInk,
+                            secondaryInk: stageSecondaryInk,
+                            accent: app.theme.primaryColor,
+                            reduceMotion: reduceMotion,
+                            availableWidth: availableWidth
+                        ) {
+                            openLyrics(style: app.audioLyricDisplayStyle)
+                        }
+
+                    case .musicPlayer:
+                        MusicPlayerDAPStageView(
+                            title: embeddedTitle ?? current.title,
+                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                            statusText: playbackStatusText,
+                            artwork: displayedArtwork,
+                            fallbackSymbol: current.symbol,
+                            palette: meshColors,
+                            isPlaying: engine.playing,
+                            progress: playbackProgress,
+                            stageInk: stageInk,
+                            secondaryInk: stageSecondaryInk,
+                            accent: app.theme.primaryColor,
+                            availableWidth: availableWidth,
+                            onTogglePlay: {
+                                engine.toggle()
+                                updateNowPlaying()
+                            },
+                            onPrevious: { skip(-1) },
+                            onNext: { advance(automatic: false) },
+                            onOpenCustomize: { activeModal = .style },
+                            onOpenLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
+                        )
+
+                    case .cassette:
+                        CassetteDeckStageView(
+                            title: embeddedTitle ?? current.title,
+                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                            statusText: playbackStatusText,
+                            artwork: displayedArtwork,
+                            fallbackSymbol: current.symbol,
+                            palette: meshColors,
+                            isPlaying: engine.playing,
+                            speedRate: engine.effectiveVarispeedRate,
+                            progress: playbackProgress,
+                            rotationClock: vinylClock,
+                            stageInk: stageInk,
+                            secondaryInk: stageSecondaryInk,
+                            accent: app.theme.primaryColor,
+                            reduceMotion: reduceMotion,
+                            availableWidth: availableWidth
+                        ) {
+                            openLyrics(style: app.audioLyricDisplayStyle)
+                        }
+
+                    case .hifiSpeaker:
+                        HiFiSpeakerStageView(
+                            title: embeddedTitle ?? current.title,
+                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                            statusText: playbackStatusText,
+                            artwork: displayedArtwork,
+                            fallbackSymbol: current.symbol,
+                            palette: meshColors,
+                            isPlaying: engine.playing,
+                            engine: engine,
+                            stageInk: stageInk,
+                            secondaryInk: stageSecondaryInk,
+                            accent: app.theme.primaryColor,
+                            reduceMotion: reduceMotion,
+                            availableWidth: availableWidth
+                        ) {
+                            openLyrics(style: app.audioLyricDisplayStyle)
+                        }
+
+                    case .spotify:
+                        SpotifyStageView(
+                            title: embeddedTitle ?? current.title,
+                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                            statusText: playbackStatusText,
+                            artwork: displayedArtwork,
+                            fallbackSymbol: current.symbol,
+                            palette: meshColors,
+                            isBookmarked: app.inVault(sourceID: currentSourceID, item: current),
+                            currentLyric: currentLyricText,
+                            nextLyric: nextLyricText,
+                            lyricBadge: lines.isEmpty ? nil : lyricFormat.badge,
+                            stageInk: stageInk,
+                            secondaryInk: stageSecondaryInk,
+                            accent: app.theme.primaryColor,
+                            availableWidth: availableWidth,
+                            onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
+                            onOpenFullLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
+                        )
+
+                    case .lmp:
+                        LMPMinimalStageView(
+                            title: embeddedTitle ?? current.title,
+                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                            statusText: playbackStatusText,
+                            techBadges: lmpTechBadges,
+                            currentLyric: currentLyricText,
+                            artwork: displayedArtwork,
+                            fallbackSymbol: current.symbol,
+                            palette: meshColors,
+                            stageInk: stageInk,
+                            secondaryInk: stageSecondaryInk,
+                            accent: app.theme.primaryColor,
+                            availableWidth: availableWidth,
+                            onOpenFullLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
+                        )
+
+                    case .everPlay:
+                        EverPlayStudioStageView(
+                            title: embeddedTitle ?? current.title,
+                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                            statusText: playbackStatusText,
+                            artwork: displayedArtwork,
+                            fallbackSymbol: current.symbol,
+                            palette: meshColors,
+                            isPlaying: engine.playing,
+                            engine: engine,
+                            spatialMode: spatialMode,
+                            vibeMode: vibeMode,
+                            stageInk: stageInk,
+                            secondaryInk: stageSecondaryInk,
+                            stageInverseInk: stageInverseInk,
+                            accent: app.theme.primaryColor,
+                            reduceMotion: reduceMotion,
+                            availableWidth: availableWidth,
+                            onQuickSelectSpatial: { mode in
+                                spatialMode = mode
+                                engine.clearCustomReverbOverride()
+                                applyAllDSPAndUpgradeIfNeeded()
+                            },
+                            onQuickSelectVibe: { mode in
+                                vibeMode = mode
+                                applyAllDSPAndUpgradeIfNeeded()
+                            },
+                            onOpenMixStudio: {
+                                activeModal = .mixStudio
+                            }
+                        )
                     }
                 }
-                .padding(.vertical, 8)
-
-            case .lmp:
-                LMPMinimalStageView(
-                    title: embeddedTitle ?? current.title,
-                    subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                    statusText: playbackStatusText,
-                    techBadges: lmpTechBadges,
-                    currentLyric: currentLyricText,
-                    artwork: artworkImage,
-                    fallbackSymbol: current.symbol,
-                    palette: meshColors,
-                    stageInk: stageInk,
-                    secondaryInk: stageSecondaryInk,
-                    accent: app.theme.primaryColor,
-                    availableWidth: availableWidth,
-                    onOpenFullLyrics: { openFullLyrics() }
-                )
-
-            case .everPlay:
-                EverPlayStudioStageView(
-                    title: embeddedTitle ?? current.title,
-                    subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                    statusText: playbackStatusText,
-                    artwork: artworkImage,
-                    fallbackSymbol: current.symbol,
-                    palette: meshColors,
-                    isPlaying: engine.playing,
-                    engine: engine,
-                    spatialMode: spatialMode,
-                    vibeMode: vibeMode,
-                    stageInk: stageInk,
-                    secondaryInk: stageSecondaryInk,
-                    stageInverseInk: stageInverseInk,
-                    accent: app.theme.primaryColor,
-                    reduceMotion: reduceMotion,
-                    availableWidth: availableWidth,
-                    onQuickSelectSpatial: { mode in
-                        spatialMode = mode
-                        engine.clearCustomReverbOverride()
-                        applyAllDSPAndUpgradeIfNeeded()
-                    },
-                    onQuickSelectVibe: { mode in
-                        vibeMode = mode
-                        applyAllDSPAndUpgradeIfNeeded()
-                    },
-                    onOpenMixStudio: {
-                        activeModal = .mixStudio
-                    }
+                .id(playerTemplate)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .asymmetric(
+                            insertion: .scale(scale: 0.92).combined(with: .opacity),
+                            removal: .scale(scale: 1.05).combined(with: .opacity)
+                        )
                 )
             }
+            .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.42, dampingFraction: 0.80), value: playerTemplate)
         }
     }
 
@@ -1181,12 +1576,13 @@ struct AudioPlayerView: View {
         return nil
     }
 
-    // MARK: - Multi-Format Sync-Granularity Lyrics List
+    // MARK: - Multi-Format Sync-Granularity Lyrics List (Standard + Full-Screen Continuous Flow)
 
-    private func dynamicLyricsList(centered: Bool) -> some View {
-        ScrollViewReader { proxy in
+    private func dynamicLyricsList(centered: Bool, fullScreenFlow: Bool) -> some View {
+        let currentActive = activeLine
+        return ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
-                LazyVStack(alignment: centered ? .center : .leading, spacing: lyricsFull ? 22 : 14) {
+                LazyVStack(alignment: centered ? .center : .leading, spacing: fullScreenFlow ? 28 : (lyricsFull ? 22 : 14)) {
                     if loadingLyrics && lines.isEmpty {
                         HStack(spacing: 8) {
                             ProgressView().tint(stageInk)
@@ -1204,94 +1600,134 @@ struct AudioPlayerView: View {
                             Text("Chưa có lời cho bài hát này")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(stageSecondaryInk)
-                            Text("Đặt file .lrc / .yrc / .krc / .qrc / .ttml cùng thư mục & cùng tên, hoặc nhập trực tiếp từ Tệp.")
-                                .font(.caption)
-                                .foregroundStyle(stageSecondaryInk.opacity(0.8))
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 16)
-                            Button {
-                                HapticTap.light()
-                                activeModal = .lyricImport
-                            } label: {
-                                Label("Nhập file lời bài hát", systemImage: "doc.badge.plus")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(stageInk)
+                            if !fullScreenFlow {
+                                Text("Đặt file .lrc / .yrc / .krc / .qrc / .ttml cùng thư mục & cùng tên, hoặc nhập trực tiếp từ Tệp.")
+                                    .font(.caption)
+                                    .foregroundStyle(stageSecondaryInk.opacity(0.8))
+                                    .multilineTextAlignment(.center)
                                     .padding(.horizontal, 16)
-                                    .frame(minHeight: 44)
-                                    .background(stageInk.opacity(0.16), in: Capsule())
+                                Button {
+                                    HapticTap.light()
+                                    activeModal = .lyricImport
+                                } label: {
+                                    Label("Nhập file lời bài hát", systemImage: "doc.badge.plus")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(stageInk)
+                                        .padding(.horizontal, 16)
+                                        .frame(minHeight: 44)
+                                        .background(stageInk.opacity(0.16), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 48)
+                        .padding(.top, fullScreenFlow ? 140 : 48)
                     } else {
-                        Color.clear.frame(height: lyricsFull ? 10 : 6)
+                        Color.clear.frame(height: fullScreenFlow ? 130 : (lyricsFull ? 14 : 6))
 
-                        if lyricsFull && availableLyricOptions.count > 1 {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(availableLyricOptions) { opt in
-                                        let isPicked = opt.id == selectedLyricOptionID
-                                        Button {
-                                            HapticTap.selection()
-                                            selectLyricOption(opt)
-                                        } label: {
-                                            Text(opt.label)
-                                                .font(.caption2.weight(isPicked ? .bold : .medium))
-                                                .foregroundStyle(isPicked ? stageInverseInk : stageInk)
-                                                .padding(.horizontal, 14)
-                                                .frame(minHeight: 44)
-                                                .background(isPicked ? stageInk : stageInk.opacity(0.12), in: Capsule())
+                        if !fullScreenFlow {
+                            if lyricsFull && availableLyricOptions.count > 1 {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(availableLyricOptions) { opt in
+                                            let isPicked = opt.id == selectedLyricOptionID
+                                            Button {
+                                                HapticTap.selection()
+                                                selectLyricOption(opt)
+                                            } label: {
+                                                Text(opt.label)
+                                                    .font(.caption2.weight(isPicked ? .bold : .medium))
+                                                    .foregroundStyle(isPicked ? stageInverseInk : stageInk)
+                                                    .padding(.horizontal, 14)
+                                                    .frame(minHeight: 44)
+                                                    .background(isPicked ? stageInk : stageInk.opacity(0.12), in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
                                         }
-                                        .buttonStyle(.plain)
                                     }
                                 }
+                            } else {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(lyricSyncMode == .wordSynced ? Color.green : (lyricSyncMode == .lineSynced ? app.theme.primaryColor : stageSecondaryInk.opacity(0.5)))
+                                        .frame(width: 6, height: 6)
+                                    Text("\(lyricFormat.badge) · \(lyricSyncMode.label.uppercased())")
+                                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                        .tracking(0.5)
+                                }
+                                .foregroundStyle(stageSecondaryInk)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(stageInk.opacity(0.10), in: Capsule())
+                                .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
                             }
-                        } else {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(lyricSyncMode == .wordSynced ? Color.green : (lyricSyncMode == .lineSynced ? app.theme.primaryColor : stageSecondaryInk.opacity(0.5)))
-                                    .frame(width: 6, height: 6)
-                                Text("\(lyricFormat.badge) · \(lyricSyncMode.label.uppercased())")
-                                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                                    .tracking(0.5)
+                        }
+
+                        // Subtle breathing 3-dot intro cue while waiting for first synced lyric sentence
+                        if lyricsAreSynced && currentActive < 0 {
+                            HStack(spacing: 8) {
+                                ForEach(0..<3, id: \.self) { i in
+                                    Circle()
+                                        .fill(stageInk.opacity(0.65))
+                                        .frame(width: 8, height: 8)
+                                        .scaleEffect(engine.playing ? 1.0 : 0.7)
+                                        .animation(
+                                            reduceMotion ? nil : .easeInOut(duration: 0.7).repeatForever(autoreverses: true).delay(Double(i) * 0.18),
+                                            value: engine.playing
+                                        )
+                                }
                             }
-                            .foregroundStyle(stageSecondaryInk)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(stageInk.opacity(0.10), in: Capsule())
                             .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+                            .padding(.vertical, 6)
+                            .id(-1)
                         }
 
                         ForEach(lines) { line in
-                            let isActive = lyricsAreSynced ? (line.id == activeLine) : true
-                            let distance = lyricsAreSynced ? abs(line.id - activeLine) : 0
-                            let blurRadius: CGFloat = (!lyricsAreSynced || isActive) ? 0 : min(CGFloat(distance) * 1.0, 2.8)
-                            let lineOpacity: Double = !lyricsAreSynced ? 0.92 : (isActive ? 1.0 : max(0.26, 0.58 - Double(distance) * 0.12))
+                            let isActive = lyricsAreSynced ? (line.id == currentActive) : true
+                            let distance = lyricsAreSynced ? abs(line.id - max(0, currentActive)) : 0
+                            let blurRadius: CGFloat = (!lyricsAreSynced || isActive) ? 0 : min(CGFloat(distance) * (fullScreenFlow ? 1.25 : 0.95), fullScreenFlow ? 3.6 : 2.6)
+                            let lineOpacity: Double = !lyricsAreSynced ? 0.92 : (isActive ? 1.0 : max(fullScreenFlow ? 0.22 : 0.28, 0.58 - Double(distance) * 0.12))
 
-                            lyricRowView(line: line, isActive: isActive && lyricsAreSynced, centered: centered)
+                            lyricRowView(line: line, isActive: isActive && lyricsAreSynced, centered: centered, fullScreenFlow: fullScreenFlow)
                                 .blur(radius: reduceMotion ? 0 : blurRadius)
                                 .opacity(lineOpacity)
-                                .scaleEffect((lyricsAreSynced && isActive) ? 1.03 : 0.98, anchor: centered ? .center : .leading)
+                                .scaleEffect((lyricsAreSynced && isActive) ? (fullScreenFlow ? 1.05 : 1.03) : 0.97, anchor: centered ? .center : .leading)
                                 .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
                                 .id(line.id)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    guard lyricsAreSynced else { return }
-                                    HapticTap.light()
-                                    seekTrack(to: line.time)
+                                    if fullScreenFlow {
+                                        closeFullLyrics()
+                                    } else if lyricsAreSynced {
+                                        HapticTap.light()
+                                        seekTrack(to: max(0, line.time - lyricTimeOffset))
+                                    }
                                 }
-                                .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.42, dampingFraction: 0.78), value: activeLine)
+                                .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.42, dampingFraction: 0.78), value: currentActive)
                         }
-                        Color.clear.frame(height: lyricsFull ? 70 : 18)
+                        Color.clear.frame(height: fullScreenFlow ? 190 : (lyricsFull ? 84 : 18))
                     }
                 }
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity)
             }
-            .onChange(of: activeLine) { _, id in
-                guard lyricsAreSynced else { return }
-                withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.45, dampingFraction: 0.85)) {
+            .onAppear {
+                guard lyricsAreSynced, !lines.isEmpty else { return }
+                let targetID = currentActive >= 0 ? currentActive : lines[0].id
+                DispatchQueue.main.async {
+                    proxy.scrollTo(targetID, anchor: .center)
+                }
+            }
+            .onChange(of: lines.count) { _, _ in
+                guard lyricsAreSynced, !lines.isEmpty else { return }
+                let targetID = activeLine >= 0 ? activeLine : lines[0].id
+                DispatchQueue.main.async {
+                    proxy.scrollTo(targetID, anchor: .center)
+                }
+            }
+            .onChange(of: currentActive) { _, id in
+                guard lyricsAreSynced, id >= 0 else { return }
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.46, dampingFraction: 0.84)) {
                     proxy.scrollTo(id, anchor: .center)
                 }
             }
@@ -1299,15 +1735,17 @@ struct AudioPlayerView: View {
     }
 
     @ViewBuilder
-    private func lyricRowView(line: LyricLine, isActive: Bool, centered: Bool) -> some View {
-        let baseSize: Double = lyricsFull ? (isActive ? 28 : 21) : (isActive ? 20 : 15)
+    private func lyricRowView(line: LyricLine, isActive: Bool, centered: Bool, fullScreenFlow: Bool) -> some View {
+        let baseSize: Double = fullScreenFlow
+            ? (isActive ? 31 : 22)
+            : (lyricsFull ? (isActive ? 28 : 21) : (isActive ? 20 : 15))
         let scaledSize = baseSize * lyricFontScale
         let font = CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: scaledSize, fallbackDesign: .default)
 
-        VStack(alignment: centered ? .center : .leading, spacing: 5) {
+        VStack(alignment: centered ? .center : .leading, spacing: 6) {
             if lyricSyncMode == .wordSynced && isActive && !line.words.isEmpty {
                 TimelineView(.animation(paused: !engine.playing || scrubPreview != nil)) { ctx in
-                    let liveNow = scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)
+                    let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
                     wordSyncedText(words: line.words, now: liveNow, font: font)
                 }
             } else {
@@ -1325,7 +1763,7 @@ struct AudioPlayerView: View {
             if let trans = effectiveTranslation, !trans.isEmpty {
                 let subFont = CustomFontManager.resolvedFont(
                     choice: app.theme.lyricFontName,
-                    size: max(12, scaledSize * 0.68),
+                    size: max(12, scaledSize * 0.66),
                     fallbackDesign: .default
                 )
                 Text(trans)
@@ -1362,32 +1800,22 @@ struct AudioPlayerView: View {
     // MARK: - Timeline & Transport
 
     private var timeline: some View {
-        let shownSeconds = scrubPreview ?? min(engine.seconds, max(engine.duration, 1))
-        return VStack(spacing: 4) {
-            Slider(
-                value: Binding(
-                    get: { shownSeconds },
-                    set: { scrubPreview = $0 }
-                ),
-                in: 0...max(engine.duration, 1),
-                onEditingChanged: { editing in
-                    if !editing, let target = scrubPreview {
-                        seekTrack(to: target)
-                        scrubPreview = nil
-                        updateNowPlaying()
-                    }
-                }
-            )
-            .tint(playerTemplate == .spotify ? Color.green : app.theme.primaryColor)
-            .accessibilityLabel("Tiến trình bài hát")
-
-            HStack {
-                Text(TimeCodes.format(shownSeconds)).font(.caption2.monospacedDigit())
-                Spacer()
-                Text("-\(TimeCodes.format(max(engine.duration - shownSeconds, 0)))").font(.caption2.monospacedDigit())
+        AudioTimelineScrubber(
+            currentSeconds: engine.effectiveAudioSeconds,
+            duration: max(engine.duration, 1),
+            trackID: current.id,
+            tint: playerTemplate == .spotify ? Color.green : app.theme.primaryColor,
+            stageInk: stageInk,
+            secondaryInk: stageSecondaryInk,
+            reduceMotion: reduceMotion,
+            onPreviewChange: { preview in
+                scrubPreview = preview
+            },
+            onCommitSeek: { target in
+                seekTrack(to: target)
+                updateNowPlaying()
             }
-            .foregroundStyle(stageSecondaryInk)
-        }
+        )
     }
 
     private var transport: some View {
@@ -1409,9 +1837,12 @@ struct AudioPlayerView: View {
             } label: {
                 Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                     .font(.title2.weight(.bold))
+                    .contentTransition(.symbolEffect(.replace.downUp))
                     .foregroundStyle(stageInverseInk)
                     .frame(width: 64, height: 64)
                     .background(stageInk, in: Circle())
+                    .scaleEffect(engine.playing ? 1.0 : 0.96)
+                    .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.72), value: engine.playing)
             }
             .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
             .simultaneousGesture(
@@ -1574,63 +2005,140 @@ struct AudioPlayerView: View {
         }
     }
 
-    // MARK: - Drawer 2: 5 Player Templates, Backdrop (Default Blurred Art), Multi-Format Lyrics & Custom Fonts
+    // MARK: - Drawer 2: 10 Templates, Custom Cover/Backdrop Photos, Matrix/Hollow Effects, 2-Mode Lyrics & Custom Fonts
 
     private var styleDrawer: some View {
         @Bindable var theme = app.theme
         return VStack(alignment: .leading, spacing: 18) {
-            Text("Mẫu giao diện phát nhạc")
-                .font(.headline)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Mẫu phát nhạc (10 kiểu)")
+                    .font(.headline)
 
-            VStack(spacing: 8) {
-                ForEach(AudioPlayerTemplate.allCases) { tpl in
-                    let selected = playerTemplate == tpl
-                    Button {
-                        HapticTap.selection()
-                        playerTemplate = tpl
-                        app.audioPlayerTemplate = tpl
-                        app.persistSoon()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: tpl.symbol)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(selected ? app.theme.filledAccentColor : .secondary)
-                                .frame(width: 28)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(tpl.title)
-                                    .font(.subheadline.weight(selected ? .semibold : .medium))
-                                    .foregroundStyle(.primary)
-                                Text(tpl.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    ForEach(AudioPlayerTemplate.allCases) { tpl in
+                        let selected = playerTemplate == tpl
+                        Button {
+                            HapticTap.selection()
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.36, dampingFraction: 0.78)) {
+                                playerTemplate = tpl
                             }
-                            Spacer()
-                            if selected {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(app.theme.filledAccentColor)
+                            app.audioPlayerTemplate = tpl
+                            app.persistSoon()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: tpl.symbol)
+                                    .font(.body.weight(.semibold))
+                                    .symbolEffect(.bounce, value: selected)
+                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tpl.shortName)
+                                        .font(.subheadline.weight(selected ? .bold : .semibold))
+                                        .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                        .lineLimit(1)
+                                    Text(tpl.title)
+                                        .font(.caption2)
+                                        .foregroundStyle(selected ? app.theme.filledAccentInkColor.opacity(0.82) : .secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
                             }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(minHeight: 54)
+                            .background(
+                                selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.62),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: 1)
+                            )
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .frame(minHeight: 52)
-                        .background(
-                            selected ? app.theme.primaryColor.opacity(0.22) : app.theme.elevatedSurfaceColor.opacity(0.60),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(selected ? app.theme.filledAccentColor.opacity(0.65) : app.theme.hairlineBorderColor, lineWidth: 1)
-                        )
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                }
+                Text(playerTemplate.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            // Custom Photo Pickers (Custom Cover Art + Custom Backdrop Photo)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Đổi hình tuỳ chỉnh")
+                    .font(.subheadline.weight(.semibold))
+
+                HStack(spacing: 10) {
+                    PhotosPicker(selection: $customCoverItem, matching: .images) {
+                        Label(customCoverImage == nil ? "Đổi ảnh bìa" : "Đổi lại ảnh bìa", systemImage: "photo.badge.plus")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentInkColor)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(app.theme.filledAccentColor)
+
+                    PhotosPicker(selection: $customPhotoItem, matching: .images) {
+                        Label(customPhotoImage == nil ? "Đổi ảnh nền" : "Đổi lại nền", systemImage: "photo.on.rectangle.angled")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(app.theme.filledAccentColor)
+                }
+
+                if customCoverImage != nil || customPhotoImage != nil {
+                    HStack(spacing: 10) {
+                        if customCoverImage != nil {
+                            Button(role: .destructive) {
+                                let trackID = current.id
+                                customCoverImage = nil
+                                Task.detached(priority: .utility) {
+                                    PlayerCustomArtStore.clearCover(for: trackID)
+                                }
+                                if let art = artworkImage {
+                                    meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: current.title)
+                                } else {
+                                    meshColors = ArtworkColorExtractor.deterministicPalette(for: current.title + (current.artist ?? ""))
+                                }
+                                updateNowPlaying()
+                                app.showHUD("Đã khôi phục ảnh bìa gốc")
+                            } label: {
+                                Label("Xoá ảnh bìa riêng", systemImage: "arrow.uturn.backward")
+                                    .font(.caption)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        if customPhotoImage != nil {
+                            Button(role: .destructive) {
+                                customPhotoImage = nil
+                                Task.detached(priority: .utility) {
+                                    PlayerCustomArtStore.clearBackdrop()
+                                }
+                                if backdropMode == .personalPhoto {
+                                    backdropMode = .blurredArtwork
+                                    app.audioBackdropMode = .blurredArtwork
+                                    app.persistSoon()
+                                }
+                                app.showHUD("Đã xoá ảnh nền riêng")
+                            } label: {
+                                Label("Xoá ảnh nền riêng", systemImage: "trash")
+                                    .font(.caption)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
                 }
             }
 
             Divider()
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("Nền trình phát & Lời bài hát")
+                Text("Hiệu ứng nền (Matrix · Hollow Gradient · Ánh Kim)")
                     .font(.subheadline.weight(.semibold))
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1658,7 +2166,48 @@ struct AudioPlayerView: View {
                     }
                 }
 
-                if backdropMode == .metallicSilk {
+                if backdropMode == .hollowGradient || backdropMode == .matrixRain || backdropMode == .auroraHalo {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Tông màu hiệu ứng")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(AudioEffectPalette.allCases) { pal in
+                                    let picked = effectPalette == pal
+                                    Button {
+                                        HapticTap.selection()
+                                        effectPalette = pal
+                                        app.audioEffectPalette = pal
+                                        app.persistSoon()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Circle()
+                                                .fill(
+                                                    LinearGradient(
+                                                        colors: [Color(hex: pal.primaryHex), Color(hex: pal.secondaryHex)],
+                                                        startPoint: .topLeading,
+                                                        endPoint: .bottomTrailing
+                                                    )
+                                                )
+                                                .frame(width: 14, height: 14)
+                                            Text(pal.title)
+                                                .font(.caption.weight(picked ? .semibold : .regular))
+                                                .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 44)
+                                        .background(
+                                            picked ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
+                                            in: Capsule()
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                } else if backdropMode == .metallicSilk {
                     MetallicFinishPickerView(selection: $theme.metallicFinish) {
                         app.persistSoon()
                     }
@@ -1667,13 +2216,9 @@ struct AudioPlayerView: View {
                         app.persistSoon()
                     }
                 } else if backdropMode == .personalPhoto {
-                    PhotosPicker(selection: $customPhotoItem, matching: .images) {
-                        Label("Chọn ảnh cá nhân từ Thư viện Ảnh", systemImage: "photo.badge.plus")
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(app.theme.filledAccentColor)
+                    Text("Sử dụng nút \"Đổi ảnh nền\" phía trên để chọn bất kỳ ảnh nào từ Thư viện Ảnh.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else if backdropMode == .blurredArtwork {
                     Text("Mặc định dùng chính bìa bài hát được làm mờ nhẹ, giữ sắc màu album hài hoà khi xem lời.")
                         .font(.caption)
@@ -1683,6 +2228,59 @@ struct AudioPlayerView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            Divider()
+
+            // 2 Lyric Viewing Modes + Precision Lyric Offset Sync
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Chế độ xem lời bài hát")
+                    .font(.subheadline.weight(.semibold))
+
+                HStack(spacing: 8) {
+                    ForEach(LyricDisplayStyle.allCases) { style in
+                        let selected = app.audioLyricDisplayStyle == style
+                        Button {
+                            HapticTap.selection()
+                            lyricViewStyle = style
+                            app.audioLyricDisplayStyle = style
+                            app.persistSoon()
+                        } label: {
+                            Label(style.title, systemImage: style.symbol)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(
+                                    selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Text(app.audioLyricDisplayStyle == .fullScreenFlow
+                     ? "Toàn màn hình: chạy lời xuyên suốt không vướng thanh công cụ; chạm màn hình để về ngay giao diện phát nhạc."
+                     : "Bình thường: hiển thị lời kèm thanh phát, dịch AI và chạm từng câu để tua nhanh.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Text("Cân chỉnh nhịp lời (nếu file .lrc lệch)")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Text(String(format: "%+.1fs", lyricTimeOffset))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                }
+                Slider(
+                    value: Binding(
+                        get: { lyricTimeOffset },
+                        set: { setLyricOffset($0) }
+                    ),
+                    in: -5.0...5.0,
+                    step: 0.1
+                )
+                .tint(app.theme.filledAccentColor)
             }
 
             Divider()
@@ -1818,7 +2416,7 @@ struct AudioPlayerView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Drawer 3: Chế độ âm thanh (Real 8D / Concert Hall / Lo-Fi / Remix / Drill / Varispeed / Studio / Log)
+    // MARK: - Drawer 3: Chế độ âm thanh (Real 8D / Hall / Stadium / Lo-Fi / Remix / Drill / Vinahouse / Phonk / Vocal / Dolby / Radio)
 
     private var audioModeDrawer: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -1831,7 +2429,7 @@ struct AudioPlayerView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Chế độ âm thanh & Phối FX")
                         .font(.headline)
-                    Text("Bộ xử lý DSP thời gian thực hoạt động trực tiếp ngay lập tức trên cả nhạc online và cục bộ (khuyên dùng tai nghe cho 8D & Phòng hoà nhạc).")
+                    Text("Bộ xử lý DSP 64-bit có Auto-Headroom + Lookahead Limiter sạch tiếng, hoạt động trực tiếp trên cả nhạc online và cục bộ.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1863,7 +2461,7 @@ struct AudioPlayerView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Không gian âm thanh")
+                Text("Không gian âm thanh (5 chế độ)")
                     .font(.subheadline.weight(.semibold))
                 ForEach(SpatialAudioMode.allCases) { mode in
                     let selected = spatialMode == mode
@@ -1906,9 +2504,9 @@ struct AudioPlayerView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("Phong cách phối (Lo-Fi · Remix · Drill)")
+                Text("Chế độ nhạc & Phối FX (10 chế độ)")
                     .font(.subheadline.weight(.semibold))
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 8)], spacing: 8) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 8)], spacing: 8) {
                     ForEach(AudioVibeMode.allCases) { mode in
                         let selected = vibeMode == mode
                         Button {
@@ -1918,7 +2516,9 @@ struct AudioPlayerView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: mode.symbol).font(.caption)
-                                Text(mode.title).font(.caption.weight(selected ? .semibold : .medium))
+                                Text(mode.title)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
                             .frame(maxWidth: .infinity, minHeight: 44)
@@ -2231,7 +2831,7 @@ struct AudioPlayerView: View {
             title: embeddedTitle ?? current.title,
             artist: embeddedArtist ?? current.artist ?? current.subtitle,
             lines: pickedLines,
-            artwork: artworkImage,
+            artwork: displayedArtwork,
             palette: meshColors
         )
     }
@@ -2276,6 +2876,20 @@ struct AudioPlayerView: View {
         ambientLevel = app.audioAmbientLevel
         playerTemplate = app.audioPlayerTemplate
         backdropMode = app.audioBackdropMode
+        lyricViewStyle = app.audioLyricDisplayStyle
+        effectPalette = app.audioEffectPalette
+        lyricTimeOffset = app.audioLyricOffset
+
+        if customPhotoImage == nil {
+            Task {
+                let savedData = await Task.detached(priority: .utility) {
+                    PlayerCustomArtStore.loadBackdropData()
+                }.value
+                if let savedData, let img = UIImage(data: savedData), customPhotoImage == nil {
+                    customPhotoImage = img
+                }
+            }
+        }
 
         engine.apply(bands: bands, bass: bassBoost)
         engine.applyAudioMode(
@@ -2750,14 +3364,28 @@ struct AudioPlayerView: View {
 
     private func loadArtworkAndColors(for track: CatalogItem) {
         artworkTask?.cancel()
+        customCoverImage = nil
         meshColors = ArtworkColorExtractor.deterministicPalette(for: track.title + (track.artist ?? ""))
-        guard let rawCover = track.coverURL, let url = MediaLocator.url(for: rawCover) else {
-            artworkImage = nil
-            return
-        }
-        if url.isFileURL {
-            let trackID = track.id
-            artworkTask = Task {
+        let trackID = track.id
+        let fallbackSeed = track.title
+        let rawCover = track.coverURL
+        artworkTask = Task {
+            let savedCoverData = await Task.detached(priority: .userInitiated) {
+                PlayerCustomArtStore.loadCoverData(for: trackID)
+            }.value
+            if !Task.isCancelled, current.id == trackID, let savedCoverData, let customImg = UIImage(data: savedCoverData) {
+                customCoverImage = customImg
+                meshColors = ArtworkColorExtractor.palette(from: customImg, fallbackSeed: fallbackSeed)
+                updateNowPlaying()
+            }
+
+            guard let rawCover, let url = MediaLocator.url(for: rawCover) else {
+                if !Task.isCancelled, current.id == trackID {
+                    artworkImage = nil
+                }
+                return
+            }
+            if url.isFileURL {
                 let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -2766,18 +3394,19 @@ struct AudioPlayerView: View {
                 }.value
                 guard !Task.isCancelled, current.id == trackID, let img else { return }
                 artworkImage = img
-                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: track.title)
+                if customCoverImage == nil {
+                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                }
                 updateNowPlaying()
+                return
             }
-            return
-        }
-        let trackID = track.id
-        artworkTask = Task {
             let key = "cover:\(url.absoluteString.hashValue)"
             if let cached = await LRUDiskCache.shared.get(key: key), let img = UIImage(data: cached) {
                 guard !Task.isCancelled, current.id == trackID else { return }
                 artworkImage = img
-                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: track.title)
+                if customCoverImage == nil {
+                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                }
                 updateNowPlaying()
                 return
             }
@@ -2786,7 +3415,9 @@ struct AudioPlayerView: View {
                 try? await LRUDiskCache.shared.put(key: key, data: data)
                 guard !Task.isCancelled, current.id == trackID else { return }
                 artworkImage = img
-                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: track.title)
+                if customCoverImage == nil {
+                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                }
                 updateNowPlaying()
             }
         }
@@ -2975,7 +3606,9 @@ struct AudioPlayerView: View {
             }
             if artworkImage == nil, let art = extracted.artwork {
                 artworkImage = art
-                meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: track.title)
+                if customCoverImage == nil {
+                    meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: track.title)
+                }
             }
             if let artist = extracted.artist, !artist.isEmpty, track.artist == nil {
                 embeddedArtist = MediaFolderGrouper.decodeHTMLEntities(artist)
@@ -3087,6 +3720,7 @@ struct AudioPlayerView: View {
 
     private func playCurrent(seek: Double) {
         playTask?.cancel()
+        scrubPreview = nil
         dspCacheTask?.cancel()
         dspCacheTask = nil
         automixPrepTask?.cancel()
@@ -3147,6 +3781,7 @@ struct AudioPlayerView: View {
             engine.cancelAutomix()
         }
         engine.seek(to: target)
+        updateNowPlaying()
     }
 
     private func scheduleBackgroundCacheAndPrefetch(currentTrack: CatalogItem) {
@@ -3182,10 +3817,12 @@ struct AudioPlayerView: View {
         center.pauseCommand.isEnabled = true
         center.nextTrackCommand.isEnabled = true
         center.previousTrackCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
         center.playCommand.removeTarget(nil)
         center.pauseCommand.removeTarget(nil)
         center.nextTrackCommand.removeTarget(nil)
         center.previousTrackCommand.removeTarget(nil)
+        center.changePlaybackPositionCommand.removeTarget(nil)
 
         center.playCommand.addTarget { _ in
             Task { @MainActor in engine.resume(); updateNowPlaying() }
@@ -3203,18 +3840,24 @@ struct AudioPlayerView: View {
             Task { @MainActor in skip(-1) }
             return .success
         }
+        center.changePlaybackPositionCommand.addTarget { event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let pos = posEvent.positionTime
+            Task { @MainActor in seekTrack(to: pos) }
+            return .success
+        }
     }
 
     private func updateNowPlaying() {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: embeddedTitle ?? current.title,
             MPMediaItemPropertyArtist: embeddedArtist ?? current.artist ?? current.subtitle,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: engine.seconds,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: engine.effectiveAudioSeconds,
             MPMediaItemPropertyPlaybackDuration: engine.duration,
             MPNowPlayingInfoPropertyPlaybackRate: engine.playing ? Double(engine.effectiveVarispeedRate) : 0.0
         ]
-        if let artworkImage {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artworkImage.size) { _ in artworkImage }
+        if let cover = displayedArtwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
@@ -3250,7 +3893,7 @@ struct AudioPlayerView: View {
     }
 
     private func skip(_ delta: Int) {
-        if delta < 0 && engine.seconds > 3 {
+        if delta < 0 && engine.effectiveAudioSeconds > 3 {
             seekTrack(to: 0)
             return
         }
@@ -3339,7 +3982,7 @@ struct AudioPlayerView: View {
             ProgressSnapshot(
                 ref: app.mediaRef(sourceID: currentSourceID, item: current),
                 updatedAt: Date(),
-                payload: .music(seconds: engine.seconds, trackID: current.id, repeatMode: repeatMode, shuffle: shuffle)
+                payload: .music(seconds: engine.effectiveAudioSeconds, trackID: current.id, repeatMode: repeatMode, shuffle: shuffle)
             )
         )
     }
@@ -3510,6 +4153,8 @@ final class AudioPlaybackEngine {
     var isBuffering = false
     var preparingLocalDSP = false
     var seconds: Double = 0
+    /// Hardware-latency-compensated audio timestamp actually reaching the user's ears (locks scrubber & lyrics to audio!).
+    var effectiveAudioSeconds: Double = 0
     var duration: Double = 12
     var shouldAdvance = false
     var usingVLC = false
@@ -3588,6 +4233,9 @@ final class AudioPlaybackEngine {
     private var currentLocalEngineURL: URL?
     private var streamGeneration: UInt64 = 0
     private var engineGeneration: UInt64 = 0
+    private var pendingSeekTarget: Double?
+    private var pendingSeekDeadline: Date?
+    private var seekRequestID: UInt64 = 0
     private var lastDeckBGainA: Float = 1.0
     private var lastDeckBGainB: Float = 0.0
     private var lastDeckBOffset: Double = 0
@@ -3624,7 +4272,7 @@ final class AudioPlaybackEngine {
     #endif
 
     init() {
-        log("INIT", "AudioPlaybackEngine v2.4 initialized")
+        log("INIT", "AudioPlaybackEngine v2.6 initialized")
         policyObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("meine.audio.policy"),
             object: nil,
@@ -3667,6 +4315,13 @@ final class AudioPlaybackEngine {
         dspProcessor.snapshotSpectrumBars()
     }
 
+    private func currentEngineOutputLatencySeconds() -> Double {
+        guard playing else { return 0 }
+        let session = AVAudioSession.sharedInstance()
+        let rawLatency = max(0, session.outputLatency) + max(0, session.ioBufferDuration) + 0.005
+        return min(0.45, rawLatency * Double(effectiveVarispeedRate))
+    }
+
     func exportDiagnosticLog(track: CatalogItem?) -> String {
         let df = ISO8601DateFormatter()
         df.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -3679,12 +4334,12 @@ final class AudioPlaybackEngine {
         else { backend = "Idle" }
 
         var lines: [String] = [
-            "=== MEINE v2.4 AUDIO DIAGNOSTIC LOG ===",
+            "=== MEINE v2.6 AUDIO DIAGNOSTIC LOG ===",
             "Generated: \(df.string(from: Date()))",
             "Track: \(track?.title ?? "None") | Artist: \(track?.artist ?? "-") | Badge: \(track?.badge ?? "-")",
             "Backend: \(backend) | LiveDSP: \(isLiveDSPActive) | TapVerified: \(streamingTapActive) | Playing: \(playing)",
-            "Position: \(String(format: "%.2f", seconds))s / \(String(format: "%.2f", duration))s | SampleRate: \(Int(sampleRate)) Hz",
-            "Spatial: \(spatialMode.title) | Vibe: \(vibeMode.title) | Ambient: \(ambientLayer.title) (\(Int(ambientLevel * 100))%)",
+            "Position: \(String(format: "%.2f", effectiveAudioSeconds))s (raw \(String(format: "%.2f", seconds))s) / \(String(format: "%.2f", duration))s | SampleRate: \(Int(sampleRate)) Hz",
+            "LatencyComp: \(Int((currentEngineOutputLatencySeconds() * 1000).rounded()))ms | Spatial: \(spatialMode.title) | Vibe: \(vibeMode.title)",
             "Speed: \(speedPreset.title) (\(String(format: "%.2fx", effectiveVarispeedRate))) | Reverb: \(Int(effectiveReverbMix * 100))%",
             "AudioRoute: \(outputs.isEmpty ? "Unknown" : outputs) | OutputVolume: \(String(format: "%.2f", session.outputVolume))",
             "EQ Bass: +\(Int(lastBass)) dB | Bands: \(lastBands.map { Int($0) }) | ReplayGain: \(lastReplayGain)",
@@ -3697,18 +4352,33 @@ final class AudioPlaybackEngine {
     }
 
     func currentLiveSeconds(at date: Date) -> Double {
+        if let target = pendingSeekTarget, let deadline = pendingSeekDeadline, date < deadline {
+            return target
+        }
         if usingEngine, let core = ringCore {
-            return core.currentSeconds()
+            return core.currentSeconds(latencyCompensationSeconds: currentEngineOutputLatencySeconds())
         }
         if let item = player?.currentItem {
             let t = item.currentTime().seconds
             if t.isFinite { return max(0, t) }
         }
-        return seconds
+        return effectiveAudioSeconds
     }
 
     private func currentLinearVolume() -> Float {
         min(1.5, max(0, userVolume * duck * sleepGain * replayGainLinear))
+    }
+
+    private func resolvedStereoWidth() -> Float {
+        switch vibeMode {
+        case .cinemaDolby: return 1.42
+        case .vinahouse: return 1.32
+        case .remix: return 1.28
+        case .vintageRadio: return 0.55
+        default: break
+        }
+        if spatialMode == .stadiumLive { return 1.34 }
+        return 1.0
     }
 
     private func syncDSPParameters() {
@@ -3721,7 +4391,7 @@ final class AudioPlaybackEngine {
             outputGain: usingEngine ? currentLinearVolume() : 1.0,
             ambientLayer: ambientLayer,
             ambientLevel: ambientLevel,
-            stereoWidth: vibeMode == .remix ? 1.45 : 1.0
+            stereoWidth: resolvedStereoWidth()
         )
         dspProcessor.updateParameters(params)
     }
@@ -4033,6 +4703,10 @@ final class AudioPlaybackEngine {
         self.duck = 1.0
         self.sleepGain = 1.0
         self.seconds = seek
+        self.effectiveAudioSeconds = seek
+        if let knownDur = item.duration, knownDur.isFinite, knownDur > 0.5 {
+            self.duration = knownDur
+        }
         self.lastBands = bands.count == 10 ? bands : Array(repeating: 0, count: 10)
         self.lastBass = bass
         self.lastReplayGain = replayGain
@@ -4167,8 +4841,25 @@ final class AudioPlaybackEngine {
                     self.isBuffering = false
                     if self.streamPlaybackStartedAt == nil { self.streamPlaybackStartedAt = Date() }
                     self.log("STREAM", "AVPlayer readyToPlay")
-                    if seek > 0 {
-                        self.player?.seek(to: CMTime(seconds: seek, preferredTimescale: 600))
+                    let initialSeek = self.pendingSeekTarget ?? seek
+                    if initialSeek > 0 {
+                        self.seekRequestID &+= 1
+                        let reqID = self.seekRequestID
+                        self.pendingSeekTarget = initialSeek
+                        self.pendingSeekDeadline = Date().addingTimeInterval(0.85)
+                        self.seconds = initialSeek
+                        self.effectiveAudioSeconds = initialSeek
+                        self.player?.seek(
+                            to: CMTime(seconds: initialSeek, preferredTimescale: 600),
+                            toleranceBefore: .zero,
+                            toleranceAfter: .zero
+                        ) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.seekRequestID == reqID else { return }
+                                self.pendingSeekTarget = nil
+                                self.pendingSeekDeadline = nil
+                            }
+                        }
                     }
                     if self.playing {
                         self.player?.playImmediately(atRate: self.effectiveVarispeedRate)
@@ -4282,8 +4973,13 @@ final class AudioPlaybackEngine {
         }
         #endif
         if usingEngine {
+            let latency = currentEngineOutputLatencySeconds()
+            if let core = ringCore {
+                let heard = core.currentSeconds(latencyCompensationSeconds: latency)
+                seconds = core.currentSeconds()
+                effectiveAudioSeconds = heard
+            }
             ringCore?.setPlaying(false)
-            if let core = ringCore { seconds = core.currentSeconds() }
         } else {
             player?.pause()
         }
@@ -4304,7 +5000,7 @@ final class AudioPlaybackEngine {
         if usingEngine {
             guard ensureEngineRunning() else {
                 if let url = currentLocalEngineURL {
-                    rebuildRingEngineAfterRouteChange(url: url, seek: seconds, autoPlay: true)
+                    rebuildRingEngineAfterRouteChange(url: url, seek: effectiveAudioSeconds, autoPlay: true)
                 } else {
                     playing = false
                 }
@@ -4325,6 +5021,9 @@ final class AudioPlaybackEngine {
     func stop() {
         streamGeneration &+= 1
         engineGeneration &+= 1
+        seekRequestID &+= 1
+        pendingSeekTarget = nil
+        pendingSeekDeadline = nil
         wasPlayingBeforeInterruption = false
         localEngineStartTask?.cancel()
         localEngineStartTask = nil
@@ -4353,6 +5052,8 @@ final class AudioPlaybackEngine {
         loadedItemID = nil
         isAutomixing = false
         automixNextTitle = nil
+        seconds = 0
+        effectiveAudioSeconds = 0
         playing = false
         isBuffering = false
         preparingLocalDSP = false
@@ -4362,22 +5063,44 @@ final class AudioPlaybackEngine {
     }
 
     func seek(to value: Double) {
-        let target = min(max(0, value), max(duration - 0.05, 0))
+        let maxDur = usingEngine ? max(duration, ringCore?.effectiveDuration() ?? duration) : duration
+        let target = min(max(0, value), max(maxDur - 0.05, 0))
+        seekRequestID &+= 1
+        let reqID = seekRequestID
+        pendingSeekTarget = target
         seconds = target
+        effectiveAudioSeconds = target
+        lastSeek = target
         if isAutomixing {
             isAutomixing = false
             automixNextTitle = nil
         }
         #if canImport(VLCKitSPM)
         if usingVLC {
+            pendingSeekDeadline = Date().addingTimeInterval(0.45)
             vlcPlayer?.time = VLCTime(int: Int32(target * 1000))
             return
         }
         #endif
         if usingEngine {
+            pendingSeekDeadline = Date().addingTimeInterval(0.35)
             ringCore?.seek(to: target)
+        } else if let player {
+            pendingSeekDeadline = Date().addingTimeInterval(0.85)
+            player.seek(
+                to: CMTime(seconds: target, preferredTimescale: 600),
+                toleranceBefore: .zero,
+                toleranceAfter: .zero
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.seekRequestID == reqID else { return }
+                    self.pendingSeekTarget = nil
+                    self.pendingSeekDeadline = nil
+                }
+            }
         } else {
-            player?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+            // Engine or stream is still booting; commitPreparedRingEngine / readyToPlay will honor pendingSeekTarget
+            pendingSeekDeadline = Date().addingTimeInterval(2.5)
         }
     }
 
@@ -4406,12 +5129,35 @@ final class AudioPlaybackEngine {
         self.lastReplayGain = replayGain
         self.replayGainLinear = replayGain ? ReplayGainDSP.linearGain(rms: measuredRMS, peak: measuredPeak) : 1.0
 
+        var activePendingSeek: Double?
+        if let target = pendingSeekTarget, let deadline = pendingSeekDeadline {
+            if date >= deadline {
+                pendingSeekTarget = nil
+                pendingSeekDeadline = nil
+            } else {
+                activePendingSeek = target
+            }
+        }
+
         #if canImport(VLCKitSPM)
         if usingVLC, let vp = vlcPlayer {
             let ms = Double(vp.time.intValue)
-            if ms >= 0 { seconds = ms / 1000.0 }
             if let lenMs = vp.media?.length.intValue, lenMs > 0 {
                 duration = Double(lenMs) / 1000.0
+            }
+            if let target = activePendingSeek {
+                if ms >= 0 && abs((ms / 1000.0) - target) <= 0.35 {
+                    pendingSeekTarget = nil
+                    pendingSeekDeadline = nil
+                    seconds = ms / 1000.0
+                    effectiveAudioSeconds = seconds
+                } else {
+                    seconds = target
+                    effectiveAudioSeconds = target
+                }
+            } else if ms >= 0 {
+                seconds = ms / 1000.0
+                effectiveAudioSeconds = seconds
             }
             if vp.state == .stopped && playing && seconds > 1 {
                 shouldAdvance = true
@@ -4423,8 +5169,32 @@ final class AudioPlaybackEngine {
         #endif
 
         if usingEngine, let core = ringCore {
+            let effDur = core.effectiveDuration()
+            if effDur > duration {
+                duration = effDur
+            }
             if playing {
-                seconds = core.currentSeconds()
+                let rawSec = core.currentSeconds()
+                let heardSec = core.currentSeconds(latencyCompensationSeconds: currentEngineOutputLatencySeconds())
+                if let target = activePendingSeek {
+                    if heardSec >= target - 0.02 {
+                        pendingSeekTarget = nil
+                        pendingSeekDeadline = nil
+                        seconds = rawSec
+                        effectiveAudioSeconds = heardSec
+                    } else {
+                        seconds = target
+                        effectiveAudioSeconds = target
+                    }
+                } else {
+                    seconds = rawSec
+                    effectiveAudioSeconds = heardSec
+                }
+            } else if let target = activePendingSeek {
+                pendingSeekTarget = nil
+                pendingSeekDeadline = nil
+                seconds = target
+                effectiveAudioSeconds = target
             }
             let remaining = duration - seconds
             if playing, remaining < crossfade, remaining > 0 {
@@ -4446,10 +5216,19 @@ final class AudioPlaybackEngine {
                 preparingLocalDSP = false
                 log("TAP", "Verified live Float32 audio frames flowing through MTAudioProcessingTap!")
             }
-            let current = item.currentTime().seconds
-            if current.isFinite { seconds = current }
             let length = item.duration.seconds
             if length.isFinite, length > 0 { duration = length }
+            if let target = activePendingSeek {
+                seconds = target
+                effectiveAudioSeconds = target
+            } else {
+                let current = item.currentTime().seconds
+                if current.isFinite {
+                    let clamped = max(0, current)
+                    seconds = clamped
+                    effectiveAudioSeconds = clamped
+                }
+            }
             let remaining = duration - seconds
             if playing, remaining < crossfade, remaining > 0 {
                 userVolume = max(0.05, Float(remaining / max(crossfade, 0.5)))
@@ -4481,10 +5260,17 @@ final class AudioPlaybackEngine {
         processor: MeineAudioDSPProcessor,
         rate: Float
     ) async throws -> PreparedRingEngine {
-        try await Task.detached(priority: .userInitiated) {
+        // Compute exact codec/VBR duration off MainActor so VBR MP3 & HE-AAC never drift on timeline/lyrics!
+        let exactAssetDur: Double? = await {
+            let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            guard let cm = try? await asset.load(.duration) else { return nil }
+            let sec = cm.seconds
+            return (sec.isFinite && sec > 0.5) ? sec : nil
+        }()
+        return try await Task.detached(priority: .userInitiated) {
             let loudness = Self.measureLoudness(at: url)
             let rgLinear = replayGain ? ReplayGainDSP.linearGain(rms: loudness.rms, peak: loudness.peak) : 1.0
-            let core = try AudioRingBufferCore(url: url, processor: processor)
+            let core = try AudioRingBufferCore(url: url, processor: processor, exactDuration: exactAssetDur)
             core.startDecodeWorker(initialSeconds: seek)
 
             guard let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: core.sampleRate, channels: 2) else {
@@ -4541,6 +5327,18 @@ final class AudioPlaybackEngine {
         ringCore?.close()
         ringCore = nil
 
+        let effDur = prepared.core.effectiveDuration()
+        let effectiveSeek: Double
+        if let pending = pendingSeekTarget {
+            effectiveSeek = min(max(0, pending), max(effDur - 0.05, 0))
+            if abs(effectiveSeek - seek) > 0.15 {
+                prepared.core.seek(to: effectiveSeek)
+            }
+            pendingSeekDeadline = Date().addingTimeInterval(0.35)
+        } else {
+            effectiveSeek = min(max(0, seek), max(effDur - 0.05, 0))
+        }
+
         self.currentLocalEngineURL = url
         self.measuredRMS = prepared.rms
         self.measuredPeak = prepared.peak
@@ -4550,8 +5348,9 @@ final class AudioPlaybackEngine {
         self.sourceNode = prepared.sourceNode
         self.varispeed = prepared.varispeed
         self.sampleRate = prepared.core.sampleRate
-        self.duration = prepared.core.duration
-        self.seconds = seek
+        self.duration = effDur
+        self.seconds = effectiveSeek
+        self.effectiveAudioSeconds = effectiveSeek
         self.usingEngine = true
         self.usingVLC = false
         self.streamingTapActive = false
@@ -4624,6 +5423,7 @@ final class AudioPlaybackEngine {
         playing = true
         duration = 30
         seconds = seek
+        effectiveAudioSeconds = seek
         observeEnd(player, generation: gen)
     }
 

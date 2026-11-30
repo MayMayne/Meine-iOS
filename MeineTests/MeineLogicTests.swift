@@ -641,7 +641,7 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testAudioSpatialAndVarispeedPresets() {
-        XCTAssertEqual(SpatialAudioMode.allCases.count, 3)
+        XCTAssertEqual(SpatialAudioMode.allCases.count, 5)
         XCTAssertEqual(AudioSpeedPreset.allCases.count, 5)
         XCTAssertEqual(AudioSpeedPreset.slowedReverb.varispeedRate, 0.85, accuracy: 0.001)
         XCTAssertGreaterThan(AudioSpeedPreset.slowedReverb.extraReverbWetDry, 0)
@@ -886,11 +886,15 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(grouped.count, 1)
         XCTAssertEqual(grouped[0].lyricOptions.count, 3, "All 3 remote lyric formats must be preserved for user switching")
 
-        // Player templates & default blurred artwork backdrop
+        // Player templates, visual effects & default blurred artwork backdrop
+        XCTAssertEqual(AudioBackdropMode.allCases.count, 8)
         XCTAssertEqual(AudioBackdropMode.allCases.first, .blurredArtwork)
         XCTAssertTrue(AudioBackdropMode.allCases.contains(.metallicSilk))
-        XCTAssertEqual(AudioPlayerTemplate.allCases.count, 5)
-        XCTAssertEqual(AudioVibeMode.allCases.count, 5)
+        XCTAssertTrue(AudioBackdropMode.allCases.contains(.matrixRain))
+        XCTAssertTrue(AudioBackdropMode.allCases.contains(.hollowGradient))
+        XCTAssertTrue(AudioBackdropMode.allCases.contains(.auroraHalo))
+        XCTAssertEqual(AudioPlayerTemplate.allCases.count, 10)
+        XCTAssertEqual(AudioVibeMode.allCases.count, 10)
     }
 
     func testLookaheadLimiterEliminatesOverdriveClippingAndPreservesUnity() {
@@ -1302,6 +1306,148 @@ final class MeineLogicTests: XCTestCase {
         }
         XCTAssertGreaterThan(stereoDiff / 3584.0, 0.05, "8D binaural processor must preserve stereo width")
     }
+
+    func testBinarySearchLyricActiveLineIndexPrecisionAndIntroGuard() {
+        XCTAssertEqual(LyricParser.activeLineIndex(in: [], at: 5.0), -1)
+
+        var lines: [LyricLine] = []
+        for i in 0..<50 {
+            lines.append(
+                LyricLine(
+                    id: i,
+                    time: 10.0 + Double(i) * 4.0,
+                    endTime: 13.8 + Double(i) * 4.0,
+                    text: "Câu số \(i + 1)",
+                    words: []
+                )
+            )
+        }
+
+        // Instrumental intro must return -1 (never highlight line 0 early!)
+        XCTAssertEqual(LyricParser.activeLineIndex(in: lines, at: 0.0), -1)
+        XCTAssertEqual(LyricParser.activeLineIndex(in: lines, at: 8.5), -1)
+
+        // Exact downbeats, mid-sentence holds, and random seeks
+        XCTAssertEqual(LyricParser.activeLineIndex(in: lines, at: 10.0), 0)
+        XCTAssertEqual(LyricParser.activeLineIndex(in: lines, at: 13.5), 0)
+        XCTAssertEqual(LyricParser.activeLineIndex(in: lines, at: 14.0), 1)
+        XCTAssertEqual(LyricParser.activeLineIndex(in: lines, at: 10.0 + 25.0 * 4.0 + 1.5), 25)
+        XCTAssertEqual(LyricParser.activeLineIndex(in: lines, at: 999.0), 49)
+
+        // Negative user lyricTimeOffset delays even a t=0.0 line cleanly
+        let zeroStart = [LyricLine(id: 0, time: 0.0, endTime: 3.0, text: "Mở đầu", words: [])]
+        XCTAssertEqual(LyricParser.activeLineIndex(in: zeroStart, at: 0.0), 0)
+        XCTAssertEqual(LyricParser.activeLineIndex(in: zeroStart, at: -1.0), -1)
+    }
+
+    func testExpandedMusicModesAndSpatialAudioZeroClippingDSP() {
+        let sr = 48_000.0
+        let count = 4096
+
+        func rms(_ buf: [Float], skip: Int = 512) -> Float {
+            var sum: Float = 0
+            let n = max(1, buf.count - skip)
+            for i in skip..<buf.count { sum += buf[i] * buf[i] }
+            return sqrt(sum / Float(n))
+        }
+
+        // 1) Every single AudioVibeMode (all 10) must run cleanly without NaN/clipping under hot commercial mastering input
+        for vibe in AudioVibeMode.allCases {
+            let dsp = MeineAudioDSPProcessor()
+            var params = AudioDSPParameters(vibeMode: vibe)
+            if vibe == .cinemaDolby { params.stereoWidth = 1.42 }
+            else if vibe == .vinahouse { params.stereoWidth = 1.32 }
+            else if vibe == .vintageRadio { params.stereoWidth = 0.55 }
+            dsp.updateParameters(params)
+
+            var l = [Float](repeating: 0, count: count)
+            var r = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                let t = Double(i) / sr
+                l[i] = Float(0.45 * sin(2.0 * Double.pi * 65.0 * t) + 0.35 * sin(2.0 * Double.pi * 2900.0 * t))
+                r[i] = Float(0.45 * sin(2.0 * Double.pi * 65.0 * t) + 0.35 * cos(2.0 * Double.pi * 2900.0 * t))
+            }
+            l.withUnsafeMutableBufferPointer { lp in
+                r.withUnsafeMutableBufferPointer { rp in
+                    dsp.processStereo(left: lp.baseAddress!, right: rp.baseAddress!, frameCount: count, sampleRate: sr)
+                }
+            }
+            var peak: Float = 0
+            for i in 0..<count {
+                XCTAssertTrue(l[i].isFinite && r[i].isFinite, "Mode \(vibe.rawValue) emitted non-finite audio")
+                peak = max(peak, max(abs(l[i]), abs(r[i])))
+            }
+            XCTAssertLessThanOrEqual(peak, 0.986, "Mode \(vibe.rawValue) exceeded lookahead limiter ceiling")
+            XCTAssertGreaterThan(peak, 0.15, "Mode \(vibe.rawValue) produced near-silent audio")
+        }
+
+        // 2) Vocal Studio boosts 2.9 kHz vocal presence while Vintage Radio rolls off 10 kHz highs
+        let vocalDSP = MeineAudioDSPProcessor()
+        vocalDSP.updateParameters(AudioDSPParameters(vibeMode: .vocalStudio))
+        var vL = (0..<count).map { Float(0.20 * sin(2.0 * Double.pi * 2900.0 * Double($0) / sr)) }
+        var vR = vL
+        let baseVocalRMS = rms(vL)
+        vL.withUnsafeMutableBufferPointer { lp in
+            vR.withUnsafeMutableBufferPointer { rp in
+                vocalDSP.processStereo(left: lp.baseAddress!, right: rp.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertGreaterThan(rms(vL), baseVocalRMS * 1.35, "Vocal Studio must clearly lift 2.9 kHz presence")
+
+        let radioDSP = MeineAudioDSPProcessor()
+        radioDSP.updateParameters(AudioDSPParameters(vibeMode: .vintageRadio, stereoWidth: 0.55))
+        var radL = (0..<count).map { Float(0.25 * sin(2.0 * Double.pi * 10_000.0 * Double($0) / sr)) }
+        var radR = radL
+        let base10kRMS = rms(radL)
+        radL.withUnsafeMutableBufferPointer { lp in
+            radR.withUnsafeMutableBufferPointer { rp in
+                radioDSP.processStereo(left: lp.baseAddress!, right: rp.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertLessThan(rms(radL), base10kRMS * 0.25, "Vintage Radio must strongly attenuate 10 kHz highs")
+
+        // 3) New Spatial modes (Stadium Live & Intimate Studio) generate genuine finite reverb tails
+        for spatial in [SpatialAudioMode.stadiumLive, .intimateStudio] {
+            let sDSP = MeineAudioDSPProcessor()
+            sDSP.updateParameters(AudioDSPParameters(spatialMode: spatial))
+            var sL = [Float](repeating: 0, count: 8192)
+            var sR = [Float](repeating: 0, count: 8192)
+            for i in 0..<64 { sL[i] = 0.6; sR[i] = 0.6 }
+            sL.withUnsafeMutableBufferPointer { lp in
+                sR.withUnsafeMutableBufferPointer { rp in
+                    sDSP.processStereo(left: lp.baseAddress!, right: rp.baseAddress!, frameCount: 8192, sampleRate: sr)
+                }
+            }
+            XCTAssertGreaterThan(rms(sL, skip: 2500), 0.005, "Spatial \(spatial.rawValue) must produce real stereo tail")
+        }
+    }
+
+    func testPlayerCustomArtStoreAndRingBufferExactDuration() throws {
+        XCTAssertEqual(LyricDisplayStyle.allCases.count, 2)
+        XCTAssertEqual(AudioEffectPalette.allCases.count, 6)
+
+        // 1) Custom per-track cover persistence round-trip
+        let testTrackID = "unit-test-track-\(UUID().uuidString)"
+        let payload = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0x33])
+        defer { PlayerCustomArtStore.clearCover(for: testTrackID) }
+        PlayerCustomArtStore.saveCoverData(payload, for: testTrackID)
+        XCTAssertEqual(PlayerCustomArtStore.loadCoverData(for: testTrackID), payload)
+        PlayerCustomArtStore.clearCover(for: testTrackID)
+        XCTAssertNil(PlayerCustomArtStore.loadCoverData(for: testTrackID))
+
+        // 2) AudioRingBufferCore honors exact AVURLAsset duration override & latency compensation clamp
+        let wavURL = FileManager.default.temporaryDirectory.appendingPathComponent("meine-ring-dur-\(UUID().uuidString).wav")
+        try ToneSynth.writePreviewWAV(to: wavURL)
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+        let proc = MeineAudioDSPProcessor()
+        let core = try AudioRingBufferCore(url: wavURL, processor: proc, exactDuration: 185.4)
+        defer { core.close() }
+        XCTAssertEqual(core.duration, 185.4, accuracy: 0.01)
+        XCTAssertEqual(core.effectiveDuration(), 185.4, accuracy: 0.01)
+        core.seek(to: 42.0)
+        XCTAssertEqual(core.currentSeconds(latencyCompensationSeconds: 0.0), 42.0, accuracy: 0.05)
+    }
 }
+
 
 

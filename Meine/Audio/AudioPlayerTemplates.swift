@@ -622,6 +622,18 @@ struct EverPlayStudioStageView: View {
                     quickPill("Drill", active: vibeMode == .drill) {
                         onQuickSelectVibe(vibeMode == .drill ? .none : .drill)
                     }
+                    quickPill("Vinahouse", active: vibeMode == .vinahouse) {
+                        onQuickSelectVibe(vibeMode == .vinahouse ? .none : .vinahouse)
+                    }
+                    quickPill("Phonk", active: vibeMode == .phonk) {
+                        onQuickSelectVibe(vibeMode == .phonk ? .none : .phonk)
+                    }
+                    quickPill("Vocal", active: vibeMode == .vocalStudio) {
+                        onQuickSelectVibe(vibeMode == .vocalStudio ? .none : .vocalStudio)
+                    }
+                    quickPill("Dolby", active: vibeMode == .cinemaDolby) {
+                        onQuickSelectVibe(vibeMode == .cinemaDolby ? .none : .cinemaDolby)
+                    }
                     quickPill("Hoà nhạc", active: spatialMode == .concertHall) {
                         onQuickSelectSpatial(spatialMode == .concertHall ? .normal : .concertHall)
                     }
@@ -660,3 +672,1052 @@ struct EverPlayStudioStageView: View {
         .buttonStyle(.plain)
     }
 }
+
+// MARK: - Millisecond-Accurate Apple Music Expanding Timeline Scrubber (Zero Stuck Scrub State!)
+
+struct AudioTimelineScrubber: View {
+    var currentSeconds: Double
+    var duration: Double
+    var trackID: String
+    var tint: Color
+    var stageInk: Color
+    var secondaryInk: Color
+    var reduceMotion: Bool
+    var onPreviewChange: (Double?) -> Void
+    var onCommitSeek: (Double) -> Void
+
+    @State private var dragSeconds: Double?
+    @State private var isDragging = false
+
+    private var safeDuration: Double { max(duration, 1.0) }
+    private var displayedSeconds: Double {
+        min(max(dragSeconds ?? currentSeconds, 0), safeDuration)
+    }
+    private var progressRatio: CGFloat {
+        CGFloat(min(max(displayedSeconds / safeDuration, 0), 1))
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            GeometryReader { geo in
+                let width = max(geo.size.width, 1)
+                let fillWidth = max(isDragging ? 10 : 6, width * progressRatio)
+                let barHeight: CGFloat = isDragging ? 9 : 5
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(stageInk.opacity(0.18))
+                        .frame(height: barHeight)
+
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: min(width, fillWidth), height: barHeight)
+                        .shadow(color: isDragging ? tint.opacity(0.50) : .clear, radius: 6, y: 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let ratio = Double(min(max(value.location.x / width, 0), 1))
+                            let target = ratio * safeDuration
+                            if !isDragging {
+                                HapticTap.selection()
+                                isDragging = true
+                            }
+                            dragSeconds = target
+                            onPreviewChange(target)
+                        }
+                        .onEnded { value in
+                            let ratio = Double(min(max(value.location.x / width, 0), 1))
+                            let target = ratio * safeDuration
+                            isDragging = false
+                            dragSeconds = nil
+                            onPreviewChange(nil)
+                            onCommitSeek(target)
+                        }
+                )
+                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.80), value: isDragging)
+            }
+            .frame(height: 36)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Tiến trình bài hát")
+            .accessibilityValue("\(TimeCodes.format(displayedSeconds)) trên \(TimeCodes.format(safeDuration))")
+            .accessibilityAdjustableAction { direction in
+                let step = max(5.0, safeDuration * 0.05)
+                switch direction {
+                case .increment:
+                    onCommitSeek(min(safeDuration, currentSeconds + step))
+                case .decrement:
+                    onCommitSeek(max(0, currentSeconds - step))
+                @unknown default:
+                    break
+                }
+            }
+
+            HStack {
+                Text(TimeCodes.format(displayedSeconds))
+                    .font(.caption2.monospacedDigit().weight(isDragging ? .bold : .medium))
+                    .foregroundStyle(isDragging ? stageInk : secondaryInk)
+                Spacer()
+                Text("-\(TimeCodes.format(max(safeDuration - displayedSeconds, 0)))")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(secondaryInk)
+            }
+        }
+        .onChange(of: trackID) { _, _ in
+            isDragging = false
+            dragSeconds = nil
+            onPreviewChange(nil)
+        }
+    }
+}
+
+// MARK: - Smooth Morphing Animated Template Icon Switcher Pill
+
+struct AnimatedTemplateIconStrip: View {
+    var selected: AudioPlayerTemplate
+    var stageInk: Color
+    var stageInverseInk: Color
+    var reduceMotion: Bool
+    var onSelect: (AudioPlayerTemplate) -> Void
+
+    @Namespace private var highlightNS
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(AudioPlayerTemplate.allCases) { tpl in
+                        let isSelected = selected == tpl
+                        Button {
+                            HapticTap.selection()
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.36, dampingFraction: 0.78)) {
+                                onSelect(tpl)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: tpl.symbol)
+                                    .font(.caption.weight(.semibold))
+                                    .symbolEffect(.bounce, value: isSelected)
+                                if isSelected {
+                                    Text(tpl.shortName)
+                                        .font(.caption2.weight(.bold))
+                                        .lineLimit(1)
+                                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                                }
+                            }
+                            .foregroundStyle(isSelected ? stageInverseInk : stageInk.opacity(0.76))
+                            .padding(.horizontal, isSelected ? 11 : 9)
+                            .frame(minWidth: 38, minHeight: 38)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(stageInk)
+                                        .matchedGeometryEffect(id: "activeTemplateCapsule", in: highlightNS)
+                                }
+                            }
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .id(tpl)
+                        .accessibilityLabel("Mẫu \(tpl.title)")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(3)
+            }
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.6))
+            .frame(maxWidth: 258, maxHeight: 44)
+            .onChange(of: selected) { _, next in
+                withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82)) {
+                    proxy.scrollTo(next, anchor: .center)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Template 6: Đĩa 2 · Holographic CD Pha Lê (Iridescent Polycarbonate Disc + Laser Glint)
+
+struct CDCrystalStageView: View {
+    var title: String
+    var subtitle: String
+    var statusText: String?
+    var artwork: UIImage?
+    var palette: [Color]
+    var discSize: CGFloat
+    var isPlaying: Bool
+    var speedRate: Float
+    var rotationClock: VinylRotationClock
+    var stageInk: Color
+    var secondaryInk: Color
+    var accent: Color
+    var reduceMotion: Bool
+    var onTapDisc: () -> Void
+
+    var body: some View {
+        let clampedDisc = min(max(discSize, 196), 270)
+        VStack(spacing: 18) {
+            Spacer(minLength: 4)
+
+            ZStack {
+                // Soft ambient acrylic jewel case frame behind the disc
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .fill(stageInk.opacity(0.06))
+                    .frame(width: clampedDisc + 26, height: clampedDisc + 26)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [.white.opacity(0.32), .white.opacity(0.05), accent.opacity(0.26)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1
+                            )
+                    )
+
+                TimelineView(.animation(paused: !isPlaying || reduceMotion)) { ctx in
+                    let angle = reduceMotion ? 0 : rotationClock.degrees(at: ctx.date, isPlaying: isPlaying, speedRate: speedRate)
+                    crystalDisc(size: clampedDisc)
+                        .drawingGroup()
+                        .rotationEffect(.degrees(angle * 1.15))
+                }
+                .shadow(color: (palette.first ?? accent).opacity(0.34), radius: 28, y: 12)
+                .onTapGesture {
+                    HapticTap.selection()
+                    onTapDisc()
+                }
+            }
+
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(stageInk)
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    if statusText != nil {
+                        ProgressView().controlSize(.mini).tint(stageInk)
+                    }
+                    Text(statusText ?? subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(secondaryInk)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+        }
+    }
+
+    private func crystalDisc(size: CGFloat) -> some View {
+        let artSize = size * 0.90
+        let hubOuter = size * 0.31
+        let hubHole = size * 0.14
+
+        return ZStack {
+            // Outer polycarbonate disc ring
+            Circle()
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.30), Color.white.opacity(0.08), Color.white.opacity(0.24)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: size, height: size)
+
+            // Printed album artwork disc surface
+            Color.clear
+                .overlay {
+                    if let artwork {
+                        Image(uiImage: artwork)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Image("MeineLogo")
+                            .resizable()
+                            .scaledToFill()
+                    }
+                }
+                .clipped()
+                .frame(width: artSize, height: artSize)
+                .clipShape(Circle())
+                .opacity(0.90)
+
+            // Holographic rainbow optical diffraction sheen
+            Circle()
+                .fill(
+                    AngularGradient(
+                        colors: [
+                            Color.white.opacity(0.02),
+                            Color(hex: "#67E8F9").opacity(0.30),
+                            Color(hex: "#E879F9").opacity(0.26),
+                            Color.white.opacity(0.38),
+                            Color(hex: "#FDE047").opacity(0.22),
+                            Color.white.opacity(0.04),
+                            Color(hex: "#818CF8").opacity(0.28),
+                            Color.white.opacity(0.32),
+                            Color.white.opacity(0.02)
+                        ],
+                        center: .center
+                    )
+                )
+                .blendMode(.screen)
+                .frame(width: size, height: size)
+
+            // Concentric optical track rings
+            ForEach([0.96, 0.72, 0.44], id: \.self) { ratio in
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+                    .frame(width: size * ratio, height: size * ratio)
+            }
+
+            // Frosted clear-polycarbonate center clamping hub
+            Circle()
+                .fill(.ultraThinMaterial)
+                .frame(width: hubOuter, height: hubOuter)
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 1.5))
+
+            // Fine clamping teeth ring
+            Circle()
+                .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [3, 3]))
+                .foregroundStyle(Color.white.opacity(0.45))
+                .frame(width: hubOuter * 0.74, height: hubOuter * 0.74)
+
+            // Transparent center spindle hole
+            Circle()
+                .fill(Color.black.opacity(0.55))
+                .frame(width: hubHole, height: hubHole)
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.65), lineWidth: 1.5))
+        }
+    }
+}
+
+// MARK: - Template 7: AirPods Spatial Audio Stage (Animated Opening Case + Live Spatial Soundwaves!)
+
+struct AirPodsSpatialStageView: View {
+    var title: String
+    var subtitle: String
+    var statusText: String?
+    var artwork: UIImage?
+    var fallbackSymbol: String
+    var palette: [Color]
+    var isPlaying: Bool
+    var engine: AudioPlaybackEngine
+    var stageInk: Color
+    var secondaryInk: Color
+    var accent: Color
+    var reduceMotion: Bool
+    var availableWidth: CGFloat
+    var onTapStage: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Spacer(minLength: 4)
+
+            TimelineView(.periodic(from: .now, by: isPlaying && !reduceMotion ? 0.06 : 0.4)) { ctx in
+                let bars = isPlaying ? engine.spectrumBars() : Array(repeating: Float(0.10), count: 16)
+                let energy = CGFloat(bars.prefix(6).reduce(0, +) / 6.0)
+                let floatOffset: CGFloat = (isPlaying && !reduceMotion)
+                    ? CGFloat(sin(ctx.date.timeIntervalSinceReferenceDate * 2.2) * 5.0)
+                    : 0
+
+                ZStack {
+                    // Concentric Spatial Audio soundwave rings reacting live to DSP energy
+                    ForEach(0..<3, id: \.self) { ringIdx in
+                        let baseSize = CGFloat(158 + ringIdx * 42)
+                        let pulse = isPlaying ? (1.0 + energy * CGFloat(0.10 + Double(ringIdx) * 0.05)) : 0.94
+                        Circle()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [accent.opacity(0.48 - Double(ringIdx) * 0.13), stageInk.opacity(0.12)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1.4
+                            )
+                            .frame(width: baseSize, height: baseSize)
+                            .scaleEffect(pulse)
+                            .opacity(isPlaying ? (0.85 - Double(ringIdx) * 0.22) : 0.22)
+                            .animation(.easeOut(duration: 0.12), value: energy)
+                    }
+
+                    // Sculpted AirPods Pro Case + Floating Earpieces
+                    VStack(spacing: -6) {
+                        // Floating dual AirPods rising subtly when case opens
+                        HStack(spacing: 28) {
+                            airPodBud(mirrored: false)
+                                .offset(y: isPlaying ? (-10 + floatOffset) : 14)
+                                .rotationEffect(.degrees(isPlaying ? -9 : 0))
+                            airPodBud(mirrored: true)
+                                .offset(y: isPlaying ? (-10 - floatOffset) : 14)
+                                .rotationEffect(.degrees(isPlaying ? 9 : 0))
+                        }
+                        .opacity(isPlaying ? 1.0 : 0.35)
+                        .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.55, dampingFraction: 0.72), value: isPlaying)
+
+                        // Sleek Ceramic White Charging Case
+                        ZStack(alignment: .top) {
+                            // Case body
+                            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color(hex: "#F8FAFC"), Color(hex: "#E2E8F0"), Color(hex: "#CBD5E1")],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                                .frame(width: 148, height: 108)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.2)
+                                )
+                                .shadow(color: .black.opacity(0.32), radius: 20, y: 12)
+
+                            // Case lid seam & hinged top cap
+                            VStack(spacing: 0) {
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [Color.white, Color(hex: "#E8EEF5")],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                    )
+                                    .frame(width: 146, height: 34)
+                                    .overlay(
+                                        Capsule()
+                                            .fill(Color.black.opacity(0.14))
+                                            .frame(width: 34, height: 3)
+                                            .offset(y: 12)
+                                    )
+                                    .rotation3DEffect(
+                                        .degrees(isPlaying ? -42 : 0),
+                                        axis: (x: 1, y: 0, z: 0),
+                                        anchor: .top,
+                                        perspective: 0.5
+                                    )
+                                    .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.52, dampingFraction: 0.76), value: isPlaying)
+
+                                Spacer()
+
+                                // Status LED + compact spatial glyph
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(isPlaying ? Color.green : Color.orange)
+                                        .frame(width: 6, height: 6)
+                                        .shadow(color: (isPlaying ? Color.green : Color.orange).opacity(0.8), radius: 4)
+                                    Text(isPlaying ? "SPATIAL AUDIO" : "STANDBY")
+                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(Color(hex: "#475569"))
+                                }
+                                .padding(.bottom, 16)
+                            }
+                            .frame(width: 148, height: 108)
+                        }
+                    }
+                }
+                .frame(height: 242)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                HapticTap.selection()
+                onTapStage()
+            }
+
+            // Compact Now Playing Glass Medallion
+            HStack(spacing: 12) {
+                PlayerCoverArtView(
+                    artwork: artwork,
+                    fallbackSymbol: fallbackSymbol,
+                    palette: palette,
+                    size: 46,
+                    cornerRadius: 11
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(stageInk)
+                        .lineLimit(1)
+                    Text(statusText ?? subtitle)
+                        .font(.caption)
+                        .foregroundStyle(secondaryInk)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "airpodspro")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(accent)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(stageInk.opacity(0.14), lineWidth: 0.7))
+
+            Spacer(minLength: 4)
+        }
+    }
+
+    private func airPodBud(mirrored: Bool) -> some View {
+        VStack(spacing: -2) {
+            ZStack {
+                Capsule()
+                    .fill(LinearGradient(colors: [.white, Color(hex: "#DCE4EE")], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 28, height: 22)
+                Capsule()
+                    .fill(Color(hex: "#1E293B"))
+                    .frame(width: 8, height: 4)
+                    .offset(x: mirrored ? 5 : -5, y: -2)
+            }
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(LinearGradient(colors: [.white, Color(hex: "#CBD5E1")], startPoint: .leading, endPoint: .trailing))
+                .frame(width: 8, height: 26)
+                .offset(x: mirrored ? -5 : 5)
+        }
+        .shadow(color: .black.opacity(0.24), radius: 8, y: 4)
+    }
+}
+
+// MARK: - Template 8: Máy Phát Nhạc DAP / Classic Click-Wheel iPod (Interactive Controls!)
+
+struct MusicPlayerDAPStageView: View {
+    var title: String
+    var subtitle: String
+    var statusText: String?
+    var artwork: UIImage?
+    var fallbackSymbol: String
+    var palette: [Color]
+    var isPlaying: Bool
+    var progress: Double
+    var stageInk: Color
+    var secondaryInk: Color
+    var accent: Color
+    var availableWidth: CGFloat
+    var onTogglePlay: () -> Void
+    var onPrevious: () -> Void
+    var onNext: () -> Void
+    var onOpenCustomize: () -> Void
+    var onOpenLyrics: () -> Void
+
+    var body: some View {
+        let bodyW = min(max(availableWidth - 52, 224), 266)
+        let wheelSize = bodyW * 0.62
+
+        VStack(spacing: 12) {
+            Spacer(minLength: 2)
+
+            // Brushed Anodized Metallic DAP Chassis
+            VStack(spacing: 14) {
+                // Glossy Recessed OLED Hi-Res Screen
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("MEINE DAP")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.72))
+                        Spacer()
+                        HStack(spacing: 4) {
+                            Image(systemName: isPlaying ? "play.fill" : "pause.fill")
+                                .font(.system(size: 8))
+                                .foregroundStyle(accent)
+                            Image(systemName: "battery.100")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.green)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        PlayerCoverArtView(
+                            artwork: artwork,
+                            fallbackSymbol: fallbackSymbol,
+                            palette: palette,
+                            size: 56,
+                            cornerRadius: 8
+                        )
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(title)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                            Text(statusText ?? subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.72))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    // Mini screen progress gauge
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.18))
+                            Capsule()
+                                .fill(accent)
+                                .frame(width: max(4, g.size.width * CGFloat(min(max(progress, 0), 1))))
+                        }
+                    }
+                    .frame(height: 4)
+                }
+                .padding(11)
+                .background(
+                    LinearGradient(
+                        colors: [Color(hex: "#0F172A"), Color(hex: "#1E293B")],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(.black.opacity(0.65), lineWidth: 2)
+                )
+
+                // Interactive Classic Click Wheel
+                ZStack {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [Color(hex: "#F1F5F9"), Color(hex: "#E2E8F0")],
+                                center: .center,
+                                startRadius: wheelSize * 0.16,
+                                endRadius: wheelSize * 0.52
+                            )
+                        )
+                        .frame(width: wheelSize, height: wheelSize)
+                        .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.16), radius: 6, y: 3)
+
+                    // Top: MENU (Customize)
+                    Button {
+                        HapticTap.light()
+                        onOpenCustomize()
+                    } label: {
+                        Text("MENU")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundStyle(Color(hex: "#475569"))
+                            .frame(width: 56, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .offset(y: -wheelSize * 0.34)
+                    .accessibilityLabel("Mở tuỳ chỉnh mẫu máy phát")
+
+                    // Bottom: Play/Pause
+                    Button {
+                        HapticTap.medium()
+                        onTogglePlay()
+                    } label: {
+                        Image(systemName: "playpause.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Color(hex: "#475569"))
+                            .frame(width: 56, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .offset(y: wheelSize * 0.34)
+                    .accessibilityLabel("Phát hoặc tạm dừng")
+
+                    // Left: Previous
+                    Button {
+                        HapticTap.light()
+                        onPrevious()
+                    } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Color(hex: "#475569"))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .offset(x: -wheelSize * 0.34)
+                    .accessibilityLabel("Bài trước")
+
+                    // Right: Next
+                    Button {
+                        HapticTap.light()
+                        onNext()
+                    } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Color(hex: "#475569"))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .offset(x: wheelSize * 0.34)
+                    .accessibilityLabel("Bài sau")
+
+                    // Center Select Button -> Open Lyrics
+                    Button {
+                        HapticTap.selection()
+                        onOpenLyrics()
+                    } label: {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color(hex: "#CBD5E1"), Color(hex: "#94A3B8")],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: wheelSize * 0.34, height: wheelSize * 0.34)
+                            .overlay(Circle().strokeBorder(.white.opacity(0.65), lineWidth: 1))
+                            .overlay(
+                                Image(systemName: "quote.bubble.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.92))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Mở lời bài hát")
+                }
+            }
+            .padding(14)
+            .frame(width: bodyW)
+            .background(
+                LinearGradient(
+                    colors: [Color(hex: "#E2E8F0"), Color(hex: "#CBD5E1"), Color(hex: "#94A3B8")],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 28, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .strokeBorder(.white.opacity(0.55), lineWidth: 1.2)
+            )
+            .shadow(color: .black.opacity(0.42), radius: 26, y: 14)
+
+            Spacer(minLength: 2)
+        }
+    }
+}
+
+// MARK: - Template 9: Băng Cassette Walkman (Dual Synchronized Spinning Reels + Progress Tape Transfer!)
+
+struct CassetteDeckStageView: View {
+    var title: String
+    var subtitle: String
+    var statusText: String?
+    var artwork: UIImage?
+    var fallbackSymbol: String
+    var palette: [Color]
+    var isPlaying: Bool
+    var speedRate: Float
+    var progress: Double
+    var rotationClock: VinylRotationClock
+    var stageInk: Color
+    var secondaryInk: Color
+    var accent: Color
+    var reduceMotion: Bool
+    var availableWidth: CGFloat
+    var onTapTape: () -> Void
+
+    var body: some View {
+        let deckW = min(max(availableWidth - 16, 260), 336)
+        let deckH = deckW * 0.64
+        let clampedProg = min(max(progress, 0), 1)
+        let leftTapeSize = CGFloat(58.0 - clampedProg * 26.0)
+        let rightTapeSize = CGFloat(32.0 + clampedProg * 26.0)
+
+        VStack(spacing: 18) {
+            Spacer(minLength: 4)
+
+            ZStack {
+                // Translucent Smoked Acrylic Cassette Shell
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#1E2430").opacity(0.92), Color(hex: "#0F131A").opacity(0.96)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: deckW, height: deckH)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .strokeBorder(.white.opacity(0.22), lineWidth: 1.2)
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 24, y: 14)
+
+                VStack(spacing: 10) {
+                    // Vintage Printed Paper Label Strip
+                    HStack(spacing: 10) {
+                        PlayerCoverArtView(
+                            artwork: artwork,
+                            fallbackSymbol: fallbackSymbol,
+                            palette: palette,
+                            size: 38,
+                            cornerRadius: 7
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("SIDE A")
+                                    .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(accent, in: Capsule())
+                                Text("HI-RES 90")
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(Color(hex: "#475569"))
+                            }
+                            Text(title)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color(hex: "#0F172A"))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color(hex: "#F8F5EE"), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .padding(.horizontal, 16)
+
+                    // Clear Recessed Tape Window with Dual Spinning Reels
+                    TimelineView(.animation(paused: !isPlaying || reduceMotion)) { ctx in
+                        let angle = reduceMotion ? 0 : rotationClock.degrees(at: ctx.date, isPlaying: isPlaying, speedRate: speedRate) * 2.2
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.black.opacity(0.55))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(.white.opacity(0.18), lineWidth: 1)
+                                )
+
+                            HStack(spacing: deckW * 0.16) {
+                                cassetteReel(tapeDiameter: leftTapeSize, angle: angle)
+                                cassetteReel(tapeDiameter: rightTapeSize, angle: angle * 1.08)
+                            }
+                            .clipped()
+
+                            // Center graduated tape meter tick bar
+                            HStack(spacing: 5) {
+                                ForEach(0..<5, id: \.self) { _ in
+                                    Rectangle()
+                                        .fill(.white.opacity(0.28))
+                                        .frame(width: 1.5, height: 10)
+                                }
+                            }
+                        }
+                        .frame(height: deckH * 0.42)
+                        .padding(.horizontal, 22)
+                    }
+
+                    // Bottom Magnetic Head Bridge
+                    HStack(spacing: 24) {
+                        Circle().fill(.white.opacity(0.20)).frame(width: 10, height: 10)
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(.white.opacity(0.12))
+                            .frame(width: 78, height: 12)
+                            .overlay(
+                                Text(isPlaying ? "PLAYING" : "PAUSED")
+                                    .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.55))
+                            )
+                        Circle().fill(.white.opacity(0.20)).frame(width: 10, height: 10)
+                    }
+                }
+                .frame(width: deckW, height: deckH)
+            }
+            .onTapGesture {
+                HapticTap.selection()
+                onTapTape()
+            }
+
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(stageInk)
+                    .lineLimit(1)
+                Text(statusText ?? subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(secondaryInk)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+        }
+    }
+
+    private func cassetteReel(tapeDiameter: CGFloat, angle: Double) -> some View {
+        ZStack {
+            // Wound brown magnetic tape spool
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [Color(hex: "#4A2B1D"), Color(hex: "#291710")],
+                        center: .center,
+                        startRadius: 10,
+                        endRadius: tapeDiameter * 0.5
+                    )
+                )
+                .frame(width: tapeDiameter, height: tapeDiameter)
+
+            // White toothed inner hub rotating smoothly
+            ZStack {
+                Circle()
+                    .fill(Color(hex: "#E2E8F0"))
+                    .frame(width: 28, height: 28)
+                ForEach(0..<6, id: \.self) { i in
+                    Rectangle()
+                        .fill(Color(hex: "#0F172A"))
+                        .frame(width: 3, height: 9)
+                        .offset(y: -8)
+                        .rotationEffect(.degrees(Double(i) * 60))
+                }
+                Circle()
+                    .fill(Color(hex: "#0F172A"))
+                    .frame(width: 13, height: 13)
+            }
+            .rotationEffect(.degrees(angle))
+        }
+        .frame(width: 60, height: 60)
+    }
+}
+
+// MARK: - Template 10: Loa Hi-Fi Studio (Real-Time Bass-Reactive Acoustic Woofer Cone + VU Halo!)
+
+struct HiFiSpeakerStageView: View {
+    var title: String
+    var subtitle: String
+    var statusText: String?
+    var artwork: UIImage?
+    var fallbackSymbol: String
+    var palette: [Color]
+    var isPlaying: Bool
+    var engine: AudioPlaybackEngine
+    var stageInk: Color
+    var secondaryInk: Color
+    var accent: Color
+    var reduceMotion: Bool
+    var availableWidth: CGFloat
+    var onTapSpeaker: () -> Void
+
+    var body: some View {
+        let cabW = min(max(availableWidth - 78, 198), 246)
+        let wooferSize = cabW * 0.62
+
+        VStack(spacing: 16) {
+            Spacer(minLength: 2)
+
+            TimelineView(.periodic(from: .now, by: isPlaying && !reduceMotion ? 0.05 : 0.4)) { _ in
+                let bars = isPlaying ? engine.spectrumBars() : Array(repeating: Float(0.08), count: 16)
+                let bassEnergy = CGFloat(bars.prefix(4).reduce(0, +) / 4.0)
+                let highEnergy = CGFloat(bars.suffix(4).reduce(0, +) / 4.0)
+                let coneScale: CGFloat = (isPlaying && !reduceMotion) ? (1.0 + bassEnergy * 0.085) : 1.0
+
+                VStack(spacing: 14) {
+                    // Silk-dome Tweeter + Waveguide
+                    ZStack {
+                        Circle()
+                            .fill(Color(hex: "#0B0E14"))
+                            .frame(width: 50, height: 50)
+                            .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: [Color(hex: "#334155"), Color(hex: "#0F172A")],
+                                    center: .topLeading,
+                                    startRadius: 2,
+                                    endRadius: 16
+                                )
+                            )
+                            .frame(width: 24, height: 24)
+                            .scaleEffect((isPlaying && !reduceMotion) ? (1.0 + highEnergy * 0.06) : 1.0)
+                    }
+
+                    // Large Bass-Reactive Carbon Woofer + Luminous VU Ring
+                    ZStack {
+                        // LED VU Halo
+                        Circle()
+                            .strokeBorder(accent.opacity(isPlaying ? (0.35 + Double(bassEnergy) * 0.65) : 0.14), lineWidth: 2.5)
+                            .frame(width: wooferSize + 12, height: wooferSize + 12)
+                            .shadow(color: accent.opacity(isPlaying ? Double(bassEnergy) * 0.7 : 0), radius: 14)
+
+                        // Rubber surround
+                        Circle()
+                            .fill(Color(hex: "#0A0D12"))
+                            .frame(width: wooferSize, height: wooferSize)
+                            .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+
+                        // Pulsing acoustic woofer diaphragm
+                        ZStack {
+                            Circle()
+                                .fill(
+                                    RadialGradient(
+                                        colors: [Color(hex: "#27303F"), Color(hex: "#11161F"), Color(hex: "#1E2532")],
+                                        center: .center,
+                                        startRadius: wooferSize * 0.10,
+                                        endRadius: wooferSize * 0.46
+                                    )
+                                )
+                                .frame(width: wooferSize * 0.84, height: wooferSize * 0.84)
+
+                            // Center dust cap with subtle metallic sheen
+                            Circle()
+                                .fill(
+                                    RadialGradient(
+                                        colors: [Color(hex: "#475569"), Color(hex: "#0F172A")],
+                                        center: .topLeading,
+                                        startRadius: 3,
+                                        endRadius: wooferSize * 0.20
+                                    )
+                                )
+                                .frame(width: wooferSize * 0.34, height: wooferSize * 0.34)
+                                .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
+                        }
+                        .scaleEffect(coneScale)
+                        .animation(.easeOut(duration: 0.07), value: coneScale)
+                    }
+                }
+                .padding(.vertical, 18)
+                .frame(width: cabW)
+                .background(
+                    LinearGradient(
+                        colors: [Color(hex: "#1F2633"), Color(hex: "#121720")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: RoundedRectangle(cornerRadius: 28, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .strokeBorder(.white.opacity(0.18), lineWidth: 1.2)
+                )
+                .shadow(color: .black.opacity(0.45), radius: 24, y: 14)
+            }
+            .onTapGesture {
+                HapticTap.selection()
+                onTapSpeaker()
+            }
+
+            HStack(spacing: 12) {
+                PlayerCoverArtView(
+                    artwork: artwork,
+                    fallbackSymbol: fallbackSymbol,
+                    palette: palette,
+                    size: 42,
+                    cornerRadius: 10
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(stageInk)
+                        .lineLimit(1)
+                    Text(statusText ?? subtitle)
+                        .font(.caption)
+                        .foregroundStyle(secondaryInk)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 4)
+
+            Spacer(minLength: 2)
+        }
+    }
+}
+
