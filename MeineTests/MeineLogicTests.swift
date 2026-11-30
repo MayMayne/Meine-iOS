@@ -888,7 +888,139 @@ final class MeineLogicTests: XCTestCase {
 
         // Player templates & default blurred artwork backdrop
         XCTAssertEqual(AudioBackdropMode.allCases.first, .blurredArtwork)
+        XCTAssertTrue(AudioBackdropMode.allCases.contains(.metallicSilk))
         XCTAssertEqual(AudioPlayerTemplate.allCases.count, 5)
         XCTAssertEqual(AudioVibeMode.allCases.count, 5)
+    }
+
+    func testLookaheadLimiterEliminatesOverdriveClippingAndPreservesUnity() {
+        let sr = 44_100.0
+        let count = 4096
+
+        // 1) Hot commercial-mastering 0.92 peak sine + +10 dB Bass + Drill mode (extreme overdrive) must NEVER clip or NaN!
+        let procHot = MeineAudioDSPProcessor()
+        var hotParams = AudioDSPParameters()
+        hotParams.bassBoostDB = 10.0
+        hotParams.vibeMode = .drill
+        hotParams.spatialMode = .eightD
+        procHot.updateParameters(hotParams)
+
+        var hotL = [Float](repeating: 0, count: count)
+        var hotR = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let s = 0.92 * Float(sin(2.0 * Double.pi * 65.0 * Double(i) / sr))
+            hotL[i] = s
+            hotR[i] = s
+        }
+        hotL.withUnsafeMutableBufferPointer { lBuf in
+            hotR.withUnsafeMutableBufferPointer { rBuf in
+                procHot.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        var maxPeak: Float = 0
+        for i in 0..<count {
+            XCTAssertTrue(hotL[i].isFinite && hotR[i].isFinite)
+            maxPeak = max(maxPeak, max(abs(hotL[i]), abs(hotR[i])))
+        }
+        XCTAssertLessThanOrEqual(maxPeak, 0.996, "Lookahead mastering limiter must bound extreme hot DSP overdrive without digital clipping")
+        XCTAssertGreaterThan(maxPeak, 0.40, "Lookahead mastering limiter must keep audio punchy and alive")
+
+        // 2) Normal-level 0.30 sine stays 100% transparent through LookaheadStereoLimiter (unity gain below threshold)
+        let limiter = LookaheadStereoLimiter()
+        limiter.configure(sampleRate: sr)
+        var sumSqIn: Float = 0
+        var sumSqOut: Float = 0
+        for i in 0..<2048 {
+            let s = 0.30 * Float(sin(2.0 * Double.pi * 1000.0 * Double(i) / sr))
+            var l = s
+            var r = s
+            limiter.process(left: &l, right: &r)
+            if i >= 256 {
+                sumSqIn += s * s
+                sumSqOut += l * l
+            }
+        }
+        let rmsIn = sqrt(sumSqIn / 1792.0)
+        let rmsOut = sqrt(sumSqOut / 1792.0)
+        XCTAssertEqual(rmsOut, rmsIn, accuracy: 0.01, "Limiter must remain transparent unity on quiet signals below -1 dBFS")
+    }
+
+    func testFastEmbeddedLyricReaderID3USLTSYLTMP4AndFLAC() {
+        // 1) ID3v2.3 USLT frame
+        let lyricStr = "[00:02.00]Ánh trăng lụa bạc"
+        let lyricBytes = Array(lyricStr.utf8)
+        let usltPayload = [UInt8(3), 0x76, 0x69, 0x65, 0x00] + lyricBytes // UTF-8, "vie", empty desc, text
+        let usltSize = usltPayload.count
+        let tagSize = 10 + usltSize
+        var id3 = Data([
+            0x49, 0x44, 0x33, 0x03, 0x00, 0x00,
+            UInt8((tagSize >> 21) & 0x7F), UInt8((tagSize >> 14) & 0x7F), UInt8((tagSize >> 7) & 0x7F), UInt8(tagSize & 0x7F)
+        ])
+        id3.append(contentsOf: Array("USLT".utf8))
+        id3.append(contentsOf: [UInt8((usltSize >> 24) & 0xFF), UInt8((usltSize >> 16) & 0xFF), UInt8((usltSize >> 8) & 0xFF), UInt8(usltSize & 0xFF), 0, 0])
+        id3.append(contentsOf: usltPayload)
+        XCTAssertEqual(FastEmbeddedLyricReader.extract(from: id3), lyricStr)
+
+        // 2) ID3v2.4 SYLT frame (millisecond synced -> converted to LRC)
+        var syltPayload: [UInt8] = [3, 0x65, 0x6E, 0x67, 2, 1, 0] // UTF-8, "eng", ms(2), lyrics(1), empty desc
+        syltPayload.append(contentsOf: Array("Hello world".utf8))
+        syltPayload.append(0x00)
+        syltPayload.append(contentsOf: [0x00, 0x00, 0x0B, 0xB8]) // 3000 ms = 00:03.00
+        let syltSize = syltPayload.count
+        let sTagSize = 10 + syltSize
+        var id3Sylt = Data([
+            0x49, 0x44, 0x33, 0x04, 0x00, 0x00,
+            UInt8((sTagSize >> 21) & 0x7F), UInt8((sTagSize >> 14) & 0x7F), UInt8((sTagSize >> 7) & 0x7F), UInt8(sTagSize & 0x7F)
+        ])
+        id3Sylt.append(contentsOf: Array("SYLT".utf8))
+        id3Sylt.append(contentsOf: [
+            UInt8((syltSize >> 21) & 0x7F), UInt8((syltSize >> 14) & 0x7F), UInt8((syltSize >> 7) & 0x7F), UInt8(syltSize & 0x7F), 0, 0
+        ])
+        id3Sylt.append(contentsOf: syltPayload)
+        let extractedSYLT = FastEmbeddedLyricReader.extract(from: id3Sylt)
+        XCTAssertEqual(extractedSYLT, "[00:03.00]Hello world")
+
+        // 3) MP4 / M4A ©lyr atom -> data box
+        let mp4Text = Array("[00:05.50]Gió đêm về ngang hiên".utf8)
+        let dataBoxLen = 16 + mp4Text.count
+        let atomLen = 8 + dataBoxLen
+        var mp4 = Data([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20])
+        mp4.append(contentsOf: [UInt8((atomLen >> 24) & 0xFF), UInt8((atomLen >> 16) & 0xFF), UInt8((atomLen >> 8) & 0xFF), UInt8(atomLen & 0xFF)])
+        mp4.append(contentsOf: [0xA9, 0x6C, 0x79, 0x72]) // ©lyr
+        mp4.append(contentsOf: [UInt8((dataBoxLen >> 24) & 0xFF), UInt8((dataBoxLen >> 16) & 0xFF), UInt8((dataBoxLen >> 8) & 0xFF), UInt8(dataBoxLen & 0xFF)])
+        mp4.append(contentsOf: [0x64, 0x61, 0x74, 0x61, 0, 0, 0, 1, 0, 0, 0, 0]) // data + UTF8 type + locale
+        mp4.append(contentsOf: mp4Text)
+        XCTAssertEqual(FastEmbeddedLyricReader.extract(from: mp4), "[00:05.50]Gió đêm về ngang hiên")
+
+        // 4) FLAC / OGG Vorbis comment LYRICS=
+        let vorbisEntry = Array("LYRICS=[00:09.00]Lossless FLAC crystal clear".utf8)
+        let vLen = vorbisEntry.count
+        var flac = Data([0x66, 0x4C, 0x61, 0x43]) // fLaC
+        flac.append(contentsOf: [UInt8(vLen & 0xFF), UInt8((vLen >> 8) & 0xFF), UInt8((vLen >> 16) & 0xFF), UInt8((vLen >> 24) & 0xFF)])
+        flac.append(contentsOf: vorbisEntry)
+        XCTAssertEqual(FastEmbeddedLyricReader.extract(from: flac), "[00:09.00]Lossless FLAC crystal clear")
+    }
+
+    func testSourceCreatorTemplatesMarkdownGuideAndMetallicFinishes() throws {
+        XCTAssertEqual(LocalSourceTemplate.allCases.count, 5)
+        for tpl in LocalSourceTemplate.allCases {
+            XCTAssertFalse(tpl.title.isEmpty)
+            XCTAssertFalse(tpl.accentHex.isEmpty)
+            XCTAssertEqual(tpl.makeDesignTheme().accentHex, tpl.accentHex)
+        }
+
+        let guide = MeineSourceMarkdownGuide.fullMarkdown
+        XCTAssertTrue(guide.contains("REST API"))
+        XCTAssertTrue(guide.contains("Google Drive"))
+        XCTAssertTrue(guide.contains("OneDrive"))
+        XCTAssertTrue(guide.contains("SDUI"))
+
+        let starter = try SourceImporter.importRawJSON(MeineSourceMarkdownGuide.sampleStarterJSON)
+        XCTAssertEqual(starter.id.rawValue, "vn.meine.starter-template")
+        XCTAssertFalse(starter.catalog.isEmpty)
+        XCTAssertNotNil(starter.design)
+
+        XCTAssertEqual(MetallicFinish.allCases.count, 5)
+        XCTAssertEqual(LyricTranslationLanguage.allCases.count, 5)
     }
 }

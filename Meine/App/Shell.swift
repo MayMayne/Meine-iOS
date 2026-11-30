@@ -266,20 +266,36 @@ struct NowPlayingMiniBarSlot: View {
 
 // MARK: - Home Surface (Isolated Per-Source Free Design + Optional Fixed-Template Merged Hub)
 
+private enum HomeSheet: Identifiable {
+    case addSource
+    case designStudio(SourceManifest)
+    case mergedConfig
+    case createPlaylist
+    case addToPlaylist(SourceID, CatalogItem)
+
+    var id: String {
+        switch self {
+        case .addSource: return "addSource"
+        case .designStudio(let s): return "design-\(s.id.rawValue)"
+        case .mergedConfig: return "mergedConfig"
+        case .createPlaylist: return "createPlaylist"
+        case .addToPlaylist(let sid, let item): return "pl-\(sid.rawValue)-\(item.id)"
+        }
+    }
+}
+
 struct HomeView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var searchExpanded = false
-    @State private var showAddSource = false
+    @State private var activeSheet: HomeSheet?
     @State private var showThemeDrawer = false
     @State private var selectedCategory = "Tất cả"
     @State private var activeFilterTags: Set<String> = []
     @State private var filterTagsOffered: [String] = []
     @State private var showFilterSheet = false
-    @State private var designStudioSource: SourceManifest?
-    @State private var showMergedConfig = false
     @State private var mergedKindFilter: MediaKind? = nil
     @State private var refreshingSourceID: SourceID?
     @State private var homePath = NavigationPath()
@@ -308,6 +324,12 @@ struct HomeView: View {
                     } else if app.isMergedHome {
                         mergedHubBody
                     } else if let activeSource = app.selectedHomeSource {
+                        if !app.musicPlaylists.isEmpty && activeSource.catalog.contains(where: { $0.kind == .music }) {
+                            MusicPlaylistShelfView {
+                                activeSheet = .createPlaylist
+                            }
+                            .progressiveReveal(index: 1)
+                        }
                         isolatedSourceBody(activeSource)
                             .id(activeSource.id.rawValue)
                     } else {
@@ -318,7 +340,7 @@ struct HomeView: View {
                 .padding(.top, 6)
                 .padding(.bottom, 24)
             }
-            .background(app.theme.backgroundColor.ignoresSafeArea())
+            .background(MetallicCanvasBackground())
             .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
             .navigationTitle(navTitleText)
             .navigationBarTitleDisplayMode(.large)
@@ -334,18 +356,29 @@ struct HomeView: View {
                             if !searchExpanded { query = "" }
                         }
                     }
-                    IconButton(systemName: "paintpalette", tooltip: "Ma trận 12 màu HSB") {
+                    IconButton(systemName: "paintpalette", tooltip: "Ánh Kim & Ma trận 12 màu HSB") {
                         showThemeDrawer = true
                     }
-                    IconButton(systemName: "plus", tooltip: "Nạp nguồn JSON / QR / Drive / Thư mục") {
-                        showAddSource = true
+                    IconButton(systemName: "plus", tooltip: "Tạo nguồn Local / Hướng dẫn .md / Nạp nguồn") {
+                        activeSheet = .addSource
                     }
                 }
             }
             .navigationDestination(for: Route.self) { routeDestination($0) }
-            .sheet(isPresented: $showAddSource) { SourceImportSheet() }
-            .sheet(item: $designStudioSource) { src in SourceDesignStudioSheet(source: src) }
-            .sheet(isPresented: $showMergedConfig) { MergedHubConfigSheet() }
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .addSource:
+                    SourceImportSheet()
+                case .designStudio(let src):
+                    SourceDesignStudioSheet(source: src)
+                case .mergedConfig:
+                    MergedHubConfigSheet()
+                case .createPlaylist:
+                    CreateCollectionSheet()
+                case .addToPlaylist(let sid, let item):
+                    AddToPlaylistSheet(sourceID: sid, item: item)
+                }
+            }
             .contextualDrawer(isPresented: $showThemeDrawer) { homeThemeDrawer }
             .contextualDrawer(isPresented: $showFilterSheet) { filterDrawer }
             .task { await app.refreshSourceETags() }
@@ -469,7 +502,7 @@ struct HomeView: View {
                     Spacer()
                     Button {
                         HapticTap.light()
-                        designStudioSource = source
+                        activeSheet = .designStudio(source)
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "paintbrush.pointed")
@@ -528,6 +561,23 @@ struct HomeView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                if item.kind == .music {
+                                    Button {
+                                        activeSheet = .addToPlaylist(source.id, item)
+                                    } label: {
+                                        Label("Thêm vào Playlist", systemImage: "text.badge.plus")
+                                    }
+                                }
+                                Button {
+                                    app.toggleVault(sourceID: source.id, item: item)
+                                } label: {
+                                    Label(
+                                        app.inVault(sourceID: source.id, item: item) ? "Bỏ khỏi Thư viện" : "Lưu vào Thư viện",
+                                        systemImage: app.inVault(sourceID: source.id, item: item) ? "bookmark.slash" : "bookmark"
+                                    )
+                                }
+                            }
                             .catalogReveal(index: idx, aboveFold: 6)
                         }
                     }
@@ -632,7 +682,7 @@ struct HomeView: View {
                 }
                 Button {
                     HapticTap.light()
-                    designStudioSource = source
+                    activeSheet = .designStudio(source)
                 } label: {
                     Image(systemName: "paintbrush.pointed")
                         .font(.caption.weight(.semibold))
@@ -677,7 +727,7 @@ struct HomeView: View {
             }
 
             if let firstSong = musicItems.first {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         HapticTap.light()
                         app.activeAudioShuffle = false
@@ -704,7 +754,7 @@ struct HomeView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "shuffle")
-                            Text("Phát ngẫu nhiên")
+                            Text("Ngẫu nhiên")
                                 .fontWeight(.semibold)
                         }
                         .font(.footnote)
@@ -713,6 +763,25 @@ struct HomeView: View {
                         .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
                     }
                     .buttonStyle(.plain)
+
+                    Button {
+                        HapticTap.medium()
+                        app.audioAutomixEnabled = true
+                        app.activeAudioShuffle = false
+                        app.persistSoon()
+                        homePath.append(Route.item(source.id.rawValue, firstSong.id))
+                    } label: {
+                        Image(systemName: "infinity")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(app.audioAutomixEnabled ? accentInk : accent)
+                            .frame(width: 44, height: 44)
+                            .background(
+                                app.audioAutomixEnabled ? accent : accent.opacity(0.14),
+                                in: Circle()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Phát tất cả với DJ Automix")
                 }
             }
         }
@@ -813,7 +882,7 @@ struct HomeView: View {
                     Spacer()
                     Button {
                         HapticTap.light()
-                        showMergedConfig = true
+                        activeSheet = .mergedConfig
                     } label: {
                         Label("Nguồn gộp", systemImage: "checklist")
                             .font(.caption.weight(.semibold))
@@ -1029,9 +1098,9 @@ struct HomeView: View {
                 .font(.headline)
                 .foregroundStyle(app.theme.inkColor)
             Button {
-                showAddSource = true
+                activeSheet = .addSource
             } label: {
-                Label("Nạp nguồn mới", systemImage: "plus")
+                Label("Tạo hoặc nạp nguồn mới", systemImage: "plus")
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
             }
@@ -1179,22 +1248,34 @@ struct HomeView: View {
 
     private var homeThemeDrawer: some View {
         @Bindable var theme = app.theme
-        return VStack(alignment: .leading, spacing: 16) {
+        return VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Text("Màu nền toàn cục (12 màu HSB)")
+                Text("Chất liệu Ánh Kim & Màu nền")
                     .font(.headline)
                 Spacer()
                 Button("Mặc định") {
                     HapticTap.selection()
                     theme.background = .snowWhite
+                    theme.metallicFinish = .pearlOpal
                     app.persistSoon()
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(app.theme.filledAccentColor)
                 .frame(minHeight: 44)
             }
-            HSBColorMatrixView(color: $theme.background) {
+
+            MetallicFinishPickerView(selection: $theme.metallicFinish) {
                 app.persistSoon()
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Ma trận 12 màu HSB (độ sáng / nền tối)")
+                    .font(.subheadline.weight(.semibold))
+                HSBColorMatrixView(color: $theme.background) {
+                    app.persistSoon()
+                }
             }
         }
     }
@@ -2145,14 +2226,27 @@ struct MissingView: View {
 
 // MARK: - Personal Vault Library (Public JSON/QR & Private AES-GCM-256 Collections)
 
+private enum VaultSheet: Identifiable {
+    case createCollection
+    case shareCollection(VaultCollection)
+    case qrScanner
+    case importPlaylist
+
+    var id: String {
+        switch self {
+        case .createCollection: return "createCollection"
+        case .shareCollection(let c): return "share-\(c.id)"
+        case .qrScanner: return "qrScanner"
+        case .importPlaylist: return "importPlaylist"
+        }
+    }
+}
+
 struct VaultView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var filterKind: MediaKind? = nil
-    @State private var showCreateCollection = false
-    @State private var showImportPlaylist = false
-    @State private var showQRScanner = false
-    @State private var shareCollection: VaultCollection?
+    @State private var activeVaultSheet: VaultSheet?
     @State private var showPINAlert = false
     @State private var showSetPINAlert = false
     @State private var pinInput = ""
@@ -2165,11 +2259,18 @@ struct VaultView: View {
                     kindFilterBar
                         .progressiveReveal(index: 0)
 
-                    collectionsSection
+                    if filterKind == nil || filterKind == .music {
+                        MusicPlaylistShelfView {
+                            activeVaultSheet = .createCollection
+                        }
                         .progressiveReveal(index: 1)
+                    }
+
+                    collectionsSection
+                        .progressiveReveal(index: 2)
 
                     savedItemsSection
-                        .progressiveReveal(index: 2)
+                        .progressiveReveal(index: 3)
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
@@ -2177,7 +2278,7 @@ struct VaultView: View {
                 .frame(maxWidth: sizeClass == .regular ? 820 : .infinity)
                 .frame(maxWidth: .infinity)
             }
-            .background(app.theme.backgroundColor.ignoresSafeArea())
+            .background(MetallicCanvasBackground())
             .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
             .navigationTitle("Thư viện")
             .navigationBarTitleDisplayMode(.large)
@@ -2195,10 +2296,10 @@ struct VaultView: View {
                         showSetPINAlert = true
                     }
                     IconButton(systemName: "qrcode.viewfinder", tooltip: "Quét QR nạp Playlist Public") {
-                        showQRScanner = true
+                        activeVaultSheet = .qrScanner
                     }
-                    IconButton(systemName: "folder.badge.plus", tooltip: "Tạo Danh sách / Album") {
-                        showCreateCollection = true
+                    IconButton(systemName: "folder.badge.plus", tooltip: "Tạo Playlist / Danh sách / Album") {
+                        activeVaultSheet = .createCollection
                     }
                 }
             }
@@ -2219,22 +2320,26 @@ struct VaultView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showCreateCollection) { CreateCollectionSheet() }
-            .sheet(item: $shareCollection) { col in PublicPlaylistShareSheet(collection: col) }
-            .sheet(isPresented: $showQRScanner) {
-                QRScannerSheet { code in
-                    if !app.importPublicPlaylistPayload(code) {
-                        app.showHUD("Mã QR không phải Playlist Meine")
+            .sheet(item: $activeVaultSheet) { sheet in
+                switch sheet {
+                case .createCollection:
+                    CreateCollectionSheet()
+                case .shareCollection(let col):
+                    PublicPlaylistShareSheet(collection: col)
+                case .qrScanner:
+                    QRScannerSheet { code in
+                        if !app.importPublicPlaylistPayload(code) {
+                            app.showHUD("Mã QR không phải Playlist Meine")
+                        }
                     }
-                }
-            }
-            .sheet(isPresented: $showImportPlaylist) {
-                DocumentPicker(contentTypes: [.json, .data]) { url in
-                    if let text = try? String(contentsOf: url, encoding: .utf8),
-                       app.importPublicPlaylistPayload(text) {
-                        return
+                case .importPlaylist:
+                    DocumentPicker(contentTypes: [.json, .data]) { url in
+                        if let text = try? String(contentsOf: url, encoding: .utf8),
+                           app.importPublicPlaylistPayload(text) {
+                            return
+                        }
+                        app.showHUD("Tệp JSON không phải danh sách Meine")
                     }
-                    app.showHUD("Tệp JSON không phải danh sách Meine")
                 }
             }
             .alert("Mở khóa Kho Riêng Tư", isPresented: $showPINAlert) {
@@ -2327,7 +2432,7 @@ struct VaultView: View {
                     .foregroundStyle(app.theme.inkColor)
                 Spacer()
                 Button {
-                    showImportPlaylist = true
+                    activeVaultSheet = .importPlaylist
                 } label: {
                     Image(systemName: "square.and.arrow.down")
                         .font(.body.weight(.semibold))
@@ -2382,9 +2487,15 @@ struct VaultView: View {
                         }
                         .buttonStyle(.plain)
 
+                        if col.kind == .music && !col.items.isEmpty {
+                            IconButton(systemName: "play.fill", tooltip: "Phát Playlist") {
+                                app.playPlaylist(col, startIndex: 0, automix: false)
+                            }
+                        }
+
                         if !col.isPrivate {
                             IconButton(systemName: "qrcode", tooltip: "Chia sẻ Public QR / JSON") {
-                                shareCollection = col
+                                activeVaultSheet = .shareCollection(col)
                             }
                         }
                         IconButton(systemName: "trash", tooltip: "Xóa danh sách") {
@@ -2461,11 +2572,48 @@ struct CollectionDetailView: View {
     var collection: VaultCollection
     @State private var showShare = false
 
+    private var liveCollection: VaultCollection {
+        app.visibleCollections.first(where: { $0.id == collection.id }) ?? collection
+    }
+
     var body: some View {
-        let nested = collection.childCollectionIDs.compactMap { cid in
+        let col = liveCollection
+        let nested = col.childCollectionIDs.compactMap { cid in
             app.visibleCollections.first(where: { $0.id == cid })
         }
+        let musicResolved = col.kind == .music ? app.playlistItems(for: col) : []
+
         List {
+            if col.kind == .music && !musicResolved.isEmpty {
+                Section {
+                    HStack(spacing: 10) {
+                        Button {
+                            HapticTap.medium()
+                            app.playPlaylist(col, startIndex: 0, automix: false)
+                        } label: {
+                            Label("Phát tất cả", systemImage: "play.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(app.theme.filledAccentColor)
+
+                        Button {
+                            HapticTap.medium()
+                            app.playPlaylist(col, startIndex: 0, automix: true)
+                        } label: {
+                            Label("Automix", systemImage: "infinity")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(app.theme.filledAccentColor)
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                }
+            }
+
             if !nested.isEmpty {
                 Section("Danh sách lồng trong Album (\(nested.count))") {
                     ForEach(nested) { sub in
@@ -2476,20 +2624,53 @@ struct CollectionDetailView: View {
                 }
             }
 
-            Section("Nội dung (\(collection.items.count))") {
-                if collection.items.isEmpty {
+            Section("Nội dung (\(col.items.count))") {
+                if col.items.isEmpty {
                     Text("Danh sách chưa có mục nào.").foregroundStyle(.secondary)
                 } else {
-                    ForEach(collection.items, id: \.self) { ref in
+                    ForEach(Array(col.items.enumerated()), id: \.element) { idx, ref in
                         if let item = app.item(sourceID: ref.sourceID, itemID: ref.itemID.rawValue) {
-                            NavigationLink(value: Route.item(ref.sourceID.rawValue, item.id)) {
-                                HStack(spacing: 12) {
-                                    Image(systemName: item.symbol)
-                                        .foregroundStyle(app.theme.filledAccentColor)
-                                        .frame(width: 32)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.title).font(.subheadline.weight(.semibold))
-                                        Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            if col.kind == .music {
+                                Button {
+                                    HapticTap.light()
+                                    if let startIdx = musicResolved.firstIndex(where: { $0.item.id == item.id && $0.sourceID == ref.sourceID }) {
+                                        app.playPlaylist(col, startIndex: startIdx, automix: app.audioAutomixEnabled)
+                                    } else {
+                                        app.playPlaylist(col, startIndex: min(idx, max(0, musicResolved.count - 1)), automix: app.audioAutomixEnabled)
+                                    }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
+                                            .frame(width: 40, height: 40)
+                                            .background(app.theme.filledAccentColor.opacity(0.18))
+                                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(app.theme.inkColor)
+                                                .lineLimit(1)
+                                            Text(item.artist ?? item.subtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "play.circle.fill")
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                    }
+                                    .frame(minHeight: 44)
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                NavigationLink(value: Route.item(ref.sourceID.rawValue, item.id)) {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: item.symbol)
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                            .frame(width: 32)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.title).font(.subheadline.weight(.semibold))
+                                            Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        }
                                     }
                                 }
                             }
@@ -2502,15 +2683,27 @@ struct CollectionDetailView: View {
                             }
                         }
                     }
+                    .onDelete { offsets in
+                        for idx in offsets where col.items.indices.contains(idx) {
+                            app.removeItem(col.items[idx], fromCollectionID: col.id)
+                        }
+                    }
+                    .onMove { from, to in
+                        app.moveItem(inCollectionID: col.id, fromOffsets: from, toOffset: to)
+                    }
                 }
             }
         }
         .scrollContentBackground(.hidden)
-        .background(app.theme.backgroundColor.ignoresSafeArea())
-        .navigationTitle(collection.title)
+        .background(MetallicCanvasBackground())
+        .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
+        .navigationTitle(col.title)
         .toolbar {
-            if !collection.isPrivate {
-                ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if !col.items.isEmpty {
+                    EditButton()
+                }
+                if !col.isPrivate {
                     IconButton(systemName: "qrcode", tooltip: "Chia sẻ Public QR / JSON") {
                         showShare = true
                     }
@@ -2518,7 +2711,7 @@ struct CollectionDetailView: View {
             }
         }
         .sheet(isPresented: $showShare) {
-            PublicPlaylistShareSheet(collection: collection)
+            PublicPlaylistShareSheet(collection: col)
         }
     }
 }
@@ -2533,13 +2726,28 @@ private struct CreateCollectionSheet: View {
     @State private var selectedRefs: Set<MediaRef> = []
     @State private var selectedChildIDs: Set<String> = []
 
+    private var catalogCandidates: [(sourceID: SourceID, item: CatalogItem)] {
+        var seen = Set<MediaRef>()
+        var result: [(SourceID, CatalogItem)] = []
+        for src in app.visibleSources {
+            for item in src.catalog where item.kind == mediaKind {
+                let ref = app.mediaRef(sourceID: src.id, item: item)
+                if seen.insert(ref).inserted {
+                    result.append((src.id, item))
+                }
+            }
+        }
+        return result
+    }
+
     var body: some View {
         let candidateChildren = app.visibleCollections.filter { $0.isPrivate == isPrivate && $0.collectionKind != .album }
+        let itemsToPick = catalogCandidates
 
         NavigationStack {
             Form {
                 Section("Thông tin danh sách") {
-                    TextField("Tên danh sách / Album…", text: $title)
+                    TextField("Tên Playlist / Danh sách / Album…", text: $title)
                     Picker("Phân loại", selection: $collectionKind) {
                         ForEach(VaultCollectionKind.allCases) { ck in
                             Text(ck.title).tag(ck)
@@ -2575,20 +2783,32 @@ private struct CreateCollectionSheet: View {
                     }
                 }
 
-                Section("Chọn nội dung từ Thư viện") {
-                    if app.vault.isEmpty {
-                        Text("Chưa có mục nào trong Thư viện riêng.").foregroundStyle(.secondary)
+                Section("Chọn từ tất cả nguồn (\(itemsToPick.count))") {
+                    if itemsToPick.isEmpty {
+                        Text("Chưa có mục \(mediaKind.accessibilityName) nào trong các nguồn đang mở.").foregroundStyle(.secondary)
                     } else {
-                        ForEach(app.vault) { rec in
-                            let ref = MediaRef(sourceID: rec.sourceID, itemID: ItemID(rawValue: rec.itemID), kind: rec.kind)
+                        ForEach(Array(itemsToPick.prefix(80).enumerated()), id: \.offset) { _, pair in
+                            let ref = app.mediaRef(sourceID: pair.sourceID, item: pair.item)
                             let picked = selectedRefs.contains(ref)
                             Button {
+                                HapticTap.selection()
                                 if picked { selectedRefs.remove(ref) } else { selectedRefs.insert(ref) }
                             } label: {
-                                HStack {
+                                HStack(spacing: 10) {
                                     Image(systemName: picked ? "checkmark.circle.fill" : "circle")
                                         .foregroundStyle(picked ? app.theme.filledAccentColor : .secondary)
-                                    Text(rec.title)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(pair.item.title)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if let artist = pair.item.artist, !artist.isEmpty {
+                                            Text(artist)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
                                     Spacer()
                                 }
                                 .frame(minHeight: 44)
@@ -2738,7 +2958,7 @@ struct RecentsView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(app.theme.backgroundColor.ignoresSafeArea())
+            .background(MetallicCanvasBackground())
             .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
             .navigationTitle("Tiến trình")
             .overlay {

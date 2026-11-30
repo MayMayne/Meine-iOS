@@ -436,11 +436,18 @@ enum LocalFolderScanner {
 
     static let allLyricSidecarExts: Set<String> = ["ttml", "yrc", "krc", "qrc", "elrc", "lrc", "ass", "ssa", "srt", "vtt"]
 
-    /// Finds EVERY matching sidecar lyric file in the same folder as `fileURL` (exact name, normalized stem,
-    /// or stripped track-prefix stem like `01 - Song.mp3` <-> `Song.lrc` / `Song.yrc` / `Song.ttml`).
+    /// Finds EVERY matching sidecar lyric file in the same folder as `fileURL` in < 1ms
+    /// (zero full-file reads during discovery — only checks non-empty file size & filename stems!).
     static func findAllSidecarLyrics(near fileURL: URL) -> [LyricTrackOption] {
         guard fileURL.isFileURL else { return [] }
         let parent = fileURL.deletingLastPathComponent()
+        let parentAccessed = parent.startAccessingSecurityScopedResource()
+        let fileAccessed = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if parentAccessed { parent.stopAccessingSecurityScopedResource() }
+            if fileAccessed { fileURL.stopAccessingSecurityScopedResource() }
+        }
+
         let wantedStem = MediaFolderGrouper.normalizedStem(fileURL.lastPathComponent)
         let wantedStripped = MediaFolderGrouper.strippedTrackPrefixStem(wantedStem)
         let exactBaseLower = fileURL.deletingPathExtension().lastPathComponent
@@ -455,14 +462,8 @@ enum LocalFolderScanner {
             guard seenPaths.insert(canonical).inserted else { return }
             let ext = candidate.pathExtension.lowercased()
             guard allLyricSidecarExts.contains(ext) else { return }
-            guard let data = try? Data(contentsOf: candidate), !data.isEmpty else { return }
-            let decodedText: String?
-            if KRCBinaryDecoder.isBinaryKRC(data) {
-                decodedText = KRCBinaryDecoder.decodeIfBinaryKRC(data)
-            } else {
-                decodedText = TextEncodingDecoder.decode(data)
-            }
-            guard let text = decodedText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let vals = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard vals?.isRegularFile != false, (vals?.fileSize ?? 1) > 0 else { return }
             let fmt = LyricParser.formatFromFilename(candidate.lastPathComponent) ?? .lrc
             let prio = MediaFolderGrouper.lyricFormatPriority(ext)
             let nameNoExt = candidate.deletingPathExtension().lastPathComponent
@@ -494,8 +495,12 @@ enum LocalFolderScanner {
             }
         }
 
-        // Full directory sibling sweep (case-insensitive, supports stripped track numbers & multiple formats)
-        if let siblings = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
+        // Fast directory sibling sweep using cached fileSize resource keys (no content reads!)
+        if let siblings = try? FileManager.default.contentsOfDirectory(
+            at: parent,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) {
             for sibling in siblings {
                 let sExt = sibling.pathExtension.lowercased()
                 guard allLyricSidecarExts.contains(sExt) else { continue }

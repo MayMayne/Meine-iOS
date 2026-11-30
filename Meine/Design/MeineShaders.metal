@@ -99,3 +99,50 @@ using namespace metal;
 
     return half4(col, 1.0h);
 }
+
+/// Liquid Metallic Satin Silk Shader (Pearl Opal, Liquid Silver, Champagne Gold, Rose Gold).
+/// Generates soft flowing drapery folds, anisotropic metallic specular highlights, and optional pearlescent iridescence.
+[[ stitchable ]] half4 meineMetallicSilk(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 baseCol,
+    half4 midCol,
+    half4 shadowCol,
+    half4 specularCol,
+    float iridescence
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5) * 2.2;
+
+    float t = time * 0.22;
+
+    // Layered satin silk drapery wave coordinates
+    float f1 = sin(p.x * 2.35 + p.y * 1.75 + t * 0.9);
+    float f2 = cos(p.x * 1.65 - p.y * 2.45 - t * 0.72 + f1 * 0.85);
+    float f3 = sin((p.x + p.y) * 3.4 - t * 0.55 + f2 * 0.95);
+    float fold = 0.5 + 0.26 * f1 + 0.16 * f2 + 0.08 * f3;
+
+    // Approximate surface ridge slope for satin anisotropic specular sheen
+    float ridge = sin((p.x * 2.9 - p.y * 2.1) + f1 * 1.15 + f2 * 0.8 + t * 0.6);
+    float spec = pow(clamp(0.5 + 0.5 * ridge, 0.0, 1.0), 3.4);
+    float softGlow = pow(clamp(fold, 0.0, 1.0), 1.6);
+
+    float3 col = mix(float3(shadowCol.rgb), float3(midCol.rgb), smoothstep(0.18, 0.72, fold));
+    col = mix(col, float3(baseCol.rgb), smoothstep(0.45, 0.92, softGlow));
+    col = mix(col, float3(specularCol.rgb), spec * 0.52);
+
+    // Subtle pearlescent / opal rainbow Fresnel dispersion when iridescence > 0
+    if (iridescence > 0.01) {
+        float phase = (p.x * 2.1 + p.y * 1.8 + f2 * 1.4) * 2.4 + t * 0.8;
+        float3 pearl = 0.5 + 0.5 * cos(phase + float3(0.0, 2.094, 4.188));
+        float fresnel = smoothstep(0.25, 0.95, spec + abs(f3) * 0.35);
+        col = mix(col, mix(col, pearl, 0.42), fresnel * clamp(iridescence, 0.0, 1.0) * 0.55);
+    }
+
+    return half4(half3(clamp(col, 0.03, 0.99)), 1.0h);
+}
+

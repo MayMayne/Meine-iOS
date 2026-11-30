@@ -167,6 +167,10 @@ final class AppModel {
     var audioAmbientLevel: Float = 0.35
     var audioPlayerTemplate: AudioPlayerTemplate = .appleMusic
     var audioBackdropMode: AudioBackdropMode = .blurredArtwork
+    var audioAutomixEnabled: Bool = false
+    var audioAutomixDuration: Double = 7.0
+    var lyricTranslationLanguage: LyricTranslationLanguage = .vi
+    var pendingPlaylistQueue: [CatalogItem]? = nil
 
     private var didLoad = false
     private var didCheckETags = false
@@ -679,12 +683,17 @@ final class AppModel {
         persistSoon()
     }
 
-    func importLocalFolder(_ folderURL: URL) {
+    func importLocalFolder(
+        _ folderURL: URL,
+        customName: String? = nil,
+        templateDesign: SourceDesignTheme? = nil,
+        filterKind: MediaKind? = nil
+    ) {
         let accessed = folderURL.startAccessingSecurityScopedResource()
         if let bookmark = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
             let record = LocalFolderBookmark(
                 id: UUID().uuidString,
-                name: folderURL.lastPathComponent,
+                name: customName ?? folderURL.lastPathComponent,
                 bookmarkData: bookmark,
                 addedAt: Date()
             )
@@ -692,9 +701,21 @@ final class AppModel {
             localBookmarks.append(record)
         }
         Task {
-            let manifest = await Task.detached(priority: .userInitiated) {
+            var manifest = await Task.detached(priority: .userInitiated) {
                 LocalFolderScanner.scanFolder(folderURL)
             }.value
+            if let customName, !customName.isEmpty {
+                manifest.name = customName
+            }
+            if let templateDesign {
+                manifest.design = templateDesign
+            }
+            if let filterKind {
+                let filtered = manifest.catalog.filter { $0.kind == filterKind }
+                if !filtered.isEmpty {
+                    manifest.catalog = filtered
+                }
+            }
             if accessed {
                 if let prev = activeScopedURLs[manifest.id.rawValue], prev != folderURL {
                     prev.stopAccessingSecurityScopedResource()
@@ -889,6 +910,104 @@ final class AppModel {
             publicCollections.removeAll { $0.id == col.id }
         }
         persistSoon()
+    }
+
+    var musicPlaylists: [VaultCollection] {
+        visibleCollections.filter { $0.kind == .music && $0.collectionKind == .playlist }
+    }
+
+    func playlistItems(for col: VaultCollection) -> [(sourceID: SourceID, item: CatalogItem)] {
+        col.items.compactMap { ref in
+            guard let found = item(sourceID: ref.sourceID, itemID: ref.itemID.rawValue) else { return nil }
+            return (ref.sourceID, found)
+        }
+    }
+
+    @discardableResult
+    func createQuickMusicPlaylist(
+        title: String,
+        initialTrack: (sourceID: SourceID, item: CatalogItem)? = nil
+    ) -> VaultCollection {
+        let refs: [MediaRef] = initialTrack.map { [mediaRef(sourceID: $0.sourceID, item: $0.item)] } ?? []
+        let col = VaultCollection(
+            title: title,
+            kind: .music,
+            collectionKind: .playlist,
+            items: refs,
+            childCollectionIDs: [],
+            isPrivate: false
+        )
+        publicCollections.insert(col, at: 0)
+        persistSoon()
+        showHUD(initialTrack == nil ? "Đã tạo playlist \(title)" : "Đã tạo \(title) và thêm bài hát")
+        return col
+    }
+
+    func addItem(_ item: CatalogItem, sourceID: SourceID, toCollectionID colID: String) {
+        let ref = mediaRef(sourceID: sourceID, item: item)
+        if let idx = publicCollections.firstIndex(where: { $0.id == colID }) {
+            if !publicCollections[idx].items.contains(ref) {
+                publicCollections[idx].items.append(ref)
+                persistSoon()
+            }
+            showHUD("Đã thêm vào \(publicCollections[idx].title)")
+            return
+        }
+        if let idx = privateCollections.firstIndex(where: { $0.id == colID }) {
+            guard ensureSealedPrivateCollectionsLoaded() else { return }
+            if !privateCollections[idx].items.contains(ref) {
+                privateCollections[idx].items.append(ref)
+                persistSoon()
+            }
+            showHUD("Đã thêm vào \(privateCollections[idx].title)")
+        }
+    }
+
+    func removeItem(_ ref: MediaRef, fromCollectionID colID: String) {
+        if let idx = publicCollections.firstIndex(where: { $0.id == colID }) {
+            publicCollections[idx].items.removeAll { $0 == ref }
+            persistSoon()
+            return
+        }
+        if let idx = privateCollections.firstIndex(where: { $0.id == colID }) {
+            guard ensureSealedPrivateCollectionsLoaded() else { return }
+            privateCollections[idx].items.removeAll { $0 == ref }
+            persistSoon()
+        }
+    }
+
+    func moveItem(inCollectionID colID: String, fromOffsets: IndexSet, toOffset: Int) {
+        if let idx = publicCollections.firstIndex(where: { $0.id == colID }) {
+            publicCollections[idx].items.move(fromOffsets: fromOffsets, toOffset: toOffset)
+            persistSoon()
+            return
+        }
+        if let idx = privateCollections.firstIndex(where: { $0.id == colID }) {
+            guard ensureSealedPrivateCollectionsLoaded() else { return }
+            privateCollections[idx].items.move(fromOffsets: fromOffsets, toOffset: toOffset)
+            persistSoon()
+        }
+    }
+
+    /// Launches the full Music Player loaded with a custom Playlist queue (optionally activating DJ Automix!).
+    func playPlaylist(_ col: VaultCollection, startIndex: Int = 0, automix: Bool = false) {
+        let resolved = playlistItems(for: col)
+        guard !resolved.isEmpty else {
+            showHUD("Playlist chưa có bài hát nào")
+            return
+        }
+        let safeIdx = min(max(0, startIndex), resolved.count - 1)
+        let first = resolved[safeIdx]
+        if automix {
+            audioAutomixEnabled = true
+            persistSoon()
+        }
+        pendingPlaylistQueue = resolved.map(\.item)
+        activeAudioSourceID = first.sourceID
+        activeAudioItem = first.item
+        activeAudioQueue = resolved.map(\.item)
+        activeAudioQueueIndex = safeIdx
+        presentMiniPlayer = true
     }
 
     func unlockPrivateVault(pin: String?) async -> Bool {
@@ -1149,6 +1268,7 @@ final class AppModel {
             theme.background = blob.background
             if let fName = blob.customFontName { theme.customFontName = fName }
             if let lName = blob.lyricFontName { theme.lyricFontName = lName }
+            if let metal = blob.metallicFinish { theme.metallicFinish = metal }
             cacheQuotaGB = blob.cacheQuotaGB
             allowBackgroundTranslate = blob.allowBackgroundTranslate
             if let providers = blob.aiProviders { aiProviders = providers }
@@ -1165,6 +1285,9 @@ final class AppModel {
             if let bg = blob.audioBackdropMode { audioBackdropMode = bg }
             if let savedBands = blob.audioBands, savedBands.count == 10 { audioBands = savedBands }
             if let savedBass = blob.audioBassBoost { audioBassBoost = savedBass }
+            if let am = blob.audioAutomixEnabled { audioAutomixEnabled = am }
+            if let amd = blob.audioAutomixDuration { audioAutomixDuration = amd }
+            if let ltl = blob.lyricTranslationLanguage { lyricTranslationLanguage = ltl }
             audioEngine.apply(bands: audioBands, bass: audioBassBoost)
             audioEngine.applyAudioMode(
                 spatial: audioSpatialMode,
@@ -1270,6 +1393,7 @@ final class AppModel {
             phoneticRules: phoneticRules,
             customFonts: customFonts,
             background: theme.background,
+            metallicFinish: theme.metallicFinish,
             customFontName: theme.customFontName,
             lyricFontName: theme.lyricFontName,
             cacheQuotaGB: cacheQuotaGB,
@@ -1287,7 +1411,10 @@ final class AppModel {
             audioPlayerTemplate: audioPlayerTemplate,
             audioBackdropMode: audioBackdropMode,
             audioBands: audioBands,
-            audioBassBoost: audioBassBoost
+            audioBassBoost: audioBassBoost,
+            audioAutomixEnabled: audioAutomixEnabled,
+            audioAutomixDuration: audioAutomixDuration,
+            lyricTranslationLanguage: lyricTranslationLanguage
         )
         let dir = supportDir()
         if let data = try? JSONEncoder().encode(blob) {
@@ -1387,6 +1514,7 @@ struct LibraryBlob: Codable {
     var phoneticRules: [PhoneticRule]?
     var customFonts: [CustomFontRecord]?
     var background: HSBColor
+    var metallicFinish: MetallicFinish?
     var customFontName: String?
     var lyricFontName: String?
     var cacheQuotaGB: Double
@@ -1405,6 +1533,9 @@ struct LibraryBlob: Codable {
     var audioBackdropMode: AudioBackdropMode?
     var audioBands: [Float]?
     var audioBassBoost: Float?
+    var audioAutomixEnabled: Bool?
+    var audioAutomixDuration: Double?
+    var lyricTranslationLanguage: LyricTranslationLanguage?
 }
 
 @MainActor

@@ -38,7 +38,7 @@ struct SettingsRootView: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .background(app.theme.backgroundColor.ignoresSafeArea())
+            .background(MetallicCanvasBackground())
             .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.large)
@@ -82,32 +82,38 @@ struct SettingsRootView: View {
 
 // MARK: - 1. Source Manager (URL, JSON/YAML, QR Scanner, File, Local Folder Bookmark, Face ID & Password)
 
+private enum SourceManagerSheet: String, Identifiable {
+    case creator
+    case qr
+    case folder
+
+    var id: String { rawValue }
+}
+
 struct SourceManagerView: View {
     @Environment(AppModel.self) private var app
-    @State private var showImport = false
-    @State private var showQR = false
-    @State private var showFolderPicker = false
+    @State private var activeSheet: SourceManagerSheet?
     @State private var passwordTarget: SourceID?
     @State private var passwordModeUnlock = false
     @State private var passwordDraft = ""
 
     var body: some View {
         List {
-            Section("Kênh nạp nguồn nhanh") {
+            Section("Tạo & Nạp nguồn") {
                 Button {
-                    showImport = true
+                    activeSheet = .creator
                 } label: {
-                    Label("URL / JSON / YAML / Tệp .json", systemImage: "link.badge.plus")
+                    Label("Tạo nguồn Local (Template) · Hướng dẫn .md · URL/Drive", systemImage: "sparkles.rectangle.stack.badge.plus")
                 }
                 Button {
-                    showQR = true
+                    activeSheet = .qr
                 } label: {
                     Label("Quét mã QR nguồn", systemImage: "qrcode.viewfinder")
                 }
                 Button {
-                    showFolderPicker = true
+                    activeSheet = .folder
                 } label: {
-                    Label("Quét thư mục máy (Security-Scoped Bookmark)", systemImage: "folder.badge.plus")
+                    Label("Quét nhanh thư mục máy (Security-Scoped Bookmark)", systemImage: "folder.badge.plus")
                 }
                 Button {
                     Task { await app.refreshSourceETags(force: true) }
@@ -213,21 +219,26 @@ struct SourceManagerView: View {
                 }
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(MetallicCanvasBackground())
         .navigationTitle("Nguồn")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                IconButton(systemName: "plus", tooltip: "Nạp nguồn") { showImport = true }
+                IconButton(systemName: "plus", tooltip: "Tạo / Nạp nguồn") { activeSheet = .creator }
             }
         }
-        .sheet(isPresented: $showImport) { SourceImportSheet() }
-        .sheet(isPresented: $showQR) {
-            QRScannerSheet { code in
-                handleQRCode(code)
-            }
-        }
-        .sheet(isPresented: $showFolderPicker) {
-            FolderPicker { folderURL in
-                app.importLocalFolder(folderURL)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .creator:
+                SourceImportSheet()
+            case .qr:
+                QRScannerSheet { code in
+                    handleQRCode(code)
+                }
+            case .folder:
+                FolderPicker { folderURL in
+                    app.importLocalFolder(folderURL)
+                }
             }
         }
         .alert(
@@ -281,189 +292,7 @@ struct SourceManagerView: View {
     }
 }
 
-struct SourceImportSheet: View {
-    @Environment(AppModel.self) private var app
-    @Environment(\.dismiss) private var dismiss
-    @State private var urlText = ""
-    @State private var jsonText = ""
-    @State private var driveFolderLink = ""
-    @State private var driveSourceName = ""
-    @State private var showFile = false
-    @State private var showQR = false
-    @State private var showFolder = false
-    @State private var busy = false
-    @State private var inlineError: String?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                if let inlineError {
-                    Section {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(inlineError)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Button {
-                                self.inlineError = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                                    .frame(minWidth: 44, minHeight: 44)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Đóng thông báo lỗi")
-                        }
-                    }
-                }
-
-                Section("Nạp qua URL (GitHub / Gist / Cloudflare / VPS)") {
-                    TextField("https://…/source.json", text: $urlText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button(busy ? "Đang tải…" : "Tải & Nạp nguồn") { Task { await loadURL() } }
-                        .disabled(busy || urlText.isEmpty)
-                }
-
-                Section("Google Drive Public Folder (Không OAuth 60p)") {
-                    TextField("Tên nguồn riêng (VD: Kho Nhạc Lossless)", text: $driveSourceName)
-                    TextField("https://drive.google.com/drive/folders/…", text: $driveFolderLink)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("Tạo nguồn Google Drive Public") { importDrivePublic() }
-                        .disabled(driveFolderLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                Section("Dán JSON / YAML trực tiếp") {
-                    TextEditor(text: $jsonText).frame(minHeight: 120)
-                    Button("Nạp JSON / YAML") { importJSON() }
-                        .disabled(jsonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                Section("Tệp, Thư mục & QR") {
-                    Button { showQR = true } label: { Label("Quét mã QR", systemImage: "qrcode.viewfinder") }
-                    Button { showFile = true } label: { Label("Chọn tệp .json từ Files", systemImage: "doc") }
-                    Button { showFolder = true } label: { Label("Chọn thư mục máy (Phim/Nhạc/Manga/EPUB)", systemImage: "folder") }
-                    Button { paste() } label: { Label("Dán từ Clipboard", systemImage: "doc.on.clipboard") }
-                }
-            }
-            .navigationTitle("Nạp nguồn")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { dismiss() }
-                }
-            }
-            .sheet(isPresented: $showFile) {
-                DocumentPicker(contentTypes: [.json, .plainText, .data]) { url in
-                    if let manifest = try? SourceImporter.importFile(url) {
-                        app.importManifest(manifest)
-                        dismiss()
-                    } else {
-                        inlineError = "Tệp không phải định dạng nguồn Meine hợp lệ."
-                    }
-                }
-            }
-            .sheet(isPresented: $showFolder) {
-                FolderPicker { folderURL in
-                    app.importLocalFolder(folderURL)
-                    dismiss()
-                }
-            }
-            .sheet(isPresented: $showQR) {
-                QRScannerSheet { code in
-                    if let manifest = try? SourceImporter.importQRPayload(code) {
-                        app.importManifest(manifest)
-                        dismiss()
-                    } else if code.hasPrefix("http") {
-                        urlText = code
-                        Task { await loadURL() }
-                    } else {
-                        inlineError = "Mã QR không phải nguồn Meine hợp lệ."
-                    }
-                }
-            }
-        }
-    }
-
-    private func importDrivePublic() {
-        inlineError = nil
-        let raw = driveFolderLink.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let folderID = DrivePublicResolver.folderID(from: raw) ?? (raw.count > 10 ? raw : nil) else {
-            inlineError = "Không tìm thấy Folder ID Google Drive trong đường dẫn."
-            return
-        }
-        let customName = driveSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let manifest = SourceManifest(
-            id: SourceID(rawValue: "gdrive.\(folderID.prefix(12))"),
-            name: customName.isEmpty ? "Google Drive" : customName,
-            version: "1.0",
-            design: SourceDesignTheme(
-                eyebrow: "GOOGLE DRIVE · DIRECT STREAM",
-                iconSymbol: "cloud.fill",
-                accentHex: "#177A94",
-                fontStyle: "editorialSerif",
-                cardStyle: "editorial",
-                defaultLayout: "auto"
-            ),
-            upstreams: [UpstreamDescriptor(id: "drive", kind: .googleDrivePublic, config: .object(["folderID": .string(folderID)]))]
-        )
-        app.importManifest(manifest)
-        dismiss()
-    }
-
-    private func importJSON() {
-        inlineError = nil
-        do {
-            let manifest = try SourceImporter.importRawJSON(jsonText)
-            app.importManifest(manifest)
-            dismiss()
-        } catch {
-            inlineError = "JSON / YAML nguồn không hợp lệ. Kiểm tra trường id, name và cú pháp."
-        }
-    }
-
-    private func paste() {
-        inlineError = nil
-        guard let text = UIPasteboard.general.string else {
-            inlineError = "Clipboard hiện đang trống."
-            return
-        }
-        jsonText = text
-        if let manifest = ClipboardSourceDetector.detect(text) ?? (try? SourceImporter.importRawJSON(text)) {
-            app.importManifest(manifest)
-            dismiss()
-        }
-    }
-
-    private func loadURL() async {
-        inlineError = nil
-        guard let url = URL(string: urlText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            inlineError = "URL không hợp lệ."
-            return
-        }
-        busy = true
-        defer { busy = false }
-        do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            let http = response as? HTTPURLResponse
-            let code = http?.statusCode ?? 0
-            guard (200..<300).contains(code), let text = String(data: data, encoding: .utf8) else {
-                inlineError = "Không tải được nguồn (HTTP \(code))."
-                return
-            }
-            var manifest = try SourceImporter.importRawJSON(text)
-            if manifest.updateURL == nil { manifest.updateURL = url }
-            manifest.etag = http?.value(forHTTPHeaderField: "ETag")
-            app.importManifest(manifest)
-            dismiss()
-        } catch {
-            inlineError = "Không tải được nguồn: \(error.localizedDescription)"
-        }
-    }
-}
+// Legacy SourceImportSheet moved and upgraded to 2-pillar SourceCreatorViews.swift (Local Templates + .md Guide + Quick Import).
 
 // MARK: - 2. LRU Storage Quota & Background Batch Translate Switch
 

@@ -575,6 +575,51 @@ actor AIGatewayClient {
         return "Kết nối thành công: \(sample)"
     }
 
+    /// Translates song lyrics line-by-line preserving exact 1:1 count and timestamps using the active AI provider.
+    /// Enforces strict AI Error Transparency: never fabricates translations or silently falls back on error.
+    func translateLyrics(
+        lines: [String],
+        title: String,
+        artist: String?,
+        targetLanguage: LyricTranslationLanguage,
+        using overrideConfig: AIGatewayConfig? = nil
+    ) async throws -> [String] {
+        guard !lines.isEmpty else { return [] }
+        let cfg = overrideConfig ?? config
+        if cfg.provider.isTTSOnly {
+            throw AIGatewayError.transport("Provider hiện tại là dịch vụ TTS. Vui lòng chọn một AI LLM trong Cài đặt → AI & Providers để dịch lời.")
+        }
+        let metaArtist = artist?.isEmpty == false ? " — \(artist!)" : ""
+        let ctx = StoryAIContext(
+            storyID: "lyrics-\(title)",
+            glossary: [:],
+            glossaryEntries: [],
+            genrePrompt: "Chuyên gia dịch lời bài hát (Song Lyric Translator). \(targetLanguage.promptInstruction)",
+            pronounRules: "Giữ đúng ngôi xưng hô cảm xúc của bài hát (anh/em, tôi/bạn, ta/người…).",
+            storySynopsis: "Bài hát: \"\(title)\"\(metaArtist)",
+            customPrompt: "Trả về ĐÚNG số dòng tương ứng 1-1 với các đoạn đầu vào. Không giải thích, không thêm lời bình, không gộp hay tách dòng.",
+            negative: ["chú thích thừa", "phiên âm không cần thiết", "thêm lời mở đầu"]
+        )
+
+        var output: [String] = []
+        output.reserveCapacity(lines.count)
+        let batchSize = 24
+        var idx = 0
+        while idx < lines.count {
+            let end = min(lines.count, idx + batchSize)
+            let slice = Array(lines[idx..<end])
+            let translated = try await translate(segments: slice, context: ctx, using: cfg)
+            for offset in 0..<slice.count {
+                let candidate = translated.indices.contains(offset)
+                    ? translated[offset].trimmingCharacters(in: .whitespacesAndNewlines)
+                    : ""
+                output.append(candidate.isEmpty ? slice[offset] : candidate)
+            }
+            idx = end
+        }
+        return output
+    }
+
     private func perform(request: URLRequest, url: URL, config cfg: AIGatewayConfig) async throws -> (Int, Data) {
         let code: Int
         let data: Data

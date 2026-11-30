@@ -45,9 +45,13 @@ struct PlayerCoverArtView: View {
 
         Group {
             if let artwork {
-                Image(uiImage: artwork)
-                    .resizable()
-                    .scaledToFill()
+                Color.clear
+                    .overlay {
+                        Image(uiImage: artwork)
+                            .resizable()
+                            .scaledToFill()
+                    }
+                    .clipped()
             } else {
                 ZStack {
                     LinearGradient(
@@ -387,20 +391,22 @@ struct VinylTurntableStageView: View {
             }
 
             // Center album artwork label
-            Group {
-                if let artwork {
-                    Image(uiImage: artwork)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Image("MeineLogo")
-                        .resizable()
-                        .scaledToFill()
+            Color.clear
+                .overlay {
+                    if let artwork {
+                        Image(uiImage: artwork)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Image("MeineLogo")
+                            .resizable()
+                            .scaledToFill()
+                    }
                 }
-            }
-            .frame(width: labelSize, height: labelSize)
-            .clipShape(Circle())
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 2))
+                .clipped()
+                .frame(width: labelSize, height: labelSize)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 2))
 
             // Metallic center spindle
             Circle()

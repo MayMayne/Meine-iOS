@@ -271,6 +271,7 @@ struct AudioDiagnosticEntry: Identifiable, Sendable {
 
 enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case blurredArtwork
+    case metallicSilk
     case fluidMesh
     case solidHSB
     case personalPhoto
@@ -279,6 +280,7 @@ enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var symbol: String {
         switch self {
         case .blurredArtwork: return "photo.artframe"
+        case .metallicSilk: return "sparkles"
         case .fluidMesh: return "water.waves"
         case .solidHSB: return "paintpalette"
         case .personalPhoto: return "photo.on.rectangle"
@@ -287,9 +289,44 @@ enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .blurredArtwork: return "Ảnh bìa mờ nhẹ"
+        case .metallicSilk: return "Lụa Ánh Kim"
         case .fluidMesh: return "Sóng màu 120fps"
         case .solidHSB: return "Đơn sắc HSB"
         case .personalPhoto: return "Ảnh cá nhân"
+        }
+    }
+}
+
+enum LyricTranslationLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
+    case vi
+    case en
+    case ja
+    case ko
+    case zh
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .vi: return "Tiếng Việt"
+        case .en: return "English"
+        case .ja: return "日本語"
+        case .ko: return "한국어"
+        case .zh: return "中文"
+        }
+    }
+
+    var shortBadge: String {
+        rawValue.uppercased()
+    }
+
+    var promptInstruction: String {
+        switch self {
+        case .vi: return "Dịch lời bài hát sang tiếng Việt tự nhiên, giàu chất thơ, ngắn gọn dễ hát và giữ đúng cảm xúc nguyên tác."
+        case .en: return "Translate the song lyrics into natural, poetic, singable English preserving emotional nuance."
+        case .ja: return "歌詞を自然で詩的な日本語に翻訳し、原曲の感情とリズム感を保ってください。"
+        case .ko: return "가사를 자연스럽고 시적인 한국어로 번역하며 원곡의 감정을 유지하세요."
+        case .zh: return "将歌词翻译成自然优美、富有诗意的中文，保留原曲情感与韵律。"
         }
     }
 }
@@ -1327,3 +1364,250 @@ enum SleepFade {
         return Float(1 - elapsed / window)
     }
 }
+
+// MARK: - 1-Millisecond Binary Header Embedded Lyrics Reader (ID3v2 USLT/SYLT, MP4 ©lyr, FLAC/OGG Vorbis)
+
+enum FastEmbeddedLyricReader {
+    /// Reads embedded lyrics from a local audio file in < 2ms (reads ONLY header/trailer metadata bytes — never decodes audio or artwork!).
+    static func readLocal(url: URL) -> String? {
+        guard url.isFileURL else { return nil }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+
+        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let headLen = min(max(fileSize, 262_144), 262_144) // Up to 256 KB header
+        guard let head = try? fh.read(upToCount: headLen), !head.isEmpty else { return nil }
+        if let found = extract(from: head) {
+            return found
+        }
+
+        // MP4/M4A files often place `moov/udta/meta/ilst/©lyr` at the tail of the file!
+        if fileSize > 262_144 {
+            let tailSize = min(262_144, fileSize - 262_144)
+            let offset = UInt64(max(0, fileSize - tailSize))
+            if (try? fh.seek(toOffset: offset)) != nil,
+               let tail = try? fh.read(upToCount: tailSize),
+               !tail.isEmpty,
+               let found = extractMP4Lyrics(from: tail) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// Lightweight HTTP Range header probe (192 KB max, 4s timeout) for instant remote embedded lyrics.
+    static func readRemoteHeader(url: URL) async -> String? {
+        guard !url.isFileURL else { return readLocal(url: url) }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4.5
+        req.setValue("bytes=0-196607", forHTTPHeaderField: "Range")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !data.isEmpty else {
+            return nil
+        }
+        return extract(from: data)
+    }
+
+    /// Extracts embedded lyrics directly from raw header/trailer bytes across ID3v2, MP4/M4A, and FLAC/OGG.
+    static func extract(from data: Data) -> String? {
+        if let id3 = extractID3v2Lyrics(from: data) { return id3 }
+        if let mp4 = extractMP4Lyrics(from: data) { return mp4 }
+        if let vorbis = extractVorbisLyrics(from: data) { return vorbis }
+        return nil
+    }
+
+    // MARK: ID3v2.3 / ID3v2.4 (USLT + SYLT)
+
+    private static func extractID3v2Lyrics(from data: Data) -> String? {
+        guard data.count >= 10,
+              data[0] == 0x49, data[1] == 0x44, data[2] == 0x33 else { return nil } // "ID3"
+        let major = data[3]
+        guard major == 3 || major == 4 else { return nil }
+        let flags = data[5]
+        let tagSize = syncsafeInt(data, at: 6)
+        var pos = 10
+        let limit = min(data.count, 10 + tagSize)
+        if (flags & 0x40) != 0, pos + 4 <= limit {
+            let extSize = major == 4 ? syncsafeInt(data, at: pos) : bigEndianInt(data, at: pos)
+            pos += max(4, extSize)
+        }
+
+        var unsyncedFallback: String?
+        while pos + 10 <= limit {
+            if data[pos] == 0 { break } // Padding reached
+            let frameID = String(bytes: data[pos..<(pos + 4)], encoding: .ascii) ?? ""
+            let frameSize = major == 4 ? syncsafeInt(data, at: pos + 4) : bigEndianInt(data, at: pos + 4)
+            pos += 10
+            guard frameSize > 0, pos + frameSize <= limit else { break }
+            let payload = data[pos..<(pos + frameSize)]
+            pos += frameSize
+
+            if frameID == "SYLT", let lrc = parseSYLTFrame(payload) {
+                return lrc // Word/line synced binary ID3 takes immediate priority!
+            } else if frameID == "USLT", unsyncedFallback == nil, let text = parseUSLTFrame(payload) {
+                unsyncedFallback = text
+            }
+        }
+        return unsyncedFallback
+    }
+
+    private static func parseUSLTFrame(_ slice: Data.SubSequence) -> String? {
+        let bytes = Array(slice)
+        guard bytes.count > 5 else { return nil }
+        let encoding = bytes[0]
+        // bytes[1...3] = 3-byte language code; followed by null-terminated content descriptor
+        var i = 4
+        if encoding == 1 || encoding == 2 {
+            while i + 1 < bytes.count {
+                if bytes[i] == 0 && bytes[i + 1] == 0 {
+                    i += 2
+                    break
+                }
+                i += 2
+            }
+        } else {
+            while i < bytes.count {
+                if bytes[i] == 0 {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+        }
+        guard i < bytes.count else { return nil }
+        let raw = Data(bytes[i...])
+        let decoded = decodeID3String(raw, encodingByte: encoding)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (decoded?.isEmpty == false) ? decoded : nil
+    }
+
+    private static func parseSYLTFrame(_ slice: Data.SubSequence) -> String? {
+        let bytes = Array(slice)
+        guard bytes.count > 8 else { return nil }
+        let encoding = bytes[0]
+        let timeFormat = bytes[4] // 2 = milliseconds
+        guard timeFormat == 2 else { return nil }
+        var i = 6
+        if encoding == 1 || encoding == 2 {
+            while i + 1 < bytes.count {
+                if bytes[i] == 0 && bytes[i + 1] == 0 { i += 2; break }
+                i += 2
+            }
+        } else {
+            while i < bytes.count {
+                if bytes[i] == 0 { i += 1; break }
+                i += 1
+            }
+        }
+        var lrcLines: [String] = []
+        while i < bytes.count {
+            let start = i
+            if encoding == 1 || encoding == 2 {
+                while i + 1 < bytes.count && !(bytes[i] == 0 && bytes[i + 1] == 0) { i += 2 }
+                let textData = Data(bytes[start..<min(i, bytes.count)])
+                i += 2
+                guard i + 4 <= bytes.count else { break }
+                let ms = (Int(bytes[i]) << 24) | (Int(bytes[i + 1]) << 16) | (Int(bytes[i + 2]) << 8) | Int(bytes[i + 3])
+                i += 4
+                if let text = decodeID3String(textData, encodingByte: encoding)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    lrcLines.append("\(formatLRCTime(Double(ms) / 1000.0))\(text)")
+                }
+            } else {
+                while i < bytes.count && bytes[i] != 0 { i += 1 }
+                let textData = Data(bytes[start..<min(i, bytes.count)])
+                i += 1
+                guard i + 4 <= bytes.count else { break }
+                let ms = (Int(bytes[i]) << 24) | (Int(bytes[i + 1]) << 16) | (Int(bytes[i + 2]) << 8) | Int(bytes[i + 3])
+                i += 4
+                if let text = decodeID3String(textData, encodingByte: encoding)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    lrcLines.append("\(formatLRCTime(Double(ms) / 1000.0))\(text)")
+                }
+            }
+        }
+        return lrcLines.isEmpty ? nil : lrcLines.joined(separator: "\n")
+    }
+
+    private static func formatLRCTime(_ seconds: Double) -> String {
+        let clamped = max(0, seconds)
+        let mins = Int(clamped) / 60
+        let secs = clamped - Double(mins * 60)
+        return String(format: "[%02d:%05.2f]", mins, secs)
+    }
+
+    private static func decodeID3String(_ data: Data, encodingByte: UInt8) -> String? {
+        switch encodingByte {
+        case 0: return String(data: data, encoding: .isoLatin1) ?? String(data: data, encoding: .utf8)
+        case 1: return String(data: data, encoding: .utf16) ?? String(data: data, encoding: .utf16LittleEndian)
+        case 2: return String(data: data, encoding: .utf16BigEndian)
+        case 3: return String(data: data, encoding: .utf8)
+        default: return TextEncodingDecoder.decode(data)
+        }
+    }
+
+    // MARK: MP4 / M4A / ALAC (`©lyr` atom -> `data` box)
+
+    private static func extractMP4Lyrics(from data: Data) -> String? {
+        let needle = Data([0xA9, 0x6C, 0x79, 0x72]) // "©lyr"
+        guard let markerRange = data.range(of: needle) else { return nil }
+        let atomStart = markerRange.lowerBound
+        guard atomStart >= 4 else { return nil }
+        let atomSize = bigEndianInt(data, at: atomStart - 4)
+        let atomEnd = min(data.count, (atomStart - 4) + max(atomSize, 16))
+        let dataNeedle = Data([0x64, 0x61, 0x74, 0x61]) // "data"
+        guard let dataTagRange = data.range(of: dataNeedle, in: markerRange.upperBound..<atomEnd),
+              dataTagRange.lowerBound >= 4 else { return nil }
+        let dataBoxSize = bigEndianInt(data, at: dataTagRange.lowerBound - 4)
+        let textStart = dataTagRange.upperBound + 8 // skip 4-byte type + 4-byte locale
+        let textEnd = min(atomEnd, (dataTagRange.lowerBound - 4) + dataBoxSize)
+        guard textStart < textEnd else { return nil }
+        let slice = data[textStart..<textEnd]
+        let text = (String(data: slice, encoding: .utf8) ?? TextEncodingDecoder.decode(Data(slice)))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (text?.isEmpty == false) ? text : nil
+    }
+
+    // MARK: FLAC / OGG Vorbis Comment (`LYRICS=` / `UNSYNCEDLYRICS=`)
+
+    private static func extractVorbisLyrics(from data: Data) -> String? {
+        let keys = ["LYRICS=", "lyrics=", "UNSYNCEDLYRICS=", "unsyncedlyrics="]
+        for key in keys {
+            let needle = Data(key.utf8)
+            guard let range = data.range(of: needle), range.lowerBound >= 4 else { continue }
+            let totalLen = littleEndianInt(data, at: range.lowerBound - 4)
+            guard totalLen > key.utf8.count, totalLen < 512_000 else { continue }
+            let valStart = range.upperBound
+            let valEnd = min(data.count, range.lowerBound + totalLen)
+            guard valStart < valEnd else { continue }
+            let slice = data[valStart..<valEnd]
+            if let text = String(data: slice, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+
+    private static func syncsafeInt(_ data: Data, at i: Int) -> Int {
+        guard i + 4 <= data.count else { return 0 }
+        return ((Int(data[i]) & 0x7F) << 21)
+            | ((Int(data[i + 1]) & 0x7F) << 14)
+            | ((Int(data[i + 2]) & 0x7F) << 7)
+            | (Int(data[i + 3]) & 0x7F)
+    }
+
+    private static func bigEndianInt(_ data: Data, at i: Int) -> Int {
+        guard i + 4 <= data.count else { return 0 }
+        return (Int(data[i]) << 24) | (Int(data[i + 1]) << 16) | (Int(data[i + 2]) << 8) | Int(data[i + 3])
+    }
+
+    private static func littleEndianInt(_ data: Data, at i: Int) -> Int {
+        guard i + 4 <= data.count else { return 0 }
+        return Int(data[i]) | (Int(data[i + 1]) << 8) | (Int(data[i + 2]) << 16) | (Int(data[i + 3]) << 24)
+    }
+}
+

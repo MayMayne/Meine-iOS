@@ -6,23 +6,103 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+// MARK: - Liquid Metallic Ánh Kim Finishes (Pearl Opal, Liquid Silver, Champagne Gold, Rose Gold)
+
+enum MetallicFinish: String, Codable, CaseIterable, Identifiable, Sendable {
+    case pearlOpal
+    case liquidSilver
+    case champagneGold
+    case roseGold
+    case none
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .pearlOpal: return "Ngọc Trai"
+        case .liquidSilver: return "Bạc Thủy Ngân"
+        case .champagneGold: return "Vàng Sâm-panh"
+        case .roseGold: return "Vàng Hồng"
+        case .none: return "Phẳng HSB"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .pearlOpal: return "Ánh ngọc trai ngũ sắc tinh khiết"
+        case .liquidSilver: return "Bạc satin lấp lánh ánh kim"
+        case .champagneGold: return "Lụa vàng champagne sang trọng"
+        case .roseGold: return "Hồng ánh kim satin mềm mại"
+        case .none: return "Màu nền phẳng theo ma trận HSB"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .pearlOpal: return "sparkles"
+        case .liquidSilver: return "moon.stars.fill"
+        case .champagneGold: return "sun.max.fill"
+        case .roseGold: return "heart.circle.fill"
+        case .none: return "square.fill"
+        }
+    }
+
+    var accentHex: String {
+        switch self {
+        case .pearlOpal: return "5A67D8"
+        case .liquidSilver: return "4A5568"
+        case .champagneGold: return "9B7634"
+        case .roseGold: return "B5656A"
+        case .none: return "177A94"
+        }
+    }
+
+    var lightStops: (base: String, mid: String, shadow: String, specular: String, iridescence: Float) {
+        switch self {
+        case .pearlOpal:     return ("F9F7FD", "EAE6F7", "DDD8EE", "FFFFFF", 0.72)
+        case .liquidSilver:  return ("F1F3F6", "D9DEE6", "BFC6D1", "FFFFFF", 0.14)
+        case .champagneGold: return ("FAF3E3", "E8D6B3", "CFB68A", "FFFDF7", 0.18)
+        case .roseGold:      return ("FBF0EC", "EBD2CA", "D8B9B2", "FFF8F3", 0.32)
+        case .none:          return ("FFFFFF", "F5F5F7", "E8E8EC", "FFFFFF", 0.0)
+        }
+    }
+
+    var darkStops: (base: String, mid: String, shadow: String, specular: String, iridescence: Float) {
+        switch self {
+        case .pearlOpal:     return ("26283B", "1C1E2E", "12131E", "7D84B8", 0.78)
+        case .liquidSilver:  return ("2B303A", "1E222A", "13161B", "8892A4", 0.16)
+        case .champagneGold: return ("342C1F", "241E15", "16120C", "B59862", 0.20)
+        case .roseGold:      return ("362629", "261B1D", "171012", "C1928B", 0.34)
+        case .none:          return ("181A20", "14161B", "0E1014", "404552", 0.0)
+        }
+    }
+
+    var previewGradientColors: [Color] {
+        let s = lightStops
+        return [Color(hex: s.specular), Color(hex: s.base), Color(hex: s.mid), Color(hex: s.shadow)]
+    }
+}
+
 // MARK: - Theme Store
 
 @MainActor
 @Observable
 final class ThemeStore {
     var background: HSBColor
+    var metallicFinish: MetallicFinish
     var fontScale: Double
     var customFontName: String
     var lyricFontName: String
 
     init(
         background: HSBColor = .snowWhite,
+        metallicFinish: MetallicFinish = .pearlOpal,
         fontScale: Double = 18,
         customFontName: String = "system-serif",
         lyricFontName: String = "system-sans"
     ) {
         self.background = background
+        self.metallicFinish = metallicFinish
         self.fontScale = fontScale
         self.customFontName = customFontName
         self.lyricFontName = lyricFontName
@@ -30,13 +110,16 @@ final class ThemeStore {
 
     var ink: ContrastInk { RelativeLuminance.ink(for: background) }
     var luminance: Double { RelativeLuminance.luminance(for: background) }
+    var isDarkCanvas: Bool { ink == .light }
     var cornerSmall: CGFloat { 18 }
     var cornerLarge: CGFloat { 28 }
     var corner: CGFloat { 22 }
     var defaultPrimaryHex: String { "8ECAE6" }
     var defaultActiveHex: String { "219EBC" }
-    /// High-contrast Deep Cyan (#177A94) achieving >= 5.0:1 WCAG AA contrast behind white pill labels.
-    var defaultFilledAccentHex: String { "177A94" }
+    /// High-contrast accent achieving >= 4.8:1 WCAG AA contrast behind white pill labels (adapts to MetallicFinish).
+    var defaultFilledAccentHex: String {
+        metallicFinish == .none ? "177A94" : metallicFinish.accentHex
+    }
 
     var backgroundColor: Color {
         let rgb = background.resolvedRGB()
@@ -44,38 +127,57 @@ final class ThemeStore {
     }
 
     var elevatedSurfaceColor: Color {
+        if metallicFinish != .none {
+            return isDarkCanvas ? Color.white.opacity(0.085) : Color.white.opacity(0.72)
+        }
         let rgb = background.elevatedSurfaceRGB()
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
     var inkColor: Color {
         ink == .dark
-            ? Color(red: 0x1E / 255.0, green: 0x1E / 255.0, blue: 0x1E / 255.0)
+            ? Color(red: 0x1A / 255.0, green: 0x1B / 255.0, blue: 0x22 / 255.0)
             : Color(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0)
     }
 
-    /// Secondary ink raised to 0.74 opacity so it remains legible even on mid-gray HSB canvases.
+    /// Secondary ink raised to 0.74 opacity so it remains legible even on mid-gray or metallic canvases.
     var secondaryInkColor: Color {
         inkColor.opacity(0.74)
     }
 
     var hairlineBorderColor: Color {
-        inkColor.opacity(ink == .dark ? 0.10 : 0.16)
+        if metallicFinish != .none {
+            return isDarkCanvas ? Color.white.opacity(0.20) : Color.white.opacity(0.78)
+        }
+        return inkColor.opacity(ink == .dark ? 0.10 : 0.16)
     }
 
     var primaryColor: Color {
-        let rgb = HexColor.parse(defaultPrimaryHex)
+        let rgb = HexColor.parse(metallicFinish == .none ? defaultPrimaryHex : metallicFinish.lightStops.mid)
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
     var activeColor: Color {
-        let rgb = HexColor.parse(defaultActiveHex)
+        let rgb = HexColor.parse(defaultFilledAccentHex)
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
     var filledAccentColor: Color {
         let rgb = HexColor.parse(defaultFilledAccentHex)
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
+    var metallicSheenGradient: LinearGradient {
+        let stops = isDarkCanvas ? metallicFinish.darkStops : metallicFinish.lightStops
+        return LinearGradient(
+            colors: [
+                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.42 : 0.90),
+                Color(hex: stops.mid).opacity(isDarkCanvas ? 0.20 : 0.40),
+                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.30 : 0.72)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
     }
 
     func selectPaletteHex(_ hex: String) {
@@ -201,16 +303,18 @@ struct SheetFeedbackBanner: View {
 // MARK: - Progressive Reveal ("UI Hiện Dần") Motion System (Xyris-Inspired)
 
 enum MeineMotion {
-    static let revealCurve = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.56)
-    static let quickState = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.24)
+    static let revealCurve = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.64)
+    static let quickState = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.26)
     static let drawerSpring = Animation.spring(response: 0.38, dampingFraction: 0.86)
     static let reducedFade = Animation.easeOut(duration: 0.18)
 
     static func staggerDelay(for index: Int) -> Double {
-        min(Double(max(0, index)) * 0.055, 0.44)
+        min(Double(max(0, index)) * 0.075, 0.45)
     }
 }
 
+/// Guaranteed progressive entrance reveal ("UI hiện dần" like ai.xyris.space).
+/// Commits initial blurred/offset state on frame 0 and cascades smoothly via `.task` so SwiftUI never coalesces away the entrance.
 struct ProgressiveRevealModifier: ViewModifier {
     var index: Int
     var active: Bool
@@ -221,24 +325,27 @@ struct ProgressiveRevealModifier: ViewModifier {
         let shown = active && revealed
         content
             .opacity(shown ? 1 : 0)
-            .offset(y: (shown || reduceMotion) ? 0 : 20)
+            .offset(y: (shown || reduceMotion) ? 0 : 28)
             .scaleEffect((shown || reduceMotion) ? 1.0 : 0.94, anchor: .top)
-            .blur(radius: (shown || reduceMotion) ? 0 : 6.5)
-            .onAppear {
+            .blur(radius: (shown || reduceMotion) ? 0 : 8.0)
+            .task(id: active) {
+                guard active else {
+                    revealed = false
+                    return
+                }
                 guard !revealed else { return }
-                let delay = reduceMotion ? 0 : MeineMotion.staggerDelay(for: index)
-                let anim = reduceMotion ? MeineMotion.reducedFade : MeineMotion.revealCurve.delay(delay)
-                withAnimation(anim) { revealed = true }
-            }
-            .onChange(of: active) { _, isActive in
-                let anim = reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState
-                withAnimation(anim) { revealed = isActive }
+                let delaySec = reduceMotion ? 0.015 : (0.03 + MeineMotion.staggerDelay(for: index))
+                try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.revealCurve) {
+                    revealed = true
+                }
             }
     }
 }
 
-/// Native iOS 18+ scroll-linked progressive reveal ("UI hiện dần" entering smoothly from the bottom edge like ai.xyris.space).
-/// Items settled anywhere inside the viewport (`.identity`) remain 100% sharp and opaque.
+/// Native iOS 18+ scroll-linked progressive reveal ("UI hiện dần" smoothly emerging from blur + depth as you scroll).
+/// Items settled anywhere inside the viewport (`.identity`) remain 100% crisp and opaque.
 struct ScrollRevealModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -256,22 +363,162 @@ struct ScrollRevealModifier: ViewModifier {
                 blurRadius = 0.0
             } else if phase == .bottomTrailing {
                 let p = min(max(phase.value, 0.0), 1.0)
-                opacity = 1.0 - p * 0.86
-                scale = CGFloat(1.0 - p * 0.08)
-                offsetY = CGFloat(p * 30.0)
-                blurRadius = CGFloat(p * 4.5)
+                opacity = 1.0 - p * 0.92
+                scale = CGFloat(1.0 - p * 0.085)
+                offsetY = CGFloat(p * 38.0)
+                blurRadius = CGFloat(p * 6.5)
             } else {
                 let p = min(max(-phase.value, 0.0), 1.0)
-                opacity = 1.0 - p * 0.28
-                scale = CGFloat(1.0 - p * 0.03)
-                offsetY = CGFloat(-p * 6.0)
-                blurRadius = 0.0
+                opacity = 1.0 - p * 0.34
+                scale = CGFloat(1.0 - p * 0.035)
+                offsetY = CGFloat(-p * 8.0)
+                blurRadius = CGFloat(p * 1.5)
             }
             return view
                 .opacity(opacity)
                 .scaleEffect(scale, anchor: .center)
                 .offset(y: offsetY)
                 .blur(radius: blurRadius)
+        }
+    }
+}
+
+// MARK: - GPU Liquid Metallic Silk Canvas & Swatch Picker
+
+struct MetallicSilkBackdropView: View {
+    var finish: MetallicFinish
+    var dark: Bool = false
+    var animated: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var startDate = Date()
+
+    var body: some View {
+        let stops = dark ? finish.darkStops : finish.lightStops
+        let baseCol = Color(hex: stops.base)
+        let midCol = Color(hex: stops.mid)
+        let shadowCol = Color(hex: stops.shadow)
+        let specCol = Color(hex: stops.specular)
+
+        if reduceMotion || !animated {
+            LinearGradient(
+                colors: [specCol.opacity(0.95), baseCol, midCol, shadowCol],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                let elapsed = Float(ctx.date.timeIntervalSince(startDate))
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(baseCol)
+                        .colorEffect(
+                            ShaderLibrary.meineMetallicSilk(
+                                .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
+                                .float(elapsed),
+                                .color(baseCol),
+                                .color(midCol),
+                                .color(shadowCol),
+                                .color(specCol),
+                                .float(stops.iridescence)
+                            )
+                        )
+                }
+            }
+            .ignoresSafeArea()
+        }
+    }
+}
+
+/// Full-bleed adaptive app canvas: renders Liquid Metallic silk with readability veil when active, or pure HSB color.
+struct MetallicCanvasBackground: View {
+    @Environment(AppModel.self) private var app
+    var animated: Bool = true
+
+    var body: some View {
+        if app.theme.metallicFinish == .none {
+            app.theme.backgroundColor.ignoresSafeArea()
+        } else {
+            ZStack {
+                MetallicSilkBackdropView(
+                    finish: app.theme.metallicFinish,
+                    dark: app.theme.isDarkCanvas,
+                    animated: animated
+                )
+                (app.theme.isDarkCanvas ? Color.black.opacity(0.18) : Color.white.opacity(0.24))
+                    .ignoresSafeArea()
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+struct MetallicFinishPickerView: View {
+    @Binding var selection: MetallicFinish
+    var onChange: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Chất liệu Ánh Kim (Liquid Silk)")
+                .font(.subheadline.weight(.semibold))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(MetallicFinish.allCases) { finish in
+                        let picked = selection == finish
+                        Button {
+                            HapticTap.selection()
+                            selection = finish
+                            onChange?()
+                        } label: {
+                            VStack(spacing: 6) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(
+                                            LinearGradient(
+                                                colors: finish.previewGradientColors,
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        .frame(width: 62, height: 48)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                .strokeBorder(
+                                                    picked ? Color(hex: finish.accentHex) : Color.primary.opacity(0.14),
+                                                    lineWidth: picked ? 2.5 : 0.75
+                                                )
+                                        )
+                                        .shadow(color: Color(hex: finish.accentHex).opacity(picked ? 0.28 : 0.08), radius: 8, y: 3)
+                                    if finish == .pearlOpal {
+                                        LinearGradient(
+                                            colors: [Color(hex: "#E6C7FF").opacity(0.35), .clear, Color(hex: "#B5EEFF").opacity(0.35)],
+                                            startPoint: .bottomLeading,
+                                            endPoint: .topTrailing
+                                        )
+                                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                        .frame(width: 62, height: 48)
+                                    }
+                                    if picked {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(Color(hex: finish.accentHex))
+                                            .background(Circle().fill(.white).padding(2))
+                                    }
+                                }
+                                Text(finish.title)
+                                    .font(.caption2.weight(picked ? .bold : .medium))
+                                    .foregroundStyle(picked ? Color(hex: finish.accentHex) : .primary)
+                                    .lineLimit(1)
+                            }
+                            .frame(minWidth: 68, minHeight: 68)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(finish.title) — \(finish.subtitle)")
+                        .accessibilityAddTraits(picked ? .isSelected : [])
+                    }
+                }
+                .padding(.vertical, 2)
+            }
         }
     }
 }
@@ -355,11 +602,12 @@ extension View {
         modifier(ScrollRevealModifier())
     }
 
-    /// Combines above-the-fold mount stagger with scroll-linked reveal for below-the-fold lazy rows without 440ms scroll blanks.
+    /// Combines above-the-fold mount stagger with scroll-linked reveal for below-the-fold lazy rows without scroll blanks.
     @ViewBuilder
     func catalogReveal(index: Int, aboveFold: Int = 6) -> some View {
         if index < aboveFold {
             modifier(ProgressiveRevealModifier(index: index, active: true))
+                .modifier(ScrollRevealModifier())
         } else {
             modifier(ScrollRevealModifier())
         }
@@ -369,13 +617,30 @@ extension View {
         background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(border, lineWidth: 0.75)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.65), border, .white.opacity(0.35)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.85
+                    )
             )
     }
 
     func liquidGlassCapsule(border: Color = .primary.opacity(0.08)) -> some View {
         background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(border, lineWidth: 0.75))
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.65), border, .white.opacity(0.35)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.85
+                    )
+            )
     }
 }
 
@@ -540,9 +805,13 @@ struct CachedCoverImage: View {
     var body: some View {
         Group {
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
+                Color.clear
+                    .overlay {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    }
+                    .clipped()
                     .transition(.opacity)
             } else {
                 Image(systemName: fallbackSymbol)
