@@ -468,13 +468,15 @@ struct HomeView: View {
             }
             .onChange(of: homeWallpaperItem) { _, picked in
                 guard let picked else { return }
+                homeWallpaperItem = nil
                 Task {
                     if let rawData = try? await picked.loadTransferable(type: Data.self) {
-                        let processed = await Task.detached(priority: .userInitiated) {
-                            Self.downsampleWallpaper(rawData)
-                        }.value
-                        if let (jpg, img) = processed {
+                        let processed = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                            guard let (jpg, img) = Self.downsampleWallpaper(rawData) else { return nil }
                             HomeWallpaperStore.saveWallpaperData(jpg)
+                            return img
+                        }.value
+                        if let img = processed {
                             withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                                 app.theme.homeWallpaperImage = img
                                 app.theme.homeBackdropMode = .personalPhoto
@@ -483,14 +485,14 @@ struct HomeView: View {
                             app.showHUD("Đã đặt ảnh nền trang chủ")
                         }
                     }
-                    homeWallpaperItem = nil
                 }
             }
         }
     }
 
     private nonisolated static func downsampleWallpaper(_ data: Data, maxPixel: CGFloat = 1920) -> (Data, UIImage)? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithData(data as CFData, srcOpts as CFDictionary) else { return nil }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
@@ -511,7 +513,7 @@ struct HomeView: View {
                 ForEach(app.visibleSources, id: \.id) { src in
                     let isSelected = !app.isMergedHome && app.selectedHomeSource?.id == src.id
                     let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
-                    let selectedInk = Color.contrastingInk(forHex: src.design?.accentHex)
+                    let selectedInk = src.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
                     let sym = src.design?.iconSymbol ?? (src.catalog.first?.symbol ?? "antenna.radiowaves.left.and.right")
                     Button {
                         HapticTap.selection()
@@ -822,7 +824,7 @@ struct HomeView: View {
             }
             return out
         }()
-        let accentInk = Color.contrastingInk(forHex: source.design?.accentHex)
+        let accentInk = source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
         let corner = CGFloat(source.design?.cornerRadius ?? 22)
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -1583,14 +1585,11 @@ struct HomeView: View {
                             .foregroundStyle(app.theme.filledAccentColor)
                     }
                     Slider(
-                        value: Binding(
-                            get: { theme.glassOpacity },
-                            set: {
-                                theme.glassOpacity = $0
-                                app.persistSoon()
-                            }
-                        ),
-                        in: 0.15...1.0
+                        value: $theme.glassOpacity,
+                        in: 0.15...1.0,
+                        onEditingChanged: { editing in
+                            if !editing { app.persistSoon() }
+                        }
                     )
                     .tint(app.theme.filledAccentColor)
                 }
@@ -2373,7 +2372,7 @@ private struct SDUIBlock: View {
                         } label: {
                             Text(cat)
                                 .font(.caption.weight(selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? Color.contrastingInk(forHex: source.design?.accentHex) : app.theme.inkColor)
+                                .foregroundStyle(selected ? (source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor) : app.theme.inkColor)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .frame(minHeight: 44)
@@ -3243,10 +3242,7 @@ struct CollectionDetailView: View {
                                         Group {
                                             switch dlStatus {
                                             case .downloading(let p):
-                                                ProgressView(value: p)
-                                                    .progressViewStyle(.circular)
-                                                    .controlSize(.small)
-                                                    .tint(app.theme.filledAccentColor)
+                                                DownloadProgressRing(progress: p, tint: app.theme.filledAccentColor, size: 20, lineWidth: 2.2)
                                             case .completed:
                                                 Image(systemName: "arrow.down.circle.fill")
                                                     .foregroundStyle(Color(hex: "#4ADE80"))

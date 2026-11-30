@@ -368,7 +368,6 @@ enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case hollowGradient
     case fluidMesh
     case metallicSilk
-    case personalPhoto
     case solidHSB
 
     var id: String { rawValue }
@@ -378,6 +377,8 @@ enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
         let raw = (try? container.decode(String.self)) ?? ""
         if raw == "matrixRain" {
             self = .bokehOrbs
+        } else if raw == "personalPhoto" {
+            self = .blurredArtwork
         } else {
             self = AudioBackdropMode(rawValue: raw) ?? .blurredArtwork
         }
@@ -393,7 +394,6 @@ enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hollowGradient: return "circle.dashed"
         case .fluidMesh: return "water.waves"
         case .metallicSilk: return "sparkles"
-        case .personalPhoto: return "photo.on.rectangle"
         case .solidHSB: return "paintpalette"
         }
     }
@@ -408,7 +408,6 @@ enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hollowGradient: return "Hollow"
         case .fluidMesh: return "Sóng màu"
         case .metallicSilk: return "Ánh Kim"
-        case .personalPhoto: return "Ảnh riêng"
         case .solidHSB: return "Màu HSB"
         }
     }
@@ -457,7 +456,7 @@ enum AudioEffectPalette: String, Codable, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .albumAuto: return "Theo bìa nhạc"
-        case .matrixEmerald: return "Matrix Xanh"
+        case .matrixEmerald: return "Ngọc Lục Bảo"
         case .cyberViolet: return "Tím Hollow"
         case .champagneGold: return "Vàng Ánh Kim"
         case .iceCyan: return "Băng Lam"

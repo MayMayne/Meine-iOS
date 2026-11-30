@@ -1062,8 +1062,20 @@ enum DrivePublicResolver {
 
     /// Supplemental extractor for Drive's standard folder page `_DRIVE_ivd` payload (recovers full filenames & >50-item folders).
     static func parseDriveFolderPageHTML(_ html: String) -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolderIDs: [String]) {
+        // Slice strictly around the `_DRIVE_ivd` script payload when present to avoid decoding megabytes of unrelated Drive JS.
+        let workingSlice: String = {
+            if let markerRange = html.range(of: "_DRIVE_ivd") {
+                let tail = html[markerRange.lowerBound...]
+                if let scriptEnd = tail.range(of: "</script>", options: .caseInsensitive) {
+                    return String(tail[..<scriptEnd.lowerBound])
+                }
+                return String(tail.prefix(650_000))
+            }
+            return String(html.prefix(650_000))
+        }()
+
         // Unescape Drive's JS hex/unicode string encoding (`\x22` -> `"`, `\x5b` -> `[`, `\x5d` -> `]`, `\u0026` -> `&`)
-        var decoded = html
+        let rawDecoded = workingSlice
             .replacingOccurrences(of: #"\\x22"#, with: "\"")
             .replacingOccurrences(of: #"\x22"#, with: "\"")
             .replacingOccurrences(of: #"\x5b"#, with: "[")
@@ -1073,17 +1085,18 @@ enum DrivePublicResolver {
             .replacingOccurrences(of: #"\u003d"#, with: "=")
             .replacingOccurrences(of: #"\/"#, with: "/")
 
-        // Decode any `\uXXXX` sequences inside Vietnamese filenames (e.g. `\u01af` -> `Ư`)
+        // Decode any `\uXXXX` sequences in-place on NSMutableString (O(N) memory, zero quadratic churn on huge folders!)
+        let mutable = NSMutableString(string: rawDecoded)
         if let uRegex = try? NSRegularExpression(pattern: #"\\u([0-9A-Fa-f]{4})"#) {
-            let matches = uRegex.matches(in: decoded, range: NSRange(location: 0, length: (decoded as NSString).length)).reversed()
+            let matches = uRegex.matches(in: rawDecoded, range: NSRange(location: 0, length: mutable.length)).reversed()
             for m in matches where m.numberOfRanges >= 2 {
-                let dNS = decoded as NSString
-                if let val = UInt32(dNS.substring(with: m.range(at: 1)), radix: 16),
+                if let val = UInt32(mutable.substring(with: m.range(at: 1)), radix: 16),
                    let scalar = UnicodeScalar(val) {
-                    decoded = dNS.replacingCharacters(in: m.range, with: String(Character(scalar)))
+                    mutable.replaceCharacters(in: m.range, with: String(Character(scalar)))
                 }
             }
         }
+        let decoded = mutable as String
 
         // Drive `_DRIVE_ivd` rows look like: `["<fileID>",["<parentID>"],"<filename>","<mimeType>",...`
         let rowPattern = #"\["([A-Za-z0-9_-]{18,})",\s*\["[A-Za-z0-9_-]{10,}"\],\s*"([^"\\]{1,260})",\s*"([^"\\]{3,120})""#

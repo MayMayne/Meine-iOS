@@ -237,6 +237,23 @@ final class ThemeStore {
         return RelativeLuminance.ink(for: background)
     }
 
+    /// Ink polarity strictly computed from the user's HSB `background` color (used by Novel/Manga/SolidHSB readers).
+    var hsbInk: ContrastInk {
+        RelativeLuminance.ink(for: background)
+    }
+
+    var isDarkHSBCanvas: Bool { hsbInk == .light }
+
+    var hsbInkColor: Color {
+        hsbInk == .dark
+            ? Color(red: 0x1A / 255.0, green: 0x1B / 255.0, blue: 0x22 / 255.0)
+            : Color(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0)
+    }
+
+    var hsbSecondaryInkColor: Color {
+        hsbInkColor.opacity(0.74)
+    }
+
     var luminance: Double {
         if homeBackdropMode.forcesDarkCanvas { return 0.06 }
         return RelativeLuminance.luminance(for: background)
@@ -856,8 +873,6 @@ struct XyrisEyebrowPill: View {
     var text: String
     var isLive: Bool = true
     var accent: Color = Color(hex: "#219EBC")
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulse = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -901,16 +916,17 @@ struct XyrisSectionHeader: View {
     }
 }
 
-/// Dynamic Liquid Glass card & capsule modifier honoring user-tuned Glass Opacity & Frost Level!
+/// Dynamic Liquid Glass card & capsule modifier honoring user-tuned Glass Opacity, Frost Level & local ColorScheme!
 private struct LiquidGlassCardModifier: ViewModifier {
     @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.colorScheme) private var colorScheme
     var cornerRadius: CGFloat
     var border: Color
 
     func body(content: Content) -> some View {
         let opacity = app?.theme.clampedGlassOpacity ?? 0.68
         let frost = app?.theme.glassFrost ?? .ultraThin
-        let dark = app?.theme.isDarkCanvas ?? false
+        let dark = colorScheme == .dark
         let tintFill: Color = dark
             ? Color.black.opacity(0.14 + opacity * 0.32)
             : Color.white.opacity(0.16 + opacity * 0.50)
@@ -945,12 +961,13 @@ private struct LiquidGlassCardModifier: ViewModifier {
 
 private struct LiquidGlassCapsuleModifier: ViewModifier {
     @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.colorScheme) private var colorScheme
     var border: Color
 
     func body(content: Content) -> some View {
         let opacity = app?.theme.clampedGlassOpacity ?? 0.68
         let frost = app?.theme.glassFrost ?? .ultraThin
-        let dark = app?.theme.isDarkCanvas ?? false
+        let dark = colorScheme == .dark
         let tintFill: Color = dark
             ? Color.black.opacity(0.18 + opacity * 0.34)
             : Color.white.opacity(0.20 + opacity * 0.50)

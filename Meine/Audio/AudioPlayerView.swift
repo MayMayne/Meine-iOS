@@ -89,8 +89,6 @@ struct AudioPlayerView: View {
     @State private var lyricTimeOffset: Double = 0
     @State private var backdropMode: AudioBackdropMode = .blurredArtwork
     @State private var effectPalette: AudioEffectPalette = .albumAuto
-    @State private var customPhotoItem: PhotosPickerItem?
-    @State private var customPhotoImage: UIImage?
     @State private var customCoverItem: PhotosPickerItem?
     @State private var customCoverImage: UIImage?
     @State private var artworkImage: UIImage?
@@ -219,10 +217,15 @@ struct AudioPlayerView: View {
                             if isLandscape {
                                 let leftW = max((geo.size.width - 72) * 0.48, 220)
                                 let leftH = max(geo.size.height - 196, 170)
-                                HStack(spacing: 22) {
-                                    VStack(spacing: 10) {
-                                        stageView(availableWidth: leftW, availableHeight: leftH)
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                let compactLandscape = geo.size.height < 520
+                                HStack(spacing: 20) {
+                                    VStack(spacing: compactLandscape ? 6 : 10) {
+                                        if compactLandscape {
+                                            compactLandscapeStage(height: max(geo.size.height - 230, 82))
+                                        } else {
+                                            stageView(availableWidth: leftW, availableHeight: leftH)
+                                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                        }
                                         timeline
                                         transport
                                     }
@@ -265,7 +268,7 @@ struct AudioPlayerView: View {
         }
         .preferredColorScheme(
             (backdropMode == .solidHSB || backdropMode == .metallicSilk)
-                ? (app.theme.ink == .light ? .dark : .light)
+                ? (app.theme.hsbInk == .light ? .dark : .light)
                 : .dark
         )
         .toolbar(.hidden, for: .navigationBar)
@@ -281,26 +284,6 @@ struct AudioPlayerView: View {
         }
         .onChange(of: engine.playing) { _, nowPlaying in
             if !nowPlaying { vinylClock.pause() }
-        }
-        .onChange(of: customPhotoItem) { _, picked in
-            guard let picked else { return }
-            customPhotoItem = nil
-            Task {
-                guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
-                let processed = await Task.detached(priority: .userInitiated) {
-                    guard let res = Self.downsampleImageData(data, maxPixelSize: 1440, quality: 0.85) else {
-                        return nil as UIImage?
-                    }
-                    PlayerCustomArtStore.saveBackdropData(res.jpegData)
-                    return res.image
-                }.value
-                guard let img = processed else { return }
-                customPhotoImage = img
-                backdropMode = .personalPhoto
-                app.audioBackdropMode = .personalPhoto
-                app.persistSoon()
-                app.showHUD("Đã đổi ảnh nền trình phát")
-            }
         }
         .onChange(of: customCoverItem) { _, picked in
             guard let picked else { return }
@@ -499,7 +482,7 @@ struct AudioPlayerView: View {
 
     private var stageInk: Color {
         if backdropMode == .solidHSB || backdropMode == .metallicSilk {
-            return app.theme.inkColor
+            return app.theme.hsbInkColor
         }
         return Color(hex: "#F5F5F7")
     }
@@ -511,9 +494,43 @@ struct AudioPlayerView: View {
     /// Optimal contrasting ink rendered ON TOP of `stageInk` filled surfaces (Play/Pause button, active lyric chips, active vibe pills).
     private var stageInverseInk: Color {
         if backdropMode == .solidHSB || backdropMode == .metallicSilk {
-            return app.theme.isDarkCanvas ? Color(hex: "#0D131A") : Color(hex: "#F5F5F7")
+            return app.theme.isDarkHSBCanvas ? Color(hex: "#0D131A") : Color(hex: "#F5F5F7")
         }
         return Color(hex: "#0D131A")
+    }
+
+    /// Sleek compact horizontal stage for iPhone Landscape (< 520pt tall) so artwork, metadata, and transport never clip.
+    private func compactLandscapeStage(height: CGFloat) -> some View {
+        let artSide = min(max(height - 6, 72), 116)
+        return HStack(spacing: 14) {
+            PlayerCoverArtView(
+                artwork: displayedArtwork,
+                fallbackSymbol: current.symbol,
+                palette: meshColors,
+                size: artSide,
+                cornerRadius: playerTemplate == .vinyl || playerTemplate == .vinylGold ? artSide / 2 : 16
+            )
+            .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(embeddedTitle ?? current.title)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(stageInk)
+                    .lineLimit(2)
+                Text(embeddedArtist ?? current.artist ?? current.subtitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(stageSecondaryInk)
+                    .lineLimit(1)
+                if let status = playbackStatusText {
+                    Text(status)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
     private var playbackStatusText: String? {
@@ -775,10 +792,10 @@ struct AudioPlayerView: View {
             ZStack {
                 MetallicSilkBackdropView(
                     finish: chosenFinish,
-                    dark: app.theme.isDarkCanvas,
+                    dark: app.theme.isDarkHSBCanvas,
                     animated: engine.playing
                 )
-                (app.theme.isDarkCanvas ? Color.black.opacity(0.24) : Color.white.opacity(0.20))
+                (app.theme.isDarkHSBCanvas ? Color.black.opacity(0.24) : Color.white.opacity(0.20))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
@@ -841,30 +858,6 @@ struct AudioPlayerView: View {
 
         case .solidHSB:
             app.theme.backgroundColor.ignoresSafeArea()
-
-        case .personalPhoto:
-            ZStack {
-                if let customPhotoImage {
-                    Color.clear
-                        .overlay {
-                            Image(uiImage: customPhotoImage)
-                                .resizable()
-                                .scaledToFill()
-                                .blur(radius: lyricsFull ? 10 : 4)
-                        }
-                        .clipped()
-                    Color.black.opacity(lyricsFull ? 0.52 : 0.42)
-                } else {
-                    LinearGradient(
-                        colors: [Color(hex: "#1A2634"), Color(hex: "#0D131A")],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
         }
     }
 
@@ -1274,7 +1267,7 @@ struct AudioPlayerView: View {
             bottomDockButton(
                 symbol: "sparkles",
                 label: "Tuỳ chỉnh",
-                active: backdropMode.usesPaletteTint || customCoverImage != nil || backdropMode == .personalPhoto
+                active: backdropMode.usesPaletteTint || customCoverImage != nil
             ) {
                 activeModal = .style
             }
@@ -2167,9 +2160,9 @@ struct AudioPlayerView: View {
 
             Divider()
 
-            // Custom Photo Pickers (Custom Cover Art + Custom Backdrop Photo)
+            // Per-Track Custom Album Cover Picker
             VStack(alignment: .leading, spacing: 10) {
-                Text("Đổi hình tuỳ chỉnh")
+                Text("Ảnh bìa bài hát")
                     .font(.subheadline.weight(.semibold))
 
                 HStack(spacing: 10) {
@@ -2182,60 +2175,28 @@ struct AudioPlayerView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(app.theme.filledAccentColor)
 
-                    PhotosPicker(selection: $customPhotoItem, matching: .images) {
-                        Label(customPhotoImage == nil ? "Đổi ảnh nền" : "Đổi lại nền", systemImage: "photo.on.rectangle.angled")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(app.theme.filledAccentColor)
-                }
-
-                if customCoverImage != nil || customPhotoImage != nil {
-                    HStack(spacing: 10) {
-                        if customCoverImage != nil {
-                            Button(role: .destructive) {
-                                let trackID = current.id
-                                customCoverImage = nil
-                                customCoverItem = nil
-                                app.activeAudioArtwork = artworkImage
-                                Task.detached(priority: .utility) {
-                                    PlayerCustomArtStore.clearCover(for: trackID)
-                                }
-                                if let art = artworkImage {
-                                    meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: current.title)
-                                } else {
-                                    meshColors = ArtworkColorExtractor.deterministicPalette(for: current.title + (current.artist ?? ""))
-                                }
-                                updateNowPlaying()
-                                app.showHUD("Đã khôi phục ảnh bìa gốc")
-                            } label: {
-                                Label("Xoá ảnh bìa riêng", systemImage: "arrow.uturn.backward")
-                                    .font(.caption)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
+                    if customCoverImage != nil {
+                        Button(role: .destructive) {
+                            let trackID = current.id
+                            customCoverImage = nil
+                            customCoverItem = nil
+                            app.activeAudioArtwork = artworkImage
+                            Task.detached(priority: .utility) {
+                                PlayerCustomArtStore.clearCover(for: trackID)
                             }
-                            .buttonStyle(.bordered)
-                        }
-                        if customPhotoImage != nil {
-                            Button(role: .destructive) {
-                                customPhotoImage = nil
-                                customPhotoItem = nil
-                                Task.detached(priority: .utility) {
-                                    PlayerCustomArtStore.clearBackdrop()
-                                }
-                                if backdropMode == .personalPhoto {
-                                    backdropMode = .blurredArtwork
-                                    app.audioBackdropMode = .blurredArtwork
-                                    app.persistSoon()
-                                }
-                                app.showHUD("Đã xoá ảnh nền riêng")
-                            } label: {
-                                Label("Xoá ảnh nền riêng", systemImage: "trash")
-                                    .font(.caption)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            if let art = artworkImage {
+                                meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: current.title)
+                            } else {
+                                meshColors = ArtworkColorExtractor.deterministicPalette(for: current.title + (current.artist ?? ""))
                             }
-                            .buttonStyle(.bordered)
+                            updateNowPlaying()
+                            app.showHUD("Đã khôi phục ảnh bìa gốc")
+                        } label: {
+                            Label("Khôi phục", systemImage: "arrow.uturn.backward")
+                                .font(.caption)
+                                .frame(minHeight: 44)
                         }
+                        .buttonStyle(.bordered)
                     }
                 }
             }
@@ -2973,17 +2934,6 @@ struct AudioPlayerView: View {
         effectPalette = app.audioEffectPalette
         lyricTimeOffset = app.audioLyricOffset
 
-        if customPhotoImage == nil {
-            Task {
-                let savedData = await Task.detached(priority: .utility) {
-                    PlayerCustomArtStore.loadBackdropData()
-                }.value
-                if let savedData, let img = UIImage(data: savedData), customPhotoImage == nil {
-                    customPhotoImage = img
-                }
-            }
-        }
-
         engine.apply(bands: bands, bass: bassBoost)
         engine.applyAudioMode(
             spatial: spatialMode,
@@ -3389,7 +3339,9 @@ struct AudioPlayerView: View {
         app.showHUD("Đã thêm \(added.count) định dạng lời · Có thể đổi định dạng bất cứ lúc nào")
     }
 
-    private func selectLyricOption(_ opt: LyricTrackOption) {
+    private func selectLyricOption(_ opt: LyricTrackOption, triedIDs: Set<String> = []) {
+        var nextTried = triedIDs
+        nextTried.insert(opt.id)
         selectedLyricOptionID = opt.id
         aiTranslatedLines = [:]
         lyricTranslationError = nil
@@ -3442,8 +3394,8 @@ struct AudioPlayerView: View {
                 }
                 if !Task.isCancelled, current.id == trackID, activeLyricLoadToken == loadToken {
                     if !resolved,
-                       let fallback = availableLyricOptions.first(where: { $0.id != opt.id && ($0.inlineText != nil || $0.url != nil) }) {
-                        selectLyricOption(fallback)
+                       let fallback = availableLyricOptions.first(where: { !nextTried.contains($0.id) && ($0.inlineText != nil || $0.url != nil) }) {
+                        selectLyricOption(fallback, triedIDs: nextTried)
                         return
                     }
                     loadingLyrics = false
@@ -3637,7 +3589,9 @@ struct AudioPlayerView: View {
                 isEmbedded: false
             ))
         }
-        if let inline = track.lyrics, !inline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let inline = track.lyrics,
+           !inline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !collected.contains(where: { $0.inlineText == inline }) {
             let parsed = LyricParser.parseWithMode(inline, formatHint: tagFormatHint)
             addOption(LyricTrackOption(
                 id: "inline:\(track.id)",

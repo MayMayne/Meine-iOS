@@ -120,6 +120,7 @@ struct NovelReaderView: View {
                 updateViewportSize(newSize)
             }
         }
+        .preferredColorScheme(app.theme.hsbInk == .light ? .dark : .light)
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
@@ -213,7 +214,7 @@ struct NovelReaderView: View {
                 app.toggleVault(sourceID: sourceID, item: item)
             }
         }
-        .foregroundStyle(app.theme.inkColor)
+        .foregroundStyle(app.theme.hsbInkColor)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
@@ -235,7 +236,7 @@ struct NovelReaderView: View {
             VStack(spacing: 3) {
                 Text(chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : item.title)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(app.theme.inkColor)
+                    .foregroundStyle(app.theme.hsbInkColor)
                     .lineLimit(1)
                 ProgressView(value: currentWorkPercent)
                     .tint(app.theme.filledAccentColor)
@@ -267,10 +268,10 @@ struct NovelReaderView: View {
                 Spacer()
                 Image(systemName: "book.closed")
                     .font(.system(size: 46, weight: .ultraLight))
-                    .foregroundStyle(app.theme.secondaryInkColor)
+                    .foregroundStyle(app.theme.hsbSecondaryInkColor)
                 Text("Chưa có nội dung chương")
                     .font(.subheadline)
-                    .foregroundStyle(app.theme.secondaryInkColor)
+                    .foregroundStyle(app.theme.hsbSecondaryInkColor)
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -282,7 +283,7 @@ struct NovelReaderView: View {
     }
 
     private var effectiveInk: Color {
-        (useCustomTextColor ? customTextColor : app.theme.inkColor).opacity(textOpacity)
+        (useCustomTextColor ? customTextColor : app.theme.hsbInkColor).opacity(textOpacity)
     }
 
     private var effectiveFont: Font {
@@ -370,7 +371,7 @@ struct NovelReaderView: View {
                             Spacer()
                             Text("Trang \(idx + 1)/\(pages.count)")
                                 .font(.caption2.monospacedDigit())
-                                .foregroundStyle(app.theme.secondaryInkColor)
+                                .foregroundStyle(app.theme.hsbSecondaryInkColor)
                         }
                         .padding(.top, 8)
                         Color.clear.frame(height: 74)
@@ -397,11 +398,11 @@ struct NovelReaderView: View {
             HStack {
                 Text(item.title)
                     .font(.headline)
-                    .foregroundStyle(app.theme.inkColor)
+                    .foregroundStyle(app.theme.hsbInkColor)
                 Spacer()
                 Text("\(chapters.count) chương")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(app.theme.secondaryInkColor)
+                    .foregroundStyle(app.theme.hsbSecondaryInkColor)
             }
 
             ForEach(volumes) { volume in
@@ -427,7 +428,7 @@ struct NovelReaderView: View {
                             HStack(spacing: 10) {
                                 Text(chapter.title)
                                     .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : app.theme.inkColor)
+                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : app.theme.hsbInkColor)
                                     .multilineTextAlignment(.leading)
                                 Spacer()
                                 if cached {
@@ -650,7 +651,7 @@ struct NovelReaderView: View {
                                         .padding(.vertical, 10)
                                         .frame(minHeight: 44)
                                         .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
-                                        .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                        .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityAddTraits(on ? .isSelected : [])
@@ -679,7 +680,7 @@ struct NovelReaderView: View {
                                                 .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
                                             Text(preset.name)
                                                 .font(.caption.weight(.semibold))
-                                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
                                                 .lineLimit(1)
                                         }
                                         if !preset.summary.isEmpty {
@@ -950,7 +951,7 @@ struct NovelReaderView: View {
                                     .padding(.vertical, 10)
                                     .frame(minHeight: 44)
                                     .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
-                                    .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                    .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityAddTraits(on ? .isSelected : [])

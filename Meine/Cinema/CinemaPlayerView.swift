@@ -594,7 +594,7 @@ struct CinemaPlayerView: View {
                     HStack(spacing: 8) {
                         switch dlStatus {
                         case .downloading(let p):
-                            ProgressView(value: p).progressViewStyle(.circular).controlSize(.small)
+                            DownloadProgressRing(progress: p, tint: app.theme.filledAccentColor, size: 18, lineWidth: 2.2)
                             Text("Đang tải offline (\(Int((p * 100).rounded()))%) — Chạm để huỷ")
                         case .completed:
                             Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color(hex: "#4ADE80"))

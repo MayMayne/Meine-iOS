@@ -33,7 +33,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Meine kết nối máy chủ AI và TTS trong mạng LAN nội bộ khi bạn tự cấu hình địa chỉ IP.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Meine dùng thư viện ảnh khi bạn chọn ảnh cá nhân làm nền trình phát nhạc.</string>
+	<string>Meine dùng thư viện ảnh khi bạn chọn ảnh nền trang chủ hoặc ảnh bìa bài hát.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Meine lưu thiệp trích dẫn lời bài hát vào Ảnh khi bạn chia sẻ.</string>
 	<key>UIBackgroundModes</key>

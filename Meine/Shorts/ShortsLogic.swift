@@ -36,6 +36,12 @@ final class ShortsPlayerPool {
         }
     }
 
+    deinit {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+    }
+
     func currentTime() -> Double {
         let value = player.currentTime().seconds
         return value.isFinite ? max(0, value) : 0

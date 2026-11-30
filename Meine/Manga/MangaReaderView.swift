@@ -119,6 +119,7 @@ struct MangaReaderView: View {
             .onChange(of: size.width) { _, w in viewportWidth = w }
             .onAppear { viewportWidth = size.width }
         }
+        .preferredColorScheme(app.theme.hsbInk == .light ? .dark : .light)
         .background(app.theme.backgroundColor.ignoresSafeArea())
         .background(MangaOrientationHost(lock: orientation))
         .enableInteractivePopBack()
@@ -313,7 +314,7 @@ struct MangaReaderView: View {
                 Spacer(minLength: 4)
                 Text("\(min(pageIndex + 1, pageCount)) / \(pageCount)")
                     .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(app.theme.inkColor)
+                    .foregroundStyle(app.theme.hsbInkColor)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(app.theme.primaryColor.opacity(0.24), in: Capsule())
@@ -326,7 +327,7 @@ struct MangaReaderView: View {
                     zoneDrawer = true
                 }
             }
-            .foregroundStyle(app.theme.inkColor)
+            .foregroundStyle(app.theme.hsbInkColor)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
@@ -365,7 +366,7 @@ struct MangaReaderView: View {
                     app.toggleVault(sourceID: sourceID, item: item)
                 }
             }
-            .foregroundStyle(app.theme.inkColor)
+            .foregroundStyle(app.theme.hsbInkColor)
             .padding(.horizontal, 12)
             .padding(.vertical, 4)
             .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
@@ -412,13 +413,13 @@ struct MangaReaderView: View {
                     HStack(spacing: 12) {
                         Image(systemName: reading.symbol)
                             .frame(width: 24)
-                            .foregroundStyle(active ? app.theme.activeColor : app.theme.inkColor)
+                            .foregroundStyle(active ? app.theme.activeColor : app.theme.hsbInkColor)
                         Text(reading.accessibilityName)
                             .font(.subheadline.weight(active ? .semibold : .regular))
-                            .foregroundStyle(app.theme.inkColor)
+                            .foregroundStyle(app.theme.hsbInkColor)
                         Spacer()
                         Image(systemName: active ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(active ? app.theme.activeColor : app.theme.secondaryInkColor)
+                            .foregroundStyle(active ? app.theme.activeColor : app.theme.hsbSecondaryInkColor)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -502,7 +503,7 @@ struct MangaReaderView: View {
                             .font(.subheadline.weight(selected ? .semibold : .regular))
                         Spacer()
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(selected ? app.theme.activeColor : app.theme.secondaryInkColor)
+                            .foregroundStyle(selected ? app.theme.activeColor : app.theme.hsbSecondaryInkColor)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -558,7 +559,7 @@ struct MangaReaderView: View {
                             .font(.subheadline.monospacedDigit().weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .background(active ? app.theme.filledAccentColor : app.theme.primaryColor.opacity(0.22), in: Capsule())
-                            .foregroundStyle(active ? .white : app.theme.inkColor)
+                            .foregroundStyle(active ? .white : app.theme.hsbInkColor)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Dừng tự cuộn sau \(chip.minutes) phút")

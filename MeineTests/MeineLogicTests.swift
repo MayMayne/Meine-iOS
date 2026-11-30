@@ -886,8 +886,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(grouped.count, 1)
         XCTAssertEqual(grouped[0].lyricOptions.count, 3, "All 3 remote lyric formats must be preserved for user switching")
 
-        // Player templates, soothing visual effects & default blurred artwork backdrop (Matrix Rain moved to Home Screen!)
-        XCTAssertEqual(AudioBackdropMode.allCases.count, 10)
+        // Player templates, soothing visual effects & default blurred artwork backdrop (Matrix Rain & Personal Wallpaper moved to Home Screen!)
+        XCTAssertEqual(AudioBackdropMode.allCases.count, 9)
         XCTAssertEqual(AudioBackdropMode.allCases.first, .blurredArtwork)
         XCTAssertTrue(AudioBackdropMode.allCases.contains(.bokehOrbs))
         XCTAssertTrue(AudioBackdropMode.allCases.contains(.nebulaMist))
@@ -1455,9 +1455,12 @@ final class MeineLogicTests: XCTestCase {
 
     @MainActor
     func testV27AudioBackdropMigrationAndHomeBackdropGlassControls() throws {
-        // 1) Persisted legacy "matrixRain" inside AudioBackdropMode migrates seamlessly to soothing `.bokehOrbs`
-        let migrated = try JSONDecoder().decode(AudioBackdropMode.self, from: Data(#""matrixRain""#.utf8))
-        XCTAssertEqual(migrated, .bokehOrbs)
+        // 1) Persisted legacy "matrixRain" & "personalPhoto" inside AudioBackdropMode migrate seamlessly
+        let migratedMatrix = try JSONDecoder().decode(AudioBackdropMode.self, from: Data(#""matrixRain""#.utf8))
+        XCTAssertEqual(migratedMatrix, .bokehOrbs)
+
+        let migratedPhoto = try JSONDecoder().decode(AudioBackdropMode.self, from: Data(#""personalPhoto""#.utf8))
+        XCTAssertEqual(migratedPhoto, .blurredArtwork)
 
         let unknown = try JSONDecoder().decode(AudioBackdropMode.self, from: Data(#""nonexistentMode""#.utf8))
         XCTAssertEqual(unknown, .blurredArtwork)
@@ -1471,7 +1474,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(HomeBackdropMode.metallicSilk.forcesDarkCanvas)
         XCTAssertFalse(HomeBackdropMode.solidHSB.forcesDarkCanvas)
 
-        // 3) GlassFrostLevel & ThemeStore opacity clamping + automatic dark polarity
+        // 3) GlassFrostLevel & ThemeStore opacity clamping + automatic dark polarity WITHOUT blinding HSB readers!
         XCTAssertEqual(GlassFrostLevel.allCases.count, 5)
         XCTAssertNil(GlassFrostLevel.clear.material)
         XCTAssertNotNil(GlassFrostLevel.ultraThin.material)
@@ -1479,11 +1482,14 @@ final class MeineLogicTests: XCTestCase {
 
         let theme = ThemeStore(background: .snowWhite, homeBackdropMode: .metallicSilk, glassOpacity: 0.01, glassFrost: .thin)
         XCTAssertFalse(theme.isDarkCanvas)
+        XCTAssertEqual(theme.hsbInk, .dark)
         XCTAssertEqual(theme.clampedGlassOpacity, 0.15, accuracy: 0.001, "Glass opacity must clamp to safe lower bound 0.15")
         theme.glassOpacity = 2.0
         XCTAssertEqual(theme.clampedGlassOpacity, 1.0, accuracy: 0.001)
         theme.homeBackdropMode = .matrixRain
         XCTAssertTrue(theme.isDarkCanvas, "Matrix Rain Home backdrop must automatically enforce light ink / dark canvas polarity")
+        XCTAssertEqual(theme.hsbInk, .dark, "Novel/Manga HSB paper ink must stay dark on Snow White even under dark Home backdrops")
+        XCTAssertFalse(theme.isDarkHSBCanvas)
     }
 
     func testV27DriveFolderEmbeddedSubfolderAndIVDParsing() throws {

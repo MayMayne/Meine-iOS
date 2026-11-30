@@ -20,10 +20,10 @@ struct ShortsFeedView: View {
     @State private var pausedIndicator = false
     @State private var isBuffering = false
     @State private var cleanMode = false
-    @State private var isScrubbing = false
     @State private var scrubPreviewSeconds: Double?
     @State private var heartBursts: [ShortsHeartBurst] = []
     @State private var lastTapTime: Date = .distantPast
+    @State private var lastHold2xEndedAt: Date = .distantPast
     @State private var singleTapTask: Task<Void, Never>?
     @State private var shareTitle: String?
     @State private var episodesOpen = false
@@ -31,8 +31,13 @@ struct ShortsFeedView: View {
     @State private var commentDraft = ""
     @State private var lastSaved = Date.distantPast
     @GestureState private var isHolding2x = false
+    @GestureState private var scrubGestureActive = false
 
     private let pool = ShortsPlayerPool.shared
+
+    private var isScrubbing: Bool {
+        scrubGestureActive && scrubPreviewSeconds != nil
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -98,12 +103,23 @@ struct ShortsFeedView: View {
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(true)
         .onAppear(perform: boot)
-        .onChange(of: isHolding2x) { _, holding in
+        .onChange(of: isHolding2x) { wasHolding, holding in
             if holding {
+                singleTapTask?.cancel()
+                singleTapTask = nil
                 HapticTap.light()
                 pool.setRate(2.0)
             } else {
+                if wasHolding {
+                    lastHold2xEndedAt = Date()
+                }
                 pool.setRate(1.0)
+            }
+        }
+        .onChange(of: scrubGestureActive) { _, active in
+            // Guaranteed cleanup whenever ScrollView or system swipe cancels the scrub gesture!
+            if !active {
+                scrubPreviewSeconds = nil
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -114,12 +130,14 @@ struct ShortsFeedView: View {
         }
         .onDisappear {
             singleTapTask?.cancel()
+            scrubPreviewSeconds = nil
             pool.setRate(1.0)
             if let activeID { persist(activeID) }
             pool.pause()
         }
         .onChange(of: activeID) { old, new in
             singleTapTask?.cancel()
+            scrubPreviewSeconds = nil
             heartBursts.removeAll()
             pool.setRate(1.0)
             if let old, old != new { persist(old) }
@@ -302,6 +320,9 @@ struct ShortsFeedView: View {
 
     private func handleVideoTap(item: CatalogItem, location: CGPoint) {
         let now = Date()
+        // Suppress accidental finger-up tap right after releasing Hold-to-2x speed!
+        guard !isHolding2x, now.timeIntervalSince(lastHold2xEndedAt) > 0.28 else { return }
+
         if now.timeIntervalSince(lastTapTime) < 0.27 {
             singleTapTask?.cancel()
             singleTapTask = nil
@@ -312,7 +333,7 @@ struct ShortsFeedView: View {
             singleTapTask?.cancel()
             singleTapTask = Task {
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !isHolding2x else { return }
                 togglePlayPause()
             }
         }
@@ -490,7 +511,7 @@ struct ShortsFeedView: View {
                 app.toggleVault(sourceID: sourceID, item: item)
             }
 
-            // 1-tap Offline Download with live progress ring
+            // 1-tap Offline Download with crisp determinate circular progress ring
             downloadRailButton(item: item, status: dlStatus, compact: isLandscape)
 
             if !isLandscape {
@@ -575,10 +596,7 @@ struct ShortsFeedView: View {
                     .frame(width: compact ? 42 : 46, height: compact ? 42 : 46)
                 switch status {
                 case .downloading(let progress):
-                    ProgressView(value: progress)
-                        .progressViewStyle(.circular)
-                        .tint(.white)
-                        .controlSize(.small)
+                    DownloadProgressRing(progress: progress, tint: .white, size: 22, lineWidth: 2.5)
                 case .completed:
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.title2.weight(.semibold))
@@ -595,17 +613,19 @@ struct ShortsFeedView: View {
         .accessibilityLabel(status == .completed ? "Đã tải offline" : "Tải video offline")
     }
 
-    /// Slim TikTok/Douyin scrub bar (3pt at rest -> expands to 8pt with live timecode while dragging).
+    /// Slim TikTok/Douyin scrub bar (3pt at rest -> expands to 8pt with live timecode while scrubbing horizontally).
+    /// Driven by `@GestureState` + horizontal drag intent so vertical paging swipes NEVER hijack or stick UI state!
     private func bottomScrubBar(_ item: CatalogItem, width: CGFloat, safeBottom: CGFloat) -> some View {
         let total = max(item.duration ?? lengthFallback, 0.01)
-        let displayedSec = (item.id == activeID && isScrubbing) ? (scrubPreviewSeconds ?? seconds) : seconds
+        let activeScrub = item.id == activeID && isScrubbing
+        let displayedSec = activeScrub ? (scrubPreviewSeconds ?? seconds) : seconds
         let fraction = item.id == activeID
             ? min(1, max(0, displayedSec / total))
             : savedFraction(item)
-        let barHeight: CGFloat = (item.id == activeID && isScrubbing) ? 8 : 3
+        let barHeight: CGFloat = activeScrub ? 8 : 3
 
         return VStack(spacing: 6) {
-            if item.id == activeID && isScrubbing {
+            if activeScrub {
                 HStack(spacing: 6) {
                     Text(TimeCodes.format(displayedSec))
                         .foregroundStyle(.white)
@@ -628,7 +648,7 @@ struct ShortsFeedView: View {
                 Capsule()
                     .fill(.white)
                     .frame(width: max(barHeight, width * fraction), height: barHeight)
-                if item.id == activeID && isScrubbing {
+                if activeScrub {
                     Circle()
                         .fill(.white)
                         .frame(width: 14, height: 14)
@@ -636,26 +656,32 @@ struct ShortsFeedView: View {
                         .offset(x: min(max(0, width * fraction - 7), max(0, width - 14)))
                 }
             }
-            .animation(MeineMotion.quickState, value: isScrubbing)
+            .animation(MeineMotion.quickState, value: activeScrub)
             .frame(height: 44, alignment: .bottom)
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 0)
+                DragGesture(minimumDistance: 6)
+                    .updating($scrubGestureActive) { value, state, _ in
+                        if abs(value.translation.width) >= abs(value.translation.height) {
+                            state = true
+                        }
+                    }
                     .onChanged { value in
-                        guard item.id == activeID else { return }
-                        isScrubbing = true
+                        guard item.id == activeID,
+                              abs(value.translation.width) >= abs(value.translation.height) else { return }
                         let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
-                        let target = ratio * total
-                        scrubPreviewSeconds = target
+                        scrubPreviewSeconds = ratio * total
                     }
                     .onEnded { value in
-                        guard item.id == activeID else { return }
+                        guard item.id == activeID, scrubPreviewSeconds != nil else {
+                            scrubPreviewSeconds = nil
+                            return
+                        }
                         let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
                         let target = ratio * total
                         seconds = target
                         pool.seek(target)
                         scrubPreviewSeconds = nil
-                        isScrubbing = false
                     }
             )
             Color.clear.frame(height: max(safeBottom, 6))
@@ -939,12 +965,12 @@ private struct ShortsHeartBurstView: View {
             )
             .shadow(color: Color(hex: "#FF2D55").opacity(0.45), radius: 14, y: 4)
             .rotationEffect(.degrees(reduceMotion ? 0 : burst.angle))
-            .scaleEffect(faded ? 1.38 : (popped ? 1.0 : 0.35))
+            .scaleEffect(reduceMotion ? 1.0 : (faded ? 1.38 : (popped ? 1.0 : 0.35)))
             .offset(y: (faded && !reduceMotion) ? -42 : 0)
             .opacity(faded ? 0.0 : (popped ? 0.96 : 0.0))
             .position(burst.location)
             .onAppear {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.62)) {
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.24, dampingFraction: 0.62)) {
                     popped = true
                 }
                 Task {
@@ -957,22 +983,33 @@ private struct ShortsHeartBurstView: View {
     }
 }
 
-// MARK: - Spinning Mini Audio Disc (TikTok / Douyin Bottom-Right Disc)
+// MARK: - Spinning Mini Audio Disc (Retains Exact Angle on Pause)
 
 private struct ShortsSpinningDisc: View {
     var coverURL: String?
     var spinning: Bool
-    @State private var startDate = Date()
+    @State private var pausedAngle: Double = 0
+    @State private var spinStartDate: Date? = nil
 
     var body: some View {
-        if spinning {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-                let angle = ctx.date.timeIntervalSince(startDate).truncatingRemainder(dividingBy: 8.0) / 8.0 * 360.0
-                discBody
-                    .rotationEffect(.degrees(angle))
-            }
-        } else {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !spinning)) { ctx in
+            let currentAngle: Double = {
+                guard spinning, let start = spinStartDate else { return pausedAngle }
+                return pausedAngle + ctx.date.timeIntervalSince(start) * 45.0
+            }()
             discBody
+                .rotationEffect(.degrees(currentAngle))
+        }
+        .onAppear {
+            if spinning { spinStartDate = Date() }
+        }
+        .onChange(of: spinning) { _, nowSpinning in
+            if nowSpinning {
+                spinStartDate = Date()
+            } else if let start = spinStartDate {
+                pausedAngle = (pausedAngle + Date().timeIntervalSince(start) * 45.0).truncatingRemainder(dividingBy: 360.0)
+                spinStartDate = nil
+            }
         }
     }
 
@@ -986,18 +1023,18 @@ private struct ShortsSpinningDisc: View {
                     )
                 )
                 .frame(width: 42, height: 42)
-            if coverURL != nil {
-                CachedCoverImage(urlString: coverURL, fallbackSymbol: "music.note")
-                    .frame(width: 24, height: 24)
-                    .clipShape(Circle())
-            } else {
+            ZStack {
                 Circle()
                     .fill(Color(hex: "#FF3B6B").opacity(0.85))
-                    .frame(width: 22, height: 22)
                 Image(systemName: "music.note")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.white)
+                if coverURL != nil {
+                    CachedCoverImage(urlString: coverURL, fallbackSymbol: "")
+                }
             }
+            .frame(width: 24, height: 24)
+            .clipShape(Circle())
             Circle()
                 .fill(.black)
                 .frame(width: 6, height: 6)
