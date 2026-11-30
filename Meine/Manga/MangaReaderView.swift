@@ -16,6 +16,8 @@ struct MangaReaderView: View {
     @State private var zonePreset: TapZonePreset = .kindle
     @State private var pageIndex = 0
     @State private var pageScrubPreview: Int?
+    @State private var isScrubbing = false
+    @State private var suppressWebtoonAppearUntil: Date = .distantPast
     @State private var webtoonJumpID: Int?
     @State private var webtoonOffset: CGFloat = 0
     @State private var scrollPosition = ScrollPosition(edge: .top)
@@ -205,7 +207,7 @@ struct MangaReaderView: View {
                         pageSlot(index: index, width: contentWidth, height: nil)
                             .id(index)
                             .onAppear {
-                                if pageScrubPreview == nil {
+                                if pageScrubPreview == nil && Date() >= suppressWebtoonAppearUntil {
                                     pageIndex = index
                                 }
                                 Task { await ringCache.updateWindow(around: index, autoCrop: autoCrop) }
@@ -354,6 +356,7 @@ struct MangaReaderView: View {
         let clamped = min(max(target, 0), max(pageCount - 1, 0))
         pageIndex = clamped
         if mode == .webtoon {
+            suppressWebtoonAppearUntil = Date().addingTimeInterval(0.38)
             webtoonJumpID = clamped
         }
     }
@@ -364,7 +367,7 @@ struct MangaReaderView: View {
         let hudStroke = Color.white.opacity(0.24)
         let shownPage = pageScrubPreview ?? min(pageIndex, max(pageCount - 1, 0))
         let hasActiveFilter = smartInvert || enhanceUnsharp || autoCrop
-        let statusBarScrim = app.theme.hsbInk == .light ? Color.black.opacity(0.50) : Color.white.opacity(0.36)
+        let statusBarScrim = app.theme.hsbInk == .light ? Color.black.opacity(0.50) : Color.white.opacity(0.56)
 
         return ZStack {
             // Polarity-aware subtle status bar scrim + bottom depth scrim
@@ -457,15 +460,27 @@ struct MangaReaderView: View {
                                     get: { Double(shownPage) },
                                     set: { val in
                                         let idx = Int(val.rounded())
-                                        if idx != pageScrubPreview {
-                                            pageScrubPreview = idx
+                                        if isScrubbing {
+                                            if idx != pageScrubPreview {
+                                                pageScrubPreview = idx
+                                            }
+                                        } else {
+                                            // VoiceOver adjustable swipe fires set without onEditingChanged
+                                            pageScrubPreview = nil
+                                            if idx != pageIndex {
+                                                HapticTap.selection()
+                                                jumpToPage(idx)
+                                            }
                                         }
                                     }
                                 ),
                                 in: 0...Double(max(pageCount - 1, 1)),
                                 step: 1,
                                 onEditingChanged: { editing in
-                                    if !editing, let target = pageScrubPreview {
+                                    isScrubbing = editing
+                                    if editing {
+                                        pageScrubPreview = min(pageIndex, max(pageCount - 1, 0))
+                                    } else if let target = pageScrubPreview {
                                         HapticTap.selection()
                                         jumpToPage(target)
                                         pageScrubPreview = nil

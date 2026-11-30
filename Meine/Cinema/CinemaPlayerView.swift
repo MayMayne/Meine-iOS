@@ -26,14 +26,22 @@ struct CinemaPlayerView: View {
     @State private var playbackRate: Float = 1.0
     @State private var smartSkipEnabled = true
 
+    private enum CinemaModal: String, Identifiable {
+        case captions, options, openSubtitles, aiSubtitles, subtitleFilePicker
+        var id: String { rawValue }
+    }
+
+    private struct ExportedSubtitleFile: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
     // Subtitles, AI Translation & Danmaku
     @State private var cues: [SubtitleCue] = []
     @State private var importedCues: [SubtitleCue] = []
     @State private var subtitleTranslator = MovieSubtitleTranslator()
     @State private var subtitleDisplayMode: SubtitleDisplayMode = .bilingual
-    @State private var aiSubSheet = false
-    @State private var exportSRTURL: URL?
-    @State private var showExportSRT = false
+    @State private var exportSRTItem: ExportedSubtitleFile?
     @State private var newGlossaryOrig = ""
     @State private var newGlossaryTrans = ""
     @State private var newGlossaryPronoun = ""
@@ -65,14 +73,12 @@ struct CinemaPlayerView: View {
     @State private var scrubThumbnail: UIImage?
     @State private var lastThumbRequestSecond: Double = -10
 
-    // Drawers & Sheets
-    @State private var captionsOpen = false
-    @State private var optionsOpen = false
-    @State private var openSubSheet = false
+    // Unified Modal Router (Zero sibling sheet collisions)
+    @State private var activeModal: CinemaModal?
+    @State private var pendingModal: CinemaModal?
     @State private var openSubQuery = ""
     @State private var openSubResults: [OpenSubtitleHit] = []
     @State private var openSubSearching = false
-    @State private var showSubFilePicker = false
     @State private var pipWanted = false
     @State private var sleepEndOfEpisode = false
     @State private var hideWork: Task<Void, Never>?
@@ -83,6 +89,15 @@ struct CinemaPlayerView: View {
         self.sourceID = sourceID
         self.item = item
         self._activeItem = State(initialValue: item)
+    }
+
+    private func presentModal(_ target: CinemaModal) {
+        if activeModal == nil {
+            activeModal = target
+        } else {
+            pendingModal = target
+            activeModal = nil
+        }
     }
 
     var body: some View {
@@ -138,13 +153,33 @@ struct CinemaPlayerView: View {
             if landscapeLocked { unlockOrientation() }
         }
         .task { await playbackTickLoop() }
-        .contextualDrawer(isPresented: $captionsOpen) { captionDrawer }
-        .contextualDrawer(isPresented: $optionsOpen) { optionsDrawer }
-        .sheet(isPresented: $openSubSheet) { openSubtitlesSheet }
-        .sheet(isPresented: $aiSubSheet) { aiSubtitleSheet }
-        .sheet(isPresented: $showSubFilePicker) {
-            DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
-                loadSubtitleFile(url)
+        .sheet(item: $activeModal, onDismiss: {
+            if let next = pendingModal {
+                pendingModal = nil
+                activeModal = next
+            }
+        }) { modal in
+            switch modal {
+            case .captions:
+                DrawerChrome { captionDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(.ultraThinMaterial)
+            case .options:
+                DrawerChrome { optionsDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(.ultraThinMaterial)
+            case .openSubtitles:
+                openSubtitlesSheet
+            case .aiSubtitles:
+                aiSubtitleSheet
+            case .subtitleFilePicker:
+                DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
+                    loadSubtitleFile(url)
+                }
             }
         }
     }
@@ -290,10 +325,10 @@ struct CinemaPlayerView: View {
                     activeColor: Color(hex: "#7DD3FC")
                 ) {
                     syncSubtitleTranslator()
-                    aiSubSheet = true
+                    presentModal(.aiSubtitles)
                 }
                 IconButton(systemName: "captions.bubble", tooltip: "Phụ đề & Đạn mạc") {
-                    captionsOpen = true
+                    presentModal(.captions)
                 }
                 IconButton(systemName: aspectMode.symbol, tooltip: aspectMode.title) {
                     cycleAspectMode()
@@ -310,7 +345,7 @@ struct CinemaPlayerView: View {
                     }
                 }
                 IconButton(systemName: "ellipsis.circle", tooltip: "Giải mã, PiP, AirPlay & Hẹn giờ") {
-                    optionsOpen = true
+                    presentModal(.options)
                 }
             }
             .foregroundStyle(.white)
@@ -319,7 +354,7 @@ struct CinemaPlayerView: View {
 
             if subtitleTranslator.isTranslating {
                 Button {
-                    aiSubSheet = true
+                    presentModal(.aiSubtitles)
                 } label: {
                     HStack(spacing: 7) {
                         ProgressView()
@@ -333,9 +368,10 @@ struct CinemaPlayerView: View {
                     .padding(.vertical, 6)
                     .background(Color.black.opacity(0.66), in: Capsule())
                     .overlay(Capsule().strokeBorder(Color(hex: "#7DD3FC").opacity(0.45), lineWidth: 0.8))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.top, 6)
             }
 
             Spacer()
@@ -514,10 +550,7 @@ struct CinemaPlayerView: View {
                 Button {
                     HapticTap.light()
                     syncSubtitleTranslator()
-                    captionsOpen = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                        aiSubSheet = true
-                    }
+                    presentModal(.aiSubtitles)
                 } label: {
                     Label(
                         subtitleTranslator.isTranslating
@@ -579,7 +612,7 @@ struct CinemaPlayerView: View {
             HStack(spacing: 10) {
                 Button {
                     openSubQuery = activeItem.title
-                    openSubSheet = true
+                    presentModal(.openSubtitles)
                 } label: {
                     Label("Tìm OpenSubtitles", systemImage: "text.magnifyingglass")
                         .foregroundStyle(app.theme.filledAccentInkColor)
@@ -589,7 +622,7 @@ struct CinemaPlayerView: View {
                 .tint(app.theme.filledAccentColor)
 
                 Button {
-                    showSubFilePicker = true
+                    presentModal(.subtitleFilePicker)
                 } label: {
                     Label("Nạp .srt/.ass", systemImage: "doc")
                         .frame(minHeight: 44)
@@ -766,7 +799,7 @@ struct CinemaPlayerView: View {
                                 endOfTrack: false,
                                 fadeStarted: nil
                             )
-                            optionsOpen = false
+                            activeModal = nil
                             app.showHUD("Hẹn tắt sau \(mins) phút (fade-out 60s)")
                         }
                         .buttonStyle(.bordered)
@@ -838,7 +871,7 @@ struct CinemaPlayerView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { openSubSheet = false }
+                    Button("Đóng") { activeModal = nil }
                 }
             }
         }
@@ -875,10 +908,7 @@ struct CinemaPlayerView: View {
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 10) {
                                 Button {
-                                    aiSubSheet = false
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                                        showSubFilePicker = true
-                                    }
+                                    presentModal(.subtitleFilePicker)
                                 } label: {
                                     Label("Nạp .srt/.ass", systemImage: "doc.badge.plus")
                                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -887,11 +917,8 @@ struct CinemaPlayerView: View {
                                 .tint(app.theme.filledAccentColor)
 
                                 Button {
-                                    aiSubSheet = false
                                     openSubQuery = activeItem.title
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                                        openSubSheet = true
-                                    }
+                                    presentModal(.openSubtitles)
                                 } label: {
                                     Label("OpenSubtitles", systemImage: "text.magnifyingglass")
                                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -1048,15 +1075,13 @@ struct CinemaPlayerView: View {
                             "VD: Phim hành động năm 2049, nhân vật chính K là cảnh sát đi tìm sự thật…",
                             text: Binding(
                                 get: { subtitleTranslator.synopsis },
-                                set: {
-                                    subtitleTranslator.synopsis = $0
-                                    subtitleTranslator.saveContextMetadata()
-                                }
+                                set: { subtitleTranslator.synopsis = $0 }
                             ),
                             axis: .vertical
                         )
                         .lineLimit(2...5)
                         .textFieldStyle(.roundedBorder)
+                        .onSubmit { subtitleTranslator.saveContextMetadata() }
 
                         Text("Bảng nhân vật & xưng hô cố định")
                             .font(.subheadline.weight(.semibold))
@@ -1156,8 +1181,7 @@ struct CinemaPlayerView: View {
                                     translatedByCueID: subtitleTranslator.translatedByCueID,
                                     mode: exportMode
                                 ) {
-                                    exportSRTURL = url
-                                    showExportSRT = true
+                                    exportSRTItem = ExportedSubtitleFile(url: url)
                                 }
                             } label: {
                                 Label("Xuất tệp .srt", systemImage: "square.and.arrow.up")
@@ -1184,13 +1208,17 @@ struct CinemaPlayerView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { aiSubSheet = false }
+                    Button("Đóng") {
+                        subtitleTranslator.saveContextMetadata()
+                        activeModal = nil
+                    }
                 }
             }
-            .sheet(isPresented: $showExportSRT) {
-                if let url = exportSRTURL {
-                    ShareSheet(items: [url])
-                }
+            .onDisappear {
+                subtitleTranslator.saveContextMetadata()
+            }
+            .sheet(item: $exportSRTItem) { exported in
+                ShareSheet(items: [exported.url])
             }
         }
         .presentationDetents([.large])
@@ -1574,7 +1602,7 @@ struct CinemaPlayerView: View {
         if !parsed.isEmpty {
             importedCues = parsed
             syncSubtitleTranslator()
-            openSubSheet = false
+            activeModal = nil
             app.showHUD("Đã nạp \(parsed.count) dòng phụ đề")
         }
     }
@@ -1609,7 +1637,7 @@ struct CinemaPlayerView: View {
         }
         importedCues = parsed
         syncSubtitleTranslator()
-        openSubSheet = false
+        activeModal = nil
         app.showHUD("Đã nạp \(parsed.count) dòng phụ đề")
     }
 

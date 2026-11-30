@@ -1230,15 +1230,16 @@ struct AudioPlayerView: View {
                     } label: {
                         Label("Mẫu phát · Nền động · Ảnh bìa", systemImage: "paintbrush.pointed")
                     }
-                    Button {
-                        openLyrics(style: .standard)
+                    Menu {
+                        ForEach(LyricDisplayStyle.allCases) { style in
+                            Button {
+                                switchLyricStyle(to: style)
+                            } label: {
+                                Label(style.title, systemImage: style.symbol)
+                            }
+                        }
                     } label: {
-                        Label("Lời chuẩn", systemImage: "text.alignleft")
-                    }
-                    Button {
-                        openLyrics(style: .fullScreenFlow)
-                    } label: {
-                        Label("Lời toàn màn hình", systemImage: "arrow.up.left.and.arrow.down.right")
+                        Label("Mở lời · 6 kiểu chạy", systemImage: "text.quote")
                     }
                     Button {
                         sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
@@ -1718,7 +1719,7 @@ struct AudioPlayerView: View {
 
     private var lyricHighlightAccent: Color {
         let isLightBackdrop = (backdropMode == .solidHSB || backdropMode == .metallicSilk) && !app.theme.isDarkHSBCanvas
-        return isLightBackdrop ? app.theme.filledAccentColor : Color(hex: "#7DD3FC")
+        return isLightBackdrop ? Color(hex: app.theme.lightFilledAccentHex) : Color(hex: "#7DD3FC")
     }
 
     private func effectiveTranslation(for line: LyricLine) -> String? {
@@ -2232,7 +2233,11 @@ struct AudioPlayerView: View {
         let duration = lineDuration(for: line)
         let accent = lyricHighlightAccent
 
-        TimelineView(.animation(paused: !engine.playing || scrubPreview != nil)) { ctx in
+        let pauseTimeline = !engine.playing
+            || scrubPreview != nil
+            || (reduceMotion && (lyricSyncMode != .wordSynced || line.words.isEmpty))
+
+        TimelineView(.animation(paused: pauseTimeline)) { ctx in
             let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
             let progress = reduceMotion ? 1.0 : min(max((liveNow - line.time) / duration, 0.0), 1.0)
 

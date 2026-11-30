@@ -176,6 +176,9 @@ jobs:
                 if echo "$archs" | grep -q "arm64" && [ "$(echo "$archs" | wc -w | tr -d ' ')" -gt 1 ]; then
                   lipo "$fw_bin" -thin arm64 -output "${fw_bin}.arm64" && mv "${fw_bin}.arm64" "$fw_bin"
                 fi
+                # Strip any stale signature before binary stripping so sideload re-signers never see invalid code signatures
+                codesign --remove-signature "$fw_bin" 2>/dev/null || true
+                rm -rf "$fw/_CodeSignature" 2>/dev/null || true
                 # Safe dynamic framework strip: strips debug (-S) & local (-x) symbols while keeping all exported globals
                 strip -S -x "$fw_bin" 2>/dev/null || true
               fi

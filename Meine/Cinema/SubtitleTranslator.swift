@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Observation
 import UIKit
 
 // MARK: - Subtitle Display Mode
@@ -489,6 +490,7 @@ final class MovieSubtitleTranslator {
     private var movieTitle: String = ""
     private var subtitleFingerprint: String = ""
     private var activeTask: Task<Void, Never>?
+    private var runGeneration: Int = 0
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
 
     init(store: SubtitleTranslationStore = .shared, client: AIGatewayClient = .shared) {
@@ -594,8 +596,12 @@ final class MovieSubtitleTranslator {
             lastError = "Chưa có phụ đề để dịch. Hãy nạp file .srt / .ass / .vtt trước."
             return
         }
+        if config.provider.isTTSOnly {
+            lastError = "Nhà cung cấp hiện tại chỉ hỗ trợ đọc giọng nói (TTS). Vào Cài đặt → AI & Providers để chọn AI dịch văn bản."
+            return
+        }
         if !config.provider.isLocal && config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lastError = "Chưa cấu hình API Key AI. Vào Cài đặt → Cổng AI để nhập key."
+            lastError = "Chưa cấu hình API Key AI. Vào Cài đặt → AI & Providers để nhập key."
             return
         }
         if isTranslating { return }
@@ -619,6 +625,9 @@ final class MovieSubtitleTranslator {
             return
         }
 
+        runGeneration &+= 1
+        let generation = runGeneration
+
         isTranslating = true
         lastError = nil
         currentBatchIndex = 0
@@ -629,7 +638,7 @@ final class MovieSubtitleTranslator {
 
         activeTask = Task { [weak self] in
             guard let self else { return }
-            await self.runBatches(cues: cues, batches: batches, config: config)
+            await self.runBatches(cues: cues, batches: batches, config: config, generation: generation)
         }
     }
 
@@ -638,6 +647,7 @@ final class MovieSubtitleTranslator {
     }
 
     func pause() {
+        runGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
         if isTranslating {
@@ -661,12 +671,14 @@ final class MovieSubtitleTranslator {
 
     // MARK: - Internal Batch Pipeline
 
-    private func runBatches(cues: [SubtitleCue], batches: [SubtitleBatch], config: AIGatewayConfig) async {
+    private func runBatches(cues: [SubtitleCue], batches: [SubtitleBatch], config: AIGatewayConfig, generation: Int) async {
         defer {
-            isTranslating = false
-            activeTask = nil
-            persistCheckpoint()
-            endBackgroundExecution()
+            if generation == runGeneration {
+                isTranslating = false
+                activeTask = nil
+                persistCheckpoint()
+                endBackgroundExecution()
+            }
         }
 
         let storyContext = SubtitleContextMemory.buildStoryContext(
@@ -678,10 +690,7 @@ final class MovieSubtitleTranslator {
         )
 
         for (index, batch) in batches.enumerated() {
-            if Task.isCancelled {
-                statusMessage = "Đã tạm dừng & lưu \(translatedByCueID.count)/\(cues.count) câu."
-                return
-            }
+            guard generation == runGeneration, !Task.isCancelled else { return }
 
             currentBatchIndex = index + 1
             let firstTime = batch.cues.first.map { TimeCodes.format($0.start) } ?? "00:00"
@@ -694,12 +703,14 @@ final class MovieSubtitleTranslator {
             )
 
             do {
-                let translated = try await translateBatchWithSingleTransientRetry(
-                    cues: batch.cues,
+                let translated = try await client.translate(
+                    segments: batch.cues.map(\.text),
                     context: storyContext,
                     previousContext: rollingPrev,
-                    config: config
+                    using: config,
+                    targetLanguageName: targetLanguage.title
                 )
+                guard generation == runGeneration, !Task.isCancelled else { return }
 
                 var missingCues: [SubtitleCue] = []
                 for (offset, cue) in batch.cues.enumerated() {
@@ -717,26 +728,31 @@ final class MovieSubtitleTranslator {
 
                 // If the LLM skipped a couple of [i] tags inside a long batch, recover ONLY missing cues
                 // in tiny sub-batches (max 8 cues) WITHOUT repeating already-translated cues.
-                if !missingCues.isEmpty && !Task.isCancelled {
+                if !missingCues.isEmpty && generation == runGeneration && !Task.isCancelled {
                     try await recoverMissingCues(
                         allCues: cues,
                         missingCues: missingCues,
                         context: storyContext,
-                        config: config
+                        config: config,
+                        generation: generation
                     )
+                    guard generation == runGeneration, !Task.isCancelled else { return }
                     persistCheckpoint()
                 }
+            } catch is CancellationError {
+                guard generation == runGeneration else { return }
+                statusMessage = "Đã tạm dừng & lưu \(translatedByCueID.count)/\(cues.count) câu."
+                persistCheckpoint()
+                return
             } catch let gwError as AIGatewayError {
+                guard generation == runGeneration, !Task.isCancelled else { return }
                 // STRICT ERROR TRANSPARENCY: halt immediately on 429 / 401 / 403 / unreachable host.
                 lastError = gwError.hudText
                 statusMessage = "Đã lưu \(translatedByCueID.count)/\(cues.count) câu — Chạm Tiếp tục sau khi xử lý API."
                 persistCheckpoint()
                 return
-            } catch is CancellationError {
-                statusMessage = "Đã tạm dừng & lưu \(translatedByCueID.count)/\(cues.count) câu."
-                persistCheckpoint()
-                return
             } catch {
+                guard generation == runGeneration, !Task.isCancelled else { return }
                 lastError = "Lỗi kết nối khi dịch lô \(index + 1): \(error.localizedDescription)"
                 statusMessage = "Đã lưu \(translatedByCueID.count)/\(cues.count) câu — Chạm Tiếp tục để dịch tiếp."
                 persistCheckpoint()
@@ -744,6 +760,7 @@ final class MovieSubtitleTranslator {
             }
         }
 
+        guard generation == runGeneration, !Task.isCancelled else { return }
         if translatedByCueID.count >= cues.count {
             statusMessage = "Hoàn tất dịch \(cues.count)/\(cues.count) câu phụ đề (\(targetLanguage.title))."
         } else {
@@ -751,48 +768,17 @@ final class MovieSubtitleTranslator {
         }
     }
 
-    private func translateBatchWithSingleTransientRetry(
-        cues: [SubtitleCue],
-        context: StoryAIContext,
-        previousContext: String?,
-        config: AIGatewayConfig
-    ) async throws -> [String] {
-        let segments = cues.map(\.text)
-        do {
-            return try await client.translate(
-                segments: segments,
-                context: context,
-                previousContext: previousContext,
-                using: config,
-                targetLanguageName: targetLanguage.title
-            )
-        } catch let gwError as AIGatewayError {
-            // NEVER retry HTTP 429 / 401 / 403 or unreachable localhost — propagate immediately!
-            throw gwError
-        } catch let urlError as URLError where urlError.code == .timedOut || urlError.code == .networkConnectionLost {
-            try Task.checkCancellation()
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            try Task.checkCancellation()
-            return try await client.translate(
-                segments: segments,
-                context: context,
-                previousContext: previousContext,
-                using: config,
-                targetLanguageName: targetLanguage.title
-            )
-        }
-    }
-
     private func recoverMissingCues(
         allCues: [SubtitleCue],
         missingCues: [SubtitleCue],
         context: StoryAIContext,
-        config: AIGatewayConfig
+        config: AIGatewayConfig,
+        generation: Int
     ) async throws {
         let chunkSize = 8
         var start = 0
         while start < missingCues.count {
-            if Task.isCancelled { return }
+            guard generation == runGeneration, !Task.isCancelled else { return }
             let end = min(start + chunkSize, missingCues.count)
             let sub = Array(missingCues[start..<end])
             let prev = SubtitleContextMemory.buildRollingPreviousContext(
@@ -807,6 +793,7 @@ final class MovieSubtitleTranslator {
                 using: config,
                 targetLanguageName: targetLanguage.title
             )
+            guard generation == runGeneration, !Task.isCancelled else { return }
             for (offset, cue) in sub.enumerated() {
                 if offset < recovered.count {
                     let clean = recovered[offset].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -849,13 +836,24 @@ final class MovieSubtitleTranslator {
         store.save(cp)
     }
 
+    private final class BGTaskBox: @unchecked Sendable {
+        var id: UIBackgroundTaskIdentifier = .invalid
+    }
+
     private func beginBackgroundExecution() {
         endBackgroundExecution()
-        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "meine.subtitle.translate") { [weak self] in
+        let box = BGTaskBox()
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "meine.subtitle.translate") { [weak self] in
             Task { @MainActor in
-                self?.pause()
+                if let self {
+                    self.pause()
+                } else if box.id != .invalid {
+                    UIApplication.shared.endBackgroundTask(box.id)
+                }
             }
         }
+        box.id = taskID
+        bgTaskID = taskID
     }
 
     private func endBackgroundExecution() {

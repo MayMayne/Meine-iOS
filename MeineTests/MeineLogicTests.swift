@@ -1785,7 +1785,8 @@ final class MeineLogicTests: XCTestCase {
 
     func testV28AIGatewaySplitTranslatedPartialAnchorAlignmentAndFences() {
         let fencedPartial = """
-        ```
+        Dưới đây là bản dịch:
+        ```text
         [0] Dòng một
         [1] Dòng hai
         [3] Dòng bốn
@@ -1797,6 +1798,48 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(result[1], "Dòng hai")
         XCTAssertEqual(result[2], "", "Missing [2] must remain empty rather than shifting [3] into slot 2")
         XCTAssertEqual(result[3], "Dòng bốn")
+    }
+
+    @MainActor
+    func testV28MovieSubtitleTranslatorCleanPauseAndStaleGenerationGuard() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-sub-cancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SubtitleTranslationStore(directory: tmpDir)
+        let client = AIGatewayClient()
+        let cfg = AIGatewayConfig(provider: .openAICompatible, baseURL: "https://primary.example", model: "gpt-4o-mini", apiKey: "test-key")
+        await client.setConfig(cfg)
+        await client.setTransport { _ in
+            try await Task.sleep(nanoseconds: 150_000_000)
+            let json = #"{"choices":[{"message":{"content":"[0] Phim cũ\n[1] Dữ liệu cũ"}}]}"#
+            return (200, Data(json.utf8))
+        }
+
+        let movieACues = [
+            SubtitleCue(id: 0, start: 0, end: 2, text: "Old movie line 0"),
+            SubtitleCue(id: 1, start: 3, end: 5, text: "Old movie line 1")
+        ]
+        let movieBCues = [
+            SubtitleCue(id: 0, start: 0, end: 2, text: "New movie line 0"),
+            SubtitleCue(id: 1, start: 3, end: 5, text: "New movie line 1")
+        ]
+
+        let translator = MovieSubtitleTranslator(store: store, client: client)
+        // TTS-only provider must be rejected transparently
+        let ttsCfg = AIGatewayConfig(provider: .elevenLabs, baseURL: "https://api.elevenlabs.io", model: "eleven_multilingual_v2", apiKey: "k")
+        translator.bind(mediaKey: "src::movieA", movieTitle: "Movie A", cues: movieACues)
+        translator.startOrResume(cues: movieACues, config: ttsCfg)
+        XCTAssertFalse(translator.isTranslating)
+        XCTAssertTrue(translator.lastError?.contains("TTS") == true)
+
+        // Start on Movie A, pause mid-flight, then bind Movie B -> old task MUST NOT show error or corrupt Movie B!
+        translator.startOrResume(cues: movieACues, config: cfg, maxCuesPerBatch: 2)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        translator.pause()
+        XCTAssertNil(translator.lastError, "Manual pause must NEVER surface a bogus error banner")
+        translator.bind(mediaKey: "src::movieB", movieTitle: "Movie B", cues: movieBCues)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertTrue(translator.translatedByCueID.isEmpty, "Cancelled Movie A task must NEVER write cues into Movie B")
+        XCTAssertNil(translator.lastError)
     }
 
     @MainActor

@@ -427,14 +427,11 @@ enum AIRequestBuilder {
     }
 
     private static func stripCodeFences(_ text: String) -> String {
-        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.hasPrefix("```") {
-            if let nl = s.firstIndex(of: "\n") {
-                s = String(s[s.index(after: nl)...])
-            }
-            if s.hasSuffix("```") {
-                s = String(s.dropLast(3))
-            }
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let openRange = s.range(of: #"```[^\n]*\n"#, options: .regularExpression),
+           let closeRange = s.range(of: "```", options: .backwards),
+           closeRange.lowerBound > openRange.upperBound {
+            return String(s[openRange.upperBound..<closeRange.lowerBound])
         }
         return s
     }
@@ -678,6 +675,9 @@ actor AIGatewayClient {
         do {
             (code, data) = try await transport(request)
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
             if cfg.provider.isLocal || isLocalHost(url) {
                 throw AIGatewayError.localhostUnreachable(url: url)
             }
