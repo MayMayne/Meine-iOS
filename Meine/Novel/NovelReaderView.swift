@@ -51,6 +51,8 @@ struct NovelReaderView: View {
     @State private var glossaryOriginal = ""
     @State private var glossaryTranslated = ""
     @State private var glossaryPronoun = ""
+    @State private var pronounRulesDraft = ""
+    @State private var storySynopsisDraft = ""
     @State private var customPromptDraft = ""
     @State private var negativeDraft = ""
     @State private var newPresetName = ""
@@ -657,33 +659,60 @@ struct NovelReaderView: View {
                         }
                     }
                 }
-                // Layer 2: Presets & Dual Prompt
+                // Layer 2: Literary Genre Templates & Pronoun Rules (10 Deep Genre Prompts)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Lớp 2 · Văn phong & Presets")
+                    Text("Lớp 2 · Thể loại văn học & Xưng hô (\(app.presets.count) mẫu)")
                         .font(.subheadline.weight(.semibold))
 
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 10) {
                             ForEach(app.presets) { preset in
-                                let active = app.context(for: item.id).genrePrompt == preset.genrePrompt
+                                let active = app.context(for: item.id).genrePrompt == preset.genrePrompt && !preset.genrePrompt.isEmpty
                                 Button {
                                     HapticTap.selection()
                                     applyPreset(preset)
                                 } label: {
-                                    Text(preset.name)
-                                        .font(.caption.weight(.medium))
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .frame(minHeight: 44)
-                                        .background(
-                                            active ? app.theme.primaryColor.opacity(0.30) : app.theme.elevatedSurfaceColor.opacity(0.65),
-                                            in: Capsule()
-                                        )
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: preset.symbol)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(active ? .white : app.theme.filledAccentColor)
+                                            Text(preset.name)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(active ? .white : app.theme.inkColor)
+                                                .lineLimit(1)
+                                        }
+                                        if !preset.summary.isEmpty {
+                                            Text(preset.summary)
+                                                .font(.caption2)
+                                                .foregroundStyle(active ? Color.white.opacity(0.86) : .secondary)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                    }
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 10)
+                                    .frame(width: 176, alignment: .leading)
+                                    .background(
+                                        active ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.70),
+                                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .strokeBorder(active ? Color.clear : app.theme.hairlineBorderColor, lineWidth: 0.75)
+                                    )
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityAddTraits(active ? .isSelected : [])
                             }
                         }
+                        .padding(.vertical, 2)
                     }
+
+                    TextField("Quy tắc xưng hô theo thể loại (VD: Tại hạ – Đạo hữu, Trẫm – Ái khanh)…", text: $pronounRulesDraft, axis: .vertical)
+                        .lineLimit(2...4)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: pronounRulesDraft) { _, _ in savePrompts() }
 
                     TextField("Chỉ thị riêng cho bộ truyện này (Custom Prompt)…", text: $customPromptDraft, axis: .vertical)
                         .lineLimit(2...4)
@@ -698,6 +727,21 @@ struct NovelReaderView: View {
                             .frame(minHeight: 44)
                             .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
+                }
+
+                Divider()
+
+                // Layer 3: Story Worldbuilding Synopsis & Automatic Previous-Chapter Continuity
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Lớp 3 · Bối cảnh thế giới & Tóm tắt truyện")
+                        .font(.subheadline.weight(.semibold))
+                    TextField("Tóm tắt cốt truyện, hệ thống tu luyện/sức mạnh, quan hệ nhân vật chính…", text: $storySynopsisDraft, axis: .vertical)
+                        .lineLimit(2...5)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: storySynopsisDraft) { _, _ in savePrompts() }
+                    Label("Tự động nối 2 đoạn cuối của chương trước để giữ liền mạch mạch truyện và xưng hô.", systemImage: "link.circle")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
 
                 Divider()
@@ -766,6 +810,8 @@ struct NovelReaderView: View {
         }
         .onAppear {
             let ctx = app.context(for: item.id)
+            pronounRulesDraft = ctx.pronounRules
+            storySynopsisDraft = ctx.storySynopsis
             customPromptDraft = ctx.customPrompt
             negativeDraft = ctx.negative.joined(separator: ", ")
         }
@@ -1199,12 +1245,17 @@ struct NovelReaderView: View {
         let anchorParagraph = paragraphIndex
         let oldOffset = CharacterAnchorLock.offsetFor(paragraphIndex: anchorParagraph, in: paragraphs)
         let ctx = app.context(for: item.id)
+        let previousContext = extractPreviousChapterContext(before: targetIdx)
 
         do {
             let translated: [String]
             switch translateMode {
             case .aiGateway:
-                translated = try await AIGatewayClient.shared.translate(segments: segments, context: ctx)
+                translated = try await AIGatewayClient.shared.translate(
+                    segments: segments,
+                    context: ctx,
+                    previousContext: previousContext
+                )
             case .googleWeb:
                 translated = try await NonAITranslator.translateGoogleWeb(segments)
             case .deepLFree:
@@ -1266,6 +1317,17 @@ struct NovelReaderView: View {
         }
     }
 
+    private func extractPreviousChapterContext(before targetIdx: Int) -> String? {
+        let prevIdx = targetIdx - 1
+        guard prevIdx >= 0, bodies.indices.contains(prevIdx) else { return nil }
+        let raw = bodies[prevIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let parts = NovelParagraphs.split(raw).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !parts.isEmpty else { return nil }
+        let tail = parts.suffix(2).joined(separator: "\n")
+        return String(tail.suffix(700))
+    }
+
     // MARK: - Glossary, Presets, Fonts & TTS Helpers
 
     private func addGlossaryEntry() {
@@ -1293,6 +1355,8 @@ struct NovelReaderView: View {
     private func applyPreset(_ preset: AIPresetTemplate) {
         var ctx = app.context(for: item.id)
         ctx.genrePrompt = preset.genrePrompt
+        ctx.pronounRules = preset.pronounRules
+        pronounRulesDraft = preset.pronounRules
         if !preset.customPrompt.isEmpty {
             ctx.customPrompt = preset.customPrompt
             customPromptDraft = preset.customPrompt
@@ -1305,6 +1369,8 @@ struct NovelReaderView: View {
 
     private func savePrompts() {
         var ctx = app.context(for: item.id)
+        ctx.pronounRules = pronounRulesDraft
+        ctx.storySynopsis = storySynopsisDraft
         ctx.customPrompt = customPromptDraft
         ctx.negative = negativeDraft
             .split(separator: ",")
@@ -1320,7 +1386,10 @@ struct NovelReaderView: View {
         let preset = AIPresetTemplate(
             id: UUID().uuidString,
             name: name,
+            symbol: "bookmark.circle",
+            summary: ctx.pronounRules.isEmpty ? "Mẫu dịch văn học tùy chỉnh" : String(ctx.pronounRules.prefix(72)),
             genrePrompt: ctx.genrePrompt.isEmpty ? name : ctx.genrePrompt,
+            pronounRules: ctx.pronounRules,
             customPrompt: ctx.customPrompt,
             negative: ctx.negative
         )

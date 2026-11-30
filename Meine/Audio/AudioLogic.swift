@@ -1,3 +1,4 @@
+import Compression
 import CryptoKit
 import Foundation
 
@@ -7,12 +8,142 @@ struct LyricLine: Identifiable, Hashable, Sendable {
     var endTime: Double?
     var text: String
     var words: [LyricWord]
+    var translation: String?
+
+    init(id: Int, time: Double, endTime: Double?, text: String, words: [LyricWord], translation: String? = nil) {
+        self.id = id
+        self.time = time
+        self.endTime = endTime
+        self.text = text
+        self.words = words
+        self.translation = translation
+    }
 }
 
 struct LyricWord: Hashable, Sendable {
     var time: Double
     var endTime: Double?
     var text: String
+    var trailingSpace: Bool
+
+    init(time: Double, endTime: Double?, text: String, trailingSpace: Bool = false) {
+        self.time = time
+        self.endTime = endTime
+        self.text = text
+        self.trailingSpace = trailingSpace
+    }
+
+    var displaySegment: String { trailingSpace ? (text + " ") : text }
+}
+
+enum LyricSyncMode: String, Codable, Equatable, Sendable {
+    case unsynced
+    case lineSynced
+    case wordSynced
+
+    var label: String {
+        switch self {
+        case .unsynced: return "Lời tĩnh"
+        case .lineSynced: return "Theo câu"
+        case .wordSynced: return "Từng chữ"
+        }
+    }
+}
+
+enum LyricFormat: String, Codable, Equatable, Sendable {
+    case lrc, elrc, yrc, krc, qrc, ttml, srt, ass, plain
+
+    var badge: String {
+        switch self {
+        case .lrc: return "LRC"
+        case .elrc: return "ELRC"
+        case .yrc: return "YRC"
+        case .krc: return "KRC"
+        case .qrc: return "QRC"
+        case .ttml: return "TTML"
+        case .srt: return "SRT"
+        case .ass: return "ASS"
+        case .plain: return "TEXT"
+        }
+    }
+}
+
+enum SpatialAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case normal
+    case eightD
+    case concertHall
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .normal: return "Bình thường"
+        case .eightD: return "8D (xoay quanh đầu)"
+        case .concertHall: return "Phòng hoà nhạc"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .normal: return "music.note"
+        case .eightD: return "arrow.triangle.2.circlepath"
+        case .concertHall: return "building.columns"
+        }
+    }
+
+    var reverbWetDryMix: Float {
+        switch self {
+        case .normal: return 0
+        case .eightD: return 16
+        case .concertHall: return 42
+        }
+    }
+}
+
+enum AudioSpeedPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case slowedReverb
+    case slowed
+    case normal
+    case spedUp
+    case nightcore
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .slowedReverb: return "Slowed + reverb"
+        case .slowed: return "Slowed"
+        case .normal: return "Gốc"
+        case .spedUp: return "Sped up"
+        case .nightcore: return "Nightcore"
+        }
+    }
+
+    /// Varispeed playback rate (shifts both tempo and pitch naturally like vinyl/tape).
+    var varispeedRate: Float {
+        switch self {
+        case .slowedReverb: return 0.85
+        case .slowed: return 0.85
+        case .normal: return 1.0
+        case .spedUp: return 1.18
+        case .nightcore: return 1.28
+        }
+    }
+
+    var extraReverbWetDry: Float {
+        self == .slowedReverb ? 36 : 0
+    }
+
+    var requiresLocalEngineDSP: Bool {
+        self == .slowedReverb
+    }
+}
+
+struct AudioDiagnosticEntry: Identifiable, Sendable {
+    let id = UUID()
+    let timestamp: Date
+    let category: String
+    let message: String
 }
 
 enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable {
@@ -270,43 +401,253 @@ actor AudioStreamCache {
     }
 }
 
-struct LyricParseResult: Equatable, Sendable {
-    var lines: [LyricLine]
-    var isSynced: Bool
+/// Decodes binary Kugou `.krc` files (`krc1` magic + 16-byte XOR key + zlib deflate payload).
+enum KRCBinaryDecoder {
+    static let magic: [UInt8] = [0x6B, 0x72, 0x63, 0x31] // "krc1"
+    static let xorKey: [UInt8] = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105]
+
+    static func isBinaryKRC(_ data: Data) -> Bool {
+        guard data.count > 6 else { return false }
+        let header = [UInt8](data.prefix(4))
+        return header == magic
+    }
+
+    static func decodeIfBinaryKRC(_ data: Data) -> String? {
+        guard isBinaryKRC(data) else { return nil }
+        let payload = [UInt8](data.dropFirst(4))
+        var decrypted = [UInt8](repeating: 0, count: payload.count)
+        for i in 0..<payload.count {
+            decrypted[i] = payload[i] ^ xorKey[i % xorKey.count]
+        }
+
+        // Standard Kugou KRC wraps a zlib stream (RFC 1950 header `0x78 ...`).
+        // Apple's COMPRESSION_ZLIB expects raw RFC 1951 DEFLATE (without the 2-byte zlib header).
+        var deflateCandidates: [Data] = []
+        if decrypted.count >= 6 {
+            let cmf = decrypted[0]
+            let flg = decrypted[1]
+            let isZlibHeader = (cmf & 0x0F) == 8 && ((Int(cmf) * 256 + Int(flg)) % 31 == 0)
+            if isZlibHeader {
+                let headerLen = (flg & 0x20) != 0 ? 6 : 2
+                if decrypted.count > headerLen + 4 {
+                    deflateCandidates.append(Data(decrypted[headerLen..<(decrypted.count - 4)]))
+                }
+                if decrypted.count > headerLen {
+                    deflateCandidates.append(Data(decrypted[headerLen...]))
+                }
+            }
+        }
+        deflateCandidates.append(Data(decrypted))
+
+        for candidate in deflateCandidates {
+            if let inflated = inflateRawDeflate(candidate),
+               let text = TextEncodingDecoder.decode(inflated),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+
+    /// Encodes plaintext KRC lyrics into standard binary `krc1` format (used for testing & verification).
+    static func encodeBinaryKRC(_ text: String) -> Data? {
+        guard let raw = text.data(using: .utf8),
+              let deflated = ZIPStreamArchive.deflateRaw(raw) else { return nil }
+        var zlibStream = Data([0x78, 0x9C])
+        zlibStream.append(deflated)
+        zlibStream.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+        let bytes = [UInt8](zlibStream)
+        var xored = [UInt8](repeating: 0, count: bytes.count)
+        for i in 0..<bytes.count {
+            xored[i] = bytes[i] ^ xorKey[i % xorKey.count]
+        }
+        var out = Data(magic)
+        out.append(contentsOf: xored)
+        return out
+    }
+
+    private static func inflateRawDeflate(_ compressed: Data) -> Data? {
+        guard !compressed.isEmpty else { return nil }
+        var capacity = max(compressed.count * 6, 4096)
+        for _ in 0..<5 {
+            var output = Data(count: capacity)
+            let decodedCount: Int = compressed.withUnsafeBytes { srcPtr in
+                guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return output.withUnsafeMutableBytes { dstPtr in
+                    guard let dstBase = dstPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_decode_buffer(
+                        dstBase,
+                        capacity,
+                        srcBase,
+                        compressed.count,
+                        nil,
+                        COMPRESSION_ZLIB
+                    )
+                }
+            }
+            if decodedCount > 0 && decodedCount < capacity {
+                output.count = decodedCount
+                return output
+            }
+            if decodedCount == capacity && capacity < 16 * 1024 * 1024 {
+                capacity *= 2
+                continue
+            }
+            if decodedCount > 0 {
+                output.count = decodedCount
+                return output
+            }
+            break
+        }
+        return nil
+    }
 }
 
+struct LyricParseResult: Equatable, Sendable {
+    var lines: [LyricLine]
+    var syncMode: LyricSyncMode
+    var format: LyricFormat
+
+    var isSynced: Bool { syncMode != .unsynced }
+}
+
+/// Multi-format time-synced lyrics parser respecting exact sync granularity:
+/// - Line-synced (`theo câu`): `.lrc`, `.srt`, line-only `.ttml`, plain `.ass` (NEVER fabricates fake word timings!)
+/// - Word-synced (`từng chữ` karaoke): `.elrc` (`<mm:ss.xx>`), word-span `.ttml`, NetEase `.yrc`, Kugou `.krc` (plaintext & binary `krc1`), QQ Music `.qrc`, and `.ass` `{\k}`/`{\kf}`/`{\ko}` karaoke.
 enum LyricParser {
     static func parse(_ raw: String) -> [LyricLine] {
         parseWithMode(raw).lines
     }
 
-    static func parseWithMode(_ raw: String) -> LyricParseResult {
-        let strippedBOM = raw.hasPrefix("\u{FEFF}") ? String(raw.dropFirst()) : raw
-        let trimmed = strippedBOM.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return LyricParseResult(lines: [], isSynced: false) }
-        if trimmed.contains("<tt") || trimmed.contains("<p ") || trimmed.contains("<p>") {
-            let ttml = parseTTML(trimmed)
-            if !ttml.isEmpty { return LyricParseResult(lines: ttml, isSynced: true) }
+    static func parseData(_ data: Data, filenameHint: String? = nil) -> LyricParseResult {
+        if KRCBinaryDecoder.isBinaryKRC(data), let decoded = KRCBinaryDecoder.decodeIfBinaryKRC(data) {
+            return parseWithMode(decoded, formatHint: .krc)
         }
-        if trimmed.contains("-->") {
-            let srt = parseSRT(trimmed)
-            if !srt.isEmpty { return LyricParseResult(lines: srt, isSynced: true) }
+        guard let text = TextEncodingDecoder.decode(data) else {
+            return LyricParseResult(lines: [], syncMode: .unsynced, format: .plain)
         }
-        let lrc = parseLRC(trimmed)
-        if !lrc.isEmpty {
-            return LyricParseResult(lines: lrc, isSynced: true)
-        }
-        // Fallback: plain unsynced lyrics (embedded ©lyr / USLT or plain text LRC without timestamps)
-        let plain = parsePlainText(trimmed)
-        return LyricParseResult(lines: plain, isSynced: false)
+        let hint = filenameHint.flatMap(formatFromFilename)
+        return parseWithMode(text, formatHint: hint)
     }
 
-    private static func parsePlainText(_ raw: String) -> [LyricLine] {
-        // Ignore pure HTML error pages so we never show HTML markup as lyrics
-        let lower = raw.prefix(200).lowercased()
-        if lower.contains("<!doctype html") || lower.contains("<html") || lower.contains("<head>") {
-            return []
+    static func formatFromFilename(_ name: String) -> LyricFormat? {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "ttml", "xml": return .ttml
+        case "yrc": return .yrc
+        case "krc": return .krc
+        case "qrc": return .qrc
+        case "elrc": return .elrc
+        case "lrc": return .lrc
+        case "ass", "ssa": return .ass
+        case "srt", "vtt": return .srt
+        default: return nil
         }
+    }
+
+    static func parseWithMode(_ raw: String, formatHint: LyricFormat? = nil) -> LyricParseResult {
+        let strippedBOM = raw.hasPrefix("\u{FEFF}") ? String(raw.dropFirst()) : raw
+        let trimmed = strippedBOM.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return LyricParseResult(lines: [], syncMode: .unsynced, format: .plain)
+        }
+        let headLower = trimmed.prefix(220).lowercased()
+        if headLower.contains("<!doctype html") || headLower.contains("<html") || headLower.contains("<head>") {
+            return LyricParseResult(lines: [], syncMode: .unsynced, format: .plain)
+        }
+
+        // 1) QQ Music QRC XML container (<Lyric_1 LyricContent="..." />)
+        if trimmed.contains("LyricContent=") {
+            if let extracted = extractQRCXMLContent(trimmed) {
+                let qrc = parseQRC(extracted)
+                if !qrc.isEmpty {
+                    let hasWords = qrc.contains { !$0.words.isEmpty }
+                    return LyricParseResult(lines: qrc, syncMode: hasWords ? .wordSynced : .lineSynced, format: .qrc)
+                }
+            }
+        }
+
+        // 2) TTML (Apple Music / W3C Timed Text Markup Language)
+        if trimmed.contains("<tt") || trimmed.contains("<p ") || trimmed.contains("<p>") {
+            let ttml = parseTTML(trimmed)
+            if !ttml.isEmpty {
+                let hasWords = ttml.contains { !$0.words.isEmpty }
+                return LyricParseResult(lines: ttml, syncMode: hasWords ? .wordSynced : .lineSynced, format: .ttml)
+            }
+        }
+
+        // 3) ASS / SSA (Advanced SubStation Alpha with optional {\k}/{\kf}/{\ko} karaoke)
+        if trimmed.contains("[Events]") || trimmed.contains("Dialogue:") {
+            let ass = parseASS(trimmed)
+            if !ass.isEmpty {
+                let hasWords = ass.contains { !$0.words.isEmpty }
+                return LyricParseResult(lines: ass, syncMode: hasWords ? .wordSynced : .lineSynced, format: .ass)
+            }
+        }
+
+        // 4) KRC plaintext ([startMs,durMs]<offsetMs,durMs,0>word)
+        if formatHint == .krc || looksLikeKRC(trimmed) {
+            let krc = parseKRC(trimmed)
+            if !krc.isEmpty {
+                let hasWords = krc.contains { !$0.words.isEmpty }
+                return LyricParseResult(lines: krc, syncMode: hasWords ? .wordSynced : .lineSynced, format: .krc)
+            }
+        }
+
+        // 5) YRC (NetEase Cloud Music: [startMs,durMs](wordStartMs,wordDurMs,0)word)
+        if formatHint == .yrc || looksLikeYRC(trimmed) {
+            let yrc = parseYRC(trimmed)
+            if !yrc.isEmpty {
+                let hasWords = yrc.contains { !$0.words.isEmpty }
+                return LyricParseResult(lines: yrc, syncMode: hasWords ? .wordSynced : .lineSynced, format: .yrc)
+            }
+        }
+
+        // 6) QRC plaintext ([startMs,durMs]word(wordStartMs,wordDurMs))
+        if formatHint == .qrc || looksLikeQRC(trimmed) {
+            let qrc = parseQRC(trimmed)
+            if !qrc.isEmpty {
+                let hasWords = qrc.contains { !$0.words.isEmpty }
+                return LyricParseResult(lines: qrc, syncMode: hasWords ? .wordSynced : .lineSynced, format: .qrc)
+            }
+        }
+
+        // 7) SRT / WebVTT (line-synced only)
+        if trimmed.contains("-->") {
+            let srt = parseSRT(trimmed)
+            if !srt.isEmpty {
+                return LyricParseResult(lines: srt, syncMode: .lineSynced, format: .srt)
+            }
+        }
+
+        // 8) Standard LRC (strictly line-synced) & Enhanced LRC (<mm:ss.xx> word-synced)
+        let lrcResult = parseLRC(trimmed)
+        if !lrcResult.lines.isEmpty {
+            return lrcResult
+        }
+
+        // 9) Fallback: plain unsynced lyrics
+        let plain = parsePlainText(trimmed)
+        return LyricParseResult(lines: plain, syncMode: .unsynced, format: .plain)
+    }
+
+    // MARK: - Format Heuristics
+
+    private static func looksLikeKRC(_ raw: String) -> Bool {
+        raw.range(of: #"\[\d+,\d+\]\s*<\d+,\d+,\d+>"#, options: .regularExpression) != nil
+    }
+
+    private static func looksLikeYRC(_ raw: String) -> Bool {
+        raw.range(of: #"\[\d+,\d+\]\s*\(\d+,\d+,\d+\)"#, options: .regularExpression) != nil
+    }
+
+    private static func looksLikeQRC(_ raw: String) -> Bool {
+        raw.range(of: #"\[\d+,\d+\][^\(\r\n]+\(\d+,\d+(?:,\d+)?\)"#, options: .regularExpression) != nil
+    }
+
+    // MARK: - Plain Unsynced Lyrics
+
+    private static func parsePlainText(_ raw: String) -> [LyricLine] {
         let rows = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .split(whereSeparator: \.isNewline)
@@ -317,9 +658,12 @@ enum LyricParser {
         }
     }
 
-    private static func parseLRC(_ raw: String) -> [LyricLine] {
+    // MARK: - LRC (Line-Synced) & Enhanced LRC (Word-Synced)
+
+    private static func parseLRC(_ raw: String) -> LyricParseResult {
         var lines: [LyricLine] = []
         var offsetSeconds: Double = 0.0
+        var hasWordTags = false
         let offsetRegex = try? NSRegularExpression(pattern: #"^\[offset\s*:\s*([+-]?\d+)\s*\]$"#, options: [.caseInsensitive])
         let linePattern = #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#
         let wordPattern = #"<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>([^<]*)"#
@@ -343,31 +687,279 @@ enum LyricParser {
             let rawText = ns.substring(from: textStart).trimmingCharacters(in: .whitespaces)
             guard !rawText.isEmpty else { continue }
 
-            // Check for Enhanced LRC (<mm:ss.xx> syllable timings)
+            // Detect real Enhanced LRC `<mm:ss.xx>` word timings ONLY when explicitly present.
             var enhancedWords: [LyricWord] = []
             if let wordRegex {
                 let rNS = rawText as NSString
                 let wMatches = wordRegex.matches(in: rawText, range: NSRange(location: 0, length: rNS.length))
-                for wm in wMatches where wm.numberOfRanges >= 5 {
+                for (wIdx, wm) in wMatches.enumerated() where wm.numberOfRanges >= 5 {
                     let wt = max(0, parseTimestamp(ns: rNS, mRange: wm.range(at: 1), sRange: wm.range(at: 2), fRange: wm.range(at: 3)) - offsetSeconds)
-                    let wText = rNS.substring(with: wm.range(at: 4)).trimmingCharacters(in: .whitespaces)
-                    if !wText.isEmpty {
-                        enhancedWords.append(LyricWord(time: wt, endTime: nil, text: wText))
+                    let token = rNS.substring(with: wm.range(at: 4))
+                    let nextWT: Double?
+                    if wIdx + 1 < wMatches.count, wMatches[wIdx + 1].numberOfRanges >= 4 {
+                        let nxt = wMatches[wIdx + 1]
+                        nextWT = max(wt, parseTimestamp(ns: rNS, mRange: nxt.range(at: 1), sRange: nxt.range(at: 2), fRange: nxt.range(at: 3)) - offsetSeconds)
+                    } else {
+                        nextWT = nil
+                    }
+                    if let word = makeWord(time: wt, endTime: nextWT, rawToken: token) {
+                        enhancedWords.append(word)
                     }
                 }
             }
+
+            if !enhancedWords.isEmpty {
+                hasWordTags = true
+            }
             let cleanText = enhancedWords.isEmpty
                 ? rawText
-                : enhancedWords.map(\.text).joined(separator: " ")
+                : enhancedWords.map(\.displaySegment).joined().trimmingCharacters(in: .whitespaces)
 
             for match in matches {
                 let time = max(0, parseTimestamp(ns: ns, mRange: match.range(at: 1), sRange: match.range(at: 2), fRange: match.range(at: 3)) - offsetSeconds)
-                let words = enhancedWords.isEmpty ? wordTimings(in: cleanText, lineTime: time) : enhancedWords
-                lines.append(LyricLine(id: lines.count, time: time, endTime: nil, text: cleanText, words: words))
+                // IMPORTANT: Standard LRC has NO word timings (`words: []`) so UI renders pure sentence/line sync!
+                lines.append(LyricLine(id: lines.count, time: time, endTime: nil, text: cleanText, words: enhancedWords))
             }
         }
-        return finalizeOrder(lines)
+
+        let ordered = finalizeOrder(lines, mergeBilingual: true)
+        return LyricParseResult(
+            lines: ordered,
+            syncMode: hasWordTags ? .wordSynced : .lineSynced,
+            format: hasWordTags ? .elrc : .lrc
+        )
     }
+
+    // MARK: - NetEase YRC (`[startMs,durMs](wordStartMs,wordDurMs,0)word`)
+
+    private static func parseYRC(_ raw: String) -> [LyricLine] {
+        var lines: [LyricLine] = []
+        let lineRegex = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
+        let wordRegex = try? NSRegularExpression(pattern: #"\((\d+),(\d+),\d+\)([^\(\r\n]*)"#)
+
+        for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("{") else { continue }
+            let ns = line as NSString
+            guard let lm = lineRegex?.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+                  lm.numberOfRanges >= 4 else { continue }
+            let startMs = Double(ns.substring(with: lm.range(at: 1))) ?? 0
+            let durMs = Double(ns.substring(with: lm.range(at: 2))) ?? 0
+            let body = ns.substring(with: lm.range(at: 3))
+            let bNS = body as NSString
+            let wMatches = wordRegex?.matches(in: body, range: NSRange(location: 0, length: bNS.length)) ?? []
+
+            var words: [LyricWord] = []
+            // Detect whether word timestamps are absolute (standard NetEase) or relative to line start.
+            let firstWordMs: Double? = wMatches.first.flatMap { Double(bNS.substring(with: $0.range(at: 1))) }
+            let isRelative = (firstWordMs ?? startMs) < startMs && startMs > 0
+
+            for wm in wMatches where wm.numberOfRanges >= 4 {
+                let rawWStart = Double(bNS.substring(with: wm.range(at: 1))) ?? 0
+                let wDur = Double(bNS.substring(with: wm.range(at: 2))) ?? 0
+                let token = bNS.substring(with: wm.range(at: 3))
+                let absStartMs = isRelative ? (startMs + rawWStart) : rawWStart
+                let t0 = absStartMs / 1000.0
+                let t1 = (absStartMs + max(wDur, 40)) / 1000.0
+                if let word = makeWord(time: t0, endTime: t1, rawToken: token) {
+                    words.append(word)
+                }
+            }
+
+            let text = words.isEmpty
+                ? body.trimmingCharacters(in: .whitespaces)
+                : words.map(\.displaySegment).joined().trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
+            let startSec = startMs / 1000.0
+            let endSec = durMs > 0 ? (startMs + durMs) / 1000.0 : nil
+            lines.append(LyricLine(id: lines.count, time: startSec, endTime: endSec, text: text, words: words))
+        }
+        return finalizeOrder(lines, mergeBilingual: true)
+    }
+
+    // MARK: - Kugou KRC (`[startMs,durMs]<offsetMs,durMs,0>word`)
+
+    private static func parseKRC(_ raw: String) -> [LyricLine] {
+        var lines: [LyricLine] = []
+        var translations: [String] = []
+        let lineRegex = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
+        let wordRegex = try? NSRegularExpression(pattern: #"<(\d+),(\d+),\d+>([^<\r\n]*)"#)
+        let langRegex = try? NSRegularExpression(pattern: #"^\[language:([A-Za-z0-9+/=]+)\]$"#, options: [.caseInsensitive])
+
+        for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            let ns = line as NSString
+            let range = NSRange(location: 0, length: ns.length)
+
+            if let lgm = langRegex?.firstMatch(in: line, range: range), lgm.numberOfRanges >= 2 {
+                let b64 = ns.substring(with: lgm.range(at: 1))
+                translations = decodeKRCLanguageTranslations(base64: b64)
+                continue
+            }
+
+            guard let lm = lineRegex?.firstMatch(in: line, range: range), lm.numberOfRanges >= 4 else { continue }
+            let startMs = Double(ns.substring(with: lm.range(at: 1))) ?? 0
+            let durMs = Double(ns.substring(with: lm.range(at: 2))) ?? 0
+            let body = ns.substring(with: lm.range(at: 3))
+            let bNS = body as NSString
+            let wMatches = wordRegex?.matches(in: body, range: NSRange(location: 0, length: bNS.length)) ?? []
+
+            var words: [LyricWord] = []
+            for wm in wMatches where wm.numberOfRanges >= 4 {
+                let offMs = Double(bNS.substring(with: wm.range(at: 1))) ?? 0
+                let wDurMs = Double(bNS.substring(with: wm.range(at: 2))) ?? 0
+                let token = bNS.substring(with: wm.range(at: 3))
+                let t0 = (startMs + offMs) / 1000.0
+                let t1 = (startMs + offMs + max(wDurMs, 40)) / 1000.0
+                if let word = makeWord(time: t0, endTime: t1, rawToken: token) {
+                    words.append(word)
+                }
+            }
+
+            let text = words.isEmpty
+                ? body.trimmingCharacters(in: .whitespaces)
+                : words.map(\.displaySegment).joined().trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
+            let trans = lines.count < translations.count ? translations[lines.count] : nil
+            let cleanTrans = trans?.trimmingCharacters(in: .whitespacesAndNewlines)
+            lines.append(
+                LyricLine(
+                    id: lines.count,
+                    time: startMs / 1000.0,
+                    endTime: durMs > 0 ? (startMs + durMs) / 1000.0 : nil,
+                    text: text,
+                    words: words,
+                    translation: (cleanTrans?.isEmpty ?? true) ? nil : cleanTrans
+                )
+            )
+        }
+        return finalizeOrder(lines, mergeBilingual: false)
+    }
+
+    private static func decodeKRCLanguageTranslations(base64: String) -> [String] {
+        guard let data = Data(base64Encoded: base64),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let content = json["content"] as? [[String: Any]] else { return [] }
+        // Prefer type == 1 (meaning translation) over type == 0 (romanization/pinyin).
+        let preferred = content.first(where: { ($0["type"] as? Int) == 1 }) ?? content.first
+        guard let lyricContent = preferred?["lyricContent"] as? [[String]] else { return [] }
+        return lyricContent.map { $0.joined(separator: " ") }
+    }
+
+    // MARK: - QQ Music QRC (`[startMs,durMs]word(wordStartMs,wordDurMs)` & XML wrapper)
+
+    private static func extractQRCXMLContent(_ raw: String) -> String? {
+        let pattern = #"LyricContent\s*=\s*"([^"]*)""#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+            return nil
+        }
+        let ns = raw as NSString
+        guard let m = regex.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 2 else { return nil }
+        return ns.substring(with: m.range(at: 1))
+            .replacingOccurrences(of: "&#10;", with: "\n")
+            .replacingOccurrences(of: "&#13;", with: "\r")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    private static func parseQRC(_ raw: String) -> [LyricLine] {
+        var lines: [LyricLine] = []
+        let lineRegex = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
+        let wordRegex = try? NSRegularExpression(pattern: #"([^\(\r\n]+)\((\d+),(\d+)(?:,\d+)?\)"#)
+
+        for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            let ns = line as NSString
+            guard let lm = lineRegex?.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+                  lm.numberOfRanges >= 4 else { continue }
+            let startMs = Double(ns.substring(with: lm.range(at: 1))) ?? 0
+            let durMs = Double(ns.substring(with: lm.range(at: 2))) ?? 0
+            let body = ns.substring(with: lm.range(at: 3))
+            let bNS = body as NSString
+            let wMatches = wordRegex?.matches(in: body, range: NSRange(location: 0, length: bNS.length)) ?? []
+
+            var words: [LyricWord] = []
+            let firstWordMs: Double? = wMatches.first.flatMap { Double(bNS.substring(with: $0.range(at: 2))) }
+            let isRelative = (firstWordMs ?? startMs) < startMs && startMs > 0
+
+            for wm in wMatches where wm.numberOfRanges >= 4 {
+                let token = bNS.substring(with: wm.range(at: 1))
+                let rawWStart = Double(bNS.substring(with: wm.range(at: 2))) ?? 0
+                let wDurMs = Double(bNS.substring(with: wm.range(at: 3))) ?? 0
+                let absStartMs = isRelative ? (startMs + rawWStart) : rawWStart
+                let t0 = absStartMs / 1000.0
+                let t1 = (absStartMs + max(wDurMs, 40)) / 1000.0
+                if let word = makeWord(time: t0, endTime: t1, rawToken: token) {
+                    words.append(word)
+                }
+            }
+
+            let text = words.isEmpty
+                ? body.trimmingCharacters(in: .whitespaces)
+                : words.map(\.displaySegment).joined().trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
+            lines.append(
+                LyricLine(
+                    id: lines.count,
+                    time: startMs / 1000.0,
+                    endTime: durMs > 0 ? (startMs + durMs) / 1000.0 : nil,
+                    text: text,
+                    words: words
+                )
+            )
+        }
+        return finalizeOrder(lines, mergeBilingual: true)
+    }
+
+    // MARK: - ASS / SSA (Supports both `{\k}` Karaoke Word-Sync and Plain Line-Sync)
+
+    private static func parseASS(_ raw: String) -> [LyricLine] {
+        var lines: [LyricLine] = []
+        let karaokeRegex = try? NSRegularExpression(pattern: #"\{[^}]*\\[kK][fo]?(\d+)[^}]*\}([^{]*)"#)
+
+        for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("Dialogue:") else { continue }
+            let payload = String(line.dropFirst("Dialogue:".count)).trimmingCharacters(in: .whitespaces)
+            // Standard ASS Dialogue has 10 comma-separated fields; Text is field 9 (may contain commas).
+            let fields = payload.split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 10 else { continue }
+            let start = clockTime(fields[1])
+            let end = clockTime(fields[2])
+            let rawText = fields[9]
+                .replacingOccurrences(of: "\\N", with: " ")
+                .replacingOccurrences(of: "\\n", with: " ")
+
+            var words: [LyricWord] = []
+            if let karaokeRegex {
+                let rNS = rawText as NSString
+                let kMatches = karaokeRegex.matches(in: rawText, range: NSRange(location: 0, length: rNS.length))
+                var cursor = start
+                for km in kMatches where km.numberOfRanges >= 3 {
+                    let centiseconds = Double(rNS.substring(with: km.range(at: 1))) ?? 0
+                    let durSec = max(0.02, centiseconds / 100.0)
+                    let token = rNS.substring(with: km.range(at: 2))
+                    if let word = makeWord(time: cursor, endTime: cursor + durSec, rawToken: token) {
+                        words.append(word)
+                    }
+                    cursor += durSec
+                }
+            }
+
+            let cleaned = rawText
+                .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            lines.append(LyricLine(id: lines.count, time: start, endTime: end > start ? end : nil, text: cleaned, words: words))
+        }
+        return finalizeOrder(lines, mergeBilingual: true)
+    }
+
+    // MARK: - SRT / WebVTT (Strictly Line-Synced)
 
     private static func parseSRT(_ raw: String) -> [LyricLine] {
         var lines: [LyricLine] = []
@@ -379,14 +971,17 @@ enum LyricParser {
             let parts = stamp.components(separatedBy: "-->")
             guard let start = parts.first else { continue }
             let time = srtTime(start)
-            let endTime = parts.count > 1 ? srtTime(parts[1]) : nil
+            let endPart = parts.count > 1 ? parts[1].split(separator: " ").first.map(String.init) : nil
+            let endTime = endPart.map(srtTime)
             let text = rows.dropFirst(arrow + 1).joined(separator: " ").trimmingCharacters(in: .whitespaces)
             guard !text.isEmpty else { continue }
             let cleaned = stripTags(text)
-            lines.append(LyricLine(id: lines.count, time: time, endTime: endTime, text: cleaned, words: wordTimings(in: cleaned, lineTime: time, lineEnd: endTime)))
+            lines.append(LyricLine(id: lines.count, time: time, endTime: endTime, text: cleaned, words: []))
         }
-        return finalizeOrder(lines)
+        return finalizeOrder(lines, mergeBilingual: true)
     }
+
+    // MARK: - TTML (Word-Synced when `<span>` timestamps exist; Line-Synced otherwise)
 
     private static func parseTTML(_ raw: String) -> [LyricLine] {
         var lines: [LyricLine] = []
@@ -396,45 +991,104 @@ enum LyricParser {
         }
         let ns = raw as NSString
         let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        let wordRegex = try? NSRegularExpression(pattern: #"<span\b([^>]*)>(.*?)</span>"#, options: [.dotMatchesLineSeparators, .caseInsensitive])
+
         for match in matches where match.numberOfRanges >= 3 {
             let attrs = ns.substring(with: match.range(at: 1))
             guard let beginStr = xmlAttr("begin", in: attrs) else { continue }
             let endStr = xmlAttr("end", in: attrs)
             let rawInner = ns.substring(with: match.range(at: 2))
-            let text = stripTags(rawInner).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
 
             let time = clockTime(beginStr)
             let endTime = endStr.map(clockTime)
             var words: [LyricWord] = []
-            let wordPattern = #"<span\b([^>]*)>(.*?)</span>"#
-            if let wordRegex = try? NSRegularExpression(pattern: wordPattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) {
+            var translationParts: [String] = []
+            var primaryInner = rawInner
+
+            if let wordRegex {
                 let innerNS = rawInner as NSString
                 let wordMatches = wordRegex.matches(in: rawInner, range: NSRange(location: 0, length: innerNS.length))
-                for wm in wordMatches where wm.numberOfRanges >= 3 {
+                for (wIdx, wm) in wordMatches.enumerated() where wm.numberOfRanges >= 3 {
                     let wAttrs = innerNS.substring(with: wm.range(at: 1))
-                    guard let wBegin = xmlAttr("begin", in: wAttrs) else { continue }
-                    let wEnd = xmlAttr("end", in: wAttrs).map(clockTime)
-                    let wText = stripTags(innerNS.substring(with: wm.range(at: 2))).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !wText.isEmpty {
-                        words.append(LyricWord(time: clockTime(wBegin), endTime: wEnd, text: wText))
+                    let wBody = stripTags(innerNS.substring(with: wm.range(at: 2))).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let role = xmlAttr("ttm:role", in: wAttrs)?.lowercased(), role.contains("translation") {
+                        if !wBody.isEmpty { translationParts.append(wBody) }
+                        primaryInner = primaryInner.replacingOccurrences(of: innerNS.substring(with: wm.range), with: "")
+                        continue
                     }
+                    guard let wBegin = xmlAttr("begin", in: wAttrs), !wBody.isEmpty else { continue }
+                    let wEnd = xmlAttr("end", in: wAttrs).map(clockTime)
+                    // Preserve whitespace that appeared immediately after `</span>` in TTML via trailingSpace!
+                    let afterLoc = wm.range.location + wm.range.length
+                    let hasTrailingSpace: Bool
+                    if afterLoc < innerNS.length && wIdx + 1 < wordMatches.count {
+                        let nextChar = innerNS.substring(with: NSRange(location: afterLoc, length: 1))
+                        hasTrailingSpace = nextChar.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+                    } else {
+                        hasTrailingSpace = false
+                    }
+                    words.append(LyricWord(time: clockTime(wBegin), endTime: wEnd, text: wBody, trailingSpace: hasTrailingSpace))
                 }
             }
-            if words.isEmpty {
-                words = wordTimings(in: text, lineTime: time, lineEnd: endTime)
-            }
-            lines.append(LyricLine(id: lines.count, time: time, endTime: endTime, text: text, words: words))
+
+            let text = words.isEmpty
+                ? stripTags(primaryInner).trimmingCharacters(in: .whitespacesAndNewlines)
+                : words.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let translation = translationParts.isEmpty ? nil : translationParts.joined(separator: " ")
+            // Keep `words` empty if TTML had no `<span begin=...>` so it renders purely line-synced!
+            lines.append(LyricLine(id: lines.count, time: time, endTime: endTime, text: text, words: words, translation: translation))
         }
-        return finalizeOrder(lines)
+        return finalizeOrder(lines, mergeBilingual: true)
     }
 
-    private static func finalizeOrder(_ raw: [LyricLine]) -> [LyricLine] {
+    // MARK: - Ordering, End-Time Resolution & Bilingual Merge
+
+    private static func makeWord(time: Double, endTime: Double?, rawToken: String) -> LyricWord? {
+        let hasTrailing = rawToken.last?.isWhitespace ?? false
+        let clean = rawToken.trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { return nil }
+        return LyricWord(time: time, endTime: endTime, text: clean, trailingSpace: hasTrailing)
+    }
+
+    private static func finalizeOrder(_ raw: [LyricLine], mergeBilingual: Bool) -> [LyricLine] {
         let sorted = raw.sorted { $0.time < $1.time }
-        return sorted.enumerated().map { idx, line in
-            let nextTime = idx + 1 < sorted.count ? sorted[idx + 1].time : (line.endTime ?? (line.time + 3.5))
-            let resolvedEnd = line.endTime ?? nextTime
-            return LyricLine(id: idx, time: line.time, endTime: resolvedEnd, text: line.text, words: line.words)
+        var merged: [LyricLine] = []
+        merged.reserveCapacity(sorted.count)
+
+        for line in sorted {
+            if mergeBilingual,
+               var prev = merged.last,
+               abs(prev.time - line.time) < 0.02,
+               prev.translation == nil,
+               prev.text != line.text,
+               line.words.isEmpty {
+                prev.translation = line.text
+                merged[merged.count - 1] = prev
+            } else {
+                merged.append(line)
+            }
+        }
+
+        return merged.enumerated().map { idx, line in
+            let nextTime = idx + 1 < merged.count ? merged[idx + 1].time : (line.endTime ?? (line.time + 3.5))
+            let resolvedEnd = line.endTime ?? max(line.time + 0.4, nextTime)
+            // Fill any missing word endTimes from the next word or line endTime for smooth karaoke sweep.
+            let resolvedWords: [LyricWord] = line.words.enumerated().map { wIdx, w in
+                if let existingEnd = w.endTime, existingEnd > w.time {
+                    return w
+                }
+                let fallbackEnd = wIdx + 1 < line.words.count ? line.words[wIdx + 1].time : resolvedEnd
+                return LyricWord(time: w.time, endTime: max(w.time + 0.08, fallbackEnd), text: w.text, trailingSpace: w.trailingSpace)
+            }
+            return LyricLine(
+                id: idx,
+                time: line.time,
+                endTime: resolvedEnd,
+                text: line.text,
+                words: resolvedWords,
+                translation: line.translation
+            )
         }
     }
 
@@ -451,22 +1105,11 @@ enum LyricParser {
     }
 
     private static func xmlAttr(_ name: String, in text: String) -> String? {
-        let pattern = #"\b"# + name + #"\s*=\s*["']([^"']+)["']"#
+        let pattern = #"(?:^|\s)"# + NSRegularExpression.escapedPattern(for: name) + #"\s*=\s*["']([^"']+)["']"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
         let ns = text as NSString
         guard let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges >= 2 else { return nil }
         return ns.substring(with: m.range(at: 1))
-    }
-
-    private static func wordTimings(in text: String, lineTime: Double, lineEnd: Double? = nil) -> [LyricWord] {
-        let parts = text.split(separator: " ").map(String.init)
-        guard parts.count > 1 else { return [] }
-        let span = max(0.8, (lineEnd ?? (lineTime + Double(parts.count) * 0.34)) - lineTime)
-        let step = span / Double(parts.count)
-        return parts.enumerated().map { index, word in
-            let t0 = lineTime + Double(index) * step
-            return LyricWord(time: t0, endTime: t0 + step, text: word)
-        }
     }
 
     private static func srtTime(_ raw: String) -> Double {
@@ -502,6 +1145,7 @@ enum LyricParser {
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
     }
 }
 

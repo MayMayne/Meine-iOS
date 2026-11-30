@@ -198,16 +198,16 @@ struct SheetFeedbackBanner: View {
     }
 }
 
-// MARK: - Progressive Reveal ("UI Hiện Dần") Motion System
+// MARK: - Progressive Reveal ("UI Hiện Dần") Motion System (Xyris-Inspired)
 
 enum MeineMotion {
-    static let revealCurve = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.48)
-    static let quickState = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.22)
+    static let revealCurve = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.56)
+    static let quickState = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.24)
     static let drawerSpring = Animation.spring(response: 0.38, dampingFraction: 0.86)
     static let reducedFade = Animation.easeOut(duration: 0.18)
 
     static func staggerDelay(for index: Int) -> Double {
-        min(Double(max(0, index)) * 0.045, 0.24)
+        min(Double(max(0, index)) * 0.055, 0.44)
     }
 }
 
@@ -221,9 +221,9 @@ struct ProgressiveRevealModifier: ViewModifier {
         let shown = active && revealed
         content
             .opacity(shown ? 1 : 0)
-            .offset(y: (shown || reduceMotion) ? 0 : 12)
-            .scaleEffect((shown || reduceMotion) ? 1.0 : 0.97, anchor: .top)
-            .blur(radius: (shown || reduceMotion) ? 0 : 3.5)
+            .offset(y: (shown || reduceMotion) ? 0 : 20)
+            .scaleEffect((shown || reduceMotion) ? 1.0 : 0.94, anchor: .top)
+            .blur(radius: (shown || reduceMotion) ? 0 : 6.5)
             .onAppear {
                 guard !revealed else { return }
                 let delay = reduceMotion ? 0 : MeineMotion.staggerDelay(for: index)
@@ -237,60 +237,73 @@ struct ProgressiveRevealModifier: ViewModifier {
     }
 }
 
-/// Scroll-linked progressive reveal ("UI hiện dần" as sections enter the viewport while scrolling, modeled after ai.xyris.space).
+/// Native iOS 18+ scroll-linked progressive reveal ("UI hiện dần" entering smoothly from the bottom edge like ai.xyris.space).
+/// Items settled anywhere inside the viewport (`.identity`) remain 100% sharp and opaque.
 struct ScrollRevealModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         let reduced = reduceMotion
-        content.visualEffect { view, proxy in
+        content.scrollTransition(.interactive(timingCurve: .easeOut), axis: .vertical) { view, phase in
             let opacity: Double
             let scale: CGFloat
             let offsetY: CGFloat
-            if reduced {
+            let blurRadius: CGFloat
+            if reduced || phase.isIdentity {
                 opacity = 1.0
                 scale = 1.0
                 offsetY = 0.0
-            } else if let bounds = proxy.bounds(of: .scrollView) {
-                let frame = proxy.frame(in: .scrollView)
-                let viewportH = max(bounds.height, 1)
-                if frame.maxY <= viewportH + 40 {
-                    opacity = 1.0
-                    scale = 1.0
-                    offsetY = 0.0
-                } else {
-                    let enterProgress = (viewportH - frame.minY) / (viewportH * 0.24)
-                    let clamped = min(max(enterProgress, 0.0), 1.0)
-                    let eased = 1.0 - pow(1.0 - clamped, 3.0)
-                    opacity = 0.25 + 0.75 * eased
-                    scale = CGFloat(0.965 + 0.035 * eased)
-                    offsetY = CGFloat((1.0 - eased) * 12.0)
-                }
+                blurRadius = 0.0
+            } else if phase == .bottomTrailing {
+                let p = min(max(phase.value, 0.0), 1.0)
+                opacity = 1.0 - p * 0.86
+                scale = CGFloat(1.0 - p * 0.08)
+                offsetY = CGFloat(p * 30.0)
+                blurRadius = CGFloat(p * 4.5)
             } else {
-                opacity = 1.0
-                scale = 1.0
-                offsetY = 0.0
+                let p = min(max(-phase.value, 0.0), 1.0)
+                opacity = 1.0 - p * 0.28
+                scale = CGFloat(1.0 - p * 0.03)
+                offsetY = CGFloat(-p * 6.0)
+                blurRadius = 0.0
             }
             return view
                 .opacity(opacity)
                 .scaleEffect(scale, anchor: .center)
                 .offset(y: offsetY)
+                .blur(radius: blurRadius)
         }
     }
 }
 
-/// Xyris-inspired monospace micro-eyebrow pill with subtle live status dot.
+/// Xyris-inspired monospace micro-eyebrow pill with subtle live pulsing status dot (`aiPulse`).
 struct XyrisEyebrowPill: View {
     var text: String
     var isLive: Bool = true
     var accent: Color = Color(hex: "#219EBC")
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
 
     var body: some View {
         HStack(spacing: 6) {
             if isLive {
-                Circle()
-                    .fill(Color.green)
-                    .frame(width: 6, height: 6)
+                ZStack {
+                    if !reduceMotion {
+                        Circle()
+                            .fill(Color.green.opacity(pulse ? 0.0 : 0.45))
+                            .frame(width: 12, height: 12)
+                            .scaleEffect(pulse ? 1.55 : 0.85)
+                    }
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                }
+                .onAppear {
+                    guard !reduceMotion else { return }
+                    withAnimation(.easeOut(duration: 1.8).repeatForever(autoreverses: false)) {
+                        pulse = true
+                    }
+                }
             }
             Text(text.uppercased())
                 .font(.system(.caption2, design: .monospaced).weight(.semibold))
@@ -520,13 +533,15 @@ struct CachedCoverImage: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
+                    .transition(.opacity)
             } else {
                 Image(systemName: fallbackSymbol)
-                    .font(.system(size: 30, weight: .light))
+                    .font(.system(size: 26, weight: .light))
                     .foregroundStyle(.white.opacity(0.90))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .animation(.easeOut(duration: 0.28), value: image != nil)
         .task(id: urlString) {
             await load()
         }

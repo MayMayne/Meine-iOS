@@ -169,6 +169,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var subtitleURL: String?
     var duration: Double?
     var artist: String?
+    var album: String?
     var seriesID: String?
     var episode: Int?
     var episodeTotal: Int?
@@ -194,6 +195,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         subtitleURL: String? = nil,
         duration: Double? = nil,
         artist: String? = nil,
+        album: String? = nil,
         seriesID: String? = nil,
         episode: Int? = nil,
         episodeTotal: Int? = nil
@@ -218,6 +220,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         self.subtitleURL = subtitleURL
         self.duration = duration
         self.artist = artist
+        self.album = album
         self.seriesID = seriesID
         self.episode = episode
         self.episodeTotal = episodeTotal
@@ -226,7 +229,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, title, subtitle, kind, symbol, streamURL, coverURL, rating, badge, tags, mirrors
         case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, subtitles, subtitleURL
-        case duration, artist, seriesID, episode, episodeTotal
+        case duration, artist, album, seriesID, episode, episodeTotal
     }
 
     init(from decoder: Decoder) throws {
@@ -251,6 +254,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         subtitleURL = try c.decodeIfPresent(String.self, forKey: .subtitleURL)
         duration = try c.decodeIfPresent(Double.self, forKey: .duration)
         artist = try c.decodeIfPresent(String.self, forKey: .artist)
+        album = try c.decodeIfPresent(String.self, forKey: .album)
         seriesID = try c.decodeIfPresent(String.self, forKey: .seriesID)
         episode = try c.decodeIfPresent(Int.self, forKey: .episode)
         episodeTotal = try c.decodeIfPresent(Int.self, forKey: .episodeTotal)
@@ -311,6 +315,8 @@ struct StoryAIContext: Codable, Hashable, Sendable {
     var glossary: [String: String]
     var glossaryEntries: [GlossaryEntry]
     var genrePrompt: String
+    var pronounRules: String
+    var storySynopsis: String
     var customPrompt: String
     var negative: [String]
 
@@ -319,6 +325,8 @@ struct StoryAIContext: Codable, Hashable, Sendable {
         glossary: [String: String] = [:],
         glossaryEntries: [GlossaryEntry] = [],
         genrePrompt: String = "",
+        pronounRules: String = "",
+        storySynopsis: String = "",
         customPrompt: String = "",
         negative: [String] = []
     ) {
@@ -326,12 +334,14 @@ struct StoryAIContext: Codable, Hashable, Sendable {
         self.glossary = glossary
         self.glossaryEntries = glossaryEntries
         self.genrePrompt = genrePrompt
+        self.pronounRules = pronounRules
+        self.storySynopsis = storySynopsis
         self.customPrompt = customPrompt
         self.negative = negative
     }
 
     private enum CodingKeys: String, CodingKey {
-        case storyID, glossary, glossaryEntries, genrePrompt, customPrompt, negative
+        case storyID, glossary, glossaryEntries, genrePrompt, pronounRules, storySynopsis, customPrompt, negative
     }
 
     init(from decoder: Decoder) throws {
@@ -340,6 +350,8 @@ struct StoryAIContext: Codable, Hashable, Sendable {
         glossary = try c.decodeIfPresent([String: String].self, forKey: .glossary) ?? [:]
         glossaryEntries = try c.decodeIfPresent([GlossaryEntry].self, forKey: .glossaryEntries) ?? []
         genrePrompt = try c.decodeIfPresent(String.self, forKey: .genrePrompt) ?? ""
+        pronounRules = try c.decodeIfPresent(String.self, forKey: .pronounRules) ?? ""
+        storySynopsis = try c.decodeIfPresent(String.self, forKey: .storySynopsis) ?? ""
         customPrompt = try c.decodeIfPresent(String.self, forKey: .customPrompt) ?? ""
         negative = try c.decodeIfPresent([String].self, forKey: .negative) ?? []
     }
@@ -354,7 +366,7 @@ struct StoryAIContext: Codable, Hashable, Sendable {
     }
 
     static func empty(storyID: String) -> StoryAIContext {
-        StoryAIContext(storyID: storyID, glossary: [:], glossaryEntries: [], genrePrompt: "", customPrompt: "", negative: [])
+        StoryAIContext(storyID: storyID)
     }
 }
 

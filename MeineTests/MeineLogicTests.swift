@@ -506,4 +506,147 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(repaired[0].coverURL, "https://drive.usercontent.google.com/download?id=COV1&export=download&confirm=t")
         XCTAssertEqual(repaired[0].subtitleURL, "https://drive.usercontent.google.com/download?id=SUB1&export=download&confirm=t")
     }
+
+    func testStandardLRCAndSRTAreLineSyncedNeverFakeWords() {
+        let lrc = """
+        [00:05.00]Mưa rơi ngoài hiên vắng
+        [00:05.00]Rain falls outside the quiet porch
+        [00:10.00]Gió thổi qua hàng cây
+        """
+        let res = LyricParser.parseWithMode(lrc)
+        XCTAssertEqual(res.format, .lrc)
+        XCTAssertEqual(res.syncMode, .lineSynced)
+        XCTAssertEqual(res.lines.count, 2, "Duplicate timestamp bilingual lines should merge into translation")
+        XCTAssertEqual(res.lines[0].text, "Mưa rơi ngoài hiên vắng")
+        XCTAssertEqual(res.lines[0].translation, "Rain falls outside the quiet porch")
+        XCTAssertTrue(res.lines.allSatisfy { $0.words.isEmpty }, "Standard LRC must NEVER fabricate fake word timings")
+
+        let srt = "1\n00:00:02,000 --> 00:00:05,000\nMột dòng phụ đề thuần câu\n"
+        let srtRes = LyricParser.parseWithMode(srt)
+        XCTAssertEqual(srtRes.format, .srt)
+        XCTAssertEqual(srtRes.syncMode, .lineSynced)
+        XCTAssertTrue(srtRes.lines.allSatisfy { $0.words.isEmpty })
+
+        let lineOnlyTTML = "<tt><body><div><p begin=\"00:01.00\" end=\"00:04.00\">Câu không có span từng chữ</p></div></body></tt>"
+        let ttmlRes = LyricParser.parseWithMode(lineOnlyTTML)
+        XCTAssertEqual(ttmlRes.format, .ttml)
+        XCTAssertEqual(ttmlRes.syncMode, .lineSynced)
+        XCTAssertTrue(ttmlRes.lines[0].words.isEmpty)
+    }
+
+    func testMultiFormatWordSyncedLyricsELRCYRCQRCKRCASSAndBinaryKRC() throws {
+        // 1) Enhanced LRC
+        let elrc = "[00:01.00]<00:01.00>Hello <00:01.45>world"
+        let elrcRes = LyricParser.parseWithMode(elrc)
+        XCTAssertEqual(elrcRes.format, .elrc)
+        XCTAssertEqual(elrcRes.syncMode, .wordSynced)
+        XCTAssertEqual(elrcRes.lines[0].words.count, 2)
+        XCTAssertEqual(elrcRes.lines[0].words[0].text, "Hello")
+        XCTAssertTrue(elrcRes.lines[0].words[0].trailingSpace)
+
+        // 2) NetEase YRC
+        let yrc = "[1000,2500](1000,400,0)Hello (1400,600,0)world"
+        let yrcRes = LyricParser.parseWithMode(yrc)
+        XCTAssertEqual(yrcRes.format, .yrc)
+        XCTAssertEqual(yrcRes.syncMode, .wordSynced)
+        XCTAssertEqual(yrcRes.lines[0].words.count, 2)
+        XCTAssertEqual(yrcRes.lines[0].words[0].time, 1.0, accuracy: 0.01)
+        XCTAssertEqual(yrcRes.lines[0].words[1].time, 1.4, accuracy: 0.01)
+
+        // 3) QQ Music QRC XML container
+        let qrcXML = #"<QrcInfos><Lyric_1 LyricContent="[2000,3000]Mưa (2000,400)rơi(2400,500)" /></QrcInfos>"#
+        let qrcRes = LyricParser.parseWithMode(qrcXML)
+        XCTAssertEqual(qrcRes.format, .qrc)
+        XCTAssertEqual(qrcRes.syncMode, .wordSynced)
+        XCTAssertEqual(qrcRes.lines[0].words.count, 2)
+        XCTAssertEqual(qrcRes.lines[0].words[0].text, "Mưa")
+        XCTAssertEqual(qrcRes.lines[0].words[1].text, "rơi")
+
+        // 4) Kugou KRC plaintext & binary `krc1` XOR+zlib decryption round-trip
+        let krcPlain = "[3000,2000]<0,500,0>Ánh <500,600,0>trăng"
+        let krcData = try XCTUnwrap(KRCBinaryDecoder.encodeBinaryKRC(krcPlain))
+        XCTAssertTrue(KRCBinaryDecoder.isBinaryKRC(krcData))
+        let krcRes = LyricParser.parseData(krcData, filenameHint: "song.krc")
+        XCTAssertEqual(krcRes.format, .krc)
+        XCTAssertEqual(krcRes.syncMode, .wordSynced)
+        XCTAssertEqual(krcRes.lines[0].words.count, 2)
+        XCTAssertEqual(krcRes.lines[0].words[0].time, 3.0, accuracy: 0.01)
+        XCTAssertEqual(krcRes.lines[0].words[1].time, 3.5, accuracy: 0.01)
+        XCTAssertEqual(krcRes.lines[0].text, "Ánh trăng")
+
+        // 5) ASS Karaoke vs Plain ASS
+        let assKaraoke = "[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}Xin {\\k70}chào"
+        let assKRes = LyricParser.parseWithMode(assKaraoke)
+        XCTAssertEqual(assKRes.format, .ass)
+        XCTAssertEqual(assKRes.syncMode, .wordSynced)
+        XCTAssertEqual(assKRes.lines[0].words.count, 2)
+        XCTAssertEqual(assKRes.lines[0].words[1].time, 1.5, accuracy: 0.01)
+
+        let assPlain = "[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Chỉ hiện theo câu"
+        let assPRes = LyricParser.parseWithMode(assPlain)
+        XCTAssertEqual(assPRes.format, .ass)
+        XCTAssertEqual(assPRes.syncMode, .lineSynced)
+        XCTAssertTrue(assPRes.lines[0].words.isEmpty)
+    }
+
+    func testAudioMetadataHTMLEntityRepairTrackPrefixAndWordSyncedPriority() {
+        XCTAssertEqual(
+            MediaFolderGrouper.decodeHTMLEntities("(S)TRONG &amp;amp; Rhymastic &#39;Live&#39;"),
+            "(S)TRONG & Rhymastic 'Live'"
+        )
+        XCTAssertEqual(MediaFolderGrouper.splitArtistAndTitle("01 Nxde").title, "Nxde")
+        XCTAssertEqual(MediaFolderGrouper.splitArtistAndTitle("0 AI NGHĨ").title, "0 AI NGHĨ")
+
+        let entries: [MediaFolderGrouper.RemoteFileEntry] = [
+            .init(id: "t1", filename: "(S)TRONG &amp; Rhymastic - 01 Rebound.m4a", url: "https://drive.usercontent.google.com/download?id=a1&export=download&confirm=t", mirrorURL: nil),
+            .init(id: "t2", filename: "(S)TRONG &amp; Rhymastic - 01 Rebound.lrc", url: "https://drive.usercontent.google.com/download?id=l1&export=download&confirm=t", mirrorURL: nil),
+            .init(id: "t3", filename: "(S)TRONG &amp; Rhymastic - 01 Rebound.yrc", url: "https://drive.usercontent.google.com/download?id=y1&export=download&confirm=t", mirrorURL: nil)
+        ]
+        let grouped = MediaFolderGrouper.group(entries: entries, seriesID: "gdrive-priority", sourceLabel: "Google Drive")
+        XCTAssertEqual(grouped.count, 1)
+        XCTAssertEqual(grouped[0].artist, "(S)TRONG & Rhymastic")
+        XCTAssertEqual(grouped[0].title, "Rebound")
+        XCTAssertEqual(grouped[0].lyricsURL, "https://drive.usercontent.google.com/download?id=y1&export=download&confirm=t", "Word-synced YRC must take priority over standard LRC")
+        XCTAssertTrue(grouped[0].tags.contains("YRC"))
+    }
+
+    func testNovelGenreLibraryAndFourLayerLiteraryPrompt() {
+        XCTAssertEqual(NovelGenreLibrary.all.count, 10)
+        for genre in NovelGenreLibrary.all {
+            XCTAssertFalse(genre.genrePrompt.isEmpty)
+            XCTAssertFalse(genre.pronounRules.isEmpty)
+            XCTAssertFalse(genre.summary.isEmpty)
+            XCTAssertFalse(genre.negative.isEmpty)
+        }
+        let ctx = StoryAIContext(
+            storyID: "tien-hiep-1",
+            glossary: [:],
+            glossaryEntries: [GlossaryEntry(original: "韩立", translated: "Hàn Lập", pronoun: "Tại hạ – Đạo hữu")],
+            genrePrompt: NovelGenreLibrary.all[0].genrePrompt,
+            pronounRules: NovelGenreLibrary.all[0].pronounRules,
+            storySynopsis: "Thế giới tu chân thất đại tông môn.",
+            customPrompt: "Giữ âm Hán-Việt cho công pháp.",
+            negative: ["tiếng lóng mạng"]
+        )
+        let prompt = AIRequestBuilder.systemPrompt(for: ctx, previousContext: "Hàn Lập thu hồi Thanh Trúc Phong Vân Kiếm.")
+        XCTAssertTrue(prompt.contains("LỚP 1"))
+        XCTAssertTrue(prompt.contains("Hàn Lập"))
+        XCTAssertTrue(prompt.contains("LỚP 2"))
+        XCTAssertTrue(prompt.contains("Đạo hữu"))
+        XCTAssertTrue(prompt.contains("LỚP 3"))
+        XCTAssertTrue(prompt.contains("thất đại tông môn"))
+        XCTAssertTrue(prompt.contains("Thanh Trúc Phong Vân Kiếm"))
+        XCTAssertTrue(prompt.contains("LỚP 4"))
+        XCTAssertTrue(prompt.contains("tiếng lóng mạng"))
+    }
+
+    func testAudioSpatialAndVarispeedPresets() {
+        XCTAssertEqual(SpatialAudioMode.allCases.count, 3)
+        XCTAssertEqual(AudioSpeedPreset.allCases.count, 5)
+        XCTAssertEqual(AudioSpeedPreset.slowedReverb.varispeedRate, 0.85, accuracy: 0.001)
+        XCTAssertGreaterThan(AudioSpeedPreset.slowedReverb.extraReverbWetDry, 0)
+        XCTAssertTrue(AudioSpeedPreset.slowedReverb.requiresLocalEngineDSP)
+        XCTAssertEqual(AudioSpeedPreset.normal.varispeedRate, 1.0, accuracy: 0.001)
+        XCTAssertEqual(AudioSpeedPreset.nightcore.varispeedRate, 1.28, accuracy: 0.001)
+    }
 }

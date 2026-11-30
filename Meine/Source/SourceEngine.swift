@@ -384,12 +384,27 @@ enum SimpleYAMLConverter {
     }
 }
 
-/// Pairs media entries with sidecar lyrics (`.lrc`, `.ttml`), subtitles (`.srt`, `.ass`, `.vtt`),
-/// and cover artwork (`.jpg`, `.png`, `.webp`) so sidecar files never appear as standalone cards.
+/// Pairs media entries with sidecar lyrics (`.lrc`, `.elrc`, `.yrc`, `.krc`, `.qrc`, `.ttml`),
+/// subtitles (`.srt`, `.ass`, `.vtt`), and cover artwork (`.jpg`, `.png`, `.webp`)
+/// so sidecar files never appear as standalone cards.
 enum MediaFolderGrouper {
-    static let lyricSidecarExts: Set<String> = ["lrc", "ttml", "elrc", "krc"]
+    static let lyricSidecarExts: Set<String> = ["lrc", "elrc", "ttml", "yrc", "krc", "qrc"]
     static let subtitleSidecarExts: Set<String> = ["srt", "ass", "ssa", "vtt"]
     static let coverSidecarExts: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
+
+    /// Priority rank when multiple lyric files exist for the same track (word-synced formats outrank plain LRC).
+    private static func lyricFormatPriority(_ ext: String) -> Int {
+        switch ext.lowercased() {
+        case "ttml": return 6
+        case "yrc": return 5
+        case "qrc": return 5
+        case "krc": return 5
+        case "elrc": return 4
+        case "lrc": return 3
+        case "ass": return 2
+        default: return 1
+        }
+    }
 
     struct RemoteFileEntry: Sendable, Hashable {
         var id: String
@@ -417,18 +432,32 @@ enum MediaFolderGrouper {
             .lowercased()
     }
 
-    /// Secondary stem with leading track numbers stripped ("01 - Song" -> "song") for fuzzy sidecar match.
+    /// Secondary stem with leading track numbers stripped ("01 - Song" / "01 Nxde" -> "song" / "nxde") for fuzzy sidecar match.
     static func strippedTrackPrefixStem(_ stem: String) -> String {
-        stem.replacingOccurrences(of: #"^\d{1,3}[\s._–—-]+"#, with: "", options: .regularExpression)
+        // Match either "01 - Title" / "1. Title" or two-digit "01 Title" (preserving single-digit titles like "0 ai nghĩ")
+        let withSep = stem.replacingOccurrences(of: #"^\d{1,3}[\s]*[._–—-]+[\s]*"#, with: "", options: .regularExpression)
+        if withSep != stem {
+            return withSep.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return stem.replacingOccurrences(of: #"^\d{2,3}\s+"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func stripTwoDigitTrackPrefix(_ text: String) -> String {
+        let stripped = text.replacingOccurrences(
+            of: #"^\d{2,3}(?:[\s]*[._–—-]+[\s]*|\s+)"#,
+            with: "",
+            options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? text : stripped
+    }
+
     static func splitArtistAndTitle(_ rawBase: String) -> (artist: String?, title: String) {
-        let clean = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decoded = decodeHTMLEntities(rawBase).trimmingCharacters(in: .whitespacesAndNewlines)
         for sep in [" – ", " — ", " - "] {
-            if let range = clean.range(of: sep) {
-                let left = String(clean[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let right = String(clean[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let range = decoded.range(of: sep) {
+                let left = String(decoded[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = stripTwoDigitTrackPrefix(String(decoded[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines))
                 if !left.isEmpty, !right.isEmpty, left.count <= 60 {
                     // Avoid mistaking numeric track prefix ("01 - Song") for artist
                     if left.allSatisfy({ $0.isNumber || $0 == "." }) {
@@ -438,30 +467,36 @@ enum MediaFolderGrouper {
                 }
             }
         }
-        return (nil, clean)
+        // Strip leading two-digit album track number ("01 Nxde" -> "Nxde") without touching single-digit titles like "0 AI NGHĨ"
+        return (nil, stripTwoDigitTrackPrefix(decoded))
     }
 
     static func decodeHTMLEntities(_ text: String) -> String {
         var out = text
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-        if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
-            let matches = regex.matches(in: out, range: NSRange(location: 0, length: (out as NSString).length)).reversed()
-            for match in matches where match.numberOfRanges >= 2 {
-                let ns = out as NSString
-                let codeStr = ns.substring(with: match.range(at: 1))
-                let scalarVal: UInt32? = codeStr.lowercased().hasPrefix("x")
-                    ? UInt32(codeStr.dropFirst(), radix: 16)
-                    : UInt32(codeStr, radix: 10)
-                if let val = scalarVal, let scalar = UnicodeScalar(val) {
-                    out = ns.replacingCharacters(in: match.range, with: String(Character(scalar)))
+        for _ in 0..<3 {
+            let before = out
+            out = out
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .replacingOccurrences(of: "&quot;", with: "\"")
+                .replacingOccurrences(of: "&#39;", with: "'")
+                .replacingOccurrences(of: "&apos;", with: "'")
+                .replacingOccurrences(of: "&lt;", with: "<")
+                .replacingOccurrences(of: "&gt;", with: ">")
+                .replacingOccurrences(of: "&nbsp;", with: " ")
+            if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
+                let matches = regex.matches(in: out, range: NSRange(location: 0, length: (out as NSString).length)).reversed()
+                for match in matches where match.numberOfRanges >= 2 {
+                    let ns = out as NSString
+                    let codeStr = ns.substring(with: match.range(at: 1))
+                    let scalarVal: UInt32? = codeStr.lowercased().hasPrefix("x")
+                        ? UInt32(codeStr.dropFirst(), radix: 16)
+                        : UInt32(codeStr, radix: 10)
+                    if let val = scalarVal, let scalar = UnicodeScalar(val) {
+                        out = ns.replacingCharacters(in: match.range, with: String(Character(scalar)))
+                    }
                 }
             }
+            if out == before { break }
         }
         return out
     }
@@ -471,27 +506,41 @@ enum MediaFolderGrouper {
         seriesID: String,
         sourceLabel: String
     ) -> [CatalogItem] {
-        var lyricByStem: [String: RemoteFileEntry] = [:]
-        var lyricByStripped: [String: RemoteFileEntry] = [:]
-        var subByStem: [String: RemoteFileEntry] = [:]
-        var subByStripped: [String: RemoteFileEntry] = [:]
+        var lyricByStem: [String: (entry: RemoteFileEntry, ext: String)] = [:]
+        var lyricByStripped: [String: (entry: RemoteFileEntry, ext: String)] = [:]
+        var subByStem: [String: (entry: RemoteFileEntry, ext: String)] = [:]
+        var subByStripped: [String: (entry: RemoteFileEntry, ext: String)] = [:]
         var coverByStem: [String: RemoteFileEntry] = [:]
         var folderCover: RemoteFileEntry?
         var primaries: [(entry: RemoteFileEntry, ext: String, kind: MediaKind)] = []
 
-        for entry in entries {
+        func insertPreferred(
+            _ map: inout [String: (entry: RemoteFileEntry, ext: String)],
+            key: String,
+            entry: RemoteFileEntry,
+            ext: String
+        ) {
+            if let existing = map[key], lyricFormatPriority(existing.ext) > lyricFormatPriority(ext) {
+                return
+            }
+            map[key] = (entry, ext)
+        }
+
+        for rawEntry in entries {
+            var entry = rawEntry
+            entry.filename = decodeHTMLEntities(rawEntry.filename)
             let ext = (entry.filename as NSString).pathExtension.lowercased()
             let stem = normalizedStem(entry.filename)
             let stripped = strippedTrackPrefixStem(stem)
 
             if lyricSidecarExts.contains(ext) {
-                lyricByStem[stem] = entry
-                if !stripped.isEmpty { lyricByStripped[stripped] = entry }
+                insertPreferred(&lyricByStem, key: stem, entry: entry, ext: ext)
+                if !stripped.isEmpty { insertPreferred(&lyricByStripped, key: stripped, entry: entry, ext: ext) }
                 continue
             }
             if subtitleSidecarExts.contains(ext) {
-                subByStem[stem] = entry
-                if !stripped.isEmpty { subByStripped[stripped] = entry }
+                insertPreferred(&subByStem, key: stem, entry: entry, ext: ext)
+                if !stripped.isEmpty { insertPreferred(&subByStripped, key: stripped, entry: entry, ext: ext) }
                 continue
             }
             if coverSidecarExts.contains(ext) {
@@ -554,7 +603,10 @@ enum MediaFolderGrouper {
             let matchedCover = coverByStem[stem] ?? folderCover
 
             var tags: [String] = [row.kind.accessibilityName]
-            if matchedLyric != nil { tags.append("LRC") }
+            if let ml = matchedLyric {
+                let tag = ml.ext.uppercased()
+                tags.append(tag.isEmpty ? "LRC" : tag)
+            }
             if matchedSub != nil { tags.append("SUB") }
 
             var artist: String? = nil
@@ -570,7 +622,7 @@ enum MediaFolderGrouper {
                 let split = splitArtistAndTitle(base)
                 artist = split.artist
                 cleanTitle = split.title
-                subtitle = split.artist ?? (matchedLyric != nil ? "Có lời đồng bộ · \(row.ext.uppercased())" : row.ext.uppercased())
+                subtitle = split.artist ?? (matchedLyric != nil ? "Có lời · \(row.ext.uppercased())" : row.ext.uppercased())
             } else if row.kind == .cinema {
                 let parsed = LocalFolderScanner.parseFilename(row.entry.filename)
                 cleanTitle = parsed.title
@@ -589,8 +641,8 @@ enum MediaFolderGrouper {
                 badge: row.ext.isEmpty ? "DRIVE" : row.ext.uppercased(),
                 tags: tags,
                 mirrors: row.entry.mirrorURL.map { [$0] } ?? [],
-                lyricsURL: matchedLyric?.url,
-                subtitleURL: matchedSub?.url,
+                lyricsURL: matchedLyric?.entry.url,
+                subtitleURL: matchedSub?.entry.url,
                 artist: artist,
                 seriesID: row.kind == .music ? "\(seriesID)-music" : seriesID,
                 episode: ep,
@@ -599,28 +651,29 @@ enum MediaFolderGrouper {
         }
     }
 
-    /// Repairs previously persisted Google Drive catalogs where `.lrc`/`.srt` files were erroneously stored as separate items
-    /// and upgrades legacy `drive.google.com/uc` URLs to fast direct `drive.usercontent.google.com` links.
+    /// Repairs previously persisted Google Drive catalogs where `.lrc`/`.yrc`/`.krc`/`.qrc`/`.srt` files were erroneously stored as separate items,
+    /// cleans HTML entities (`&amp;` -> `&`) and 2-digit track prefixes, and upgrades legacy `drive.google.com/uc` URLs.
     static func repairLegacyCatalog(_ catalog: [CatalogItem], sourceID: String) -> [CatalogItem] {
-        var lyricByStem: [String: String] = [:]
-        var subByStem: [String: String] = [:]
+        var lyricByStem: [String: (url: String, ext: String)] = [:]
+        var subByStem: [String: (url: String, ext: String)] = [:]
         var primaries: [CatalogItem] = []
 
         for item in catalog {
             let badgeLower = (item.badge ?? "").lowercased()
-            let stem = normalizedStem(item.title + "." + (badgeLower.isEmpty ? "bin" : badgeLower))
+            let decodedTitle = decodeHTMLEntities(item.title)
+            let stem = normalizedStem(decodedTitle + "." + (badgeLower.isEmpty ? "bin" : badgeLower))
             if lyricSidecarExts.contains(badgeLower), let url = item.streamURL {
                 let upgraded = upgradeDriveURL(url)
-                lyricByStem[stem] = upgraded
+                lyricByStem[stem] = (upgraded, badgeLower)
                 let stripped = strippedTrackPrefixStem(stem)
-                if !stripped.isEmpty { lyricByStem[stripped] = upgraded }
+                if !stripped.isEmpty { lyricByStem[stripped] = (upgraded, badgeLower) }
                 continue
             }
             if subtitleSidecarExts.contains(badgeLower), let url = item.streamURL {
                 let upgraded = upgradeDriveURL(url)
-                subByStem[stem] = upgraded
+                subByStem[stem] = (upgraded, badgeLower)
                 let stripped = strippedTrackPrefixStem(stem)
-                if !stripped.isEmpty { subByStem[stripped] = upgraded }
+                if !stripped.isEmpty { subByStem[stripped] = (upgraded, badgeLower) }
                 continue
             }
             primaries.append(item)
@@ -631,6 +684,11 @@ enum MediaFolderGrouper {
 
         return primaries.map { raw in
             var item = raw
+            item.title = decodeHTMLEntities(item.title)
+            item.subtitle = decodeHTMLEntities(item.subtitle)
+            if let art = item.artist { item.artist = decodeHTMLEntities(art) }
+            if let alb = item.album { item.album = decodeHTMLEntities(alb) }
+
             if let u = item.streamURL {
                 let upgraded = upgradeDriveURL(u)
                 if upgraded != u {
@@ -653,27 +711,30 @@ enum MediaFolderGrouper {
                 mIdx += 1
                 if item.lyricsURL == nil,
                    let matched = lyricByStem[stem] ?? lyricByStem[stripped] ?? subByStem[stem] ?? subByStem[stripped] {
-                    item.lyricsURL = matched
-                    if !item.tags.contains("LRC") { item.tags.append("LRC") }
+                    item.lyricsURL = matched.url
+                    let tag = matched.ext.uppercased()
+                    if !item.tags.contains(tag) { item.tags.append(tag) }
                 }
                 if item.seriesID == nil {
                     item.seriesID = "\(sourceID)-music"
                     item.episode = mIdx
                     item.episodeTotal = musicCount
                 }
-                if item.artist == nil && item.subtitle.contains("Google Drive Public") {
-                    let split = splitArtistAndTitle(item.title)
-                    if let art = split.artist {
-                        item.artist = art
-                        item.title = split.title
-                        item.subtitle = art
-                    } else {
-                        item.subtitle = item.lyricsURL != nil ? "Có lời đồng bộ · \(item.badge ?? "AUDIO")" : (item.badge ?? "AUDIO")
-                    }
+                // Strip leading 2-digit track numbers ("01 Nxde" -> "Nxde") when artist isn't populated yet
+                let split = splitArtistAndTitle(item.title)
+                if item.artist == nil, let art = split.artist {
+                    item.artist = art
+                    item.title = split.title
+                    item.subtitle = art
+                } else if split.title != item.title && split.artist == nil {
+                    item.title = split.title
+                }
+                if item.subtitle.contains("Google Drive Public") {
+                    item.subtitle = item.artist ?? (item.lyricsURL != nil ? "Có lời · \(item.badge ?? "AUDIO")" : (item.badge ?? "AUDIO"))
                 }
             } else if item.kind == .cinema, item.subtitleURL == nil,
                       let matched = subByStem[stem] ?? subByStem[stripped] {
-                item.subtitleURL = matched
+                item.subtitleURL = matched.url
             }
             return item
         }

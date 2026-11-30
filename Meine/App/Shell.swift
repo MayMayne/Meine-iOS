@@ -334,15 +334,6 @@ struct HomeView: View {
                             if !searchExpanded { query = "" }
                         }
                     }
-                    if app.isMergedHome {
-                        IconButton(systemName: "square.grid.2x2.fill", tooltip: "Chọn Template & nguồn gộp", isActive: true) {
-                            showMergedConfig = true
-                        }
-                    } else if let activeSource = app.selectedHomeSource {
-                        IconButton(systemName: "slider.horizontal.3", tooltip: "Thiết kế giao diện nguồn \(activeSource.name)") {
-                            designStudioSource = activeSource
-                        }
-                    }
                     IconButton(systemName: "paintpalette", tooltip: "Ma trận 12 màu HSB") {
                         showThemeDrawer = true
                     }
@@ -358,6 +349,11 @@ struct HomeView: View {
             .contextualDrawer(isPresented: $showThemeDrawer) { homeThemeDrawer }
             .contextualDrawer(isPresented: $showFilterSheet) { filterDrawer }
             .task { await app.refreshSourceETags() }
+            .task(id: app.selectedHomeSource?.id) {
+                if let active = app.selectedHomeSource, active.catalog.contains(where: { $0.kind == .music }) {
+                    app.harvestMetadataForSource(active.id)
+                }
+            }
         }
     }
 
@@ -380,6 +376,9 @@ struct HomeView: View {
                             activeFilterTags.removeAll()
                         }
                         app.persistSoon()
+                        if src.catalog.contains(where: { $0.kind == .music }) {
+                            app.harvestMetadataForSource(src.id)
+                        }
                     } label: {
                         HStack(spacing: 7) {
                             Image(systemName: sym)
@@ -467,7 +466,7 @@ struct HomeView: View {
                     }
                 )
             } else {
-                // Dedicated source identity banner (customizable via SourceDesignStudio or manifest JSON)
+                // Dedicated source cover page with extracted album-art mosaic, artist & duration stats, and ambient Xyris glow
                 isolatedSourceHeader(source, accent: accent, musicItems: musicItems)
                     .progressiveReveal(index: 1)
 
@@ -496,6 +495,7 @@ struct HomeView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .progressiveReveal(index: min(idx + 2, 10))
                             .scrollReveal()
                         }
                     }
@@ -505,6 +505,7 @@ struct HomeView: View {
                             entries: Array(filtered.prefix(6)).map { (source, $0) },
                             showSourceBadge: false
                         )
+                        .progressiveReveal(index: 2)
                         XyrisSectionHeader(
                             indexLabel: "[01]",
                             title: "Toàn bộ danh mục",
@@ -513,6 +514,7 @@ struct HomeView: View {
                             ink: app.theme.inkColor,
                             secondaryInk: app.theme.secondaryInkColor
                         )
+                        .progressiveReveal(index: 3)
                         sourceMediaGrid(source: source, items: filtered, columns: sizeClass == .regular ? 4 : 2)
                     }
                 } else {
@@ -525,22 +527,47 @@ struct HomeView: View {
     }
 
     private func isolatedSourceHeader(_ source: SourceManifest, accent: Color, musicItems: [CatalogItem]) -> some View {
-        let lrcCount = musicItems.filter { $0.lyrics != nil || $0.lyricsURL != nil }.count
+        let lyricTags: Set<String> = ["LRC", "ELRC", "TTML", "YRC", "KRC", "QRC", "LYRIC"]
+        let lrcCount = musicItems.filter { item in
+            item.lyrics != nil || item.lyricsURL != nil || item.tags.contains { lyricTags.contains($0.uppercased()) }
+        }.count
+        let totalSeconds = musicItems.compactMap(\.duration).reduce(0, +)
+        let durationMinutes = Int((totalSeconds / 60.0).rounded())
+        let harvestedCovers: [String] = {
+            var seen: Set<String> = []
+            var out: [String] = []
+            for c in source.catalog.compactMap(\.coverURL) where !c.isEmpty && seen.insert(c).inserted {
+                out.append(c)
+                if out.count >= 4 { break }
+            }
+            return out
+        }()
+        let distinctArtists: [String] = {
+            var seen: Set<String> = []
+            var out: [String] = []
+            for a in musicItems.compactMap(\.artist).map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            where !a.isEmpty && seen.insert(a.lowercased()).inserted {
+                out.append(a)
+                if out.count >= 4 { break }
+            }
+            return out
+        }()
         let eyebrowText = source.design?.eyebrow
             ?? (musicItems.isEmpty
                 ? "\(source.catalog.count) MỤC · NGUỒN RIÊNG"
-                : "\(musicItems.count) BÀI HÁT\(lrcCount > 0 ? " · \(lrcCount) CÓ LRC" : "")")
+                : "\(musicItems.count) BÀI HÁT\(lrcCount > 0 ? " · \(lrcCount) CÓ LỜI" : "")\(durationMinutes > 0 ? " · \(durationMinutes) PHÚT" : "")")
         let titleFont: Font = {
             switch source.design?.fontStyle {
-            case "cleanSans": return .title2.weight(.bold)
-            case "rounded": return .system(.title2, design: .rounded).weight(.bold)
-            case "monoTech": return .system(.title3, design: .monospaced).weight(.semibold)
-            default: return .system(.title2, design: .serif).weight(.medium)
+            case "cleanSans": return .title3.weight(.bold)
+            case "rounded": return .system(.title3, design: .rounded).weight(.bold)
+            case "monoTech": return .system(.headline, design: .monospaced).weight(.semibold)
+            default: return .system(.title3, design: .serif).weight(.medium)
             }
         }()
         let accentInk = Color.contrastingInk(forHex: source.design?.accentHex)
+        let corner = CGFloat(source.design?.cornerRadius ?? 24)
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 6) {
                 XyrisEyebrowPill(text: eyebrowText, isLive: true, accent: accent)
                 Spacer()
@@ -587,10 +614,34 @@ struct HomeView: View {
                 .accessibilityLabel("Tùy biến thiết kế nguồn")
             }
 
-            if let tagline = source.design?.tagline, !tagline.isEmpty {
-                Text(tagline)
-                    .font(titleFont)
-                    .foregroundStyle(app.theme.inkColor)
+            // Cover Art Mosaic + Harvested Metadata Summary on the Source Cover Page
+            HStack(alignment: .center, spacing: 14) {
+                sourceCoverMosaic(covers: harvestedCovers, accent: accent, fallbackSymbol: source.design?.iconSymbol ?? (musicItems.isEmpty ? "square.stack.3d.up" : "music.note"))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(source.design?.tagline?.isEmpty == false ? (source.design?.tagline ?? source.name) : source.name)
+                        .font(titleFont)
+                        .foregroundStyle(app.theme.inkColor)
+                        .lineLimit(2)
+
+                    if !distinctArtists.isEmpty {
+                        Text(distinctArtists.joined(separator: ", "))
+                            .font(.caption)
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .lineLimit(1)
+                    }
+
+                    let metaLine: String = {
+                        var parts: [String] = ["\(source.catalog.count) mục"]
+                        if lrcCount > 0 { parts.append("\(lrcCount) có lời") }
+                        if durationMinutes > 0 { parts.append("\(durationMinutes) phút") }
+                        return parts.joined(separator: " · ")
+                    }()
+                    Text(metaLine)
+                        .font(.system(.caption2, design: .monospaced).weight(.medium))
+                        .foregroundStyle(accent)
+                }
+                Spacer(minLength: 0)
             }
 
             if let firstSong = musicItems.first {
@@ -634,7 +685,65 @@ struct HomeView: View {
             }
         }
         .padding(16)
-        .liquidGlassCard(cornerRadius: CGFloat(source.design?.cornerRadius ?? 24), border: accent.opacity(0.20))
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(
+                        RadialGradient(
+                            colors: [accent.opacity(0.20), accent.opacity(0.04), Color.clear],
+                            center: .topLeading,
+                            startRadius: 10,
+                            endRadius: 240
+                        )
+                    )
+            }
+        }
+        .liquidGlassCard(cornerRadius: corner, border: accent.opacity(0.22))
+    }
+
+    @ViewBuilder
+    private func sourceCoverMosaic(covers: [String], accent: Color, fallbackSymbol: String) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [accent.opacity(0.85), accent.opacity(0.45)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            if covers.count >= 4 {
+                VStack(spacing: 1.5) {
+                    HStack(spacing: 1.5) {
+                        CachedCoverImage(urlString: covers[0], fallbackSymbol: fallbackSymbol)
+                            .frame(width: 31, height: 31).clipped()
+                        CachedCoverImage(urlString: covers[1], fallbackSymbol: fallbackSymbol)
+                            .frame(width: 31, height: 31).clipped()
+                    }
+                    HStack(spacing: 1.5) {
+                        CachedCoverImage(urlString: covers[2], fallbackSymbol: fallbackSymbol)
+                            .frame(width: 31, height: 31).clipped()
+                        CachedCoverImage(urlString: covers[3], fallbackSymbol: fallbackSymbol)
+                            .frame(width: 31, height: 31).clipped()
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else if let first = covers.first {
+                CachedCoverImage(urlString: first, fallbackSymbol: fallbackSymbol)
+                    .frame(width: 64, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else {
+                Image(systemName: fallbackSymbol)
+                    .font(.title2.weight(.light))
+                    .foregroundStyle(.white.opacity(0.92))
+            }
+        }
+        .frame(width: 64, height: 64)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
+        )
+        .shadow(color: accent.opacity(0.22), radius: 10, y: 4)
     }
 
     private func sourceMediaGrid(source: SourceManifest, items: [CatalogItem], columns: Int) -> some View {
@@ -644,6 +753,7 @@ struct HomeView: View {
                     MediaCard(sourceID: source.id, item: item, design: source.design, sourceNameBadge: nil)
                 }
                 .buttonStyle(.plain)
+                .progressiveReveal(index: min(idx + 2, 10))
                 .scrollReveal()
             }
         }
@@ -787,28 +897,33 @@ struct HomeView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .progressiveReveal(index: min(idx + 1, 9))
                         .scrollReveal()
                     }
                 }
+                .id("catalog-\(mergedKindFilter?.rawValue ?? "all")")
 
             case .gallery:
                 // Template 3: Unified Visual Grid with source badges
                 let cols = sizeClass == .regular ? 4 : 2
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
-                    ForEach(Array(mergedPairs.enumerated()), id: \.offset) { _, pair in
+                    ForEach(Array(mergedPairs.enumerated()), id: \.offset) { idx, pair in
                         NavigationLink(value: Route.item(pair.0.id.rawValue, pair.1.id)) {
                             MediaCard(sourceID: pair.0.id, item: pair.1, design: nil, sourceNameBadge: pair.0.name)
                         }
                         .buttonStyle(.plain)
+                        .progressiveReveal(index: min(idx + 1, 9))
                         .scrollReveal()
                     }
                 }
+                .id("gallery-\(mergedKindFilter?.rawValue ?? "all")")
 
             case .editorial:
                 // Template 4: Xyris Editorial Showcase (3D Card Deck + grouped MediaKind sections)
                 VStack(alignment: .leading, spacing: 20) {
                     if !mergedPairs.isEmpty {
                         XyrisCardDeck(entries: Array(mergedPairs.prefix(8)), showSourceBadge: true)
+                            .progressiveReveal(index: 1)
                     }
                     ForEach(Array(MediaKind.allCases.enumerated()), id: \.element.id) { idx, kind in
                         let rows = mergedPairs.filter { $0.1.kind == kind }
@@ -849,10 +964,12 @@ struct HomeView: View {
                                     }
                                 }
                             }
+                            .progressiveReveal(index: min(idx + 2, 8))
                             .scrollReveal()
                         }
                     }
                 }
+                .id("editorial-\(mergedKindFilter?.rawValue ?? "all")")
             }
         }
     }
@@ -1147,14 +1264,40 @@ struct TrackRowView: View {
     var accent: Color
     var sourceNameBadge: String?
 
+    private var lyricBadge: String? {
+        let known: [String] = ["TTML", "YRC", "KRC", "QRC", "ELRC", "LRC", "ASS", "SRT", "LYRIC"]
+        if let found = item.tags.first(where: { known.contains($0.uppercased()) }) {
+            return found.uppercased()
+        }
+        if let rawURL = item.lyricsURL, let fmt = LyricParser.formatFromFilename(rawURL) {
+            return fmt.badge
+        }
+        if item.lyrics != nil || item.lyricsURL != nil {
+            return "LRC"
+        }
+        return nil
+    }
+
+    private var subtitleLine: String {
+        switch (item.artist, item.album) {
+        case let (a?, al?) where !a.isEmpty && !al.isEmpty && a.lowercased() != al.lowercased():
+            return "\(a) · \(al)"
+        case let (a?, _) where !a.isEmpty:
+            return a
+        case let (_, al?) where !al.isEmpty:
+            return al
+        default:
+            return item.subtitle
+        }
+    }
+
     var body: some View {
         let isNowPlaying = app.activeAudioSourceID == sourceID && app.activeAudioItem?.id == item.id
-        let hasLyrics = item.lyrics != nil || item.lyricsURL != nil
         let palette = ArtworkColorExtractor.deterministicPalette(for: item.title + item.id)
 
         HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: [palette.first ?? accent, (palette.dropFirst().first ?? accent).opacity(0.75)],
@@ -1164,14 +1307,26 @@ struct TrackRowView: View {
                     )
                 if item.coverURL != nil {
                     CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .frame(width: 50, height: 50)
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    if isNowPlaying {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .fill(.black.opacity(0.36))
+                        Image(systemName: "waveform")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                    }
                 } else {
                     Image(systemName: isNowPlaying ? "waveform" : item.symbol)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                 }
             }
-            .frame(width: 46, height: 46)
+            .frame(width: 50, height: 50)
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
@@ -1188,7 +1343,7 @@ struct TrackRowView: View {
                             .padding(.vertical, 2)
                             .background(accent.opacity(0.14), in: Capsule())
                     }
-                    Text(item.artist ?? item.subtitle)
+                    Text(subtitleLine)
                         .font(.caption)
                         .foregroundStyle(app.theme.secondaryInkColor)
                         .lineLimit(1)
@@ -1197,29 +1352,41 @@ struct TrackRowView: View {
 
             Spacer(minLength: 6)
 
-            HStack(spacing: 5) {
-                if hasLyrics {
-                    Text("LRC")
-                        .font(.system(.caption2, design: .monospaced).weight(.bold))
-                        .foregroundStyle(accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(accent.opacity(0.14), in: Capsule())
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(spacing: 4) {
+                    if let lTag = lyricBadge {
+                        Text(lTag)
+                            .font(.system(.caption2, design: .monospaced).weight(.bold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(accent.opacity(0.14), in: Capsule())
+                    }
+                    if let badge = item.badge, !badge.isEmpty {
+                        Text(badge)
+                            .font(.system(.caption2, design: .monospaced).weight(.medium))
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(app.theme.elevatedSurfaceColor, in: Capsule())
+                    }
                 }
-                if let badge = item.badge, !badge.isEmpty {
-                    Text(badge)
-                        .font(.system(.caption2, design: .monospaced).weight(.medium))
-                        .foregroundStyle(app.theme.secondaryInkColor)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(app.theme.elevatedSurfaceColor, in: Capsule())
+                if let dur = item.duration, dur > 1 {
+                    Text(TimeCodes.format(dur))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(app.theme.secondaryInkColor.opacity(0.85))
                 }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .liquidGlassCard(cornerRadius: 18, border: isNowPlaying ? accent.opacity(0.42) : app.theme.hairlineBorderColor)
+        .liquidGlassCard(cornerRadius: 18, border: isNowPlaying ? accent.opacity(0.45) : app.theme.hairlineBorderColor)
         .accessibilityElement(children: .combine)
+        .task(id: item.id) {
+            if item.kind == .music && (item.coverURL == nil || item.duration == nil) {
+                await app.harvestMetadataForItem(sourceID: sourceID, itemID: item.id)
+            }
+        }
     }
 }
 
@@ -1279,7 +1446,7 @@ struct XyrisCardDeck: View {
                                 Image(systemName: item.symbol)
                                     .font(.caption2.weight(.semibold))
                                 if item.lyrics != nil || item.lyricsURL != nil {
-                                    Text("LRC Synced")
+                                    Text("Lyrics Synced")
                                         .font(.system(.caption2, design: .monospaced))
                                 } else if let r = item.rating {
                                     Text(String(format: "★ %.1f", r))
@@ -1351,6 +1518,20 @@ struct MediaCard: View {
     var design: SourceDesignTheme? = nil
     var sourceNameBadge: String? = nil
 
+    private var lyricBadge: String? {
+        let known: [String] = ["TTML", "YRC", "KRC", "QRC", "ELRC", "LRC", "ASS", "SRT", "LYRIC"]
+        if let found = item.tags.first(where: { known.contains($0.uppercased()) }) {
+            return found.uppercased()
+        }
+        if let rawURL = item.lyricsURL, let fmt = LyricParser.formatFromFilename(rawURL) {
+            return fmt.badge
+        }
+        if item.lyrics != nil || item.lyricsURL != nil {
+            return "LRC"
+        }
+        return nil
+    }
+
     var body: some View {
         let progress = app.progress(for: app.mediaRef(sourceID: sourceID, item: item))?.completionFraction
         let palette = ArtworkColorExtractor.deterministicPalette(for: item.title + item.id)
@@ -1392,8 +1573,8 @@ struct MediaCard: View {
                             .padding(.vertical, 3)
                             .background(.black.opacity(0.48), in: Capsule())
                     }
-                    if item.lyrics != nil || item.lyricsURL != nil {
-                        Text("LRC")
+                    if let lTag = lyricBadge {
+                        Text(lTag)
                             .font(.system(.caption2, design: .monospaced).weight(.bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
@@ -1410,6 +1591,13 @@ struct MediaCard: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(.black.opacity(0.45), in: Capsule())
+                    } else if let dur = item.duration, dur > 1 {
+                        Text(TimeCodes.format(dur))
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(.black.opacity(0.48), in: Capsule())
                     }
                 }
                 .padding(9)
@@ -1460,6 +1648,11 @@ struct MediaCard: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(item.title), \(item.kind.accessibilityName)")
+        .task(id: item.id) {
+            if item.kind == .music && (item.coverURL == nil || item.duration == nil) {
+                await app.harvestMetadataForItem(sourceID: sourceID, itemID: item.id)
+            }
+        }
     }
 }
 

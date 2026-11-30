@@ -495,6 +495,7 @@ struct CacheQuotaView: View {
                     Task {
                         await LRUDiskCache.shared.clearAll()
                         await AudioStreamCache.shared.clearAll()
+                        await AudioMetadataHarvester.shared.clearAll()
                         usedBytes = await totalCacheUsageBytes()
                         app.showHUD("Đã giải phóng bộ nhớ đệm")
                     }
@@ -523,7 +524,8 @@ struct CacheQuotaView: View {
     private func totalCacheUsageBytes() async -> Int {
         let lru = await LRUDiskCache.shared.usageBytes()
         let audio = await AudioStreamCache.shared.usageBytes()
-        return lru + audio
+        let artwork = await AudioMetadataHarvester.shared.usageBytes()
+        return lru + audio + artwork
     }
 }
 

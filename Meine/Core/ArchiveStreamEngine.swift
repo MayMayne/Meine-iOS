@@ -333,14 +333,20 @@ enum LocalFolderScanner {
                         episode: parsed.episode
                     ))
                 } else if audioExts.contains(ext) {
-                    let sidecar = findSidecarFile(near: fileURL, extensions: ["ttml", "lrc", "vi.lrc", "synced.lrc", "elrc", "srt"])
+                    let sidecar = findSidecarFile(
+                        near: fileURL,
+                        extensions: ["ttml", "yrc", "krc", "qrc", "elrc", "lrc", "vi.lrc", "synced.lrc", "ass", "srt"]
+                    )
                     let cover = findSiblingFile(in: parent, names: ["cover.jpg", "cover.png", "folder.jpg", "artwork.jpg"])
                     let album = parent.lastPathComponent
                     let parentArtist = parent.deletingLastPathComponent().lastPathComponent
                     let split = MediaFolderGrouper.splitArtistAndTitle(parsed.title)
                     let resolvedArtist = split.artist ?? (parentArtist == folderURL.lastPathComponent ? nil : parentArtist)
                     var tags = [MediaKind.music.accessibilityName]
-                    if sidecar != nil { tags.append("LRC") }
+                    if let sc = sidecar {
+                        let tag = sc.url.pathExtension.uppercased()
+                        tags.append(tag.isEmpty ? "LRC" : tag)
+                    }
                     items.append(CatalogItem(
                         id: "local-aud-\(stableID(fileURL))",
                         title: split.title,
@@ -354,6 +360,7 @@ enum LocalFolderScanner {
                         lyrics: sidecar?.text,
                         lyricsURL: sidecar?.url.absoluteString,
                         artist: resolvedArtist,
+                        album: album == folderURL.lastPathComponent ? nil : album,
                         seriesID: "album-\(stableID(parent))"
                     ))
                 } else if comicArchiveExts.contains(ext) {
@@ -430,14 +437,18 @@ enum LocalFolderScanner {
         findSidecarFile(near: fileURL, extensions: extensions)?.text
     }
 
-    private static func findSidecarFile(near fileURL: URL, extensions: [String]) -> (url: URL, text: String)? {
+    private static func findSidecarFile(near fileURL: URL, extensions: [String]) -> (url: URL, text: String?)? {
         let base = fileURL.deletingPathExtension()
         for ext in extensions {
             let candidate = URL(fileURLWithPath: base.path + "." + ext)
             if FileManager.default.fileExists(atPath: candidate.path),
-               let data = try? Data(contentsOf: candidate),
-               let content = TextEncodingDecoder.decode(data) {
-                return (candidate, content)
+               let data = try? Data(contentsOf: candidate) {
+                if KRCBinaryDecoder.isBinaryKRC(data) {
+                    return (candidate, KRCBinaryDecoder.decodeIfBinaryKRC(data))
+                }
+                if let content = TextEncodingDecoder.decode(data) {
+                    return (candidate, content)
+                }
             }
         }
         // Fallback: case-insensitive / normalized stem match in the same directory
@@ -449,9 +460,13 @@ enum LocalFolderScanner {
                 let sExt = sibling.pathExtension.lowercased()
                 guard allowedExts.contains(sExt) else { continue }
                 if MediaFolderGrouper.normalizedStem(sibling.lastPathComponent) == wantedStem,
-                   let data = try? Data(contentsOf: sibling),
-                   let content = TextEncodingDecoder.decode(data) {
-                    return (sibling, content)
+                   let data = try? Data(contentsOf: sibling) {
+                    if KRCBinaryDecoder.isBinaryKRC(data) {
+                        return (sibling, KRCBinaryDecoder.decodeIfBinaryKRC(data))
+                    }
+                    if let content = TextEncodingDecoder.decode(data) {
+                        return (sibling, content)
+                    }
                 }
             }
         }

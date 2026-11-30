@@ -21,9 +21,63 @@ struct VaultRecord: Codable, Hashable, Identifiable {
 struct AIPresetTemplate: Codable, Hashable, Identifiable {
     var id: String
     var name: String
+    var symbol: String
+    var summary: String
     var genrePrompt: String
+    var pronounRules: String
     var customPrompt: String
     var negative: [String]
+
+    init(
+        id: String,
+        name: String,
+        symbol: String = "sparkles",
+        summary: String = "",
+        genrePrompt: String,
+        pronounRules: String = "",
+        customPrompt: String,
+        negative: [String]
+    ) {
+        self.id = id
+        self.name = name
+        self.symbol = symbol
+        self.summary = summary
+        self.genrePrompt = genrePrompt
+        self.pronounRules = pronounRules
+        self.customPrompt = customPrompt
+        self.negative = negative
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, symbol, summary, genrePrompt, pronounRules, customPrompt, negative
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        symbol = try c.decodeIfPresent(String.self, forKey: .symbol) ?? "sparkles"
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        genrePrompt = try c.decodeIfPresent(String.self, forKey: .genrePrompt) ?? ""
+        pronounRules = try c.decodeIfPresent(String.self, forKey: .pronounRules) ?? ""
+        customPrompt = try c.decodeIfPresent(String.self, forKey: .customPrompt) ?? ""
+        negative = try c.decodeIfPresent([String].self, forKey: .negative) ?? []
+    }
+
+    static func defaultLibrary() -> [AIPresetTemplate] {
+        NovelGenreLibrary.all.map { g in
+            AIPresetTemplate(
+                id: g.id,
+                name: g.name,
+                symbol: g.symbol,
+                summary: g.summary,
+                genrePrompt: g.genrePrompt,
+                pronounRules: g.pronounRules,
+                customPrompt: g.customPrompt,
+                negative: g.negative
+            )
+        }
+    }
 }
 
 @MainActor
@@ -106,12 +160,16 @@ final class AppModel {
     var audioReplayGainEnabled: Bool = true
     var audioGaplessEnabled: Bool = true
     var audioPreset: AudioEQPreset = .flat
+    var audioSpatialMode: SpatialAudioMode = .normal
+    var audioSpeedPreset: AudioSpeedPreset = .normal
 
     private var didLoad = false
     private var didCheckETags = false
     private var privateVaultLoaded = false
     private var activeScopedURLs: [String: URL] = [:]
     private var backgroundAdvanceTask: Task<Void, Never>?
+    private var metadataHarvestTasks: [String: Task<Void, Never>] = [:]
+    private var persistDebounceTask: Task<Void, Never>?
 
     func tickBackgroundAudio(now: Date) {
         guard activeAudioItem != nil, audioEngine.playing else { return }
@@ -195,12 +253,19 @@ final class AppModel {
             if let cachedLocal {
                 playable.streamURL = cachedLocal.absoluteString
             }
+            audioEngine.applyAudioMode(spatial: audioSpatialMode, speed: audioSpeedPreset)
             audioEngine.play(item: playable, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
             publishBackgroundNowPlaying()
             let followingIdx = activeAudioQueueIndex + 1
             let following = activeAudioQueue.indices.contains(followingIdx) ? activeAudioQueue[followingIdx] : nil
             Task.detached(priority: .utility) {
-                _ = await AudioStreamCache.shared.cacheInBackground(item: track)
+                let saved = await AudioStreamCache.shared.cacheInBackground(item: track)
+                if let saved {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.activeAudioItem?.id == trackID else { return }
+                        self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: track)
+                    }
+                }
                 if let following, following.id != track.id {
                     await AudioStreamCache.shared.prefetchNext(item: following)
                 }
@@ -215,43 +280,14 @@ final class AppModel {
             MPMediaItemPropertyArtist: track.artist ?? track.subtitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: audioEngine.seconds,
             MPMediaItemPropertyPlaybackDuration: audioEngine.duration,
-            MPNowPlayingInfoPropertyPlaybackRate: audioEngine.playing ? 1.0 : 0.0
+            MPNowPlayingInfoPropertyPlaybackRate: audioEngine.playing ? Double(audioSpeedPreset.varispeedRate) : 0.0
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     init() {
         sources = [SampleCatalog.bundledManifest()]
-        presets = [
-            AIPresetTemplate(
-                id: "tien-hiep",
-                name: "Tiên Hiệp Cổ Phong",
-                genrePrompt: "Tiên hiệp cổ phong, văn phong trang trọng, giữ nguyên tên chiêu thức và cảnh giới theo âm Hán-Việt.",
-                customPrompt: "Xưng hô ngôi thứ nhất là Ta/Tại hạ, giọng văn hào sảng.",
-                negative: ["giọng hiện đại", "tiếng lóng", "từ tiếng Anh"]
-            ),
-            AIPresetTemplate(
-                id: "do-thi",
-                name: "Đô Thị Hiện Đại",
-                genrePrompt: "Đô thị hiện đại, đối thoại tự nhiên, ngắn gọn, giữ tên riêng.",
-                customPrompt: "",
-                negative: ["văn cổ", "sáo ngữ"]
-            ),
-            AIPresetTemplate(
-                id: "co-trang",
-                name: "Cổ Trang Cung Đấu",
-                genrePrompt: "Cổ trang trang nhã, giữ tôn ti thứ bậc và danh xưng triều đình chuẩn mực.",
-                customPrompt: "",
-                negative: ["khẩu ngữ hiện đại", "dịch máy cứng nhắc"]
-            ),
-            AIPresetTemplate(
-                id: "ky-ao",
-                name: "Kỳ Ảo Tây Phương",
-                genrePrompt: "Kỳ ảo phương Tây giàu hình ảnh, giữ tên phép thuật và địa danh nhất quán.",
-                customPrompt: "",
-                negative: ["thuật ngữ tiên hiệp"]
-            )
-        ]
+        presets = AIPresetTemplate.defaultLibrary()
     }
 
     var visibleSources: [SourceManifest] {
@@ -409,6 +445,7 @@ final class AppModel {
             var merged = cleanManifest
             merged.passwordProtected = sources[index].passwordProtected || cleanManifest.passwordProtected
             if merged.design == nil { merged.design = sources[index].design }
+            merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[index].catalog)
             sources[index] = merged
         } else {
             sources.append(cleanManifest)
@@ -424,6 +461,8 @@ final class AppModel {
             Task {
                 await rehydrateSource(cleanManifest.id)
             }
+        } else if cleanManifest.catalog.contains(where: { $0.kind == .music }) {
+            harvestMetadataForSource(cleanManifest.id)
         }
     }
 
@@ -436,8 +475,153 @@ final class AppModel {
             var updated = hydrated
             updated.design = sources[idx].design ?? hydrated.design
             updated.passwordProtected = sources[idx].passwordProtected
+            updated.catalog = preserveHarvestedMetadata(incoming: updated.catalog, existing: sources[idx].catalog)
             sources[idx] = updated
             persistSoon()
+            harvestMetadataForSource(sourceID)
+        }
+    }
+
+    private func preserveHarvestedMetadata(incoming: [CatalogItem], existing: [CatalogItem]) -> [CatalogItem] {
+        guard !existing.isEmpty else { return incoming }
+        let byID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        return incoming.map { item in
+            guard let old = byID[item.id] else { return item }
+            var copy = item
+            if copy.coverURL == nil { copy.coverURL = old.coverURL }
+            if copy.duration == nil { copy.duration = old.duration }
+            if copy.album == nil { copy.album = old.album }
+            if copy.artist == nil { copy.artist = old.artist }
+            return copy
+        }
+    }
+
+    /// Harvests embedded MP4/ID3 artwork, title, artist, album, duration, and lyrics for a source's music tracks
+    /// using bounded concurrency (3 parallel Byte-Range reads) so covers and metadata appear right on the source cover page.
+    func harvestMetadataForSource(_ sourceID: SourceID, limit: Int = 24) {
+        guard let src = sources.first(where: { $0.id == sourceID }) else { return }
+        let targets = src.catalog
+            .filter { $0.kind == .music && $0.streamURL != nil && ($0.coverURL == nil || $0.duration == nil) }
+            .prefix(limit)
+        let snapshot = Array(targets)
+        guard !snapshot.isEmpty else { return }
+
+        metadataHarvestTasks[sourceID.rawValue]?.cancel()
+        metadataHarvestTasks[sourceID.rawValue] = Task(priority: .utility) { [weak self] in
+            let maxConcurrent = 3
+            var cursor = 0
+            await withTaskGroup(of: (String, HarvestedAudioMetadata?).self) { group in
+                while cursor < min(maxConcurrent, snapshot.count) {
+                    let item = snapshot[cursor]
+                    cursor += 1
+                    group.addTask {
+                        let meta = await AudioMetadataHarvester.shared.harvest(item: item)
+                        return (item.id, meta)
+                    }
+                }
+                for await (itemID, meta) in group {
+                    if Task.isCancelled { break }
+                    if let meta {
+                        await MainActor.run { [weak self] in
+                            self?.applyHarvestedMetadata(meta, sourceID: sourceID, itemID: itemID)
+                        }
+                    }
+                    if cursor < snapshot.count {
+                        let nextItem = snapshot[cursor]
+                        cursor += 1
+                        group.addTask {
+                            let meta = await AudioMetadataHarvester.shared.harvest(item: nextItem)
+                            return (nextItem.id, meta)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lazily harvests metadata for a single visible music item (triggered by scrolling rows/cards into view).
+    func harvestMetadataForItem(sourceID: SourceID, itemID: String) async {
+        guard let item = item(sourceID: sourceID, itemID: itemID),
+              item.kind == .music,
+              item.streamURL != nil,
+              (item.coverURL == nil || item.duration == nil) else { return }
+        if let meta = await AudioMetadataHarvester.shared.harvest(item: item) {
+            applyHarvestedMetadata(meta, sourceID: sourceID, itemID: itemID)
+        }
+    }
+
+    private func applyHarvestedMetadata(_ meta: HarvestedAudioMetadata, sourceID: SourceID, itemID: String) {
+        guard let sIdx = sources.firstIndex(where: { $0.id == sourceID }),
+              let iIdx = sources[sIdx].catalog.firstIndex(where: { $0.id == itemID }) else { return }
+        var item = sources[sIdx].catalog[iIdx]
+        var changed = false
+
+        if let cover = meta.coverURL, !cover.isEmpty, item.coverURL != cover {
+            item.coverURL = cover
+            changed = true
+        }
+        if let dur = meta.duration, dur > 1, item.duration == nil {
+            item.duration = dur
+            changed = true
+        }
+        if let rawTitle = meta.title {
+            let clean = MediaFolderGrouper.decodeHTMLEntities(rawTitle)
+            if !clean.isEmpty, clean != item.title {
+                item.title = clean
+                changed = true
+            }
+        }
+        if let rawArtist = meta.artist {
+            let clean = MediaFolderGrouper.decodeHTMLEntities(rawArtist)
+            if !clean.isEmpty, (item.artist == nil || item.artist?.contains("&amp;") == true) {
+                item.artist = clean
+                changed = true
+            }
+        }
+        if let rawAlbum = meta.album {
+            let clean = MediaFolderGrouper.decodeHTMLEntities(rawAlbum)
+            if !clean.isEmpty, item.album == nil {
+                item.album = clean
+                changed = true
+            }
+        }
+        let composedSub: String? = {
+            switch (item.artist, item.album) {
+            case let (a?, al?) where !a.isEmpty && !al.isEmpty && a.lowercased() != al.lowercased():
+                return "\(a) · \(al)"
+            case let (a?, _) where !a.isEmpty:
+                return a
+            case let (_, al?) where !al.isEmpty:
+                return al
+            default:
+                return nil
+            }
+        }()
+        if let composedSub, composedSub != item.subtitle {
+            item.subtitle = composedSub
+            changed = true
+        }
+        if meta.hasEmbeddedLyrics {
+            let lyricTags: Set<String> = ["LRC", "ELRC", "TTML", "YRC", "KRC", "QRC", "LYRIC"]
+            if !item.tags.contains(where: { lyricTags.contains($0.uppercased()) }) {
+                item.tags.append("LYRIC")
+                changed = true
+            }
+        }
+        guard changed else { return }
+        sources[sIdx].catalog[iIdx] = item
+        if activeAudioSourceID == sourceID && activeAudioItem?.id == itemID {
+            activeAudioItem = item
+        }
+        scheduleDebouncedPersist()
+    }
+
+    func scheduleDebouncedPersist() {
+        persistDebounceTask?.cancel()
+        persistDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 850_000_000)
+            guard !Task.isCancelled else { return }
+            self?.persistSoon()
         }
     }
 
@@ -854,7 +1038,16 @@ final class AppModel {
             translatedChapters = blob.translatedChapters ?? [:]
             translatedChapterIDs = Set(blob.translatedChapterIDs ?? [])
             pendingBackgroundTranslations = blob.pendingBackgroundTranslations ?? []
-            if !blob.presets.isEmpty { presets = blob.presets }
+            if !blob.presets.isEmpty {
+                let hasRichLibrary = blob.presets.contains(where: { !$0.pronounRules.isEmpty && !$0.summary.isEmpty })
+                if hasRichLibrary {
+                    presets = blob.presets
+                } else {
+                    let legacyDefaultIDs: Set<String> = ["tien-hiep", "do-thi", "co-trang", "ky-ao"]
+                    let userCustom = blob.presets.filter { !legacyDefaultIDs.contains($0.id) }
+                    presets = AIPresetTemplate.defaultLibrary() + userCustom
+                }
+            }
             phoneticRules = blob.phoneticRules ?? []
             customFonts = blob.customFonts ?? []
             theme.background = blob.background
@@ -869,6 +1062,9 @@ final class AppModel {
             isMergedHome = blob.isMergedHome ?? false
             mergedTemplate = blob.mergedTemplate ?? .shelf
             mergedSourceIDs = Set(blob.mergedSourceIDs ?? [])
+            if let spatial = blob.audioSpatialMode { audioSpatialMode = spatial }
+            if let speed = blob.audioSpeedPreset { audioSpeedPreset = speed }
+            audioEngine.applyAudioMode(spatial: audioSpatialMode, speed: audioSpeedPreset)
         }
 
         CustomFontManager.registerAllSaved(customFonts)
@@ -923,6 +1119,11 @@ final class AppModel {
             guard let self else { return true }
             return await self.runBackgroundTranslationQueue()
         }
+
+        // Automatically harvest embedded album artwork & track durations for the active source on startup
+        if let active = selectedHomeSource, active.catalog.contains(where: { $0.kind == .music }) {
+            harvestMetadataForSource(active.id)
+        }
     }
 
     /// Loads `private_vault.sealed` at most once per launch. Never overwrites an existing sealed file if unreadable.
@@ -968,7 +1169,9 @@ final class AppModel {
             activeHomeSourceID: activeHomeSourceID,
             isMergedHome: isMergedHome,
             mergedTemplate: mergedTemplate,
-            mergedSourceIDs: Array(mergedSourceIDs)
+            mergedSourceIDs: Array(mergedSourceIDs),
+            audioSpatialMode: audioSpatialMode,
+            audioSpeedPreset: audioSpeedPreset
         )
         let dir = supportDir()
         if let data = try? JSONEncoder().encode(blob) {
@@ -1079,6 +1282,8 @@ struct LibraryBlob: Codable {
     var isMergedHome: Bool?
     var mergedTemplate: MergedHomeTemplate?
     var mergedSourceIDs: [String]?
+    var audioSpatialMode: SpatialAudioMode?
+    var audioSpeedPreset: AudioSpeedPreset?
 }
 
 @MainActor

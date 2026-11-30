@@ -141,41 +141,182 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
     )
 }
 
+/// Curated Vietnamese literary translation presets covering 10 major web-novel & light-novel genres.
+enum NovelGenreLibrary {
+    struct GenreTemplate: Sendable, Hashable {
+        var id: String
+        var name: String
+        var symbol: String
+        var summary: String
+        var genrePrompt: String
+        var pronounRules: String
+        var customPrompt: String
+        var negative: [String]
+    }
+
+    static let all: [GenreTemplate] = [
+        GenreTemplate(
+            id: "tien-hiep",
+            name: "Tiên Hiệp · Tu Chân",
+            symbol: "sparkles",
+            summary: "Cổ phong hào sảng, chuẩn Hán-Việt cảnh giới & xưng hô tu tiên",
+            genrePrompt: "Tiên hiệp / Tu chân cổ phong. Văn phong trang trọng, khí thế hào sảng, giàu nhạc điệu cổ điển nhưng vẫn mượt mà dễ đọc. Giữ chuẩn thuật ngữ Hán-Việt cho cảnh giới (Luyện Khí, Trúc Cơ, Kim Đan, Nguyên Anh, Hóa Thần...), công pháp, đan dược, pháp bảo, linh căn và tông môn.",
+            pronounRules: "Bề dưới/ngang hàng: Tại hạ – Đạo hữu / Huynh đài; bề trên: Tiền bối – Vãn bối; cường giả/ma đầu: Bản tọa / Lão phu – Ngươi; thầy trò: Sư tôn / Sư phụ – Đồ nhi / Đệ tử; nam nữ thân mật: Ta – Nàng / Chàng.",
+            customPrompt: "Miêu tả đấu pháp sắc bén, dứt khoát; giữ nguyên tên chiêu thức theo âm Hán-Việt có nhịp điệu.",
+            negative: ["giọng hiện đại", "tiếng lóng mạng", "từ tiếng Anh", "dịch sát từng chữ kiểu convert", "xưng hô tao-mày tùy tiện"]
+        ),
+        GenreTemplate(
+            id: "huyen-huyen",
+            name: "Huyền Huyễn · Dị Giới",
+            symbol: "flame",
+            summary: "Kịch tính, giàu nhịp chiến đấu, cân bằng Hán-Việt & văn hiện đại",
+            genrePrompt: "Huyền huyễn / Dị giới Đông phương. Tiết tấu mạnh mẽ, giàu cảm xúc cao trào và nhiệt huyết. Cân bằng hài hòa giữa từ Hán-Việt mỹ lệ cho huyết mạch, chiến kỹ, đẳng cấp và lời văn tiếng Việt sắc gọn, giàu hình ảnh.",
+            pronounRules: "Giữ nhất quán ngôi xưng theo quan hệ địa vị (Ta – Ngươi / Hắn – Nàng / Thiếu gia – Trưởng lão), linh hoạt chuyển sắc thái khi nhân vật đột phá hoặc đối đầu kẻ thù.",
+            customPrompt: "Đẩy mạnh sức nặng động từ trong các cảnh chiến đấu và đột phá cảnh giới.",
+            negative: ["câu rườm rà dài dòng", "dịch máy cứng nhắc", "lẫn lộn cấp bậc", "dùng từ khẩu ngữ lạc tông"]
+        ),
+        GenreTemplate(
+            id: "co-trang",
+            name: "Cổ Trang · Cung Đấu",
+            symbol: "crown",
+            summary: "Tao nhã, chuẩn lễ nghi triều đình, lời thoại thâm sâu giàu ẩn ý",
+            genrePrompt: "Cổ trang / Cung đấu / Trạch đấu. Văn phong uyển chuyển, tao nhã, chuẩn lễ nghi phong kiến và tôn ti thứ bậc. Chú trọng sắc thái ngầm, sự tinh tế trong đối đáp và tâm lý nhân vật.",
+            pronounRules: "Hoàng đế: Trẫm; Hậu phi: Bản cung / Thần thiếp; Cung nữ/Thái giám: Nô tỳ / Nô tài; Vương gia/Đại thần: Bản vương / Vi thần / Hạ quan; Khuê nữ: Thiếp thân / Tiểu nữ; Bề trên gia tộc: Lão phu nhân / Đại nhân.",
+            customPrompt: "Giữ trọn lớp nghĩa ẩn dụ, mỉa mai lịch sự trong lời thoại cung đình.",
+            negative: ["khẩu ngữ hiện đại", "từ ngữ công sở", "dịch thô làm mất lễ nghi", "xưng hô sai vai vế"]
+        ),
+        GenreTemplate(
+            id: "ngon-tinh",
+            name: "Ngôn Tình · Đô Thị",
+            symbol: "heart",
+            summary: "Tự nhiên, tinh tế cảm xúc, đối thoại đời thường duyên dáng",
+            genrePrompt: "Ngôn tình hiện đại / Đô thị tình cảm. Ngôn ngữ trong trẻo, tự nhiên như người Việt bản xứ trò chuyện. Diễn tả tinh tế ánh mắt, rung động nội tâm và nhịp đối thoại tình cảm.",
+            pronounRules: "Linh hoạt theo giai đoạn tình cảm: mới quen (Tôi – Anh / Cô – Anh), thân mật (Em – Anh / Mình – Cậu), bạn thân (Cậu – Tớ hoặc Mày – Tao nếu đúng tính cách). Tuyệt đối không dùng 'Ngươi / Nàng / Hắn' cứng nhắc.",
+            customPrompt: "Chuyển hóa thành ngữ Trung/Anh sang cách diễn đạt tự nhiên trong tiếng Việt hiện đại.",
+            negative: ["văn cổ", "dùng từ Hán-Việt sáo rỗng", "xưng hắn-nàng trong bối cảnh hiện đại", "dịch sát nghĩa gượng gạo"]
+        ),
+        GenreTemplate(
+            id: "he-thong",
+            name: "Đô Thị · Hệ Thống",
+            symbol: "cpu",
+            summary: "Nhịp nhanh, đối thoại sắc bén, trình bày rõ bảng thông báo [Hệ Thống]",
+            genrePrompt: "Đô thị dị năng / Hệ thống / Trọng sinh / Sảng văn. Nhịp văn nhanh, gọn, sắc sảo, tạo cảm giác cuốn hút và thỏa mãn. Tách bạch rõ giọng dẫn chuyện đời thường với giọng cơ giới lạnh lùng của Hệ Thống.",
+            pronounRules: "Hệ thống gọi nhân vật chính là 'Ký chủ' hoặc 'Chủ nhân'; đối thoại đời thường dùng Anh/Em/Tôi/Cậu tự nhiên đúng bối cảnh đô thị.",
+            customPrompt: "Giữ nguyên cấu trúc thẻ thông báo [Đinh! ...], tên kỹ năng, chỉ số thuộc tính và phần thưởng nhiệm vụ thật rõ ràng.",
+            negative: ["văn phong rề rà", "dịch sai đơn vị/chỉ số", "trộn giọng hệ thống với lời thoại thường"]
+        ),
+        GenreTemplate(
+            id: "light-novel",
+            name: "Light Novel Nhật",
+            symbol: "book.pages",
+            summary: "Tự nhiên chất LN Nhật, xử lý tinh tế kính ngữ & nhịp hài hước",
+            genrePrompt: "Light Novel Nhật Bản (Isekai / Romcom / Slice of Life / Fantasy). Giữ nhịp văn trẻ trung, gần gũi, giàu sắc thái độc thoại nội tâm (tsukkomi / boke) và cảm xúc tinh tế đặc trưng của văn học đại chúng Nhật.",
+            pronounRules: "Chuyển hóa tinh tế kính ngữ Nhật (-san, -kun, -chan, -senpai, -sama) sang xưng hô tiếng Việt tự nhiên (Anh/Chị/Tiền bối/Cậu/Em/Ngài) thay vì lặp hậu tố máy móc; giữ đúng khoảng cách lịch sự/thân mật giữa các nhân vật.",
+            customPrompt: "Giữ nhịp hài hước, câu cảm thán tự nhiên và tên riêng theo chuẩn Romaji.",
+            negative: ["Hán-Việt hóa tên Nhật", "dịch cứng kiểu phụ đề máy", "lạm dụng hậu tố -san/-kun không cần thiết", "mất giọng nội tâm nhân vật"]
+        ),
+        GenreTemplate(
+            id: "ky-ao",
+            name: "Kỳ Ảo Tây Phương",
+            symbol: "wand.and.stars",
+            summary: "Sử thi giàu hình ảnh, giữ nguyên tên phép thuật & địa danh Âu Mỹ",
+            genrePrompt: "Kỳ ảo phương Tây / High Fantasy / Dark Fantasy. Văn phong sử thi, giàu chất điện ảnh và chiều sâu thế giới quan. Mô tả kiến trúc, ma pháp, cổ ngữ và lịch sử giàu sức gợi.",
+            pronounRules: "Quý tộc/Hiệp sĩ: Ngài / Công tước / Điện hạ / Thần / Tại hạ; thường dân/đồng đội: Tôi – Anh / Cậu – Tôi; sinh vật cổ xưa: Ta – Ngươi. Giữ nguyên tên riêng, tên vương quốc và phép thuật theo nguyên tác Latin/Anh.",
+            customPrompt: "Không Hán-Việt hóa danh từ Tây phương; ưu tiên từ thuần Việt trang trọng.",
+            negative: ["thuật ngữ tiên hiệp Trung Hoa", "Hán-Việt hóa tên Tây phương", "tiếng lóng hiện đại phá không khí sử thi"]
+        ),
+        GenreTemplate(
+            id: "khoa-huyen",
+            name: "Khoa Huyễn · Mạt Thế",
+            symbol: "atom",
+            summary: "Sắc lạnh, chuẩn thuật ngữ khoa học – sinh tồn – Cyberpunk",
+            genrePrompt: "Khoa học viễn tưởng / Mạt thế / Cyberpunk / Tinh tế. Câu văn sắc lạnh, súc tích, giàu áp lực sinh tồn và chính xác về thuật ngữ công nghệ, vũ trụ, sinh học và chiến thuật.",
+            pronounRules: "Quân đội/Phi hành đoàn: Chỉ huy / Sĩ quan / Báo cáo / Tôi – Anh; bối cảnh sinh tồn dùng xưng hô ngắn gọn, thực dụng đúng áp lực tình huống.",
+            customPrompt: "Giữ chuẩn thuật ngữ kỹ thuật, tên tàu chiến, đơn vị đo lường và tọa độ.",
+            negative: ["văn hoa mỹ sáo rỗng", "làm mềm cảm giác nguy hiểm", "dịch sai thuật ngữ khoa học"]
+        ),
+        GenreTemplate(
+            id: "trinh-tham",
+            name: "Trinh Thám · Kinh Dị",
+            symbol: "eye",
+            summary: "Nhịp căng thẳng, câu ngắn ám ảnh, giữ nguyên manh mối logic",
+            genrePrompt: "Trinh thám / Kinh dị / Linh dị / Tâm lý tội phạm. Tiết tấu có chủ đích, câu văn sắc gọn tạo cảm giác bất an, ám ảnh hoặc suy luận chặt chẽ. Tôn trọng tuyệt đối chi tiết manh mối, mốc thời gian và bằng chứng hiện trường.",
+            pronounRules: "Phân tách rạch ròi lời khai, lời suy luận nội tâm và đối thoại căng thẳng; xưng hô nhất quán với nghề nghiệp (Thanh tra / Bác sĩ / Nhân chứng / Nghi phạm).",
+            customPrompt: "Tuyệt đối không tự ý tiết lộ, giải thích thừa hay làm nhẹ bầu không khí rùng rợn.",
+            negative: ["thêm lời giải thích phá bất ngờ", "làm mất chi tiết manh mối", "văn phong hài hước lạc điệu"]
+        ),
+        GenreTemplate(
+            id: "vong-du",
+            name: "Võng Du · Esports",
+            symbol: "gamecontroller",
+            summary: "Chuẩn thuật ngữ game thủ Việt, thoại nhanh và cuốn nhịp combat",
+            genrePrompt: "Võng du / Game thực tế ảo / Esports / Đồng nhân. Nhịp văn linh hoạt, thoại đồng đội nhanh gọn và đúng văn hóa game thủ Việt Nam. Giữ sắc thái hài hước, đấu trí chiến thuật và cao trào giao tranh.",
+            pronounRules: "Đồng đội/Game thủ: Ông – Tôi / Cậu – Tớ / Anh – Em / Đội trưởng; NPC trong game dùng xưng hô theo thế giới quan của game.",
+            customPrompt: "Giữ tự nhiên các thuật ngữ quen thuộc (Boss, Buff, Debuff, Tank, DPS, CD, Skill, Phó bản, Guild, PK) khi phù hợp thay vì dịch gượng.",
+            negative: ["dịch gượng thuật ngữ game thông dụng", "văn phong quá cứng nhắc", "sai chỉ số kỹ năng hoặc cooldown"]
+        )
+    ]
+}
+
 enum AIRequestBuilder {
-    static func systemPrompt(for context: StoryAIContext) -> String {
+    static func systemPrompt(for context: StoryAIContext, previousContext: String? = nil) -> String {
         let glossaryRows = context.allGlossaryEntries.map { entry -> String in
             if entry.pronoun.isEmpty {
-                return "\(entry.original) -> \(entry.translated)"
+                return "- \(entry.original) => \(entry.translated)"
             }
-            return "\(entry.original) -> \(entry.translated) (xưng hô: \(entry.pronoun))"
-        }.joined(separator: "; ")
+            return "- \(entry.original) => \(entry.translated) [Xưng hô bắt buộc: \(entry.pronoun)]"
+        }.joined(separator: "\n")
 
-        let negative = context.negative.filter { !$0.isEmpty }.joined(separator: "; ")
+        let negative = context.negative
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "; ")
 
         var sections: [String] = [
-            "Bạn là dịch giả văn học chuyên nghiệp. Dịch từng đoạn đánh số [i] sang tiếng Việt mượt mà, giữ đúng số lượng và thứ tự thẻ [i], không thêm giải thích thừa."
+            """
+            Bạn là biên dịch viên văn học tiếng Việt bậc thầy.
+            NHIỆM VỤ BẮT BUỘC:
+            1. Dịch từng đoạn được đánh số [i] sang tiếng Việt mượt mà, tự nhiên, giàu cảm xúc như tác phẩm gốc viết bằng tiếng Việt — TUYỆT ĐỐI không dịch word-by-word kiểu convert máy.
+            2. Giữ chính xác số lượng và thứ tự thẻ [0], [1], [2]... tương ứng từng đoạn. Không gộp đoạn, không bỏ sót ý, không thêm lời bình luận hay chú thích của AI ngoài văn bản truyện.
+            3. Giữ nhất quán tuyệt đối tên riêng, cấp bậc, địa danh và ngôi xưng hô giữa các nhân vật xuyên suốt chương.
+            """
         ]
-        if !context.genrePrompt.isEmpty {
-            sections.append("Thể loại & văn phong: \(context.genrePrompt)")
+
+        if !context.genrePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("LỚP 2 — THỂ LOẠI & VĂN PHONG CHỦ ĐẠO:\n\(context.genrePrompt.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
-        if !context.customPrompt.isEmpty {
-            sections.append("Chỉ thị riêng của người đọc: \(context.customPrompt)")
+        if !context.pronounRules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("QUY TẮC XƯNG HÔ THEO THỂ LOẠI:\n\(context.pronounRules.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        if !context.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("LỚP 3 — BỐI CẢNH THẾ GIỚI & TÓM TẮT TRUYỆN:\n\(context.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        if !context.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("CHỈ THỊ RIÊNG CỦA NGƯỜI ĐỌC:\n\(context.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         if !glossaryRows.isEmpty {
-            sections.append("Lớp 1 — Bảng xưng hô & danh từ riêng bắt buộc: \(glossaryRows)")
+            sections.append("LỚP 1 — BẢNG NHÂN VẬT, DANH TỪ RIÊNG & XƯNG HÔ BẮT BUỘC:\n\(glossaryRows)")
+        }
+        if let prev = previousContext?.trimmingCharacters(in: .whitespacesAndNewlines), !prev.isEmpty {
+            sections.append("MẠCH VĂN NGAY TRƯỚC ĐOẠN CẦN DỊCH (CHỈ THAM KHẢO NGỮ CẢNH & XƯNG HÔ, KHÔNG DỊCH LẠI):\n\(prev)")
         }
         if !negative.isEmpty {
-            sections.append("Lớp 4 — Lệnh cấm tuyệt đối (KHÔNG được lặp lại các lỗi sau): \(negative)")
+            sections.append("LỚP 4 — LỆNH CẤM TUYỆT ĐỐI (KHÔNG ĐƯỢC VI PHẠM):\n\(negative)")
         }
-        return sections.joined(separator: "\n")
+        return sections.joined(separator: "\n\n")
     }
 
     static func userPayload(segments: [String]) -> String {
         segments.enumerated().map { "[\($0.offset)] \($0.element)" }.joined(separator: "\n")
     }
 
-    static func translateBody(segments: [String], context: StoryAIContext, model: String) -> [String: JSONValue] {
-        let system = systemPrompt(for: context)
+    static func translateBody(
+        segments: [String],
+        context: StoryAIContext,
+        model: String,
+        previousContext: String? = nil
+    ) -> [String: JSONValue] {
+        let system = systemPrompt(for: context, previousContext: previousContext)
         let joined = userPayload(segments: segments)
         return [
             "model": .string(model),
@@ -187,8 +328,12 @@ enum AIRequestBuilder {
         ]
     }
 
-    static func geminiBody(segments: [String], context: StoryAIContext) -> [String: JSONValue] {
-        let system = systemPrompt(for: context)
+    static func geminiBody(
+        segments: [String],
+        context: StoryAIContext,
+        previousContext: String? = nil
+    ) -> [String: JSONValue] {
+        let system = systemPrompt(for: context, previousContext: previousContext)
         let joined = userPayload(segments: segments)
         return [
             "systemInstruction": .object([
@@ -206,8 +351,13 @@ enum AIRequestBuilder {
         ]
     }
 
-    static func claudeBody(segments: [String], context: StoryAIContext, model: String) -> [String: JSONValue] {
-        let system = systemPrompt(for: context)
+    static func claudeBody(
+        segments: [String],
+        context: StoryAIContext,
+        model: String,
+        previousContext: String? = nil
+    ) -> [String: JSONValue] {
+        let system = systemPrompt(for: context, previousContext: previousContext)
         let joined = userPayload(segments: segments)
         return [
             "model": .string(model.isEmpty ? ProviderKind.claude.defaultModel : model),
@@ -289,7 +439,12 @@ actor AIGatewayClient {
     func hostsTouched() -> [String] { hostsCalled }
     func resetTrace() { hostsCalled = [] }
 
-    func translate(segments: [String], context: StoryAIContext, using overrideConfig: AIGatewayConfig? = nil) async throws -> [String] {
+    func translate(
+        segments: [String],
+        context: StoryAIContext,
+        previousContext: String? = nil,
+        using overrideConfig: AIGatewayConfig? = nil
+    ) async throws -> [String] {
         if segments.isEmpty { return [] }
         let cfg = overrideConfig ?? config
         let url = try translateEndpoint(for: cfg)
@@ -309,7 +464,7 @@ actor AIGatewayClient {
             if cfg.useBearerAuth, !cfg.apiKey.isEmpty {
                 request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
             }
-            payload = AIRequestBuilder.geminiBody(segments: segments, context: context)
+            payload = AIRequestBuilder.geminiBody(segments: segments, context: context, previousContext: previousContext)
         case .claude:
             if !cfg.apiKey.isEmpty {
                 if cfg.useBearerAuth {
@@ -319,7 +474,7 @@ actor AIGatewayClient {
                 }
             }
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            payload = AIRequestBuilder.claudeBody(segments: segments, context: context, model: cfg.model)
+            payload = AIRequestBuilder.claudeBody(segments: segments, context: context, model: cfg.model, previousContext: previousContext)
         default:
             if !cfg.apiKey.isEmpty {
                 if cfg.azureHeaderMode {
@@ -328,7 +483,7 @@ actor AIGatewayClient {
                     request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
                 }
             }
-            payload = AIRequestBuilder.translateBody(segments: segments, context: context, model: cfg.model)
+            payload = AIRequestBuilder.translateBody(segments: segments, context: context, model: cfg.model, previousContext: previousContext)
         }
 
         request.httpBody = try JSONEncoder().encode(payload)
