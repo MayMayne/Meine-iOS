@@ -497,12 +497,16 @@ struct CinemaPlayerView: View {
                 HStack(spacing: 8) {
                     TextField("Gửi bình luận bay…", text: $danmakuDraft)
                         .textFieldStyle(.roundedBorder)
-                    Button("Gửi") {
+                    Button {
                         let clean = danmakuDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !clean.isEmpty {
                             danmakuLines.append(clean)
                             danmakuDraft = ""
                         }
+                    } label: {
+                        Text("Gửi")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentInkColor)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(app.theme.filledAccentColor)
@@ -643,8 +647,12 @@ struct CinemaPlayerView: View {
                     TextField("Tên phim tiếng Anh / tiếng Việt…", text: $openSubQuery)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { Task { await runOpenSubSearch() } }
-                    Button("Tìm") {
+                    Button {
                         Task { await runOpenSubSearch() }
+                    } label: {
+                        Text("Tìm")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentInkColor)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(app.theme.filledAccentColor)

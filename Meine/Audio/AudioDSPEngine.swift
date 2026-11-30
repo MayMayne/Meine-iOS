@@ -247,8 +247,8 @@ final class LookaheadStereoLimiter {
     private var sampleCounter: Int64 = 0
 
     private var writeIdx = 0
-    private var activeDelay = 220 // 5.0ms at 44.1 kHz
-    private var configuredSR: Double = 44_100
+    private var activeDelay = 0
+    private var configuredSR: Double = 0
     private var gainSmoothed: Float = 1.0
     private var attackCoeff: Float = 0.98
     private var releaseCoeff: Float = 0.99984
@@ -445,7 +445,7 @@ final class StereoHallReverb {
         }
     }
 
-    private var sampleRate: Double = 44_100
+    private var sampleRate: Double = 0
     private let combsL: [CombLine]
     private let combsR: [CombLine]
     private let allpassL: [AllpassLine]
@@ -899,8 +899,8 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         return copy
     }
 
-    /// Computes automatic headroom preamp attenuation (in dB, <= 0) for active positive EQ/Bass/Vibe boosts
-    /// so hot mastered tracks (-6 LUFS) stay crisp and distortion-free without slamming the mastering limiter.
+    /// Computes automatic headroom preamp attenuation (in dB, <= 0) above a 6 dB audiophile knee
+    /// so single effects keep full dynamic punch while heavy stacked boosts (EQ + Bass + Drill) stay distortion-free.
     static func autoHeadroomPreampDB(for p: AudioDSPParameters) -> Double {
         var maxEQBoost: Double = 0
         for i in 0..<10 {
@@ -913,13 +913,13 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         case .none: vibeBoostDB = 0
         case .lofi: vibeBoostDB = 1.5
         case .remix: vibeBoostDB = 4.8
-        case .drill: vibeBoostDB = 6.5
+        case .drill: vibeBoostDB = 6.8
         case .bassBoosted: vibeBoostDB = 5.8
         }
         let widthDB: Double = p.stereoWidth > 1.05 ? Double(p.stereoWidth - 1.0) * 3.0 : 0
         let totalPositiveBoost = maxEQBoost + bassDB * 0.85 + vibeBoostDB * 0.85 + widthDB
-        guard totalPositiveBoost > 0.5 else { return 0 }
-        return -min(11.5, totalPositiveBoost * 0.65)
+        guard totalPositiveBoost > 6.0 else { return 0 }
+        return -min(9.5, (totalPositiveBoost - 6.0) * 0.55)
     }
 
     /// Schedules a safe filter-state reset to run on the audio thread on the next render slice.
@@ -1030,9 +1030,9 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             vibeFilter3L.configurePeaking(sampleRate: sr, frequency: 2400, gainDB: 1.4, q: 1.15)
             vibeFilter3R.configurePeaking(sampleRate: sr, frequency: 2400, gainDB: 1.4, q: 1.15)
         case .drill:
-            // Deep, tight 68Hz 808 sub shelf + 290Hz mud scoop + crisp 9.5kHz hi-hat sheen (clean under Auto-Headroom!)
-            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 68, gainDB: 6.5, slope: 0.88)
-            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 68, gainDB: 6.5, slope: 0.88)
+            // Deep, tight 96Hz 808 sub shelf (full +6.8 dB @ 55Hz) + 290Hz mud scoop + crisp 9.5kHz hi-hat sheen
+            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 96, gainDB: 8.2, slope: 0.88)
+            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 96, gainDB: 8.2, slope: 0.88)
             vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 290, gainDB: -3.0, q: 1.0)
             vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 290, gainDB: -3.0, q: 1.0)
             vibeFilter3L.configureHighShelf(sampleRate: sr, frequency: 9500, gainDB: 3.2, slope: 0.82)

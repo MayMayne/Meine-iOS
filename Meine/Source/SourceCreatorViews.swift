@@ -766,7 +766,6 @@ struct SourceImportSheet: View {
                 }
                 .padding(14)
                 .liquidGlassCard(cornerRadius: 18, border: app.theme.hairlineBorderColor)
-                .scrollReveal()
             }
             .padding(16)
         }

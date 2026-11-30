@@ -473,6 +473,7 @@ struct AudioMixStudioSheet: View {
                                 Task { await prepareLocalAudio() }
                             } label: {
                                 Label("Thử tải lại tệp âm thanh", systemImage: "arrow.clockwise")
+                                    .foregroundStyle(app.theme.filledAccentInkColor)
                                     .frame(maxWidth: .infinity, minHeight: 44)
                             }
                             .buttonStyle(.borderedProminent)
@@ -616,6 +617,7 @@ struct AudioMixStudioSheet: View {
                             systemImage: loopPreviewActive ? "stop.circle.fill" : "repeat.circle.fill"
                         )
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(loopPreviewActive ? Color.white : app.theme.filledAccentInkColor)
                         .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
@@ -1006,7 +1008,7 @@ struct AudioMixStudioSheet: View {
             } label: {
                 HStack(spacing: 8) {
                     if exporting {
-                        ProgressView().controlSize(.small).tint(.white)
+                        ProgressView().controlSize(.small).tint(app.theme.filledAccentInkColor)
                     } else {
                         Image(systemName: "waveform.badge.plus")
                     }

@@ -149,10 +149,10 @@ static inline float meineSilkHeight(float2 q, float t) {
     // Dual-lobe anisotropic metallic specular (broad satin glow + sharp glossy crest highlight)
     float3 half1 = normalize(light1 + viewDir);
     float3 half2 = normalize(light2 + viewDir);
-    float specBroad = pow(clamp(dot(normal, half1), 0.0, 1.0), 5.0);
-    float specSharp = pow(clamp(dot(normal, half1), 0.0, 1.0), 26.0);
-    float specRim = pow(clamp(dot(normal, half2), 0.0, 1.0), 10.0);
-    float fresnel = pow(1.0 - ndv, 2.2);
+    float specBroad = pow(clamp(dot(normal, half1), 1e-4, 1.0), 5.0);
+    float specSharp = pow(clamp(dot(normal, half1), 1e-4, 1.0), 26.0);
+    float specRim = pow(clamp(dot(normal, half2), 1e-4, 1.0), 10.0);
+    float fresnel = pow(max(1.0 - ndv, 1e-4), 2.2);
 
     // Rich satin tone mapping from deep fold valley -> luminous silk midtone -> specular crest
     float foldVal = clamp(0.5 + 0.42 * hC + 0.24 * ndl1, 0.0, 1.0);

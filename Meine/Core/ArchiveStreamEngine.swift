@@ -454,19 +454,24 @@ enum LocalFolderScanner {
             .precomposedStringWithCanonicalMapping
             .lowercased()
 
+        var seenFileIDs = Set<AnyHashable>()
         var seenPaths = Set<String>()
         var found: [(priority: Int, option: LyricTrackOption)] = []
 
         func consider(_ candidate: URL) {
-            let canonical = candidate.standardizedFileURL.path
-            guard seenPaths.insert(canonical).inserted else { return }
-            let ext = candidate.pathExtension.lowercased()
+            let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+            let canonicalLower = resolved.path.precomposedStringWithCanonicalMapping.lowercased()
+            let ext = resolved.pathExtension.lowercased()
             guard allLyricSidecarExts.contains(ext) else { return }
-            let vals = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            let vals = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .fileResourceIdentifierKey])
             guard vals?.isRegularFile != false, (vals?.fileSize ?? 1) > 0 else { return }
-            let fmt = LyricParser.formatFromFilename(candidate.lastPathComponent) ?? .lrc
+            if let fileID = vals?.fileResourceIdentifier as? NSObject {
+                guard seenFileIDs.insert(AnyHashable(fileID)).inserted else { return }
+            }
+            guard seenPaths.insert(canonicalLower).inserted else { return }
+            let fmt = LyricParser.formatFromFilename(resolved.lastPathComponent) ?? .lrc
             let prio = MediaFolderGrouper.lyricFormatPriority(ext)
-            let nameNoExt = candidate.deletingPathExtension().lastPathComponent
+            let nameNoExt = resolved.deletingPathExtension().lastPathComponent
             let suffixTag: String
             if nameNoExt.lowercased().hasSuffix(".vi") || nameNoExt.lowercased().hasSuffix(".vie") {
                 suffixTag = " (VI)"
@@ -476,10 +481,10 @@ enum LocalFolderScanner {
                 suffixTag = ""
             }
             let opt = LyricTrackOption(
-                id: "local:\(stableID(candidate))",
+                id: "local:\(stableID(resolved))",
                 label: "\(fmt.badge)\(suffixTag) · Cùng thư mục",
                 formatRaw: fmt.rawValue,
-                url: candidate.absoluteString,
+                url: resolved.absoluteString,
                 inlineText: nil,
                 isEmbedded: false
             )
@@ -495,21 +500,33 @@ enum LocalFolderScanner {
             }
         }
 
-        // Fast sibling & subfolder sweep (`./`, `./Lyrics/`, `./lyrics/`, `./LRC/`) using cached fileSize resource keys (no content reads!)
+        // Fast sibling & subfolder sweep (`./`, `./Lyrics/`, `./LRC/`) deduplicated across case-insensitive iOS APFS
         let cleanWantedNoBrackets = stripParentheticalTags(wantedStripped.isEmpty ? wantedStem : wantedStripped)
-        var searchDirs: [URL] = [parent]
+        var searchDirs: [URL] = []
+        var seenDirIDs = Set<AnyHashable>()
+        var seenDirPaths = Set<String>()
+        func appendSearchDir(_ dir: URL) {
+            let resolved = dir.resolvingSymlinksInPath().standardizedFileURL
+            if let dirID = (try? resolved.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier) as? NSObject {
+                guard seenDirIDs.insert(AnyHashable(dirID)).inserted else { return }
+            }
+            let key = resolved.path.precomposedStringWithCanonicalMapping.lowercased()
+            guard seenDirPaths.insert(key).inserted else { return }
+            searchDirs.append(resolved)
+        }
+        appendSearchDir(parent)
         for sub in ["Lyrics", "lyrics", "LRC", "lrc"] {
             let subURL = parent.appendingPathComponent(sub, isDirectory: true)
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: subURL.path, isDirectory: &isDir), isDir.boolValue {
-                searchDirs.append(subURL)
+                appendSearchDir(subURL)
             }
         }
 
         for dir in searchDirs {
             guard let siblings = try? FileManager.default.contentsOfDirectory(
                 at: dir,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .fileResourceIdentifierKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for sibling in siblings {

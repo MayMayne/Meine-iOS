@@ -399,11 +399,15 @@ struct ShortsFeedView: View {
                 HStack(spacing: 8) {
                     TextField("Viết bình luận…", text: $commentDraft)
                         .textFieldStyle(.roundedBorder)
-                    Button("Gửi") {
+                    Button {
                         let clean = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !clean.isEmpty else { return }
                         commentsByItem[currentKey, default: rows].append(clean)
                         commentDraft = ""
+                    } label: {
+                        Text("Gửi")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentInkColor)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(app.theme.filledAccentColor)

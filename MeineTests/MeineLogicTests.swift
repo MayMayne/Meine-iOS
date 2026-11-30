@@ -1209,6 +1209,32 @@ final class MeineLogicTests: XCTestCase {
         try m4aData.write(to: m4aURL)
         defer { try? FileManager.default.removeItem(at: m4aURL) }
         XCTAssertEqual(FastEmbeddedLyricReader.readLocal(url: m4aURL), expected)
+
+        // 4) Malformed MP4 box with size32 == 1 and s64 == UInt64.max must return nil safely (ZERO UInt64 overflow trap!)
+        var badMP4 = Data()
+        badMP4.append(contentsOf: be32(12) + Array("ftypM4A ".utf8))
+        badMP4.append(contentsOf: be32(1) + Array("moov".utf8)) // extended 64-bit size box
+        badMP4.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]) // UInt64.max
+        badMP4.append(Data(repeating: 0x00, count: 32))
+        let badMP4URL = tmp.appendingPathComponent("meine-bad-s64-\(UUID().uuidString).m4a")
+        try badMP4.write(to: badMP4URL)
+        defer { try? FileManager.default.removeItem(at: badMP4URL) }
+        XCTAssertNil(FastEmbeddedLyricReader.readLocal(url: badMP4URL))
+
+        // 5) Subfolder ./Lyrics/ sidecar lookup must NOT emit duplicates even on case-insensitive APFS
+        let dedupDir = tmp.appendingPathComponent("meine-dedup-lrc-\(UUID().uuidString)", isDirectory: true)
+        let subLyricsDir = dedupDir.appendingPathComponent("Lyrics", isDirectory: true)
+        try FileManager.default.createDirectory(at: subLyricsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dedupDir) }
+        let songURL = dedupDir.appendingPathComponent("02 - Moonlit Silk (Official Audio).flac")
+        try Data(repeating: 0, count: 64).write(to: songURL)
+        try "[00:01.00]Moonlit silk\n".write(
+            to: subLyricsDir.appendingPathComponent("Moonlit Silk.lrc"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let dedupOpts = LocalFolderScanner.findAllSidecarLyrics(near: songURL)
+        XCTAssertEqual(dedupOpts.count, 1, "Subfolder Lyrics sidecar must be discovered once without APFS case duplicates")
     }
 
     func testAutoHeadroomPreampAnd5msSlidingWindowLimiterZeroClipping() {

@@ -1489,9 +1489,10 @@ enum FastEmbeddedLyricReader {
     }
 
     private static func walkLocalFLAC(fh: FileHandle, fileSize: UInt64) -> String? {
+        let limit: UInt64 = fileSize > 0 ? fileSize : UInt64.max
         var pos: UInt64 = 4 // Right after "fLaC"
         var blocksVisited = 0
-        while pos + 4 <= (fileSize > 0 ? fileSize : UInt64.max) && blocksVisited < 64 {
+        while pos <= limit && limit - pos >= 4 && blocksVisited < 64 {
             blocksVisited += 1
             guard (try? fh.seek(toOffset: pos)) != nil,
                   let hdr = try? fh.read(upToCount: 4), hdr.count == 4 else { break }
@@ -1500,6 +1501,8 @@ enum FastEmbeddedLyricReader {
             let blockLen = (Int(hdr[1]) << 16) | (Int(hdr[2]) << 8) | Int(hdr[3])
             pos += 4
             guard blockLen >= 0 else { break }
+            let blockLen64 = UInt64(blockLen)
+            guard blockLen64 <= limit - pos else { break }
 
             if blockType == 4 && blockLen > 8 && blockLen <= 524_288 { // VORBIS_COMMENT
                 if let commentData = try? fh.read(upToCount: blockLen),
@@ -1508,7 +1511,7 @@ enum FastEmbeddedLyricReader {
                 }
             }
             if isLast { break }
-            pos += UInt64(blockLen)
+            pos += blockLen64
         }
         return nil
     }
@@ -1519,11 +1522,11 @@ enum FastEmbeddedLyricReader {
     }
 
     private static func walkMP4Container(fh: FileHandle, start: UInt64, end: UInt64, depth: Int) -> String? {
-        guard depth <= 6, start + 8 <= end else { return nil }
+        guard depth <= 6, start <= end, end - start >= 8 else { return nil }
         var pos = start
         var boxesVisited = 0
 
-        while pos + 8 <= end && boxesVisited < 128 {
+        while pos <= end && end - pos >= 8 && boxesVisited < 128 {
             boxesVisited += 1
             guard (try? fh.seek(toOffset: pos)) != nil,
                   let hdr = try? fh.read(upToCount: 8), hdr.count == 8 else { break }
@@ -1535,7 +1538,7 @@ enum FastEmbeddedLyricReader {
             if rawSize32 == 0 {
                 boxSize = end - pos
             } else if rawSize32 == 1 {
-                guard pos + 16 <= end,
+                guard end - pos >= 16,
                       let ext = try? fh.read(upToCount: 8), ext.count == 8 else { break }
                 var s64: UInt64 = 0
                 for b in ext { s64 = (s64 << 8) | UInt64(b) }
@@ -1544,7 +1547,7 @@ enum FastEmbeddedLyricReader {
             } else {
                 boxSize = UInt64(rawSize32)
             }
-            guard boxSize >= headerLen, pos + boxSize <= end else { break }
+            guard boxSize >= headerLen, boxSize <= end - pos else { break }
             let payloadStart = pos + headerLen
             let boxEnd = pos + boxSize
 
@@ -1814,16 +1817,22 @@ enum FastEmbeddedLyricReader {
 
     private static func extractLyrics3v2OrAPE(from raw: Data) -> String? {
         let data = raw.startIndex == 0 ? raw : Data(raw)
-        if let start = data.range(of: Data("LYRICSBEGIN".utf8)),
-           let lyrTag = data.range(of: Data("LYR".utf8), in: start.upperBound..<data.count),
-           lyrTag.upperBound + 5 <= data.count,
-           let lenStr = String(data: data[lyrTag.upperBound..<(lyrTag.upperBound + 5)], encoding: .ascii),
-           let fieldLen = Int(lenStr), fieldLen > 0,
-           lyrTag.upperBound + 5 + fieldLen <= data.count {
-            let textSlice = data[(lyrTag.upperBound + 5)..<(lyrTag.upperBound + 5 + fieldLen)]
-            if let text = TextEncodingDecoder.decode(Data(textSlice))?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !text.isEmpty {
-                return text
+        if let start = data.range(of: Data("LYRICSBEGIN".utf8)) {
+            let lyrNeedle = Data("LYR".utf8)
+            var searchPos = start.upperBound
+            while searchPos < data.count,
+                  let lyrTag = data.range(of: lyrNeedle, in: searchPos..<data.count) {
+                searchPos = lyrTag.upperBound
+                guard lyrTag.upperBound + 5 <= data.count,
+                      let lenStr = String(data: data[lyrTag.upperBound..<(lyrTag.upperBound + 5)], encoding: .ascii),
+                      let fieldLen = Int(lenStr), fieldLen > 0,
+                      fieldLen <= 512_000,
+                      lyrTag.upperBound + 5 + fieldLen <= data.count else { continue }
+                let textSlice = data[(lyrTag.upperBound + 5)..<(lyrTag.upperBound + 5 + fieldLen)]
+                if let text = TextEncodingDecoder.decode(Data(textSlice))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty {
+                    return text
+                }
             }
         }
         // APEv2 item: 4-byte LE value length, 4-byte flags, "Lyrics\0", value bytes
