@@ -1023,4 +1023,107 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(MetallicFinish.allCases.count, 5)
         XCTAssertEqual(LyricTranslationLanguage.allCases.count, 5)
     }
+
+    func testFastEmbeddedLyricReaderSliceSafetyDecoyAndID3v23ExtendedHeader() {
+        // 1) Non-zero-based Data slice (dropFirst) must NEVER crash on ID3, MP4, or FLAC
+        let lyric = "[00:04.20]Lụa ánh kim mượt mà"
+        let lyricBytes = Array(lyric.utf8)
+        let usltPayload = [UInt8(3), 0x76, 0x69, 0x65, 0x00] + lyricBytes
+        let usltSize = usltPayload.count
+
+        // ID3v2.3 WITH extended header flag (0x40): 4-byte extSize (= 6) + 6 bytes of ext header payload = 10 bytes total
+        let extHeader: [UInt8] = [0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        let tagSize = extHeader.count + 10 + usltSize
+        var paddedID3 = Data([0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99]) // 7 leading garbage bytes
+        paddedID3.append(contentsOf: [
+            0x49, 0x44, 0x33, 0x03, 0x00, 0x40, // ID3v2.3 + extended header flag
+            UInt8((tagSize >> 21) & 0x7F), UInt8((tagSize >> 14) & 0x7F), UInt8((tagSize >> 7) & 0x7F), UInt8(tagSize & 0x7F)
+        ])
+        paddedID3.append(contentsOf: extHeader)
+        paddedID3.append(contentsOf: Array("USLT".utf8))
+        paddedID3.append(contentsOf: [UInt8((usltSize >> 24) & 0xFF), UInt8((usltSize >> 16) & 0xFF), UInt8((usltSize >> 8) & 0xFF), UInt8(usltSize & 0xFF), 0, 0])
+        paddedID3.append(contentsOf: usltPayload)
+        let id3Slice = paddedID3.dropFirst(7)
+        XCTAssertEqual(id3Slice.startIndex, 7)
+        XCTAssertEqual(FastEmbeddedLyricReader.extract(from: id3Slice), lyric)
+
+        // 2) MP4 with a decoy '©lyr' byte sequence before the real ©lyr -> data box, ALSO as a non-zero-based slice
+        let mp4Text = Array("[00:12.00]Real MP4 lyric after decoy".utf8)
+        let dataBoxLen = 16 + mp4Text.count
+        let atomLen = 8 + dataBoxLen
+        var paddedMP4 = Data([0x11, 0x22, 0x33])
+        paddedMP4.append(contentsOf: [0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20])
+        // Decoy ©lyr bytes inside audio/metadata payload (invalid huge size / no data box)
+        paddedMP4.append(contentsOf: [0x00, 0x00, 0x00, 0x04, 0xA9, 0x6C, 0x79, 0x72, 0xDE, 0xAD])
+        // Real ©lyr atom
+        paddedMP4.append(contentsOf: [UInt8((atomLen >> 24) & 0xFF), UInt8((atomLen >> 16) & 0xFF), UInt8((atomLen >> 8) & 0xFF), UInt8(atomLen & 0xFF)])
+        paddedMP4.append(contentsOf: [0xA9, 0x6C, 0x79, 0x72])
+        paddedMP4.append(contentsOf: [UInt8((dataBoxLen >> 24) & 0xFF), UInt8((dataBoxLen >> 16) & 0xFF), UInt8((dataBoxLen >> 8) & 0xFF), UInt8(dataBoxLen & 0xFF)])
+        paddedMP4.append(contentsOf: [0x64, 0x61, 0x74, 0x61, 0, 0, 0, 1, 0, 0, 0, 0])
+        paddedMP4.append(contentsOf: mp4Text)
+        let mp4Slice = paddedMP4.dropFirst(3)
+        XCTAssertEqual(mp4Slice.startIndex, 3)
+        XCTAssertEqual(FastEmbeddedLyricReader.extract(from: mp4Slice), "[00:12.00]Real MP4 lyric after decoy")
+
+        // 3) Malformed / truncated / empty inputs return nil without crashing
+        XCTAssertNil(FastEmbeddedLyricReader.extract(from: Data()))
+        XCTAssertNil(FastEmbeddedLyricReader.extract(from: Data([0x49, 0x44, 0x33, 0x03, 0x00])))
+        XCTAssertNil(FastEmbeddedLyricReader.extract(from: Data([0xA9, 0x6C, 0x79, 0x72])))
+        XCTAssertNil(FastEmbeddedLyricReader.extract(from: Data("LYRICS=".utf8)))
+    }
+
+    func testLyricTrackOptionDefaultIsEmbeddedAndSDUIHeroCarouselDecoding() throws {
+        // 1) LyricTrackOption JSON omitting `isEmbedded` must decode cleanly with isEmbedded == false
+        let optJSON = """
+        {
+          "id": "opt-yrc",
+          "label": "YRC Karaoke",
+          "formatRaw": "yrc",
+          "url": "https://cdn.example.com/song.yrc"
+        }
+        """
+        let decodedOpt = try JSONDecoder().decode(LyricTrackOption.self, from: Data(optJSON.utf8))
+        XCTAssertEqual(decodedOpt.id, "opt-yrc")
+        XCTAssertEqual(decodedOpt.formatRaw, "yrc")
+        XCTAssertFalse(decodedOpt.isEmbedded)
+
+        // 2) SDUINode must decode "heroCarousel" directly as documented in MeineSourceMarkdownGuide
+        let sduiJSON = """
+        {
+          "type": "heroCarousel",
+          "itemIDs": ["track-1", "track-2"],
+          "aspectRatio": 1.6
+        }
+        """
+        let node = try JSONDecoder().decode(SDUINode.self, from: Data(sduiJSON.utf8))
+        if case .hero(let ids, let aspect) = node {
+            XCTAssertEqual(ids, ["track-1", "track-2"])
+            XCTAssertEqual(aspect, 1.6)
+        } else {
+            XCTFail("Expected SDUINode.hero decoded from heroCarousel")
+        }
+    }
+
+    func testAIRequestBuilderDynamicTargetLanguagePrompt() {
+        let ctx = StoryAIContext(
+            storyID: "lyrics:1",
+            glossary: [:],
+            glossaryEntries: [],
+            genrePrompt: "Bản dịch lời bài hát giữ trọn cảm xúc và nhịp điệu.",
+            pronounRules: "",
+            storySynopsis: "",
+            customPrompt: "",
+            negative: []
+        )
+        let promptEN = AIRequestBuilder.systemPrompt(
+            for: ctx,
+            targetLanguageName: "English"
+        )
+        XCTAssertTrue(promptEN.contains("English"))
+        XCTAssertFalse(promptEN.contains("sang tiếng Việt"))
+
+        let promptVI = AIRequestBuilder.systemPrompt(for: ctx)
+        XCTAssertTrue(promptVI.contains("tiếng Việt"))
+    }
 }
+

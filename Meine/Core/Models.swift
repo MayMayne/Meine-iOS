@@ -171,6 +171,28 @@ struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
         self.inlineText = inlineText
         self.isEmbedded = isEmbedded
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, formatRaw, url, inlineText, isEmbedded
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.label = try c.decode(String.self, forKey: .label)
+        self.formatRaw = try c.decode(String.self, forKey: .formatRaw)
+        self.url = try c.decodeIfPresent(String.self, forKey: .url)
+        self.inlineText = try c.decodeIfPresent(String.self, forKey: .inlineText)
+        self.isEmbedded = try c.decodeIfPresent(Bool.self, forKey: .isEmbedded) ?? false
+    }
+}
+
+/// Preserves exact per-track `SourceID` across multi-source playlists so Recents, Vault, and Add-to-Playlist never orphan tracks.
+struct AudioQueueEntry: Identifiable, Equatable, Sendable {
+    var sourceID: SourceID
+    var item: CatalogItem
+
+    var id: String { "\(sourceID.rawValue)::\(item.id)" }
 }
 
 struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
@@ -501,6 +523,7 @@ struct LocalFolderBookmark: Codable, Hashable, Sendable, Identifiable {
     var name: String
     var bookmarkData: Data
     var addedAt: Date
+    var filterKindRaw: String? = nil
 }
 
 enum MeineError: Error, Equatable {

@@ -650,7 +650,7 @@ struct NovelReaderView: View {
                                         .padding(.vertical, 10)
                                         .frame(minHeight: 44)
                                         .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
-                                        .foregroundStyle(on ? .white : app.theme.inkColor)
+                                        .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityAddTraits(on ? .isSelected : [])
@@ -676,16 +676,16 @@ struct NovelReaderView: View {
                                         HStack(spacing: 6) {
                                             Image(systemName: preset.symbol)
                                                 .font(.caption.weight(.semibold))
-                                                .foregroundStyle(active ? .white : app.theme.filledAccentColor)
+                                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
                                             Text(preset.name)
                                                 .font(.caption.weight(.semibold))
-                                                .foregroundStyle(active ? .white : app.theme.inkColor)
+                                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                                 .lineLimit(1)
                                         }
                                         if !preset.summary.isEmpty {
                                             Text(preset.summary)
                                                 .font(.caption2)
-                                                .foregroundStyle(active ? Color.white.opacity(0.86) : .secondary)
+                                                .foregroundStyle(active ? app.theme.filledAccentInkColor.opacity(0.84) : .secondary)
                                                 .lineLimit(2)
                                                 .multilineTextAlignment(.leading)
                                         }
@@ -872,7 +872,7 @@ struct NovelReaderView: View {
                 } label: {
                     Image(systemName: ttsDriver.isSpeaking ? "stop.fill" : "play.fill")
                         .font(.title2)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(app.theme.filledAccentInkColor)
                         .frame(width: 56, height: 56)
                         .background(app.theme.filledAccentColor, in: Circle())
                 }
@@ -950,7 +950,7 @@ struct NovelReaderView: View {
                                     .padding(.vertical, 10)
                                     .frame(minHeight: 44)
                                     .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
-                                    .foregroundStyle(on ? .white : app.theme.inkColor)
+                                    .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityAddTraits(on ? .isSelected : [])

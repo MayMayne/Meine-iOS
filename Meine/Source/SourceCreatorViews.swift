@@ -173,13 +173,15 @@ enum MeineSourceMarkdownGuide {
               "id": "opt-yrc",
               "label": "YRC · Từng chữ",
               "formatRaw": "yrc",
-              "url": "https://r2.example.com/audio/dem-mua.yrc"
+              "url": "https://r2.example.com/audio/dem-mua.yrc",
+              "isEmbedded": false
             },
             {
               "id": "opt-lrc",
               "label": "LRC · Theo câu (VI)",
               "formatRaw": "lrc",
-              "url": "https://r2.example.com/audio/dem-mua.vi.lrc"
+              "url": "https://r2.example.com/audio/dem-mua.vi.lrc",
+              "isEmbedded": false
             }
           ],
           "tags": ["Nhạc", "Lossless", "YRC"],
@@ -416,9 +418,19 @@ struct SourceImportSheet: View {
                 switch picker {
                 case .qr:
                     QRScannerSheet { code in
-                        if let manifest = try? SourceImporter.importQRPayload(code) {
+                        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let manifest = try? SourceImporter.importQRPayload(trimmed) {
                             app.importManifest(manifest)
                             dismiss()
+                        } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+                            selectedTab = .quickImport
+                            if DrivePublicResolver.folderID(from: trimmed) != nil {
+                                driveFolderLink = trimmed
+                                importDrivePublic()
+                            } else {
+                                urlText = trimmed
+                                Task { await loadURL() }
+                            }
                         } else {
                             inlineError = "Mã QR không hợp lệ hoặc không đúng định dạng Meine."
                         }

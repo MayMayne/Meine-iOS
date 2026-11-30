@@ -545,6 +545,7 @@ struct EverPlayStudioStageView: View {
     var vibeMode: AudioVibeMode
     var stageInk: Color
     var secondaryInk: Color
+    var stageInverseInk: Color = Color(hex: "#0B111A")
     var accent: Color
     var reduceMotion: Bool
     var availableWidth: CGFloat
@@ -651,7 +652,7 @@ struct EverPlayStudioStageView: View {
         } label: {
             Text(label)
                 .font(.caption.weight(active ? .bold : .medium))
-                .foregroundStyle(active ? Color(hex: "#0B111A") : stageInk)
+                .foregroundStyle(active ? stageInverseInk : stageInk)
                 .padding(.horizontal, 14)
                 .frame(minHeight: 44)
                 .background(active ? stageInk : stageInk.opacity(0.12), in: Capsule())

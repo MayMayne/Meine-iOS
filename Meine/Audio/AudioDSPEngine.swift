@@ -295,10 +295,10 @@ final class LookaheadStereoLimiter {
         writeIdx += 1
         if writeIdx >= delayCap { writeIdx = 0 }
 
-        // Linked stereo peak detector seeing transients 2ms BEFORE they hit output
+        // Linked stereo instantaneous peak detector seeing transients 2ms BEFORE they exit the lookahead buffer
         let peak = max(abs(inL), abs(inR))
         if peak > envelope {
-            envelope = peak + attackCoeff * (envelope - peak)
+            envelope = peak
         } else {
             envelope = peak + releaseCoeff * (envelope - peak)
         }
@@ -1018,7 +1018,6 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         }
 
         let smoothAlpha = Float(min(0.08, 1.0 - exp(-1.0 / max(1.0, sr * 0.012)))) // 12ms zipper-free ramp
-        let needLimiter = useEQ || useBass || useVibe || use8D || targetReverb > 0.01 || targetAmbient > 0.01 || abs(targetWidth - 1.0) > 0.02 || targetGain > 0.99
 
         var energyAcc: Float = 0
         var lowAcc: Float = 0
@@ -1083,13 +1082,8 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             l *= smoothedGain
             r *= smoothedGain
 
-            // Transparent 2ms Lookahead Mastering Limiter (ZERO harmonic distortion / fuzz!)
-            if needLimiter {
-                limiter.process(left: &l, right: &r)
-            } else {
-                if l > 0.99 { l = 0.99 } else if l < -0.99 { l = -0.99 }
-                if r > 0.99 { r = 0.99 } else if r < -0.99 { r = -0.99 }
-            }
+            // Always-on transparent 2ms Lookahead Mastering Limiter (100% unity below -1 dBFS, zero bypass clicks, protects Automix peaks!)
+            limiter.process(left: &l, right: &r)
 
             left[i] = l
             right[i] = r
@@ -1487,9 +1481,19 @@ final class AudioRingBufferCore: @unchecked Sendable {
         readPosA = 0; writePosA = 0; availA = 0
         eofDecodedA = false
         didFinishFlag = false
-        automixActive = false
-        automixCompletedFlag = false
-        automixElapsedFrames = 0
+        if automixActive {
+            automixActive = false
+            automixCompletedFlag = false
+            automixElapsedFrames = 0
+            automixOutHpfL = 0
+            automixOutHpfR = 0
+            deckAGain = 1.0
+            deckBGain = 0.0
+            hasDeckB = false
+            pendingDeckBURL = nil
+            pendingDeckBChange = true
+            readPosB = 0; writePosB = 0; availB = 0
+        }
         currentPlayedFrame = targetFrame
         os_unfair_lock_unlock(lock)
         wakeSemaphore.signal()
@@ -1540,6 +1544,8 @@ final class AudioRingBufferCore: @unchecked Sendable {
         automixElapsedFrames = 0
         automixTotalFrames = totalMixFrames
         automixCompletedFlag = false
+        automixOutHpfL = 0
+        automixOutHpfR = 0
         os_unfair_lock_unlock(lock)
         wakeSemaphore.signal()
     }
@@ -1550,6 +1556,8 @@ final class AudioRingBufferCore: @unchecked Sendable {
             automixActive = false
             automixCompletedFlag = false
             automixElapsedFrames = 0
+            automixOutHpfL = 0
+            automixOutHpfR = 0
             deckAGain = 1.0
             deckBGain = 0.0
             hasDeckB = false
@@ -1559,6 +1567,13 @@ final class AudioRingBufferCore: @unchecked Sendable {
         }
         os_unfair_lock_unlock(lock)
         wakeSemaphore.signal()
+    }
+
+    func hasActiveAutomix() -> Bool {
+        os_unfair_lock_lock(lock)
+        let active = automixActive && hasDeckB
+        os_unfair_lock_unlock(lock)
+        return active
     }
 
     func automixProgress() -> Double? {
@@ -1658,6 +1673,15 @@ final class AudioRingBufferCore: @unchecked Sendable {
             fileB = nil
             os_unfair_lock_lock(lock)
             hasDeckB = false
+            if automixActive {
+                automixActive = false
+                automixCompletedFlag = false
+                automixElapsedFrames = 0
+                automixOutHpfL = 0
+                automixOutHpfR = 0
+                deckAGain = 1.0
+                deckBGain = 0.0
+            }
             os_unfair_lock_unlock(lock)
             return
         }

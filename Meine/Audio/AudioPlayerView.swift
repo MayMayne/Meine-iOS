@@ -39,7 +39,7 @@ struct AudioPlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var queue: [CatalogItem] = []
+    @State private var queueEntries: [AudioQueueEntry] = []
     @State private var queueIndex = 0
     @State private var shuffle = false
     @State private var repeatMode: RepeatMode = .off
@@ -54,11 +54,13 @@ struct AudioPlayerView: View {
     @State private var lyricFormat: LyricFormat = .lrc
     @State private var loadingLyrics = false
     @State private var activeLyricLoadToken = UUID()
+    @State private var lyricOptionLoadTask: Task<Void, Never>?
 
-    // AI Bilingual Lyric Translation state
+    // AI Bilingual Lyric Translation state (token-guarded to prevent lockout/clobber!)
     @State private var aiTranslatedLines: [Int: String] = [:]
     @State private var showAITranslation = true
     @State private var translatingLyrics = false
+    @State private var activeTranslationToken = UUID()
     @State private var lyricTranslationTask: Task<Void, Never>?
     @State private var lyricTranslationError: String?
 
@@ -121,6 +123,11 @@ struct AudioPlayerView: View {
 
     private var engine: AudioPlaybackEngine { app.audioEngine }
     private var lyricsAreSynced: Bool { lyricSyncMode != .unsynced }
+    private var queue: [CatalogItem] { queueEntries.map(\.item) }
+    private var currentSourceID: SourceID {
+        guard queueEntries.indices.contains(queueIndex) else { return sourceID }
+        return queueEntries[queueIndex].sourceID
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -254,11 +261,13 @@ struct AudioPlayerView: View {
             playTask?.cancel()
             artworkTask?.cancel()
             metadataTask?.cancel()
+            lyricOptionLoadTask?.cancel()
             prefetchTask?.cancel()
             dspCacheTask?.cancel()
             dspCacheTask = nil
             automixPrepTask?.cancel()
             lyricTranslationTask?.cancel()
+            translatingLyrics = false
             engine.preparingLocalDSP = false
             app.isAudioPlayerVisible = false
             persist()
@@ -310,7 +319,7 @@ struct AudioPlayerView: View {
                     importUserLyricFiles(urls)
                 }
             case .addToPlaylist:
-                AddToPlaylistSheet(sourceID: sourceID, item: current)
+                AddToPlaylistSheet(sourceID: currentSourceID, item: current)
             }
         }
     }
@@ -335,6 +344,7 @@ struct AudioPlayerView: View {
             let now = Date()
             let effectiveCrossfade = app.audioAutomixEnabled ? 0 : crossfade
             engine.tick(date: now, crossfade: effectiveCrossfade, replayGain: replayGainEnabled)
+            engine.syncAutomixState()
             applySleep(now: now)
             let nextSleep = computeSleepLeft(now: now)
             if nextSleep != sleepLeftText {
@@ -345,15 +355,18 @@ struct AudioPlayerView: View {
             }
 
             // DJ Automix orchestration: smoothly crossfade + bass-swap into next track before EOF!
-            if app.audioAutomixEnabled && repeatMode != .one && engine.playing {
+            if app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack && engine.playing {
                 let done = engine.consumeAutomixCompleted()
                 if done.completed {
-                    if let nextIdx = nextIndex(forward: true) {
+                    let plannedIdx = app.activeAutomixNextIndex
+                    app.activeAutomixNextIndex = nil
+                    if let nextIdx = plannedIdx ?? nextIndex(forward: true),
+                       queueEntries.indices.contains(nextIdx) {
                         automixArmedTrackID = nil
                         queueIndex = nextIdx
                         playCurrent(seek: max(0, done.elapsedSeconds))
                     }
-                } else {
+                } else if !engine.isAutomixing {
                     let remaining = engine.duration - engine.seconds
                     let mixDur = min(max(3.5, app.audioAutomixDuration), max(3.5, engine.duration * 0.25))
                     if engine.duration > 18 && remaining <= mixDur && remaining > 1.2 && automixArmedTrackID != current.id {
@@ -377,8 +390,8 @@ struct AudioPlayerView: View {
     // MARK: - Derived Properties
 
     private var current: CatalogItem {
-        guard queue.indices.contains(queueIndex) else { return item }
-        return queue[queueIndex]
+        guard queueEntries.indices.contains(queueIndex) else { return item }
+        return queueEntries[queueIndex].item
     }
 
     private var lines: [LyricLine] { parsedLines }
@@ -412,6 +425,14 @@ struct AudioPlayerView: View {
 
     private var stageSecondaryInk: Color {
         stageInk.opacity(0.76)
+    }
+
+    /// Optimal contrasting ink rendered ON TOP of `stageInk` filled surfaces (Play/Pause button, active lyric chips, active vibe pills).
+    private var stageInverseInk: Color {
+        if backdropMode == .solidHSB || backdropMode == .metallicSilk {
+            return app.theme.isDarkCanvas ? Color(hex: "#0D131A") : Color(hex: "#F5F5F7")
+        }
+        return Color(hex: "#0D131A")
     }
 
     private var playbackStatusText: String? {
@@ -732,7 +753,7 @@ struct AudioPlayerView: View {
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(!aiTranslatedLines.isEmpty && showAITranslation ? .white : stageInk)
+                    .foregroundStyle(!aiTranslatedLines.isEmpty && showAITranslation ? app.theme.filledAccentInkColor : stageInk)
                     .padding(.horizontal, 12)
                     .frame(minHeight: 44)
                     .background(
@@ -755,7 +776,7 @@ struct AudioPlayerView: View {
                 } label: {
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                         .font(.headline.weight(.bold))
-                        .foregroundStyle((backdropMode == .solidHSB || backdropMode == .metallicSilk) ? app.theme.backgroundColor : Color(hex: "#0D131A"))
+                        .foregroundStyle(stageInverseInk)
                         .frame(width: 46, height: 46)
                         .background(stageInk, in: Circle())
                 }
@@ -847,11 +868,11 @@ struct AudioPlayerView: View {
                 }
                 Section("Tiện ích") {
                     Button {
-                        app.toggleVault(sourceID: sourceID, item: current)
+                        app.toggleVault(sourceID: currentSourceID, item: current)
                     } label: {
                         Label(
-                            app.inVault(sourceID: sourceID, item: current) ? "Bỏ lưu khỏi Thư viện" : "Lưu vào Thư viện riêng",
-                            systemImage: app.inVault(sourceID: sourceID, item: current) ? "bookmark.fill" : "bookmark"
+                            app.inVault(sourceID: currentSourceID, item: current) ? "Bỏ lưu khỏi Thư viện" : "Lưu vào Thư viện riêng",
+                            systemImage: app.inVault(sourceID: currentSourceID, item: current) ? "bookmark.fill" : "bookmark"
                         )
                     }
                     Button {
@@ -929,11 +950,11 @@ struct AudioPlayerView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
-            .foregroundStyle(active ? .white : stageInk.opacity(0.88))
+            .foregroundStyle(active ? app.theme.filledAccentInkColor : stageInk.opacity(0.88))
             .frame(maxWidth: .infinity, minHeight: 48)
             .padding(.horizontal, 6)
             .background(
-                active ? app.theme.filledAccentColor.opacity(0.88) : stageInk.opacity(0.11),
+                active ? app.theme.filledAccentColor.opacity(0.92) : stageInk.opacity(0.11),
                 in: RoundedRectangle(cornerRadius: 15, style: .continuous)
             )
         }
@@ -958,14 +979,14 @@ struct AudioPlayerView: View {
                     fallbackSymbol: current.symbol,
                     palette: meshColors,
                     isPlaying: engine.playing,
-                    isBookmarked: app.inVault(sourceID: sourceID, item: current),
+                    isBookmarked: app.inVault(sourceID: currentSourceID, item: current),
                     stageInk: stageInk,
                     secondaryInk: stageSecondaryInk,
                     accent: app.theme.primaryColor,
                     reduceMotion: reduceMotion,
                     availableWidth: availableWidth,
                     onTapArtwork: { openFullLyrics() },
-                    onToggleBookmark: { app.toggleVault(sourceID: sourceID, item: current) },
+                    onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
                     onOpenAudioMode: { activeModal = .audioMode }
                 )
 
@@ -977,7 +998,7 @@ struct AudioPlayerView: View {
                     artwork: artworkImage,
                     fallbackSymbol: current.symbol,
                     palette: meshColors,
-                    isBookmarked: app.inVault(sourceID: sourceID, item: current),
+                    isBookmarked: app.inVault(sourceID: currentSourceID, item: current),
                     currentLyric: currentLyricText,
                     nextLyric: nextLyricText,
                     lyricBadge: lines.isEmpty ? nil : lyricFormat.badge,
@@ -985,7 +1006,7 @@ struct AudioPlayerView: View {
                     secondaryInk: stageSecondaryInk,
                     accent: app.theme.primaryColor,
                     availableWidth: availableWidth,
-                    onToggleBookmark: { app.toggleVault(sourceID: sourceID, item: current) },
+                    onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
                     onOpenFullLyrics: { openFullLyrics() }
                 )
 
@@ -1048,6 +1069,7 @@ struct AudioPlayerView: View {
                     vibeMode: vibeMode,
                     stageInk: stageInk,
                     secondaryInk: stageSecondaryInk,
+                    stageInverseInk: stageInverseInk,
                     accent: app.theme.primaryColor,
                     reduceMotion: reduceMotion,
                     availableWidth: availableWidth,
@@ -1074,7 +1096,7 @@ struct AudioPlayerView: View {
         ScrollView {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    Text("Hàng đợi (\(queue.count) bài)")
+                    Text("Hàng đợi (\(queueEntries.count) bài)")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(stageSecondaryInk)
                     Spacer()
@@ -1093,7 +1115,8 @@ struct AudioPlayerView: View {
                 }
                 .padding(.bottom, 4)
 
-                ForEach(Array(queue.enumerated()), id: \.element.id) { idx, track in
+                ForEach(Array(queueEntries.enumerated()), id: \.offset) { idx, entry in
+                    let track = entry.item
                     let isPlayingTrack = idx == queueIndex
                     Button {
                         HapticTap.light()
@@ -1214,7 +1237,7 @@ struct AudioPlayerView: View {
                                         } label: {
                                             Text(opt.label)
                                                 .font(.caption2.weight(isPicked ? .bold : .medium))
-                                                .foregroundStyle(isPicked ? Color(hex: "#0D131A") : stageInk)
+                                                .foregroundStyle(isPicked ? stageInverseInk : stageInk)
                                                 .padding(.horizontal, 14)
                                                 .frame(minHeight: 44)
                                                 .background(isPicked ? stageInk : stageInk.opacity(0.12), in: Capsule())
@@ -1255,7 +1278,7 @@ struct AudioPlayerView: View {
                                 .onTapGesture {
                                     guard lyricsAreSynced else { return }
                                     HapticTap.light()
-                                    engine.seek(to: line.time)
+                                    seekTrack(to: line.time)
                                 }
                                 .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.42, dampingFraction: 0.78), value: activeLine)
                         }
@@ -1348,7 +1371,7 @@ struct AudioPlayerView: View {
                 in: 0...max(engine.duration, 1),
                 onEditingChanged: { editing in
                     if !editing, let target = scrubPreview {
-                        engine.seek(to: target)
+                        seekTrack(to: target)
                         scrubPreview = nil
                         updateNowPlaying()
                     }
@@ -1385,7 +1408,7 @@ struct AudioPlayerView: View {
             } label: {
                 Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                     .font(.title2.weight(.bold))
-                    .foregroundStyle((backdropMode == .solidHSB || backdropMode == .metallicSilk) ? app.theme.backgroundColor : Color(hex: "#0D131A"))
+                    .foregroundStyle(stageInverseInk)
                     .frame(width: 64, height: 64)
                     .background(stageInk, in: Circle())
             }
@@ -1621,7 +1644,7 @@ struct AudioPlayerView: View {
                             } label: {
                                 Label(mode.title, systemImage: mode.symbol)
                                     .font(.caption.weight(selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? .white : .primary)
+                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
                                     .padding(.horizontal, 14)
                                     .frame(minHeight: 44)
                                     .background(
@@ -1694,7 +1717,7 @@ struct AudioPlayerView: View {
                                 } label: {
                                     Text(opt.label)
                                         .font(.caption.weight(picked ? .semibold : .regular))
-                                        .foregroundStyle(picked ? .white : .primary)
+                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
                                         .padding(.horizontal, 14)
                                         .frame(minHeight: 44)
                                         .background(
@@ -1895,7 +1918,7 @@ struct AudioPlayerView: View {
                                 Image(systemName: mode.symbol).font(.caption)
                                 Text(mode.title).font(.caption.weight(selected ? .semibold : .medium))
                             }
-                            .foregroundStyle(selected ? .white : .primary)
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .padding(.horizontal, 8)
                             .background(
@@ -1935,7 +1958,7 @@ struct AudioPlayerView: View {
                         } label: {
                             Text(preset.title)
                                 .font(.caption.weight(selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? .white : .primary)
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .padding(.horizontal, 10)
                                 .background(
@@ -2248,19 +2271,34 @@ struct AudioPlayerView: View {
             ambientLevel: ambientLevel
         )
 
-        if let pending = app.pendingPlaylistQueue, !pending.isEmpty {
-            queue = pending
-            app.pendingPlaylistQueue = nil
+        var consumedPendingPlaylist = false
+        if let pending = app.pendingPlaylistEntries, !pending.isEmpty {
+            queueEntries = pending
+            app.pendingPlaylistEntries = nil
+            consumedPendingPlaylist = true
+        } else if !app.activeAudioQueueEntries.isEmpty,
+                  engine.loadedItemID == item.id,
+                  app.activeAudioQueueEntries.contains(where: { $0.sourceID == sourceID && $0.item.id == item.id }) {
+            queueEntries = app.activeAudioQueueEntries
         } else if let series = item.seriesID {
             let found = app.itemsForSeries(series, sourceID: sourceID)
-            queue = found.isEmpty ? [item] : found
+            let list = found.isEmpty ? [item] : found
+            queueEntries = list.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
         } else if let src = app.sources.first(where: { $0.id == sourceID }) {
             let allMusic = src.catalog.filter { $0.kind == .music }
-            queue = allMusic.isEmpty ? [item] : allMusic
+            let list = allMusic.isEmpty ? [item] : allMusic
+            queueEntries = list.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
         } else {
-            queue = [item]
+            queueEntries = [AudioQueueEntry(sourceID: sourceID, item: item)]
         }
-        if let idx = queue.firstIndex(where: { $0.id == item.id }) {
+
+        if (consumedPendingPlaylist || engine.loadedItemID == item.id),
+           queueEntries.indices.contains(app.activeAudioQueueIndex),
+           queueEntries[app.activeAudioQueueIndex].item.id == item.id {
+            queueIndex = app.activeAudioQueueIndex
+        } else if let idx = queueEntries.firstIndex(where: { $0.sourceID == sourceID && $0.item.id == item.id }) {
+            queueIndex = idx
+        } else if let idx = queueEntries.firstIndex(where: { $0.item.id == item.id }) {
             queueIndex = idx
         } else {
             queueIndex = 0
@@ -2268,14 +2306,21 @@ struct AudioPlayerView: View {
         rebuildOrder()
         configureRemoteCommands()
 
+        let shouldForceResume = app.forceResumeOnPlayerOpen
+        app.forceResumeOnPlayerOpen = false
+
         if engine.loadedItemID == current.id && (engine.playing || engine.seconds > 0.5) {
             restored = true
             engine.preparingLocalDSP = false
-            app.activeAudioSourceID = sourceID
+            app.activeAudioSourceID = currentSourceID
             app.activeAudioItem = current
+            app.activeAudioQueueEntries = queueEntries
             app.activeAudioQueue = queue
             app.activeAudioQueueIndex = queueIndex
             Task { await AudioSessionCoordinator.shared.request(.music) }
+            if shouldForceResume && !engine.playing {
+                engine.resume()
+            }
             loadArtworkAndColors(for: current)
             loadLyricsAndMetadata(for: current)
             if engine.needsAutoFallbackUpgrade {
@@ -2354,6 +2399,7 @@ struct AudioPlayerView: View {
             automixPrepTask?.cancel()
             automixPrepTask = nil
             automixArmedTrackID = nil
+            app.activeAutomixNextIndex = nil
             engine.cancelAutomix()
             app.showHUD("Đã tắt DJ Automix")
         } else {
@@ -2385,8 +2431,11 @@ struct AudioPlayerView: View {
             }()
             guard !Task.isCancelled,
                   app.audioAutomixEnabled,
+                  !app.sleepTimer.endOfTrack,
+                  engine.playing,
                   current.id == trackID,
-                  let nextLocalURL else { return }
+                  let nextLocalURL,
+                  !AudioFormatSupport.requiresExtendedDecoder(badge: nextTrack.badge, url: nextLocalURL) else { return }
 
             // Ensure current track is on our zero-allocation RingBuffer engine so Deck A + Deck B blend cleanly!
             if !engine.isUsingLocalDSPEngine {
@@ -2405,29 +2454,58 @@ struct AudioPlayerView: View {
 
             guard !Task.isCancelled,
                   app.audioAutomixEnabled,
+                  !app.sleepTimer.endOfTrack,
+                  engine.playing,
                   current.id == trackID,
                   engine.isUsingLocalDSPEngine else { return }
 
             let liveRemaining = max(1.8, engine.duration - engine.seconds - 0.15)
             let safeMixDuration = min(mixDuration, liveRemaining)
+            app.activeAutomixNextIndex = nextIdx
             engine.startAutomix(nextURL: nextLocalURL, nextTitle: nextTrack.title, duration: safeMixDuration)
             updateNowPlaying()
         }
     }
 
-    private func lyricTranslationCacheKey(trackID: String, language: LyricTranslationLanguage, lineCount: Int) -> String {
-        "lyric-trans:\(trackID):\(language.rawValue):\(lineCount)"
+    private func lyricTranslationCacheKey(
+        trackID: String,
+        optionKey: String,
+        language: LyricTranslationLanguage,
+        lines targetLines: [LyricLine]
+    ) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for line in targetLines {
+            for byte in line.text.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1099511628211
+            }
+            hash ^= 0x0A
+            hash &*= 1099511628211
+        }
+        return "lyric-trans:\(trackID):\(optionKey):\(language.rawValue):\(targetLines.count):\(String(hash, radix: 16))"
     }
 
-    private func restoreCachedAITranslationIfAvailable(for trackID: String, lines targetLines: [LyricLine]) {
+    private func restoreCachedAITranslationIfAvailable(
+        for trackID: String,
+        optionKey: String,
+        expectedLyricToken: UUID,
+        lines targetLines: [LyricLine]
+    ) {
         guard !targetLines.isEmpty else { return }
         let lang = app.lyricTranslationLanguage
-        let cacheKey = lyricTranslationCacheKey(trackID: trackID, language: lang, lineCount: targetLines.count)
+        let cacheKey = lyricTranslationCacheKey(
+            trackID: trackID,
+            optionKey: optionKey,
+            language: lang,
+            lines: targetLines
+        )
         Task {
             guard let data = await LRUDiskCache.shared.get(key: cacheKey),
                   let cachedArray = try? JSONDecoder().decode([String].self, from: data),
                   cachedArray.count == targetLines.count,
-                  current.id == trackID else { return }
+                  current.id == trackID,
+                  activeLyricLoadToken == expectedLyricToken,
+                  app.lyricTranslationLanguage == lang else { return }
             var map: [Int: String] = [:]
             for (idx, line) in targetLines.enumerated() {
                 map[line.id] = cachedArray[idx]
@@ -2446,22 +2524,36 @@ struct AudioPlayerView: View {
         let title = embeddedTitle ?? current.title
         let artist = embeddedArtist ?? current.artist
         let lang = app.lyricTranslationLanguage
-        let cacheKey = lyricTranslationCacheKey(trackID: trackID, language: lang, lineCount: snapshotLines.count)
+        let optionKey = selectedLyricOptionID ?? "default"
+        let expectedLyricToken = activeLyricLoadToken
+        let cacheKey = lyricTranslationCacheKey(
+            trackID: trackID,
+            optionKey: optionKey,
+            language: lang,
+            lines: snapshotLines
+        )
 
         lyricTranslationTask?.cancel()
+        let token = UUID()
+        activeTranslationToken = token
         lyricTranslationError = nil
         translatingLyrics = true
 
         lyricTranslationTask = Task {
             defer {
-                if current.id == trackID { translatingLyrics = false }
+                if activeTranslationToken == token {
+                    translatingLyrics = false
+                }
             }
 
             if !force,
                let cachedData = await LRUDiskCache.shared.get(key: cacheKey),
                let cachedArray = try? JSONDecoder().decode([String].self, from: cachedData),
                cachedArray.count == snapshotLines.count {
-                guard !Task.isCancelled, current.id == trackID else { return }
+                guard !Task.isCancelled,
+                      activeTranslationToken == token,
+                      activeLyricLoadToken == expectedLyricToken,
+                      current.id == trackID else { return }
                 var map: [Int: String] = [:]
                 for (idx, line) in snapshotLines.enumerated() {
                     map[line.id] = cachedArray[idx]
@@ -2478,7 +2570,10 @@ struct AudioPlayerView: View {
                     artist: artist,
                     targetLanguage: lang
                 )
-                guard !Task.isCancelled, current.id == trackID else { return }
+                guard !Task.isCancelled,
+                      activeTranslationToken == token,
+                      activeLyricLoadToken == expectedLyricToken,
+                      current.id == trackID else { return }
                 var map: [Int: String] = [:]
                 var cacheList: [String] = []
                 cacheList.reserveCapacity(snapshotLines.count)
@@ -2494,10 +2589,14 @@ struct AudioPlayerView: View {
                 }
                 app.showHUD("Đã dịch \(snapshotLines.count) câu sang \(lang.title)")
             } catch let err as AIGatewayError {
-                guard !Task.isCancelled, current.id == trackID else { return }
+                guard !Task.isCancelled,
+                      activeTranslationToken == token,
+                      current.id == trackID else { return }
                 lyricTranslationError = err.hudText
             } catch {
-                guard !Task.isCancelled, current.id == trackID else { return }
+                guard !Task.isCancelled,
+                      activeTranslationToken == token,
+                      current.id == trackID else { return }
                 lyricTranslationError = "Không thể dịch lời bài hát: \(error.localizedDescription)"
             }
         }
@@ -2566,6 +2665,11 @@ struct AudioPlayerView: View {
         aiTranslatedLines = [:]
         lyricTranslationError = nil
         lyricTranslationTask?.cancel()
+        lyricTranslationTask = nil
+        activeTranslationToken = UUID()
+        translatingLyrics = false
+        lyricOptionLoadTask?.cancel()
+        lyricOptionLoadTask = nil
         let loadToken = UUID()
         activeLyricLoadToken = loadToken
         let hint = LyricFormat(rawValue: opt.formatRaw)
@@ -2577,12 +2681,17 @@ struct AudioPlayerView: View {
             lyricSyncMode = parsed.syncMode
             lyricFormat = parsed.format
             loadingLyrics = false
-            restoreCachedAITranslationIfAvailable(for: trackID, lines: parsed.lines)
+            restoreCachedAITranslationIfAvailable(
+                for: trackID,
+                optionKey: opt.id,
+                expectedLyricToken: loadToken,
+                lines: parsed.lines
+            )
             return
         }
         if let rawURL = opt.url, let url = MediaLocator.url(for: rawURL) {
             loadingLyrics = true
-            Task {
+            lyricOptionLoadTask = Task {
                 if let rawData = await Self.fetchLyricData(from: url) {
                     let hintName = url.lastPathComponent.isEmpty ? rawURL : url.lastPathComponent
                     let parsed = await Task.detached(priority: .userInitiated) {
@@ -2592,7 +2701,12 @@ struct AudioPlayerView: View {
                         parsedLines = parsed.lines
                         lyricSyncMode = parsed.syncMode
                         lyricFormat = parsed.format
-                        restoreCachedAITranslationIfAvailable(for: trackID, lines: parsed.lines)
+                        restoreCachedAITranslationIfAvailable(
+                            for: trackID,
+                            optionKey: opt.id,
+                            expectedLyricToken: loadToken,
+                            lines: parsed.lines
+                        )
                     }
                 }
                 if current.id == trackID && activeLyricLoadToken == loadToken {
@@ -2605,7 +2719,7 @@ struct AudioPlayerView: View {
     private func restoreProgress() -> Double {
         guard !restored else { return 0 }
         restored = true
-        let ref = app.mediaRef(sourceID: sourceID, item: current)
+        let ref = app.mediaRef(sourceID: currentSourceID, item: current)
         guard let snapshot = app.progress(for: ref),
               case .music(let sec, _, let mode, let shuf) = snapshot.payload else { return 0 }
         repeatMode = mode
@@ -2963,16 +3077,22 @@ struct AudioPlayerView: View {
         automixPrepTask?.cancel()
         automixPrepTask = nil
         automixArmedTrackID = nil
+        lyricOptionLoadTask?.cancel()
+        lyricOptionLoadTask = nil
         lyricTranslationTask?.cancel()
         lyricTranslationTask = nil
+        activeTranslationToken = UUID()
+        translatingLyrics = false
         aiTranslatedLines = [:]
         lyricTranslationError = nil
+        app.activeAutomixNextIndex = nil
         engine.cancelAutomix()
 
         let track = current
         let trackID = track.id
-        app.activeAudioSourceID = sourceID
+        app.activeAudioSourceID = currentSourceID
         app.activeAudioItem = track
+        app.activeAudioQueueEntries = queueEntries
         app.activeAudioQueue = queue
         app.activeAudioQueueIndex = queueIndex
 
@@ -3001,6 +3121,17 @@ struct AudioPlayerView: View {
             updateNowPlaying()
             scheduleBackgroundCacheAndPrefetch(currentTrack: track)
         }
+    }
+
+    private func seekTrack(to target: Double) {
+        automixPrepTask?.cancel()
+        automixPrepTask = nil
+        automixArmedTrackID = nil
+        app.activeAutomixNextIndex = nil
+        if engine.isAutomixing {
+            engine.cancelAutomix()
+        }
+        engine.seek(to: target)
     }
 
     private func scheduleBackgroundCacheAndPrefetch(currentTrack: CatalogItem) {
@@ -3105,7 +3236,7 @@ struct AudioPlayerView: View {
 
     private func skip(_ delta: Int) {
         if delta < 0 && engine.seconds > 3 {
-            engine.seek(to: 0)
+            seekTrack(to: 0)
             return
         }
         guard let next = nextIndex(forward: delta > 0) else { return }
@@ -3184,7 +3315,7 @@ struct AudioPlayerView: View {
     private func persist() {
         app.saveProgress(
             ProgressSnapshot(
-                ref: app.mediaRef(sourceID: sourceID, item: current),
+                ref: app.mediaRef(sourceID: currentSourceID, item: current),
                 updatedAt: Date(),
                 payload: .music(seconds: engine.seconds, trackID: current.id, repeatMode: repeatMode, shuffle: shuffle)
             )
@@ -3471,7 +3602,7 @@ final class AudioPlaybackEngine {
     #endif
 
     init() {
-        log("INIT", "AudioPlaybackEngine v2.3 initialized")
+        log("INIT", "AudioPlaybackEngine v2.4 initialized")
         policyObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("meine.audio.policy"),
             object: nil,
@@ -3526,7 +3657,7 @@ final class AudioPlaybackEngine {
         else { backend = "Idle" }
 
         var lines: [String] = [
-            "=== MEINE v2.3 AUDIO DIAGNOSTIC LOG ===",
+            "=== MEINE v2.4 AUDIO DIAGNOSTIC LOG ===",
             "Generated: \(df.string(from: Date()))",
             "Track: \(track?.title ?? "None") | Artist: \(track?.artist ?? "-") | Badge: \(track?.badge ?? "-")",
             "Backend: \(backend) | LiveDSP: \(isLiveDSPActive) | TapVerified: \(streamingTapActive) | Playing: \(playing)",
@@ -3664,6 +3795,14 @@ final class AudioPlaybackEngine {
         isAutomixing = false
         automixNextTitle = nil
         ringCore?.cancelAutomix()
+    }
+
+    /// Reconciles UI Automix banner state if Deck B failed to decode or aborted on the worker queue.
+    func syncAutomixState() {
+        if isAutomixing && !(ringCore?.hasActiveAutomix() ?? false) {
+            isAutomixing = false
+            automixNextTitle = nil
+        }
     }
 
     func consumeAutomixCompleted() -> (completed: Bool, elapsedSeconds: Double) {

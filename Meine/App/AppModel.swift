@@ -151,6 +151,7 @@ final class AppModel {
     var activeAudioSourceID: SourceID?
     var activeAudioItem: CatalogItem?
     var activeAudioQueue: [CatalogItem] = []
+    var activeAudioQueueEntries: [AudioQueueEntry] = []
     var activeAudioQueueIndex: Int = 0
     var activeAudioRepeatMode: RepeatMode = .off
     var activeAudioShuffle: Bool = false
@@ -170,19 +171,25 @@ final class AppModel {
     var audioAutomixEnabled: Bool = false
     var audioAutomixDuration: Double = 7.0
     var lyricTranslationLanguage: LyricTranslationLanguage = .vi
-    var pendingPlaylistQueue: [CatalogItem]? = nil
+    var pendingPlaylistEntries: [AudioQueueEntry]? = nil
+    var forceResumeOnPlayerOpen: Bool = false
+    var activeAutomixNextIndex: Int? = nil
 
     private var didLoad = false
     private var didCheckETags = false
     private var privateVaultLoaded = false
     private var activeScopedURLs: [String: URL] = [:]
     private var backgroundAdvanceTask: Task<Void, Never>?
+    private var backgroundAutomixTask: Task<Void, Never>?
+    private var backgroundAutomixArmedTrackID: String?
     private var metadataHarvestTasks: [String: Task<Void, Never>] = [:]
     private var persistDebounceTask: Task<Void, Never>?
 
     func tickBackgroundAudio(now: Date) {
-        guard activeAudioItem != nil, audioEngine.playing else { return }
-        audioEngine.tick(date: now, crossfade: audioCrossfade, replayGain: audioReplayGainEnabled)
+        guard let currentTrack = activeAudioItem, audioEngine.playing else { return }
+        let effectiveCrossfade = audioAutomixEnabled ? 0 : audioCrossfade
+        audioEngine.tick(date: now, crossfade: effectiveCrossfade, replayGain: audioReplayGainEnabled)
+        audioEngine.syncAutomixState()
 
         if let deadline = sleepTimer.deadline {
             let remaining = deadline.timeIntervalSince(now)
@@ -205,55 +212,150 @@ final class AppModel {
             return
         }
 
+        // Handle DJ Automix seamlessly even when AudioPlayerView is minimized to the Mini-Bar!
+        let done = audioEngine.consumeAutomixCompleted()
+        if done.completed {
+            backgroundAutomixArmedTrackID = nil
+            let plannedIdx = activeAutomixNextIndex
+            activeAutomixNextIndex = nil
+            if !sleepTimer.endOfTrack, let nextIdx = plannedIdx ?? resolvedNextBackgroundIndex() {
+                advanceBackgroundTo(index: nextIdx, seek: max(0, done.elapsedSeconds))
+            } else {
+                audioEngine.cancelAutomix()
+                advanceBackgroundAudio()
+            }
+            return
+        }
+
+        if audioAutomixEnabled && activeAudioRepeatMode != .one && !sleepTimer.endOfTrack && !audioEngine.isAutomixing {
+            let remaining = audioEngine.duration - audioEngine.seconds
+            let mixDur = min(max(3.5, audioAutomixDuration), max(3.5, audioEngine.duration * 0.25))
+            if audioEngine.duration > 18 && remaining <= mixDur && remaining > 1.2 && backgroundAutomixArmedTrackID != currentTrack.id {
+                triggerBackgroundAutomix(currentTrack: currentTrack, duration: min(mixDur, max(2.0, remaining - 0.3)))
+            }
+        }
+
         if audioEngine.shouldAdvance {
             audioEngine.shouldAdvance = false
             advanceBackgroundAudio()
         }
     }
 
+    private func resolvedNextBackgroundIndex() -> Int? {
+        let count = !activeAudioQueueEntries.isEmpty ? activeAudioQueueEntries.count : activeAudioQueue.count
+        guard count > 0 else { return nil }
+        if activeAudioShuffle && count > 1 {
+            let candidates = (0..<count).filter { $0 != activeAudioQueueIndex }
+            return candidates.randomElement() ?? ((activeAudioQueueIndex + 1) % count)
+        }
+        let nextIdx = activeAudioQueueIndex + 1
+        if nextIdx < count { return nextIdx }
+        if activeAudioRepeatMode == .all { return 0 }
+        return nil
+    }
+
+    private func backgroundEntry(at index: Int) -> AudioQueueEntry? {
+        if activeAudioQueueEntries.indices.contains(index) {
+            return activeAudioQueueEntries[index]
+        }
+        if activeAudioQueue.indices.contains(index), let sid = activeAudioSourceID {
+            return AudioQueueEntry(sourceID: sid, item: activeAudioQueue[index])
+        }
+        return nil
+    }
+
+    private func triggerBackgroundAutomix(currentTrack: CatalogItem, duration mixDuration: Double) {
+        guard let nextIdx = resolvedNextBackgroundIndex(),
+              let nextEntry = backgroundEntry(at: nextIdx),
+              nextEntry.item.id != currentTrack.id else { return }
+        let trackID = currentTrack.id
+        backgroundAutomixArmedTrackID = trackID
+        backgroundAutomixTask?.cancel()
+        backgroundAutomixTask = Task {
+            let nextLocalURL: URL? = await {
+                if let raw = nextEntry.item.streamURL, let url = MediaLocator.url(for: raw), url.isFileURL {
+                    return url
+                }
+                if let cached = await AudioStreamCache.shared.cachedURL(for: nextEntry.item) {
+                    return cached
+                }
+                return await AudioStreamCache.shared.cacheInBackground(item: nextEntry.item)
+            }()
+            guard !Task.isCancelled,
+                  audioAutomixEnabled,
+                  !sleepTimer.endOfTrack,
+                  audioEngine.playing,
+                  activeAudioItem?.id == trackID,
+                  let nextLocalURL,
+                  !AudioFormatSupport.requiresExtendedDecoder(badge: nextEntry.item.badge, url: nextLocalURL) else { return }
+
+            if !audioEngine.isUsingLocalDSPEngine {
+                let currentLocal: URL? = await {
+                    if let raw = currentTrack.streamURL, let url = MediaLocator.url(for: raw), url.isFileURL {
+                        return url
+                    }
+                    if let cached = await AudioStreamCache.shared.cachedURL(for: currentTrack) {
+                        return cached
+                    }
+                    return await AudioStreamCache.shared.cacheInBackground(item: currentTrack)
+                }()
+                guard !Task.isCancelled, activeAudioItem?.id == trackID, let currentLocal else { return }
+                await audioEngine.ensureLocalStudioEngine(localURL: currentLocal, originalItem: currentTrack)
+            }
+
+            guard !Task.isCancelled,
+                  audioAutomixEnabled,
+                  !sleepTimer.endOfTrack,
+                  audioEngine.playing,
+                  activeAudioItem?.id == trackID,
+                  audioEngine.isUsingLocalDSPEngine else { return }
+
+            let liveRemaining = max(1.8, audioEngine.duration - audioEngine.seconds - 0.15)
+            activeAutomixNextIndex = nextIdx
+            audioEngine.startAutomix(nextURL: nextLocalURL, nextTitle: nextEntry.item.title, duration: min(mixDuration, liveRemaining))
+            publishBackgroundNowPlaying()
+        }
+    }
+
     private func advanceBackgroundAudio() {
         if sleepTimer.endOfTrack {
+            activeAutomixNextIndex = nil
+            audioEngine.cancelAutomix()
             audioEngine.pause()
             sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
             publishBackgroundNowPlaying()
             return
         }
         if activeAudioRepeatMode == .one, let track = activeAudioItem {
-            playBackgroundTrack(track)
+            playBackgroundTrack(track, seek: 0)
             return
         }
-        guard !activeAudioQueue.isEmpty else {
+        guard let idx = resolvedNextBackgroundIndex() else {
             audioEngine.pause()
             publishBackgroundNowPlaying()
             return
         }
-        let resolvedIdx: Int?
-        if activeAudioShuffle && activeAudioQueue.count > 1 {
-            let candidates = activeAudioQueue.indices.filter { $0 != activeAudioQueueIndex }
-            resolvedIdx = candidates.randomElement() ?? ((activeAudioQueueIndex + 1) % activeAudioQueue.count)
-        } else {
-            let nextIdx = activeAudioQueueIndex + 1
-            if activeAudioQueue.indices.contains(nextIdx) {
-                resolvedIdx = nextIdx
-            } else if activeAudioRepeatMode == .all {
-                resolvedIdx = 0
-            } else {
-                resolvedIdx = nil
-            }
-        }
-        guard let idx = resolvedIdx else {
+        advanceBackgroundTo(index: idx, seek: 0)
+    }
+
+    private func advanceBackgroundTo(index idx: Int, seek: Double) {
+        guard let entry = backgroundEntry(at: idx) else {
             audioEngine.pause()
             publishBackgroundNowPlaying()
             return
         }
         activeAudioQueueIndex = idx
-        let nextTrack = activeAudioQueue[idx]
-        activeAudioItem = nextTrack
-        playBackgroundTrack(nextTrack)
+        activeAudioSourceID = entry.sourceID
+        activeAudioItem = entry.item
+        playBackgroundTrack(entry.item, seek: seek)
     }
 
-    private func playBackgroundTrack(_ track: CatalogItem) {
+    private func playBackgroundTrack(_ track: CatalogItem, seek: Double = 0) {
         backgroundAdvanceTask?.cancel()
+        backgroundAutomixTask?.cancel()
+        backgroundAutomixArmedTrackID = nil
+        activeAutomixNextIndex = nil
+        audioEngine.cancelAutomix()
         let trackID = track.id
         backgroundAdvanceTask = Task {
             let cachedLocal = await AudioStreamCache.shared.cachedURL(for: track)
@@ -269,16 +371,20 @@ final class AppModel {
                 ambientLayer: audioAmbientLayer,
                 ambientLevel: audioAmbientLevel
             )
-            audioEngine.play(item: playable, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
+            audioEngine.play(item: playable, seek: seek, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
             publishBackgroundNowPlaying()
-            let followingIdx = activeAudioQueueIndex + 1
-            let following = activeAudioQueue.indices.contains(followingIdx) ? activeAudioQueue[followingIdx] : nil
+            let following = resolvedNextBackgroundIndex().flatMap { backgroundEntry(at: $0)?.item }
+            let automixOn = audioAutomixEnabled
             Task.detached(priority: .utility) { [weak self] in
                 let saved = await AudioStreamCache.shared.cacheInBackground(item: track)
                 if let saved {
                     await Task { @MainActor [weak self] in
                         guard let self, self.activeAudioItem?.id == trackID else { return }
-                        await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: track)
+                        if self.audioEngine.requiresLocalEngineFallback {
+                            await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: track)
+                        } else if automixOn {
+                            await self.audioEngine.ensureLocalStudioEngine(localURL: saved, originalItem: track)
+                        }
                     }.value
                 }
                 if let following, following.id != track.id {
@@ -695,7 +801,8 @@ final class AppModel {
                 id: UUID().uuidString,
                 name: customName ?? folderURL.lastPathComponent,
                 bookmarkData: bookmark,
-                addedAt: Date()
+                addedAt: Date(),
+                filterKindRaw: filterKind?.rawValue
             )
             localBookmarks.removeAll { $0.name == record.name }
             localBookmarks.append(record)
@@ -784,9 +891,16 @@ final class AppModel {
                     continue
                 }
                 let accessed = url.startAccessingSecurityScopedResource()
-                let manifest = await Task.detached(priority: .utility) {
+                var manifest = await Task.detached(priority: .utility) {
                     LocalFolderScanner.scanFolder(url)
                 }.value
+                if let rawKind = bookmark.filterKindRaw, let kind = MediaKind(rawValue: rawKind) {
+                    let filtered = manifest.catalog.filter { $0.kind == kind }
+                    if !filtered.isEmpty { manifest.catalog = filtered }
+                }
+                if !bookmark.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    manifest.name = bookmark.name
+                }
                 if accessed {
                     if let prev = activeScopedURLs[manifest.id.rawValue], prev != url {
                         prev.stopAccessingSecurityScopedResource()
@@ -795,6 +909,7 @@ final class AppModel {
                 }
                 if let idx = sources.firstIndex(where: { $0.id == manifest.id }) {
                     var merged = manifest
+                    merged.name = sources[idx].name
                     merged.passwordProtected = sources[idx].passwordProtected
                     if merged.design == nil { merged.design = sources[idx].design }
                     sources[idx] = merged
@@ -989,7 +1104,7 @@ final class AppModel {
         }
     }
 
-    /// Launches the full Music Player loaded with a custom Playlist queue (optionally activating DJ Automix!).
+    /// Launches the full Music Player loaded with a custom Playlist queue (preserving per-track SourceID and optionally activating DJ Automix!).
     func playPlaylist(_ col: VaultCollection, startIndex: Int = 0, automix: Bool = false) {
         let resolved = playlistItems(for: col)
         guard !resolved.isEmpty else {
@@ -1002,11 +1117,14 @@ final class AppModel {
             audioAutomixEnabled = true
             persistSoon()
         }
-        pendingPlaylistQueue = resolved.map(\.item)
+        let entries = resolved.map { AudioQueueEntry(sourceID: $0.sourceID, item: $0.item) }
+        pendingPlaylistEntries = entries
+        activeAudioQueueEntries = entries
         activeAudioSourceID = first.sourceID
         activeAudioItem = first.item
         activeAudioQueue = resolved.map(\.item)
         activeAudioQueueIndex = safeIdx
+        forceResumeOnPlayerOpen = true
         presentMiniPlayer = true
     }
 

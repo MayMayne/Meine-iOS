@@ -146,7 +146,7 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
             self = .symbol(name: try box.decodeIfPresent(String.self, forKey: .name) ?? "circle")
         case "mediaCard", "MediaCard":
             self = .mediaCard(itemID: try box.decodeIfPresent(String.self, forKey: .itemID) ?? "")
-        case "hero", "HeroCarousel":
+        case "hero", "heroCarousel", "HeroCarousel":
             self = .hero(
                 itemIDs: try box.decodeIfPresent([String].self, forKey: .itemIDs) ?? [],
                 aspectRatio: try box.decodeIfPresent(Double.self, forKey: .aspectRatio)

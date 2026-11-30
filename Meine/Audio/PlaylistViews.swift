@@ -139,7 +139,7 @@ struct MusicPlaylistShelfView: View {
                 } label: {
                     Label("Tạo mới", systemImage: "plus")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(app.theme.filledAccentInkColor)
                         .padding(.horizontal, 12)
                         .frame(minHeight: 36)
                         .background(app.theme.filledAccentColor, in: Capsule())
@@ -196,7 +196,7 @@ struct MusicPlaylistShelfView: View {
                                     } label: {
                                         Label("Phát", systemImage: "play.fill")
                                             .font(.caption2.weight(.bold))
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(app.theme.filledAccentInkColor)
                                             .frame(maxWidth: .infinity, minHeight: 34)
                                             .background(app.theme.filledAccentColor, in: Capsule())
                                     }

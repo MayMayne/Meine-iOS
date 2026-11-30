@@ -272,6 +272,8 @@ private enum HomeSheet: Identifiable {
     case mergedConfig
     case createPlaylist
     case addToPlaylist(SourceID, CatalogItem)
+    case theme
+    case filter
 
     var id: String {
         switch self {
@@ -280,6 +282,8 @@ private enum HomeSheet: Identifiable {
         case .mergedConfig: return "mergedConfig"
         case .createPlaylist: return "createPlaylist"
         case .addToPlaylist(let sid, let item): return "pl-\(sid.rawValue)-\(item.id)"
+        case .theme: return "theme"
+        case .filter: return "filter"
         }
     }
 }
@@ -291,11 +295,9 @@ struct HomeView: View {
     @State private var query = ""
     @State private var searchExpanded = false
     @State private var activeSheet: HomeSheet?
-    @State private var showThemeDrawer = false
     @State private var selectedCategory = "Tất cả"
     @State private var activeFilterTags: Set<String> = []
     @State private var filterTagsOffered: [String] = []
-    @State private var showFilterSheet = false
     @State private var mergedKindFilter: MediaKind? = nil
     @State private var refreshingSourceID: SourceID?
     @State private var homePath = NavigationPath()
@@ -357,7 +359,7 @@ struct HomeView: View {
                         }
                     }
                     IconButton(systemName: "paintpalette", tooltip: "Ánh Kim & Ma trận 12 màu HSB") {
-                        showThemeDrawer = true
+                        activeSheet = .theme
                     }
                     IconButton(systemName: "plus", tooltip: "Tạo nguồn Local / Hướng dẫn .md / Nạp nguồn") {
                         activeSheet = .addSource
@@ -377,10 +379,20 @@ struct HomeView: View {
                     CreateCollectionSheet()
                 case .addToPlaylist(let sid, let item):
                     AddToPlaylistSheet(sourceID: sid, item: item)
+                case .theme:
+                    DrawerChrome { homeThemeDrawer }
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                        .presentationCornerRadius(28)
+                        .presentationBackground(.ultraThinMaterial)
+                case .filter:
+                    DrawerChrome { filterDrawer }
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                        .presentationCornerRadius(28)
+                        .presentationBackground(.ultraThinMaterial)
                 }
             }
-            .contextualDrawer(isPresented: $showThemeDrawer) { homeThemeDrawer }
-            .contextualDrawer(isPresented: $showFilterSheet) { filterDrawer }
             .task { await app.refreshSourceETags() }
             .task(id: app.selectedHomeSource?.id) {
                 if let active = app.selectedHomeSource, active.catalog.contains(where: { $0.kind == .music }) {
@@ -452,7 +464,7 @@ struct HomeView: View {
                             Text("Gộp nguồn")
                                 .font(.caption.weight(on ? .semibold : .medium))
                         }
-                        .foregroundStyle(on ? .white : app.theme.filledAccentColor)
+                        .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .frame(minHeight: 44)
@@ -528,7 +540,7 @@ struct HomeView: View {
                     activeFilterTags: $activeFilterTags,
                     onOpenFilter: { tags in
                         filterTagsOffered = tags
-                        showFilterSheet = true
+                        activeSheet = .filter
                     }
                 )
             } else {
@@ -912,7 +924,7 @@ struct HomeView: View {
                                     Text(tpl.title)
                                         .font(.caption.weight(picked ? .semibold : .medium))
                                 }
-                                .foregroundStyle(picked ? .white : app.theme.inkColor)
+                                .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .frame(minHeight: 44)
@@ -1079,7 +1091,7 @@ struct HomeView: View {
         } label: {
             Text(title)
                 .font(.caption2.weight(on ? .semibold : .medium))
-                .foregroundStyle(on ? .white : app.theme.secondaryInkColor)
+                .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.secondaryInkColor)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .frame(minHeight: 44)
@@ -1309,7 +1321,7 @@ struct HomeView: View {
                             .font(.caption.weight(on ? .semibold : .regular))
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .background(on ? app.theme.filledAccentColor : app.theme.primaryColor.opacity(0.18), in: Capsule())
-                            .foregroundStyle(on ? .white : app.theme.inkColor)
+                            .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.inkColor)
                     }
                     .buttonStyle(.plain)
                 }
@@ -1329,7 +1341,7 @@ struct HomeView: View {
                                 .font(.caption.weight(on ? .semibold : .regular))
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
-                                .foregroundStyle(on ? .white : app.theme.inkColor)
+                                .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.inkColor)
                         }
                         .buttonStyle(.plain)
                     }
@@ -2413,7 +2425,7 @@ struct VaultView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(on ? .semibold : .medium))
-                .foregroundStyle(on ? .white : app.theme.inkColor)
+                .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.inkColor)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .frame(minHeight: 44)

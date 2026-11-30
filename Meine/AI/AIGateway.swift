@@ -259,7 +259,11 @@ enum NovelGenreLibrary {
 }
 
 enum AIRequestBuilder {
-    static func systemPrompt(for context: StoryAIContext, previousContext: String? = nil) -> String {
+    static func systemPrompt(
+        for context: StoryAIContext,
+        previousContext: String? = nil,
+        targetLanguageName: String = "tiếng Việt"
+    ) -> String {
         let glossaryRows = context.allGlossaryEntries.map { entry -> String in
             if entry.pronoun.isEmpty {
                 return "- \(entry.original) => \(entry.translated)"
@@ -274,11 +278,11 @@ enum AIRequestBuilder {
 
         var sections: [String] = [
             """
-            Bạn là biên dịch viên văn học tiếng Việt bậc thầy.
+            Bạn là biên dịch viên bậc thầy sang ngôn ngữ đích: \(targetLanguageName).
             NHIỆM VỤ BẮT BUỘC:
-            1. Dịch từng đoạn được đánh số [i] sang tiếng Việt mượt mà, tự nhiên, giàu cảm xúc như tác phẩm gốc viết bằng tiếng Việt — TUYỆT ĐỐI không dịch word-by-word kiểu convert máy.
-            2. Giữ chính xác số lượng và thứ tự thẻ [0], [1], [2]... tương ứng từng đoạn. Không gộp đoạn, không bỏ sót ý, không thêm lời bình luận hay chú thích của AI ngoài văn bản truyện.
-            3. Giữ nhất quán tuyệt đối tên riêng, cấp bậc, địa danh và ngôi xưng hô giữa các nhân vật xuyên suốt chương.
+            1. Dịch từng đoạn được đánh số [i] sang \(targetLanguageName) mượt mà, tự nhiên, giàu cảm xúc như tác phẩm gốc viết bằng \(targetLanguageName) — TUYỆT ĐỐI không dịch word-by-word kiểu convert máy.
+            2. Giữ chính xác số lượng và thứ tự thẻ [0], [1], [2]... tương ứng từng đoạn. Không gộp đoạn, không bỏ sót ý, không thêm lời bình luận hay chú thích của AI ngoài văn bản dịch.
+            3. Giữ nhất quán tuyệt đối tên riêng, cấp bậc, địa danh và ngôi xưng hô giữa các nhân vật xuyên suốt nội dung.
             """
         ]
 
@@ -289,10 +293,10 @@ enum AIRequestBuilder {
             sections.append("QUY TẮC XƯNG HÔ THEO THỂ LOẠI:\n\(context.pronounRules.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         if !context.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sections.append("LỚP 3 — BỐI CẢNH THẾ GIỚI & TÓM TẮT TRUYỆN:\n\(context.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines))")
+            sections.append("LỚP 3 — BỐI CẢNH THẾ GIỚI & TÓM TẮT:\n\(context.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         if !context.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sections.append("CHỈ THỊ RIÊNG CỦA NGƯỜI ĐỌC:\n\(context.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines))")
+            sections.append("CHỈ THỊ RIÊNG:\n\(context.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         if !glossaryRows.isEmpty {
             sections.append("LỚP 1 — BẢNG NHÂN VẬT, DANH TỪ RIÊNG & XƯNG HÔ BẮT BUỘC:\n\(glossaryRows)")
@@ -314,9 +318,10 @@ enum AIRequestBuilder {
         segments: [String],
         context: StoryAIContext,
         model: String,
-        previousContext: String? = nil
+        previousContext: String? = nil,
+        targetLanguageName: String = "tiếng Việt"
     ) -> [String: JSONValue] {
-        let system = systemPrompt(for: context, previousContext: previousContext)
+        let system = systemPrompt(for: context, previousContext: previousContext, targetLanguageName: targetLanguageName)
         let joined = userPayload(segments: segments)
         return [
             "model": .string(model),
@@ -331,9 +336,10 @@ enum AIRequestBuilder {
     static func geminiBody(
         segments: [String],
         context: StoryAIContext,
-        previousContext: String? = nil
+        previousContext: String? = nil,
+        targetLanguageName: String = "tiếng Việt"
     ) -> [String: JSONValue] {
-        let system = systemPrompt(for: context, previousContext: previousContext)
+        let system = systemPrompt(for: context, previousContext: previousContext, targetLanguageName: targetLanguageName)
         let joined = userPayload(segments: segments)
         return [
             "systemInstruction": .object([
@@ -355,9 +361,10 @@ enum AIRequestBuilder {
         segments: [String],
         context: StoryAIContext,
         model: String,
-        previousContext: String? = nil
+        previousContext: String? = nil,
+        targetLanguageName: String = "tiếng Việt"
     ) -> [String: JSONValue] {
-        let system = systemPrompt(for: context, previousContext: previousContext)
+        let system = systemPrompt(for: context, previousContext: previousContext, targetLanguageName: targetLanguageName)
         let joined = userPayload(segments: segments)
         return [
             "model": .string(model.isEmpty ? ProviderKind.claude.defaultModel : model),
@@ -443,7 +450,8 @@ actor AIGatewayClient {
         segments: [String],
         context: StoryAIContext,
         previousContext: String? = nil,
-        using overrideConfig: AIGatewayConfig? = nil
+        using overrideConfig: AIGatewayConfig? = nil,
+        targetLanguageName: String = "tiếng Việt"
     ) async throws -> [String] {
         if segments.isEmpty { return [] }
         let cfg = overrideConfig ?? config
@@ -464,7 +472,12 @@ actor AIGatewayClient {
             if cfg.useBearerAuth, !cfg.apiKey.isEmpty {
                 request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
             }
-            payload = AIRequestBuilder.geminiBody(segments: segments, context: context, previousContext: previousContext)
+            payload = AIRequestBuilder.geminiBody(
+                segments: segments,
+                context: context,
+                previousContext: previousContext,
+                targetLanguageName: targetLanguageName
+            )
         case .claude:
             if !cfg.apiKey.isEmpty {
                 if cfg.useBearerAuth {
@@ -474,7 +487,13 @@ actor AIGatewayClient {
                 }
             }
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            payload = AIRequestBuilder.claudeBody(segments: segments, context: context, model: cfg.model, previousContext: previousContext)
+            payload = AIRequestBuilder.claudeBody(
+                segments: segments,
+                context: context,
+                model: cfg.model,
+                previousContext: previousContext,
+                targetLanguageName: targetLanguageName
+            )
         default:
             if !cfg.apiKey.isEmpty {
                 if cfg.azureHeaderMode {
@@ -483,7 +502,13 @@ actor AIGatewayClient {
                     request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
                 }
             }
-            payload = AIRequestBuilder.translateBody(segments: segments, context: context, model: cfg.model, previousContext: previousContext)
+            payload = AIRequestBuilder.translateBody(
+                segments: segments,
+                context: context,
+                model: cfg.model,
+                previousContext: previousContext,
+                targetLanguageName: targetLanguageName
+            )
         }
 
         request.httpBody = try JSONEncoder().encode(payload)
@@ -608,7 +633,12 @@ actor AIGatewayClient {
         while idx < lines.count {
             let end = min(lines.count, idx + batchSize)
             let slice = Array(lines[idx..<end])
-            let translated = try await translate(segments: slice, context: ctx, using: cfg)
+            let translated = try await translate(
+                segments: slice,
+                context: ctx,
+                using: cfg,
+                targetLanguageName: targetLanguage.title
+            )
             for offset in 0..<slice.count {
                 let candidate = translated.indices.contains(offset)
                     ? translated[offset].trimmingCharacters(in: .whitespacesAndNewlines)

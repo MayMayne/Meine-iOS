@@ -361,12 +361,22 @@ struct CacheQuotaView: View {
 
 // MARK: - 4. Encrypted .meinebackup Export & Restore (Native SwiftUI Dialog)
 
+private enum BackupSheet: Identifiable {
+    case share(URL)
+    case importFile
+
+    var id: String {
+        switch self {
+        case .share(let u): return "share-\(u.lastPathComponent)"
+        case .importFile: return "importFile"
+        }
+    }
+}
+
 struct BackupRestoreView: View {
     @Environment(AppModel.self) private var app
     @State private var pin = ""
-    @State private var exportURL: URL?
-    @State private var showShare = false
-    @State private var showImport = false
+    @State private var activeSheet: BackupSheet?
     @State private var incomingData: Data?
     @State private var showRestoreChoice = false
 
@@ -386,7 +396,7 @@ struct BackupRestoreView: View {
                 }
 
                 Button {
-                    showImport = true
+                    activeSheet = .importFile
                 } label: {
                     Label("Khôi phục từ tệp .meinebackup", systemImage: "square.and.arrow.down")
                 }
@@ -398,19 +408,23 @@ struct BackupRestoreView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(MetallicCanvasBackground())
         .navigationTitle("Sao lưu")
-        .sheet(isPresented: $showShare) {
-            if let exportURL { ShareSheet(items: [exportURL]) }
-        }
-        .sheet(isPresented: $showImport) {
-            DocumentPicker(contentTypes: [.data, .item]) { url in
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    incomingData = data
-                    showRestoreChoice = true
-                } else {
-                    app.showError("Không đọc được tệp sao lưu .meinebackup.")
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .share(let url):
+                ShareSheet(items: [url])
+            case .importFile:
+                DocumentPicker(contentTypes: [.data, .item]) { url in
+                    let accessing = url.startAccessingSecurityScopedResource()
+                    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url) {
+                        incomingData = data
+                        showRestoreChoice = true
+                    } else {
+                        app.showError("Không đọc được tệp sao lưu .meinebackup.")
+                    }
                 }
             }
         }
@@ -437,8 +451,7 @@ struct BackupRestoreView: View {
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("Meine-v2-\(Int(Date().timeIntervalSince1970)).meinebackup")
             try data.write(to: url)
-            exportURL = url
-            showShare = true
+            activeSheet = .share(url)
         } catch {
             app.showError("Không xuất được bản sao lưu .meinebackup.")
         }

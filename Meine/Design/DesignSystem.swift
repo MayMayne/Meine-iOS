@@ -57,6 +57,17 @@ enum MetallicFinish: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// High-contrast luminous metallic accent achieving >= 9:1 WCAG AAA contrast on dark metallic canvases.
+    var darkAccentHex: String {
+        switch self {
+        case .pearlOpal: return "AEB9FF"
+        case .liquidSilver: return "CBD5E1"
+        case .champagneGold: return "F3D289"
+        case .roseGold: return "F5B4B8"
+        case .none: return "64D2FF"
+        }
+    }
+
     var lightStops: (base: String, mid: String, shadow: String, specular: String, iridescence: Float) {
         switch self {
         case .pearlOpal:     return ("F9F7FD", "EAE6F7", "DDD8EE", "FFFFFF", 0.72)
@@ -116,9 +127,17 @@ final class ThemeStore {
     var corner: CGFloat { 22 }
     var defaultPrimaryHex: String { "8ECAE6" }
     var defaultActiveHex: String { "219EBC" }
-    /// High-contrast accent achieving >= 4.8:1 WCAG AA contrast behind white pill labels (adapts to MetallicFinish).
+    /// High-contrast adaptive accent: deep metallic hue on light canvases (>= 4.8:1), luminous silver/gold/opal on dark canvases (>= 9:1).
     var defaultFilledAccentHex: String {
-        metallicFinish == .none ? "177A94" : metallicFinish.accentHex
+        if isDarkCanvas {
+            return metallicFinish.darkAccentHex
+        }
+        return metallicFinish == .none ? "177A94" : metallicFinish.accentHex
+    }
+
+    /// Optimal high-contrast text/icon color rendered ON TOP of `filledAccentColor` backgrounds.
+    var filledAccentInkColor: Color {
+        isDarkCanvas ? Color(hex: "#0D131A") : .white
     }
 
     var backgroundColor: Color {
@@ -832,8 +851,14 @@ struct CachedCoverImage: View {
             return
         }
         if url.isFileURL {
-            if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
-                image = img
+            let loaded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return UIImage(data: data)
+            }.value
+            if !Task.isCancelled, let loaded {
+                image = loaded
             }
             return
         }

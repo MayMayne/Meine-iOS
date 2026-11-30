@@ -1377,7 +1377,7 @@ enum FastEmbeddedLyricReader {
         defer { try? fh.close() }
 
         let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        let headLen = min(max(fileSize, 262_144), 262_144) // Up to 256 KB header
+        let headLen = fileSize > 0 ? min(fileSize, 262_144) : 262_144 // Up to 256 KB header
         guard let head = try? fh.read(upToCount: headLen), !head.isEmpty else { return nil }
         if let found = extract(from: head) {
             return found
@@ -1397,7 +1397,7 @@ enum FastEmbeddedLyricReader {
         return nil
     }
 
-    /// Lightweight HTTP Range header probe (192 KB max, 4s timeout) for instant remote embedded lyrics.
+    /// Lightweight HTTP Range header probe (192 KB max, 4.5s timeout) for instant remote embedded lyrics.
     static func readRemoteHeader(url: URL) async -> String? {
         guard !url.isFileURL else { return readLocal(url: url) }
         var req = URLRequest(url: url)
@@ -1414,7 +1414,10 @@ enum FastEmbeddedLyricReader {
     }
 
     /// Extracts embedded lyrics directly from raw header/trailer bytes across ID3v2, MP4/M4A, and FLAC/OGG.
-    static func extract(from data: Data) -> String? {
+    /// Safely normalizes non-zero-based `Data` slices so malformed or sliced buffers NEVER trap out-of-bounds.
+    static func extract(from raw: Data) -> String? {
+        guard !raw.isEmpty else { return nil }
+        let data = raw.startIndex == 0 ? raw : Data(raw)
         if let id3 = extractID3v2Lyrics(from: data) { return id3 }
         if let mp4 = extractMP4Lyrics(from: data) { return mp4 }
         if let vorbis = extractVorbisLyrics(from: data) { return vorbis }
@@ -1430,20 +1433,28 @@ enum FastEmbeddedLyricReader {
         guard major == 3 || major == 4 else { return nil }
         let flags = data[5]
         let tagSize = syncsafeInt(data, at: 6)
+        guard tagSize > 0 else { return nil }
         var pos = 10
         let limit = min(data.count, 10 + tagSize)
         if (flags & 0x40) != 0, pos + 4 <= limit {
-            let extSize = major == 4 ? syncsafeInt(data, at: pos) : bigEndianInt(data, at: pos)
-            pos += max(4, extSize)
+            if major == 4 {
+                // ID3v2.4 extended header size INCLUDES its own 4-byte size field
+                let extSize = syncsafeInt(data, at: pos)
+                pos += max(4, extSize)
+            } else {
+                // ID3v2.3 extended header size EXCLUDES its own 4-byte size field
+                let extSize = bigEndianInt(data, at: pos)
+                pos += 4 + max(0, extSize)
+            }
         }
 
         var unsyncedFallback: String?
-        while pos + 10 <= limit {
+        while pos >= 10 && pos + 10 <= limit {
             if data[pos] == 0 { break } // Padding reached
             let frameID = String(bytes: data[pos..<(pos + 4)], encoding: .ascii) ?? ""
             let frameSize = major == 4 ? syncsafeInt(data, at: pos + 4) : bigEndianInt(data, at: pos + 4)
             pos += 10
-            guard frameSize > 0, pos + frameSize <= limit else { break }
+            guard frameSize > 0, frameSize <= limit - pos else { break }
             let payload = data[pos..<(pos + frameSize)]
             pos += frameSize
 
@@ -1549,42 +1560,39 @@ enum FastEmbeddedLyricReader {
         }
     }
 
-    // MARK: MP4 / M4A / ALAC (`©lyr` atom -> `data` box)
+    // MARK: MP4 / M4A / ALAC (`©lyr` atom -> `data` box, scans all occurrences!)
 
-    private static func extractMP4Lyrics(from data: Data) -> String? {
+    private static func extractMP4Lyrics(from raw: Data) -> String? {
+        let data = raw.startIndex == 0 ? raw : Data(raw)
         let needle = Data([0xA9, 0x6C, 0x79, 0x72]) // "©lyr"
-        guard let markerRange = data.range(of: needle) else { return nil }
-        let atomStart = markerRange.lowerBound
-        guard atomStart >= 4 else { return nil }
-        let atomSize = bigEndianInt(data, at: atomStart - 4)
-        let atomEnd = min(data.count, (atomStart - 4) + max(atomSize, 16))
         let dataNeedle = Data([0x64, 0x61, 0x74, 0x61]) // "data"
-        guard let dataTagRange = data.range(of: dataNeedle, in: markerRange.upperBound..<atomEnd),
-              dataTagRange.lowerBound >= 4 else { return nil }
-        let dataBoxSize = bigEndianInt(data, at: dataTagRange.lowerBound - 4)
-        let textStart = dataTagRange.upperBound + 8 // skip 4-byte type + 4-byte locale
-        let textEnd = min(atomEnd, (dataTagRange.lowerBound - 4) + dataBoxSize)
-        guard textStart < textEnd else { return nil }
-        let slice = data[textStart..<textEnd]
-        let text = (String(data: slice, encoding: .utf8) ?? TextEncodingDecoder.decode(Data(slice)))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (text?.isEmpty == false) ? text : nil
-    }
+        var searchStart = 0
 
-    // MARK: FLAC / OGG Vorbis Comment (`LYRICS=` / `UNSYNCEDLYRICS=`)
-
-    private static func extractVorbisLyrics(from data: Data) -> String? {
-        let keys = ["LYRICS=", "lyrics=", "UNSYNCEDLYRICS=", "unsyncedlyrics="]
-        for key in keys {
-            let needle = Data(key.utf8)
-            guard let range = data.range(of: needle), range.lowerBound >= 4 else { continue }
-            let totalLen = littleEndianInt(data, at: range.lowerBound - 4)
-            guard totalLen > key.utf8.count, totalLen < 512_000 else { continue }
-            let valStart = range.upperBound
-            let valEnd = min(data.count, range.lowerBound + totalLen)
-            guard valStart < valEnd else { continue }
-            let slice = data[valStart..<valEnd]
-            if let text = String(data: slice, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        while searchStart < data.count,
+              let markerRange = data.range(of: needle, in: searchStart..<data.count) {
+            searchStart = markerRange.upperBound
+            let atomStart = markerRange.lowerBound
+            guard atomStart >= 4 else { continue }
+            let rawAtomSize = bigEndianInt(data, at: atomStart - 4)
+            let atomEnd: Int
+            if rawAtomSize == 0 || rawAtomSize == 1 {
+                atomEnd = data.count
+            } else if rawAtomSize >= 24 {
+                atomEnd = min(data.count, (atomStart - 4) + min(rawAtomSize, 1_048_576))
+            } else {
+                continue
+            }
+            guard markerRange.upperBound < atomEnd,
+                  let dataTagRange = data.range(of: dataNeedle, in: markerRange.upperBound..<atomEnd),
+                  dataTagRange.lowerBound >= 4 else { continue }
+            let dataBoxSize = bigEndianInt(data, at: dataTagRange.lowerBound - 4)
+            guard dataBoxSize > 16, dataBoxSize <= 1_048_576 else { continue }
+            let textStart = dataTagRange.upperBound + 8 // skip 4-byte type + 4-byte locale
+            let textEnd = min(atomEnd, (dataTagRange.lowerBound - 4) + dataBoxSize)
+            guard textStart < textEnd else { continue }
+            let slice = data[textStart..<textEnd]
+            if let text = (String(data: slice, encoding: .utf8) ?? TextEncodingDecoder.decode(Data(slice)))?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
                !text.isEmpty {
                 return text
             }
@@ -1592,8 +1600,35 @@ enum FastEmbeddedLyricReader {
         return nil
     }
 
+    // MARK: FLAC / OGG Vorbis Comment (`LYRICS=` / `UNSYNCEDLYRICS=`, scans all occurrences!)
+
+    private static func extractVorbisLyrics(from raw: Data) -> String? {
+        let data = raw.startIndex == 0 ? raw : Data(raw)
+        let keys = ["LYRICS=", "lyrics=", "UNSYNCEDLYRICS=", "unsyncedlyrics="]
+        for key in keys {
+            let needle = Data(key.utf8)
+            var searchStart = 0
+            while searchStart < data.count,
+                  let range = data.range(of: needle, in: searchStart..<data.count) {
+                searchStart = range.upperBound
+                guard range.lowerBound >= 4 else { continue }
+                let totalLen = littleEndianInt(data, at: range.lowerBound - 4)
+                guard totalLen > key.utf8.count, totalLen < 512_000 else { continue }
+                let valStart = range.upperBound
+                let valEnd = min(data.count, range.lowerBound + totalLen)
+                guard valStart < valEnd else { continue }
+                let slice = data[valStart..<valEnd]
+                if let text = String(data: slice, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty {
+                    return text
+                }
+            }
+        }
+        return nil
+    }
+
     private static func syncsafeInt(_ data: Data, at i: Int) -> Int {
-        guard i + 4 <= data.count else { return 0 }
+        guard i >= 0, i + 4 <= data.count else { return 0 }
         return ((Int(data[i]) & 0x7F) << 21)
             | ((Int(data[i + 1]) & 0x7F) << 14)
             | ((Int(data[i + 2]) & 0x7F) << 7)
@@ -1601,12 +1636,12 @@ enum FastEmbeddedLyricReader {
     }
 
     private static func bigEndianInt(_ data: Data, at i: Int) -> Int {
-        guard i + 4 <= data.count else { return 0 }
+        guard i >= 0, i + 4 <= data.count else { return 0 }
         return (Int(data[i]) << 24) | (Int(data[i + 1]) << 16) | (Int(data[i + 2]) << 8) | Int(data[i + 3])
     }
 
     private static func littleEndianInt(_ data: Data, at i: Int) -> Int {
-        guard i + 4 <= data.count else { return 0 }
+        guard i >= 0, i + 4 <= data.count else { return 0 }
         return Int(data[i]) | (Int(data[i + 1]) << 8) | (Int(data[i + 2]) << 16) | (Int(data[i + 3]) << 24)
     }
 }
