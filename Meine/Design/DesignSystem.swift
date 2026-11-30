@@ -68,23 +68,23 @@ enum MetallicFinish: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var lightStops: (base: String, mid: String, shadow: String, specular: String, iridescence: Float) {
+    var lightStops: (base: String, mid: String, shadow: String, specular: String, iridescence: Float, shimmer: Float) {
         switch self {
-        case .pearlOpal:     return ("F9F7FD", "EAE6F7", "DDD8EE", "FFFFFF", 0.72)
-        case .liquidSilver:  return ("F1F3F6", "D9DEE6", "BFC6D1", "FFFFFF", 0.14)
-        case .champagneGold: return ("FAF3E3", "E8D6B3", "CFB68A", "FFFDF7", 0.18)
-        case .roseGold:      return ("FBF0EC", "EBD2CA", "D8B9B2", "FFF8F3", 0.32)
-        case .none:          return ("FFFFFF", "F5F5F7", "E8E8EC", "FFFFFF", 0.0)
+        case .pearlOpal:     return ("FAF8FE", "EBE6F8", "D3CBEB", "FFFFFF", 0.88, 0.20)
+        case .liquidSilver:  return ("ECEFF4", "C7CEDB", "9AA4B6", "FFFFFF", 0.16, 0.92)
+        case .champagneGold: return ("F8EED8", "DEC394", "B6925C", "FFFDF5", 0.14, 0.28)
+        case .roseGold:      return ("F9E8E4", "DFB9B4", "B99296", "FFF7EC", 0.38, 0.30)
+        case .none:          return ("FFFFFF", "F5F5F7", "E8E8EC", "FFFFFF", 0.0, 0.0)
         }
     }
 
-    var darkStops: (base: String, mid: String, shadow: String, specular: String, iridescence: Float) {
+    var darkStops: (base: String, mid: String, shadow: String, specular: String, iridescence: Float, shimmer: Float) {
         switch self {
-        case .pearlOpal:     return ("26283B", "1C1E2E", "12131E", "7D84B8", 0.78)
-        case .liquidSilver:  return ("2B303A", "1E222A", "13161B", "8892A4", 0.16)
-        case .champagneGold: return ("342C1F", "241E15", "16120C", "B59862", 0.20)
-        case .roseGold:      return ("362629", "261B1D", "171012", "C1928B", 0.34)
-        case .none:          return ("181A20", "14161B", "0E1014", "404552", 0.0)
+        case .pearlOpal:     return ("2B2F48", "1E2034", "11121F", "AEB8F4", 0.92, 0.28)
+        case .liquidSilver:  return ("343B48", "222732", "12151C", "D0D8E6", 0.18, 0.95)
+        case .champagneGold: return ("403421", "292115", "16110A", "E5C585", 0.18, 0.34)
+        case .roseGold:      return ("422B30", "2B1C20", "160E11", "E9B7AE", 0.42, 0.34)
+        case .none:          return ("181A20", "14161B", "0E1014", "404552", 0.0, 0.0)
         }
     }
 
@@ -127,17 +127,32 @@ final class ThemeStore {
     var corner: CGFloat { 22 }
     var defaultPrimaryHex: String { "8ECAE6" }
     var defaultActiveHex: String { "219EBC" }
-    /// High-contrast adaptive accent: deep metallic hue on light canvases (>= 4.8:1), luminous silver/gold/opal on dark canvases (>= 9:1).
+
+    /// Light-canvas high-contrast metallic accent (>= 4.8:1 behind white pill labels).
+    var lightFilledAccentHex: String {
+        metallicFinish == .none ? "177A94" : metallicFinish.accentHex
+    }
+
+    /// Dark-canvas / dark-sheet luminous metallic accent (>= 9:1 WCAG AAA contrast on dark surfaces).
+    var darkFilledAccentHex: String {
+        metallicFinish.darkAccentHex
+    }
+
+    /// High-contrast adaptive accent hex matching current canvas polarity.
     var defaultFilledAccentHex: String {
-        if isDarkCanvas {
-            return metallicFinish.darkAccentHex
-        }
-        return metallicFinish == .none ? "177A94" : metallicFinish.accentHex
+        isDarkCanvas ? darkFilledAccentHex : lightFilledAccentHex
     }
 
     /// Optimal high-contrast text/icon color rendered ON TOP of `filledAccentColor` backgrounds.
+    /// Automatically adapts inside dark sheets presented from AudioPlayerView (even when canvas is light!).
     var filledAccentInkColor: Color {
-        isDarkCanvas ? Color(hex: "#0D131A") : .white
+        let darkCanvas = isDarkCanvas
+        return Color(uiColor: UIColor { traits in
+            let useDarkSurface = darkCanvas || traits.userInterfaceStyle == .dark
+            return useDarkSurface
+                ? UIColor(red: 0x0D / 255.0, green: 0x13 / 255.0, blue: 0x1A / 255.0, alpha: 1.0)
+                : .white
+        })
     }
 
     var backgroundColor: Color {
@@ -147,7 +162,7 @@ final class ThemeStore {
 
     var elevatedSurfaceColor: Color {
         if metallicFinish != .none {
-            return isDarkCanvas ? Color.white.opacity(0.085) : Color.white.opacity(0.72)
+            return isDarkCanvas ? Color.white.opacity(0.095) : Color.white.opacity(0.68)
         }
         let rgb = background.elevatedSurfaceRGB()
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
@@ -159,14 +174,14 @@ final class ThemeStore {
             : Color(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0)
     }
 
-    /// Secondary ink raised to 0.74 opacity so it remains legible even on mid-gray or metallic canvases.
+    /// Secondary ink raised to 0.76 opacity so it remains legible even on rich metallic satin folds.
     var secondaryInkColor: Color {
-        inkColor.opacity(0.74)
+        inkColor.opacity(0.76)
     }
 
     var hairlineBorderColor: Color {
         if metallicFinish != .none {
-            return isDarkCanvas ? Color.white.opacity(0.20) : Color.white.opacity(0.78)
+            return isDarkCanvas ? Color.white.opacity(0.22) : Color.white.opacity(0.84)
         }
         return inkColor.opacity(ink == .dark ? 0.10 : 0.16)
     }
@@ -177,22 +192,28 @@ final class ThemeStore {
     }
 
     var activeColor: Color {
-        let rgb = HexColor.parse(defaultFilledAccentHex)
-        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        filledAccentColor
     }
 
+    /// Trait-aware dynamic metallic accent: guarantees >= 4.8:1 on Light sheets/canvases AND >= 9:1 on Dark sheets/player drawers!
     var filledAccentColor: Color {
-        let rgb = HexColor.parse(defaultFilledAccentHex)
-        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        let lightRGB = HexColor.parse(lightFilledAccentHex)
+        let darkRGB = HexColor.parse(darkFilledAccentHex)
+        let darkCanvas = isDarkCanvas
+        return Color(uiColor: UIColor { traits in
+            let useDark = darkCanvas || traits.userInterfaceStyle == .dark
+            let rgb = useDark ? darkRGB : lightRGB
+            return UIColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
+        })
     }
 
     var metallicSheenGradient: LinearGradient {
         let stops = isDarkCanvas ? metallicFinish.darkStops : metallicFinish.lightStops
         return LinearGradient(
             colors: [
-                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.42 : 0.90),
-                Color(hex: stops.mid).opacity(isDarkCanvas ? 0.20 : 0.40),
-                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.30 : 0.72)
+                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.45 : 0.92),
+                Color(hex: stops.mid).opacity(isDarkCanvas ? 0.22 : 0.42),
+                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.34 : 0.78)
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
@@ -322,13 +343,13 @@ struct SheetFeedbackBanner: View {
 // MARK: - Progressive Reveal ("UI Hiện Dần") Motion System (Xyris-Inspired)
 
 enum MeineMotion {
-    static let revealCurve = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.64)
+    static let revealCurve = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.66)
     static let quickState = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.26)
     static let drawerSpring = Animation.spring(response: 0.38, dampingFraction: 0.86)
     static let reducedFade = Animation.easeOut(duration: 0.18)
 
     static func staggerDelay(for index: Int) -> Double {
-        min(Double(max(0, index)) * 0.075, 0.45)
+        min(Double(max(0, index)) * 0.08, 0.48)
     }
 }
 
@@ -344,16 +365,16 @@ struct ProgressiveRevealModifier: ViewModifier {
         let shown = active && revealed
         content
             .opacity(shown ? 1 : 0)
-            .offset(y: (shown || reduceMotion) ? 0 : 28)
+            .offset(y: (shown || reduceMotion) ? 0 : 26)
             .scaleEffect((shown || reduceMotion) ? 1.0 : 0.94, anchor: .top)
-            .blur(radius: (shown || reduceMotion) ? 0 : 8.0)
+            .blur(radius: (shown || reduceMotion) ? 0 : 10.0)
             .task(id: active) {
                 guard active else {
                     revealed = false
                     return
                 }
                 guard !revealed else { return }
-                let delaySec = reduceMotion ? 0.015 : (0.03 + MeineMotion.staggerDelay(for: index))
+                let delaySec = reduceMotion ? 0.015 : (0.04 + MeineMotion.staggerDelay(for: index))
                 try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.revealCurve) {
@@ -364,13 +385,16 @@ struct ProgressiveRevealModifier: ViewModifier {
 }
 
 /// Native iOS 18+ scroll-linked progressive reveal ("UI hiện dần" smoothly emerging from blur + depth as you scroll).
-/// Items settled anywhere inside the viewport (`.identity`) remain 100% crisp and opaque.
+/// Uses `.threshold(.visible(0.24))` so incoming sections unmistakably de-blur and float into crisp focus just like ai.xyris.space!
 struct ScrollRevealModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         let reduced = reduceMotion
-        content.scrollTransition(.interactive(timingCurve: .easeOut), axis: .vertical) { view, phase in
+        content.scrollTransition(
+            .interactive(timingCurve: .easeOut).threshold(.visible(0.24)),
+            axis: .vertical
+        ) { view, phase in
             let opacity: Double
             let scale: CGFloat
             let offsetY: CGFloat
@@ -382,16 +406,16 @@ struct ScrollRevealModifier: ViewModifier {
                 blurRadius = 0.0
             } else if phase == .bottomTrailing {
                 let p = min(max(phase.value, 0.0), 1.0)
-                opacity = 1.0 - p * 0.92
+                opacity = 1.0 - p * 0.94
                 scale = CGFloat(1.0 - p * 0.085)
-                offsetY = CGFloat(p * 38.0)
-                blurRadius = CGFloat(p * 6.5)
+                offsetY = CGFloat(p * 40.0)
+                blurRadius = CGFloat(p * 8.5)
             } else {
                 let p = min(max(-phase.value, 0.0), 1.0)
-                opacity = 1.0 - p * 0.34
+                opacity = 1.0 - p * 0.36
                 scale = CGFloat(1.0 - p * 0.035)
-                offsetY = CGFloat(-p * 8.0)
-                blurRadius = CGFloat(p * 1.5)
+                offsetY = CGFloat(-p * 10.0)
+                blurRadius = CGFloat(p * 2.0)
             }
             return view
                 .opacity(opacity)
@@ -420,7 +444,7 @@ struct MetallicSilkBackdropView: View {
 
         if reduceMotion || !animated {
             LinearGradient(
-                colors: [specCol.opacity(0.95), baseCol, midCol, shadowCol],
+                colors: [specCol.opacity(0.96), baseCol, midCol, shadowCol],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -439,7 +463,8 @@ struct MetallicSilkBackdropView: View {
                                 .color(midCol),
                                 .color(shadowCol),
                                 .color(specCol),
-                                .float(stops.iridescence)
+                                .float(stops.iridescence),
+                                .float(stops.shimmer)
                             )
                         )
                 }
@@ -449,7 +474,7 @@ struct MetallicSilkBackdropView: View {
     }
 }
 
-/// Full-bleed adaptive app canvas: renders Liquid Metallic silk with readability veil when active, or pure HSB color.
+/// Full-bleed adaptive app canvas: renders Liquid Metallic silk at full specular richness with a subtle breathing vignette.
 struct MetallicCanvasBackground: View {
     @Environment(AppModel.self) private var app
     var animated: Bool = true
@@ -464,8 +489,14 @@ struct MetallicCanvasBackground: View {
                     dark: app.theme.isDarkCanvas,
                     animated: animated
                 )
-                (app.theme.isDarkCanvas ? Color.black.opacity(0.18) : Color.white.opacity(0.24))
-                    .ignoresSafeArea()
+                LinearGradient(
+                    colors: app.theme.isDarkCanvas
+                        ? [Color.black.opacity(0.14), Color.clear, Color.black.opacity(0.18)]
+                        : [Color.white.opacity(0.12), Color.clear, Color.white.opacity(0.08)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
             }
             .allowsHitTesting(false)
         }

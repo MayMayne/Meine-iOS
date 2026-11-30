@@ -326,7 +326,7 @@ struct HomeView: View {
                     } else if app.isMergedHome {
                         mergedHubBody
                     } else if let activeSource = app.selectedHomeSource {
-                        if !app.musicPlaylists.isEmpty && activeSource.catalog.contains(where: { $0.kind == .music }) {
+                        if activeSource.catalog.contains(where: { $0.kind == .music }) {
                             MusicPlaylistShelfView {
                                 activeSheet = .createPlaylist
                             }
@@ -1113,6 +1113,7 @@ struct HomeView: View {
                 activeSheet = .addSource
             } label: {
                 Label("Tạo hoặc nạp nguồn mới", systemImage: "plus")
+                    .foregroundStyle(app.theme.filledAccentInkColor)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
             }
@@ -2605,6 +2606,7 @@ struct CollectionDetailView: View {
                         } label: {
                             Label("Phát tất cả", systemImage: "play.fill")
                                 .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentInkColor)
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.borderedProminent)
@@ -2906,6 +2908,7 @@ private struct PublicPlaylistShareSheet: View {
                         showShareFile = true
                     } label: {
                         Label("Xuất .json", systemImage: "square.and.arrow.up")
+                            .foregroundStyle(app.theme.filledAccentInkColor)
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)

@@ -495,12 +495,23 @@ enum LocalFolderScanner {
             }
         }
 
-        // Fast directory sibling sweep using cached fileSize resource keys (no content reads!)
-        if let siblings = try? FileManager.default.contentsOfDirectory(
-            at: parent,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) {
+        // Fast sibling & subfolder sweep (`./`, `./Lyrics/`, `./lyrics/`, `./LRC/`) using cached fileSize resource keys (no content reads!)
+        let cleanWantedNoBrackets = stripParentheticalTags(wantedStripped.isEmpty ? wantedStem : wantedStripped)
+        var searchDirs: [URL] = [parent]
+        for sub in ["Lyrics", "lyrics", "LRC", "lrc"] {
+            let subURL = parent.appendingPathComponent(sub, isDirectory: true)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: subURL.path, isDirectory: &isDir), isDir.boolValue {
+                searchDirs.append(subURL)
+            }
+        }
+
+        for dir in searchDirs {
+            guard let siblings = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
             for sibling in siblings {
                 let sExt = sibling.pathExtension.lowercased()
                 guard allLyricSidecarExts.contains(sExt) else { continue }
@@ -509,9 +520,11 @@ enum LocalFolderScanner {
                     .lowercased()
                 let sibStem = MediaFolderGrouper.normalizedStem(sibling.lastPathComponent)
                 let sibStripped = MediaFolderGrouper.strippedTrackPrefixStem(sibStem)
+                let sibNoBrackets = stripParentheticalTags(sibStripped.isEmpty ? sibStem : sibStripped)
                 let matches = sibBaseLower == exactBaseLower
                     || sibStem == wantedStem
                     || (!wantedStripped.isEmpty && (sibStem == wantedStripped || sibStripped == wantedStripped))
+                    || (!cleanWantedNoBrackets.isEmpty && cleanWantedNoBrackets.count >= 2 && sibNoBrackets == cleanWantedNoBrackets)
                 if matches {
                     consider(sibling)
                 }
@@ -524,6 +537,14 @@ enum LocalFolderScanner {
                 return $0.option.label < $1.option.label
             }
             .map(\.option)
+    }
+
+    private static func stripParentheticalTags(_ stem: String) -> String {
+        let stripped = stem
+            .replacingOccurrences(of: #"\s*[\(\[\{][^\)\]\}]*[\)\]\}]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped
     }
 
     private static func findSidecarText(near fileURL: URL, extensions: [String]) -> String? {

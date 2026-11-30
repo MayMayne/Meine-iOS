@@ -474,6 +474,7 @@ struct CinemaPlayerView: View {
                     openSubSheet = true
                 } label: {
                     Label("Tìm OpenSubtitles", systemImage: "text.magnifyingglass")
+                        .foregroundStyle(app.theme.filledAccentInkColor)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)

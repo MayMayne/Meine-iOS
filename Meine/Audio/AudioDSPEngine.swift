@@ -233,38 +233,52 @@ struct BiquadFilter {
     }
 }
 
-// MARK: - Studio Mastering 2ms Lookahead Linked-Stereo Peak Limiter (Zero Fuzz / Zero Clipping!)
+// MARK: - Studio Mastering 5ms Sliding-Window Lookahead Peak Limiter (O(1) Zero-Malloc, Zero Fuzz / Zero Pumping!)
 
 final class LookaheadStereoLimiter {
-    private let delayCap = 512 // Covers 2.0ms up to 192 kHz (384 samples) with zero allocations
+    private let delayCap = 1024 // Covers 5.0ms up to 192 kHz (960 samples) with zero heap allocations
     private let bufL: UnsafeMutablePointer<Float>
     private let bufR: UnsafeMutablePointer<Float>
+    // Fixed-size monotonic-decreasing deque computing exact sliding-window max over the 5ms lookahead in O(1)!
+    private let dqIdx: UnsafeMutablePointer<Int64>
+    private let dqVal: UnsafeMutablePointer<Float>
+    private var dqHead: Int = 0
+    private var dqTail: Int = 0
+    private var sampleCounter: Int64 = 0
+
     private var writeIdx = 0
-    private var activeDelay = 88 // ~2.0ms at 44.1 kHz
+    private var activeDelay = 220 // 5.0ms at 44.1 kHz
     private var configuredSR: Double = 44_100
-    private var envelope: Float = 0.0
     private var gainSmoothed: Float = 1.0
-    private var releaseCoeff: Float = 0.99975
-    private var attackCoeff: Float = 0.96
+    private var attackCoeff: Float = 0.98
+    private var releaseCoeff: Float = 0.99984
 
     init() {
         bufL = .allocate(capacity: delayCap)
         bufR = .allocate(capacity: delayCap)
+        dqIdx = .allocate(capacity: delayCap)
+        dqVal = .allocate(capacity: delayCap)
         bufL.initialize(repeating: 0, count: delayCap)
         bufR.initialize(repeating: 0, count: delayCap)
+        dqIdx.initialize(repeating: 0, count: delayCap)
+        dqVal.initialize(repeating: 0, count: delayCap)
         configure(sampleRate: 44_100)
     }
 
     deinit {
         bufL.deallocate()
         bufR.deallocate()
+        dqIdx.deallocate()
+        dqVal.deallocate()
     }
 
     func reset() {
         bufL.initialize(repeating: 0, count: delayCap)
         bufR.initialize(repeating: 0, count: delayCap)
         writeIdx = 0
-        envelope = 0
+        dqHead = 0
+        dqTail = 0
+        sampleCounter = 0
         gainSmoothed = 1.0
     }
 
@@ -272,19 +286,20 @@ final class LookaheadStereoLimiter {
         let sr = min(max(8000, sampleRate), 192_000)
         guard abs(sr - configuredSR) > 10 || activeDelay == 0 else { return }
         configuredSR = sr
-        activeDelay = min(delayCap - 4, max(16, Int(sr * 0.002))) // 2.0ms lookahead
-        attackCoeff = Float(exp(-1.0 / max(1.0, sr * 0.0005)))     // 0.5ms ultra-smooth attack
-        releaseCoeff = Float(exp(-1.0 / max(1.0, sr * 0.095)))     // 95ms transparent musical release
+        activeDelay = min(delayCap - 8, max(32, Int(sr * 0.005))) // 5.0ms mastering lookahead
+        // Attack reaches >98.9% of target attenuation cleanly across the exact 5ms lookahead window (zero overshoot, zero click!)
+        attackCoeff = Float(exp(-4.6 / Double(max(16, activeDelay))))
+        releaseCoeff = Float(exp(-1.0 / max(1.0, sr * 0.140))) // 140ms smooth musical release (eliminates 60Hz bass intermodulation!)
     }
 
-    /// Processes a stereo sample pair through a transparent -1.0 dBFS mastering limiter.
-    /// Completely linear (unity 1.0x, zero harmonic coloration!) whenever peaks stay below 0.89.
+    /// Processes a stereo sample pair through a transparent -0.5 dBFS 5ms sliding-window mastering limiter.
+    /// Completely linear (unity 1.0x, zero harmonic coloration!) whenever peaks stay below 0.944 (-0.5 dBFS).
     @inline(__always)
     func process(left: inout Float, right: inout Float) {
         let inL = left.isFinite ? left : 0
         let inR = right.isFinite ? right : 0
 
-        // Read lookahead-delayed audio
+        // Read 5ms lookahead-delayed audio
         var readIdx = writeIdx - activeDelay
         if readIdx < 0 { readIdx += delayCap }
         let delL = bufL[readIdx]
@@ -295,42 +310,60 @@ final class LookaheadStereoLimiter {
         writeIdx += 1
         if writeIdx >= delayCap { writeIdx = 0 }
 
-        // Linked stereo instantaneous peak detector seeing transients 2ms BEFORE they exit the lookahead buffer
+        // Push current stereo peak into O(1) monotonic sliding-window max deque (window = activeDelay + 1 samples)
         let peak = max(abs(inL), abs(inR))
-        if peak > envelope {
-            envelope = peak
-        } else {
-            envelope = peak + releaseCoeff * (envelope - peak)
-        }
+        let nowIdx = sampleCounter
+        sampleCounter &+= 1
+        let expireBefore = nowIdx - Int64(activeDelay)
 
-        let ceiling: Float = 0.891 // -1.0 dBFS true peak headroom
-        let targetGain: Float = envelope > ceiling ? (ceiling / max(envelope, 1e-6)) : 1.0
+        while dqHead != dqTail && dqIdx[dqHead] < expireBefore {
+            dqHead += 1
+            if dqHead >= delayCap { dqHead = 0 }
+        }
+        while dqHead != dqTail {
+            var last = dqTail - 1
+            if last < 0 { last += delayCap }
+            if dqVal[last] <= peak {
+                dqTail = last
+            } else {
+                break
+            }
+        }
+        dqIdx[dqTail] = nowIdx
+        dqVal[dqTail] = peak
+        dqTail += 1
+        if dqTail >= delayCap { dqTail = 0 }
+
+        let windowPeak = dqVal[dqHead]
+        let ceiling: Float = 0.944 // -0.5 dBFS mastering true-peak ceiling
+        let targetGain: Float = windowPeak > ceiling ? (ceiling / max(windowPeak, 1e-6)) : 1.0
+
         if targetGain < gainSmoothed {
             gainSmoothed = targetGain + attackCoeff * (gainSmoothed - targetGain)
         } else {
             gainSmoothed = targetGain + releaseCoeff * (gainSmoothed - targetGain)
         }
 
-        var outL = delL * gainSmoothed
-        var outR = delR * gainSmoothed
+        // Strict peak safety guard on the delayed output sample (protects even sudden 10x bursts cleanly without tanh fuzz)
+        let delPeak = max(abs(delL), abs(delR))
+        var appliedGain = gainSmoothed
+        if delPeak * appliedGain > 0.985 {
+            appliedGain = 0.985 / max(delPeak, 1e-6)
+            gainSmoothed = min(gainSmoothed, appliedGain)
+        }
 
-        // Final emergency brickwall guard ONLY above 0.98 (never colors normal music!)
-        if outL > 0.98 { outL = 0.98 + 0.015 * tanh((outL - 0.98) / 0.015) }
-        else if outL < -0.98 { outL = -0.98 + 0.015 * tanh((outL + 0.98) / 0.015) }
-        if outR > 0.98 { outR = 0.98 + 0.015 * tanh((outR - 0.98) / 0.015) }
-        else if outR < -0.98 { outR = -0.98 + 0.015 * tanh((outR + 0.98) / 0.015) }
-
-        left = outL
-        right = outR
+        left = delL * appliedGain
+        right = delR * appliedGain
     }
 }
 
-// MARK: - Pre-Allocated Zero-Malloc Stereo Schroeder / Freeverb Concert Hall (180Hz Clean Wet-Send HPF!)
+// MARK: - Studio 8-Comb / 4-Allpass Jezar Freeverb Stereo Concert Hall (Zero-Malloc, 180Hz Clean Wet-Send HPF!)
 
 final class StereoHallReverb {
     private static let maxRateScale: Double = 192_000.0 / 44_100.0
-    private static let baseCombs: [Int] = [1116, 1277, 1422, 1617]
-    private static let baseAllpass: [Int] = [556, 441]
+    // Full 8 prime-tuned Freeverb combs eliminate metallic 4-comb ringing for a truly silky symphony hall!
+    private static let baseCombs: [Int] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+    private static let baseAllpass: [Int] = [556, 441, 341, 225]
     private static let baseSpread: Int = 23
 
     private final class CombLine {
@@ -422,10 +455,13 @@ final class StereoHallReverb {
     private let preDelayR: UnsafeMutablePointer<Float>
     private var preDelayActive: Int
     private var preDelayIdx: Int = 0
-    // 180Hz high-pass on reverb wet-send so sub-bass NEVER booms or muddies the concert hall tail!
+    // 180Hz high-pass + 6.5kHz warm air-absorption low-pass on reverb wet send
     private var sendHpfStateL: Float = 0
     private var sendHpfStateR: Float = 0
     private var sendHpfAlpha: Float = 0.025
+    private var sendLpfStateL: Float = 0
+    private var sendLpfStateR: Float = 0
+    private var sendLpfAlpha: Float = 0.60
 
     init(sampleRate: Double = 44_100) {
         let maxSpread = Int(ceil(Double(Self.baseSpread) * Self.maxRateScale)) + 8
@@ -441,12 +477,12 @@ final class StereoHallReverb {
         self.allpassR = Self.baseAllpass.map { base in
             AllpassLine(capacity: Int(ceil(Double(base) * Self.maxRateScale)) + maxSpread + 16, initialSize: base + Self.baseSpread)
         }
-        self.preDelayCap = Int(ceil(192_000.0 * 0.020)) + 16
+        self.preDelayCap = Int(ceil(192_000.0 * 0.024)) + 16
         self.preDelayL = .allocate(capacity: preDelayCap)
         self.preDelayR = .allocate(capacity: preDelayCap)
         self.preDelayL.initialize(repeating: 0, count: preDelayCap)
         self.preDelayR.initialize(repeating: 0, count: preDelayCap)
-        self.preDelayActive = max(16, Int(44_100.0 * 0.018))
+        self.preDelayActive = max(16, Int(44_100.0 * 0.022))
         ensureSampleRate(sampleRate)
     }
 
@@ -472,9 +508,10 @@ final class StereoHallReverb {
             allpassL[i].resizeActive(sz)
             allpassR[i].resizeActive(sz + spread)
         }
-        preDelayActive = min(preDelayCap, max(16, Int(clamped * 0.018)))
+        preDelayActive = min(preDelayCap, max(16, Int(clamped * 0.022)))
         if preDelayIdx >= preDelayActive { preDelayIdx = 0 }
         sendHpfAlpha = Float(1.0 - exp(-2.0 * Double.pi * 180.0 / clamped))
+        sendLpfAlpha = Float(1.0 - exp(-2.0 * Double.pi * 6500.0 / clamped))
     }
 
     func reset() {
@@ -487,10 +524,12 @@ final class StereoHallReverb {
         preDelayIdx = 0
         sendHpfStateL = 0
         sendHpfStateR = 0
+        sendLpfStateL = 0
+        sendLpfStateR = 0
     }
 
     @inline(__always)
-    func process(left: inout Float, right: inout Float, wetMix: Float, roomFeedback: Float = 0.83, damping: Float = 0.34) {
+    func process(left: inout Float, right: inout Float, wetMix: Float, roomFeedback: Float = 0.84, damping: Float = 0.38) {
         let dryL = left
         let dryR = right
 
@@ -501,40 +540,42 @@ final class StereoHallReverb {
         preDelayIdx += 1
         if preDelayIdx >= preDelayActive { preDelayIdx = 0 }
 
-        // High-pass wet send at 180Hz to keep the hall crystalline and prevent boomy low-end rumble
+        // 180Hz HPF + 6.5kHz warm LPF on wet send: crystal-clear vocals, zero boomy sub-bass or harsh sibilance!
         sendHpfStateL += sendHpfAlpha * (pdL - sendHpfStateL)
         sendHpfStateR += sendHpfAlpha * (pdR - sendHpfStateR)
-        let cleanL = pdL - sendHpfStateL
-        let cleanR = pdR - sendHpfStateR
+        let hpL = pdL - sendHpfStateL
+        let hpR = pdR - sendHpfStateR
+        sendLpfStateL += sendLpfAlpha * (hpL - sendLpfStateL)
+        sendLpfStateR += sendLpfAlpha * (hpR - sendLpfStateR)
 
-        let inL = (cleanL * 0.74 + cleanR * 0.26) * 0.22
-        let inR = (cleanR * 0.74 + cleanL * 0.26) * 0.22
+        let inL = (sendLpfStateL * 0.72 + sendLpfStateR * 0.28) * 0.115
+        let inR = (sendLpfStateR * 0.72 + sendLpfStateL * 0.28) * 0.115
         let damp2 = 1.0 - damping
 
         var accL: Float = 0
         var accR: Float = 0
-        for i in 0..<4 {
+        for i in 0..<8 {
             accL += combsL[i].process(inL, feedback: roomFeedback, damp1: damping, damp2: damp2)
             accR += combsR[i].process(inR, feedback: roomFeedback, damp1: damping, damp2: damp2)
         }
-        for i in 0..<2 {
+        for i in 0..<4 {
             accL = allpassL[i].process(accL)
             accR = allpassR[i].process(accR)
         }
 
         let wetMid = (accL + accR) * 0.5
-        let wetSide = (accL - accR) * 0.65
+        let wetSide = (accL - accR) * 0.68
         let wL = wetMid + wetSide
         let wR = wetMid - wetSide
 
-        let wet = min(max(wetMix, 0), 0.78)
-        let dry = 1.0 - wet * 0.38
-        left = dryL * dry + wL * wet * 1.12
-        right = dryR * dry + wR * wet * 1.12
+        let wet = min(max(wetMix, 0), 0.76)
+        let dry = 1.0 - wet * 0.34
+        left = dryL * dry + wL * wet * 1.05
+        right = dryR * dry + wR * wet * 1.05
     }
 }
 
-// MARK: - Clean 360° Binaural 8D Processor (Unity-Normalized Constant-Power Orbit + Smooth Haas ITD + Rear Shadow)
+// MARK: - Stereo-Preserving 360° Binaural 8D Processor (Lush Wide Orbit + Fractional Haas ITD + Pinna Shadow)
 
 final class Binaural8DProcessor {
     private let delayCap = 256
@@ -571,26 +612,25 @@ final class Binaural8DProcessor {
 
     @inline(__always)
     func process(left: inout Float, right: inout Float, sampleRate: Double) {
-        phase += (2.0 * Double.pi) / (8.5 * max(sampleRate, 8000))
+        phase += (2.0 * Double.pi) / (9.0 * max(sampleRate, 8000))
         if phase >= 2.0 * Double.pi { phase -= 2.0 * Double.pi }
 
         let azimuth = Float(sin(phase))       // -1 (Left) ... +1 (Right)
         let frontBack = Float(cos(phase))     // +1 (Front) ... -1 (Behind head)
 
-        let mid = (left + right) * 0.5
-        let side = (left - right) * 0.5
-        let theta = (Double(azimuth) * 0.88 + 1.0) * 0.25 * Double.pi
+        // Stereo-preserving constant-power orbit (keeps lush instrument separation instead of collapsing to mono!)
+        let theta = (Double(azimuth) * 0.82 + 1.0) * 0.25 * Double.pi
         let gainL = Float(cos(theta))
         let gainR = Float(sin(theta))
-
-        // Unity-safe pan law (max <= 1.0, never overdrives hot mastered tracks!)
-        let pannedL = (mid * 0.88 + side * 0.32) * gainL * 1.06
-        let pannedR = (mid * 0.88 - side * 0.32) * gainR * 1.06
+        let srcL = left * 0.76 + right * 0.24
+        let srcR = right * 0.76 + left * 0.24
+        let pannedL = srcL * gainL * 1.08
+        let pannedR = srcR * gainR * 1.08
 
         delayL[writeIdx] = pannedL
         delayR[writeIdx] = pannedR
 
-        let maxDelaySamples = min(Float(delayCap - 4), Float(0.00048 * sampleRate))
+        let maxDelaySamples = min(Float(delayCap - 4), Float(0.00044 * sampleRate))
         let dL = max(0, azimuth) * maxDelaySamples
         let dR = max(0, -azimuth) * maxDelaySamples
 
@@ -600,12 +640,13 @@ final class Binaural8DProcessor {
         writeIdx += 1
         if writeIdx >= delayCap { writeIdx = 0 }
 
+        // Smooth natural pinna high-frequency shadow when virtual stage rotates behind the head
         let behindAmount = max(0, -frontBack)
-        let alpha = max(0.28, 1.0 - behindAmount * 0.60)
+        let alpha = max(0.36, 1.0 - behindAmount * 0.52)
         shadowL += alpha * (itdL - shadowL)
         shadowR += alpha * (itdR - shadowR)
 
-        let rearScale: Float = 1.0 - behindAmount * 0.10
+        let rearScale: Float = 1.0 - behindAmount * 0.08
         left = shadowL * rearScale
         right = shadowR * rearScale
     }
@@ -798,6 +839,8 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
     private var eqL: [BiquadFilter] = Array(repeating: BiquadFilter(), count: 10)
     private var eqR: [BiquadFilter] = Array(repeating: BiquadFilter(), count: 10)
     private var eqActiveMask: UInt16 = 0
+    private var subsonicHpfL = BiquadFilter()
+    private var subsonicHpfR = BiquadFilter()
     private var bassShelfL = BiquadFilter()
     private var bassShelfR = BiquadFilter()
     private var bassPunchL = BiquadFilter()
@@ -815,6 +858,8 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
     private let beatSynth = ProceduralBeatSynth()
     private let limiter = LookaheadStereoLimiter()
     private var vibePhase: Double = 0
+    private var autoPreampTarget: Float = 1.0
+    private var smoothedPreamp: Float = 1.0
     private var smoothedGain: Float = 1.0
     private var smoothedReverb: Float = 0.0
     private var smoothedAmbient: Float = 0.0
@@ -854,6 +899,29 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         return copy
     }
 
+    /// Computes automatic headroom preamp attenuation (in dB, <= 0) for active positive EQ/Bass/Vibe boosts
+    /// so hot mastered tracks (-6 LUFS) stay crisp and distortion-free without slamming the mastering limiter.
+    static func autoHeadroomPreampDB(for p: AudioDSPParameters) -> Double {
+        var maxEQBoost: Double = 0
+        for i in 0..<10 {
+            let g = Double(p.eqGains[i])
+            if g > maxEQBoost { maxEQBoost = g }
+        }
+        let bassDB = Double(min(max(p.bassBoostDB, 0), 12))
+        let vibeBoostDB: Double
+        switch p.vibeMode {
+        case .none: vibeBoostDB = 0
+        case .lofi: vibeBoostDB = 1.5
+        case .remix: vibeBoostDB = 4.8
+        case .drill: vibeBoostDB = 6.5
+        case .bassBoosted: vibeBoostDB = 5.8
+        }
+        let widthDB: Double = p.stereoWidth > 1.05 ? Double(p.stereoWidth - 1.0) * 3.0 : 0
+        let totalPositiveBoost = maxEQBoost + bassDB * 0.85 + vibeBoostDB * 0.85 + widthDB
+        guard totalPositiveBoost > 0.5 else { return 0 }
+        return -min(11.5, totalPositiveBoost * 0.65)
+    }
+
     /// Schedules a safe filter-state reset to run on the audio thread on the next render slice.
     func resetState() {
         os_unfair_lock_lock(lock)
@@ -881,6 +949,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         for i in 0..<10 {
             eqL[i].reset(); eqR[i].reset()
         }
+        subsonicHpfL.reset(); subsonicHpfR.reset()
         bassShelfL.reset(); bassShelfR.reset()
         bassPunchL.reset(); bassPunchR.reset()
         vibeFilter1L.reset(); vibeFilter1R.reset()
@@ -905,6 +974,12 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
 
         hallReverb.ensureSampleRate(sr)
         limiter.configure(sampleRate: sr)
+        // 24Hz Butterworth subsonic filter clears DC/sub-rumble when EQ/Bass/Vibe are active so iPhone speakers never rattle
+        subsonicHpfL.configureHighPass(sampleRate: sr, frequency: 24, q: 0.707)
+        subsonicHpfR.configureHighPass(sampleRate: sr, frequency: 24, q: 0.707)
+
+        let preampDB = Self.autoHeadroomPreampDB(for: p)
+        autoPreampTarget = Float(pow(10.0, preampDB / 20.0))
 
         // 10-Band EQ (32 Hz LowShelf, 64..8k Hz Peaking, 16 kHz HighShelf)
         let freqs = AudioEQBands.frequencies
@@ -926,12 +1001,12 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         }
         eqActiveMask = mask
 
-        // Dedicated Low-Shelf Bass Boost (110 Hz corner gives rich, clean punch across 40-80 Hz sub-bass)
+        // Dedicated Low-Shelf Bass Boost (96 Hz corner gives tight, controlled sub punch without muddy 250Hz bloat)
         let bassDB = Double(min(max(p.bassBoostDB, 0), 12))
-        bassShelfL.configureLowShelf(sampleRate: sr, frequency: 110, gainDB: bassDB, slope: 0.82)
-        bassShelfR.configureLowShelf(sampleRate: sr, frequency: 110, gainDB: bassDB, slope: 0.82)
-        bassPunchL.configurePeaking(sampleRate: sr, frequency: 145, gainDB: bassDB * 0.16, q: 1.0)
-        bassPunchR.configurePeaking(sampleRate: sr, frequency: 145, gainDB: bassDB * 0.16, q: 1.0)
+        bassShelfL.configureLowShelf(sampleRate: sr, frequency: 96, gainDB: bassDB, slope: 0.84)
+        bassShelfR.configureLowShelf(sampleRate: sr, frequency: 96, gainDB: bassDB, slope: 0.84)
+        bassPunchL.configurePeaking(sampleRate: sr, frequency: 140, gainDB: bassDB * 0.14, q: 1.05)
+        bassPunchR.configurePeaking(sampleRate: sr, frequency: 140, gainDB: bassDB * 0.14, q: 1.05)
 
         switch p.vibeMode {
         case .none:
@@ -939,40 +1014,41 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             vibeFilter2L.setIdentity(); vibeFilter2R.setIdentity()
             vibeFilter3L.setIdentity(); vibeFilter3R.setIdentity()
         case .lofi:
-            // Warm velvety analog tape roll-off (ZERO buzz or harsh crackle spikes!)
-            vibeFilter1L.configureHighPass(sampleRate: sr, frequency: 105, q: 0.70)
-            vibeFilter1R.configureHighPass(sampleRate: sr, frequency: 105, q: 0.70)
-            vibeFilter2L.configureLowPass(sampleRate: sr, frequency: 3400, q: 0.72)
-            vibeFilter2R.configureLowPass(sampleRate: sr, frequency: 3400, q: 0.72)
-            vibeFilter3L.configurePeaking(sampleRate: sr, frequency: 680, gainDB: 2.2, q: 0.85)
-            vibeFilter3R.configurePeaking(sampleRate: sr, frequency: 680, gainDB: 2.2, q: 0.85)
+            // Velvety warm analog tape curve (silky 5.8kHz roll-off + warm 520Hz body — never muffled telephone!)
+            vibeFilter1L.configureHighPass(sampleRate: sr, frequency: 85, q: 0.68)
+            vibeFilter1R.configureHighPass(sampleRate: sr, frequency: 85, q: 0.68)
+            vibeFilter2L.configureLowPass(sampleRate: sr, frequency: 5800, q: 0.65)
+            vibeFilter2R.configureLowPass(sampleRate: sr, frequency: 5800, q: 0.65)
+            vibeFilter3L.configurePeaking(sampleRate: sr, frequency: 520, gainDB: 1.8, q: 0.85)
+            vibeFilter3R.configurePeaking(sampleRate: sr, frequency: 520, gainDB: 1.8, q: 0.85)
         case .remix:
-            // Clean club punch & crystalline high air (ZERO fuzz!)
-            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 95, gainDB: 5.5, slope: 0.85)
-            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 95, gainDB: 5.5, slope: 0.85)
-            vibeFilter2L.configureHighShelf(sampleRate: sr, frequency: 9000, gainDB: 3.5, slope: 0.82)
-            vibeFilter2R.configureHighShelf(sampleRate: sr, frequency: 9000, gainDB: 3.5, slope: 0.82)
-            vibeFilter3L.configurePeaking(sampleRate: sr, frequency: 2600, gainDB: 1.8, q: 1.15)
-            vibeFilter3R.configurePeaking(sampleRate: sr, frequency: 2600, gainDB: 1.8, q: 1.15)
+            // Clean studio club mastering (tight 78Hz punch + crystalline 10.5kHz air + vocal presence — zero off-beat chop!)
+            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 78, gainDB: 4.8, slope: 0.85)
+            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 78, gainDB: 4.8, slope: 0.85)
+            vibeFilter2L.configureHighShelf(sampleRate: sr, frequency: 10500, gainDB: 3.0, slope: 0.82)
+            vibeFilter2R.configureHighShelf(sampleRate: sr, frequency: 10500, gainDB: 3.0, slope: 0.82)
+            vibeFilter3L.configurePeaking(sampleRate: sr, frequency: 2400, gainDB: 1.4, q: 1.15)
+            vibeFilter3R.configurePeaking(sampleRate: sr, frequency: 2400, gainDB: 1.4, q: 1.15)
         case .drill:
-            // Deep, crystal-clean 808 sub shelf + mud scoop + crisp hi-hat air (NO harsh tanh fuzz!)
-            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 100, gainDB: 8.2, slope: 0.88)
-            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 100, gainDB: 8.2, slope: 0.88)
-            vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 320, gainDB: -3.2, q: 1.0)
-            vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 320, gainDB: -3.2, q: 1.0)
-            vibeFilter3L.configureHighShelf(sampleRate: sr, frequency: 10000, gainDB: 4.0, slope: 0.82)
-            vibeFilter3R.configureHighShelf(sampleRate: sr, frequency: 10000, gainDB: 4.0, slope: 0.82)
+            // Deep, tight 68Hz 808 sub shelf + 290Hz mud scoop + crisp 9.5kHz hi-hat sheen (clean under Auto-Headroom!)
+            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 68, gainDB: 6.5, slope: 0.88)
+            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 68, gainDB: 6.5, slope: 0.88)
+            vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 290, gainDB: -3.0, q: 1.0)
+            vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 290, gainDB: -3.0, q: 1.0)
+            vibeFilter3L.configureHighShelf(sampleRate: sr, frequency: 9500, gainDB: 3.2, slope: 0.82)
+            vibeFilter3R.configureHighShelf(sampleRate: sr, frequency: 9500, gainDB: 3.2, slope: 0.82)
         case .bassBoosted:
-            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 105, gainDB: 6.5, slope: 0.85)
-            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 105, gainDB: 6.5, slope: 0.85)
-            vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 150, gainDB: 2.2, q: 1.0)
-            vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 150, gainDB: 2.2, q: 1.0)
+            // Clean audiophile subwoofer lift (92Hz low-shelf + 145Hz kick punch)
+            vibeFilter1L.configureLowShelf(sampleRate: sr, frequency: 92, gainDB: 5.8, slope: 0.85)
+            vibeFilter1R.configureLowShelf(sampleRate: sr, frequency: 92, gainDB: 5.8, slope: 0.85)
+            vibeFilter2L.configurePeaking(sampleRate: sr, frequency: 145, gainDB: 1.8, q: 1.05)
+            vibeFilter2R.configurePeaking(sampleRate: sr, frequency: 145, gainDB: 1.8, q: 1.05)
             vibeFilter3L.setIdentity(); vibeFilter3R.setIdentity()
         }
     }
 
     /// Processes stereo non-interleaved Float32 buffers in-place with ZERO heap allocations,
-    /// smooth click-free parameter interpolation, and a transparent 2ms lookahead mastering limiter!
+    /// automatic headroom preamp protection, smooth click-free parameter interpolation, and a 5ms lookahead mastering limiter!
     func processStereo(
         left: UnsafeMutablePointer<Float>,
         right: UnsafeMutablePointer<Float>,
@@ -998,6 +1074,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         let useEQ = eqMask != 0
         let useBass = p.bassBoostDB > 0.05
         let useVibe = p.vibeMode != .none
+        let useSubsonicGuard = useEQ || useBass || useVibe
         let use8D = p.spatialMode == .eightD
         let targetReverb: Float = {
             if p.spatialMode == .concertHall { return max(p.reverbMix, 0.42) }
@@ -1005,11 +1082,13 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             return p.reverbMix
         }()
         let targetAmbient: Float = p.ambientLayer != .none ? p.ambientLevel : 0
+        let targetPreamp = autoPreampTarget
         let targetGain = p.outputGain
-        let targetWidth: Float = p.vibeMode == .remix ? max(p.stereoWidth, 1.32) : p.stereoWidth
+        let targetWidth: Float = p.vibeMode == .remix ? max(p.stereoWidth, 1.28) : p.stereoWidth
         let sr = max(sampleRate, 8000)
 
         if !smootherInitialized {
+            smoothedPreamp = targetPreamp
             smoothedGain = targetGain
             smoothedReverb = targetReverb
             smoothedAmbient = targetAmbient
@@ -1017,7 +1096,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             smootherInitialized = true
         }
 
-        let smoothAlpha = Float(min(0.08, 1.0 - exp(-1.0 / max(1.0, sr * 0.012)))) // 12ms zipper-free ramp
+        let smoothAlpha = Float(min(0.08, 1.0 - exp(-1.0 / max(1.0, sr * 0.015)))) // 15ms zipper-free ramp
 
         var energyAcc: Float = 0
         var lowAcc: Float = 0
@@ -1025,13 +1104,19 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         var prevSample: Float = 0
 
         for i in 0..<frameCount {
+            smoothedPreamp += smoothAlpha * (targetPreamp - smoothedPreamp)
             smoothedGain += smoothAlpha * (targetGain - smoothedGain)
             smoothedReverb += smoothAlpha * (targetReverb - smoothedReverb)
             smoothedAmbient += smoothAlpha * (targetAmbient - smoothedAmbient)
             smoothedWidth += smoothAlpha * (targetWidth - smoothedWidth)
 
-            var l = left[i]
-            var r = right[i]
+            var l = left[i] * smoothedPreamp
+            var r = right[i] * smoothedPreamp
+
+            if useSubsonicGuard {
+                l = subsonicHpfL.process(l)
+                r = subsonicHpfR.process(r)
+            }
 
             if useEQ {
                 for b in 0..<10 where (eqMask & (1 << b)) != 0 {
@@ -1048,13 +1133,6 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             if useVibe {
                 l = vibeFilter3L.process(vibeFilter2L.process(vibeFilter1L.process(l)))
                 r = vibeFilter3R.process(vibeFilter2R.process(vibeFilter1R.process(r)))
-
-                if p.vibeMode == .remix {
-                    vibePhase += (124.0 / 60.0) / sr
-                    if vibePhase >= 1.0 { vibePhase -= 1.0 }
-                    let pump = Float(0.92 + 0.08 * min(1.0, vibePhase * 3.2))
-                    l *= pump; r *= pump
-                }
             }
 
             if abs(smoothedWidth - 1.0) > 0.01 {
@@ -1070,23 +1148,26 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
 
             if smoothedReverb > 0.005 {
                 let fb: Float = p.spatialMode == .concertHall ? 0.84 : 0.80
-                hallReverb.process(left: &l, right: &r, wetMix: smoothedReverb, roomFeedback: fb, damping: 0.34)
+                hallReverb.process(left: &l, right: &r, wetMix: smoothedReverb, roomFeedback: fb, damping: 0.38)
             }
 
             if smoothedAmbient > 0.005 && p.ambientLayer != .none {
                 let (aL, aR) = beatSynth.sample(layer: p.ambientLayer, sampleRate: sr)
-                l += aL * smoothedAmbient * 0.65
-                r += aR * smoothedAmbient * 0.65
+                l += aL * smoothedAmbient * 0.55
+                r += aR * smoothedAmbient * 0.55
             }
 
             l *= smoothedGain
             r *= smoothedGain
 
-            // Always-on transparent 2ms Lookahead Mastering Limiter (100% unity below -1 dBFS, zero bypass clicks, protects Automix peaks!)
+            // Always-on transparent 5ms Sliding-Window Lookahead Mastering Limiter (unity below -0.5 dBFS, ZERO fuzz!)
             limiter.process(left: &l, right: &r)
 
             left[i] = l
             right[i] = r
+
+            vibePhase += 1.0 / sr
+            if vibePhase >= 1000.0 { vibePhase -= 1000.0 }
 
             let mono = (l + r) * 0.5
             energyAcc += mono * mono

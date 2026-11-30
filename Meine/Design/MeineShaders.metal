@@ -100,8 +100,19 @@ using namespace metal;
     return half4(col, 1.0h);
 }
 
+static inline float meineSilkHeight(float2 q, float t) {
+    float w1 = sin(q.x * 1.95 - q.y * 1.35 + t * 0.85);
+    float w2 = cos(q.x * 1.30 + q.y * 2.15 - t * 0.65 + w1 * 0.95);
+    float2 warped = q + float2(w1 * 0.34, w2 * 0.34);
+    float ridge1 = sin(warped.x * 2.65 - warped.y * 1.85 + t * 0.50);
+    float ridge2 = cos(warped.x * 1.55 + warped.y * 2.75 - t * 0.42 + ridge1 * 0.78);
+    float ripple = sin((warped.x * 3.80 - warped.y * 2.90) + ridge2 * 1.10 - t * 0.35);
+    return 0.48 * ridge1 + 0.34 * ridge2 + 0.18 * ripple;
+}
+
 /// Liquid Metallic Satin Silk Shader (Pearl Opal, Liquid Silver, Champagne Gold, Rose Gold).
-/// Generates soft flowing drapery folds, anisotropic metallic specular highlights, and optional pearlescent iridescence.
+/// Uses domain-warped heightfield silk drapery + analytical surface normals + dual-lobe metallic Blinn-Phong specular
+/// + thin-film opal rainbow refraction + fine crystalline silver mica shimmer.
 [[ stitchable ]] half4 meineMetallicSilk(
     float2 position,
     half4 currentColor,
@@ -111,38 +122,64 @@ using namespace metal;
     half4 midCol,
     half4 shadowCol,
     half4 specularCol,
-    float iridescence
+    float iridescence,
+    float shimmer
 ) {
     float2 safeSize = max(size, float2(1.0, 1.0));
     float2 uv = position / safeSize;
     float aspect = safeSize.x / safeSize.y;
-    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5) * 2.2;
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5) * 2.15;
 
-    float t = time * 0.22;
+    float t = time * 0.20;
 
-    // Layered satin silk drapery wave coordinates
-    float f1 = sin(p.x * 2.35 + p.y * 1.75 + t * 0.9);
-    float f2 = cos(p.x * 1.65 - p.y * 2.45 - t * 0.72 + f1 * 0.85);
-    float f3 = sin((p.x + p.y) * 3.4 - t * 0.55 + f2 * 0.95);
-    float fold = 0.5 + 0.26 * f1 + 0.16 * f2 + 0.08 * f3;
+    float eps = 0.014;
+    float hC = meineSilkHeight(p, t);
+    float hX = meineSilkHeight(p + float2(eps, 0.0), t);
+    float hY = meineSilkHeight(p + float2(0.0, eps), t);
 
-    // Approximate surface ridge slope for satin anisotropic specular sheen
-    float ridge = sin((p.x * 2.9 - p.y * 2.1) + f1 * 1.15 + f2 * 0.8 + t * 0.6);
-    float spec = pow(clamp(0.5 + 0.5 * ridge, 0.0, 1.0), 3.4);
-    float softGlow = pow(clamp(fold, 0.0, 1.0), 1.6);
+    // Analytical normal from silk fold gradient
+    float3 normal = normalize(float3((hC - hX) * 26.0, (hC - hY) * 26.0, 1.0));
+    float3 viewDir = float3(0.0, 0.0, 1.0);
+    float3 light1 = normalize(float3(0.48, -0.58, 0.66));
+    float3 light2 = normalize(float3(-0.62, 0.44, 0.65));
 
-    float3 col = mix(float3(shadowCol.rgb), float3(midCol.rgb), smoothstep(0.18, 0.72, fold));
-    col = mix(col, float3(baseCol.rgb), smoothstep(0.45, 0.92, softGlow));
-    col = mix(col, float3(specularCol.rgb), spec * 0.52);
+    float ndl1 = clamp(dot(normal, light1), 0.0, 1.0);
+    float ndv = clamp(dot(normal, viewDir), 0.0, 1.0);
 
-    // Subtle pearlescent / opal rainbow Fresnel dispersion when iridescence > 0
+    // Dual-lobe anisotropic metallic specular (broad satin glow + sharp glossy crest highlight)
+    float3 half1 = normalize(light1 + viewDir);
+    float3 half2 = normalize(light2 + viewDir);
+    float specBroad = pow(clamp(dot(normal, half1), 0.0, 1.0), 5.0);
+    float specSharp = pow(clamp(dot(normal, half1), 0.0, 1.0), 26.0);
+    float specRim = pow(clamp(dot(normal, half2), 0.0, 1.0), 10.0);
+    float fresnel = pow(1.0 - ndv, 2.2);
+
+    // Rich satin tone mapping from deep fold valley -> luminous silk midtone -> specular crest
+    float foldVal = clamp(0.5 + 0.42 * hC + 0.24 * ndl1, 0.0, 1.0);
+    float3 col = mix(float3(shadowCol.rgb), float3(midCol.rgb), smoothstep(0.08, 0.62, foldVal));
+    col = mix(col, float3(baseCol.rgb), smoothstep(0.42, 0.88, foldVal * 0.75 + specBroad * 0.45));
+
+    // Secondary cool/warm grazing sheen for true silk depth (Rose Gold & Champagne Gold)
+    col = mix(col, float3(specularCol.rgb), clamp(specBroad * 0.34 + specSharp * 0.72 + specRim * 0.20, 0.0, 0.88));
+
+    // Physical thin-film pearlescent rainbow caustics (Pearl Opal & Rose Opal)
     if (iridescence > 0.01) {
-        float phase = (p.x * 2.1 + p.y * 1.8 + f2 * 1.4) * 2.4 + t * 0.8;
-        float3 pearl = 0.5 + 0.5 * cos(phase + float3(0.0, 2.094, 4.188));
-        float fresnel = smoothstep(0.25, 0.95, spec + abs(f3) * 0.35);
-        col = mix(col, mix(col, pearl, 0.42), fresnel * clamp(iridescence, 0.0, 1.0) * 0.55);
+        float filmPhase = (1.0 - ndv) * 6.8 + hC * 3.1 + (p.x - p.y) * 1.15 + t * 0.55;
+        float3 prism = 0.56 + 0.44 * cos(filmPhase + float3(0.0, 2.094, 4.188));
+        float causticMask = smoothstep(0.18, 0.92, fresnel * 0.85 + specBroad * 0.55 + specRim * 0.45);
+        col = mix(col, mix(col, prism, 0.56), causticMask * clamp(iridescence, 0.0, 1.0) * 0.68);
+    }
+
+    // Subtle crystalline metallic mica micro-shimmer along bright crests (Liquid Silver)
+    if (shimmer > 0.01) {
+        float2 cell = floor(position * 0.42);
+        float hash = fract(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453);
+        float twinkle = 0.5 + 0.5 * sin(hash * 62.8318 + time * 1.65 + (p.x + p.y) * 4.0);
+        float glint = smoothstep(0.955, 0.998, hash) * twinkle * (0.28 + 0.72 * (specBroad + specSharp));
+        col += float3(specularCol.rgb) * glint * clamp(shimmer, 0.0, 1.0) * 0.78;
     }
 
     return half4(half3(clamp(col, 0.03, 0.99)), 1.0h);
 }
+
 

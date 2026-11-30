@@ -354,24 +354,25 @@ struct AudioPlayerView: View {
                 triggerLocalDSPFallbackUpgrade()
             }
 
-            // DJ Automix orchestration: smoothly crossfade + bass-swap into next track before EOF!
-            if app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack && engine.playing {
-                let done = engine.consumeAutomixCompleted()
-                if done.completed {
-                    let plannedIdx = app.activeAutomixNextIndex
-                    app.activeAutomixNextIndex = nil
-                    if let nextIdx = plannedIdx ?? nextIndex(forward: true),
-                       queueEntries.indices.contains(nextIdx) {
-                        automixArmedTrackID = nil
-                        queueIndex = nextIdx
-                        playCurrent(seek: max(0, done.elapsedSeconds))
-                    }
-                } else if !engine.isAutomixing {
-                    let remaining = engine.duration - engine.seconds
-                    let mixDur = min(max(3.5, app.audioAutomixDuration), max(3.5, engine.duration * 0.25))
-                    if engine.duration > 18 && remaining <= mixDur && remaining > 1.2 && automixArmedTrackID != current.id {
-                        triggerAutomixIntoNextTrack(duration: min(mixDur, max(2.0, remaining - 0.3)))
-                    }
+            // DJ Automix orchestration: handle completion unconditionally, and arm crossfade + bass-swap before EOF!
+            let automixDone = engine.consumeAutomixCompleted()
+            if automixDone.completed {
+                let plannedIdx = app.activeAutomixNextIndex
+                app.activeAutomixNextIndex = nil
+                automixArmedTrackID = nil
+                if app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack,
+                   let nextIdx = plannedIdx ?? nextIndex(forward: true),
+                   queueEntries.indices.contains(nextIdx) {
+                    queueIndex = nextIdx
+                    playCurrent(seek: max(0, automixDone.elapsedSeconds))
+                } else {
+                    engine.cancelAutomix()
+                }
+            } else if app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack && engine.playing && !engine.isAutomixing {
+                let remaining = engine.duration - engine.seconds
+                let mixDur = min(max(3.5, app.audioAutomixDuration), max(3.5, engine.duration * 0.25))
+                if engine.duration > 18 && remaining <= mixDur && remaining > 1.2 && automixArmedTrackID != current.id {
+                    triggerAutomixIntoNextTrack(duration: min(mixDur, max(2.0, remaining - 0.3)))
                 }
             }
 
@@ -1668,6 +1669,7 @@ struct AudioPlayerView: View {
                 } else if backdropMode == .personalPhoto {
                     PhotosPicker(selection: $customPhotoItem, matching: .images) {
                         Label("Chọn ảnh cá nhân từ Thư viện Ảnh", systemImage: "photo.badge.plus")
+                            .foregroundStyle(app.theme.filledAccentInkColor)
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
@@ -2050,6 +2052,7 @@ struct AudioPlayerView: View {
             } label: {
                 Label("Mở Phòng thu Cắt, Ghép & Tự Mix (DJ)", systemImage: "scissors")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentInkColor)
                     .frame(maxWidth: .infinity, minHeight: 46)
             }
             .buttonStyle(.borderedProminent)
@@ -2099,10 +2102,16 @@ struct AudioPlayerView: View {
             Button {
                 HapticTap.selection()
                 app.sleepTimer = SleepTimerState(deadline: nil, endOfTrack: true, fadeStarted: nil)
+                automixPrepTask?.cancel()
+                automixPrepTask = nil
+                automixArmedTrackID = nil
+                app.activeAutomixNextIndex = nil
+                engine.cancelAutomix()
                 activeModal = nil
                 app.showHUD("Tự dừng khi hết bài hiện tại")
             } label: {
                 Label("Dừng khi hết bài này", systemImage: "stop.circle")
+                    .foregroundStyle(app.theme.filledAccentInkColor)
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
@@ -2178,16 +2187,20 @@ struct AudioPlayerView: View {
                         }
                     } label: {
                         Label("Lưu Ảnh", systemImage: "square.and.arrow.down")
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 46)
                     }
                     .buttonStyle(.bordered)
+                    .tint(app.theme.filledAccentColor)
 
                     Button {
                         renderCard()
                         showSystemShare = shareImage != nil
                     } label: {
                         Label("Chia sẻ", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentInkColor)
+                            .frame(maxWidth: .infinity, minHeight: 46)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(app.theme.filledAccentColor)
@@ -2199,12 +2212,14 @@ struct AudioPlayerView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Xong") { activeModal = nil }
+                        .tint(app.theme.filledAccentColor)
                 }
             }
             .sheet(isPresented: $showSystemShare) {
                 if let shareImage { ShareSheet(items: [shareImage]) }
             }
         }
+        .tint(app.theme.filledAccentColor)
         .presentationDetents([.large])
         .onAppear { renderCard() }
         .onChange(of: sharePicks) { _, _ in renderCard() }
@@ -3269,6 +3284,13 @@ struct AudioPlayerView: View {
         case .one: repeatMode = .off
         }
         app.activeAudioRepeatMode = repeatMode
+        if repeatMode == .one {
+            automixPrepTask?.cancel()
+            automixPrepTask = nil
+            automixArmedTrackID = nil
+            app.activeAutomixNextIndex = nil
+            engine.cancelAutomix()
+        }
     }
 
     private var repeatSymbol: String {
@@ -3725,7 +3747,9 @@ final class AudioPlaybackEngine {
         syncDSPParameters()
 
         if usingEngine {
-            varispeed?.rate = effectiveVarispeedRate
+            let r = effectiveVarispeedRate
+            varispeed?.rate = r
+            varispeed?.bypass = abs(r - 1.0) < 0.005
             preparingLocalDSP = false
         } else if let player {
             player.currentItem?.audioTimePitchAlgorithm = .varispeed
@@ -3742,16 +3766,23 @@ final class AudioPlaybackEngine {
 
     func setCustomVarispeedRate(_ rate: Float) {
         customVarispeedRate = min(max(rate, 0.60), 1.55)
+        let r = effectiveVarispeedRate
         if usingEngine {
-            varispeed?.rate = effectiveVarispeedRate
+            varispeed?.rate = r
+            varispeed?.bypass = abs(r - 1.0) < 0.005
         } else if let player, playing {
             player.currentItem?.audioTimePitchAlgorithm = .varispeed
-            player.rate = effectiveVarispeedRate
+            player.rate = r
         }
     }
 
     func clearCustomVarispeedOverride() {
         customVarispeedRate = nil
+        let r = effectiveVarispeedRate
+        if usingEngine {
+            varispeed?.rate = r
+            varispeed?.bypass = abs(r - 1.0) < 0.005
+        }
     }
 
     func setCustomReverbMix(_ mix: Float) {
@@ -3977,7 +4008,7 @@ final class AudioPlaybackEngine {
         guard let engine else { return false }
         if engine.isRunning { return true }
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
             try AVAudioSession.sharedInstance().setActive(true)
             engine.prepare()
             try engine.start()
@@ -4015,7 +4046,7 @@ final class AudioPlaybackEngine {
         dspProcessor.resetState()
         syncDSPParameters()
 
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
         try? AVAudioSession.sharedInstance().setActive(true)
 
         let url = item.streamURL.flatMap(MediaLocator.url)
@@ -4461,6 +4492,9 @@ final class AudioPlaybackEngine {
                 throw NSError(domain: "MeineAudio", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không tạo được định dạng stereo"])
             }
 
+            // Hint hardware DAC sample rate to match source audio (reduces unnecessary mixer resampling artifacts)
+            try? AVAudioSession.sharedInstance().setPreferredSampleRate(core.sampleRate)
+
             let audioEngine = AVAudioEngine()
             let srcNode = AVAudioSourceNode(format: stereoFormat) { [weak core] _, _, frameCount, audioBufferList -> OSStatus in
                 guard let core else { return noErr }
@@ -4469,6 +4503,7 @@ final class AudioPlaybackEngine {
             }
             let speedUnit = AVAudioUnitVarispeed()
             speedUnit.rate = rate
+            speedUnit.bypass = abs(rate - 1.0) < 0.005
 
             audioEngine.attach(srcNode)
             audioEngine.attach(speedUnit)

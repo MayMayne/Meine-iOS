@@ -1013,6 +1013,7 @@ struct AudioMixStudioSheet: View {
                     Text(exporting ? "Đang xuất M4A…" : (isMixMode ? "Xuất bản Mix (.m4a)" : "Xuất đoạn cắt/ghép (.m4a)"))
                         .font(.subheadline.weight(.semibold))
                 }
+                .foregroundStyle(app.theme.filledAccentInkColor)
                 .frame(maxWidth: .infinity, minHeight: 48)
             }
             .buttonStyle(.borderedProminent)

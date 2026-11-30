@@ -47,8 +47,9 @@ struct AddToPlaylistSheet: View {
                         } label: {
                             Text("Tạo")
                                 .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentInkColor)
                                 .padding(.horizontal, 14)
-                                .frame(minHeight: 36)
+                                .frame(minHeight: 44)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(app.theme.filledAccentColor)
@@ -140,14 +141,44 @@ struct MusicPlaylistShelfView: View {
                     Label("Tạo mới", systemImage: "plus")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(app.theme.filledAccentInkColor)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 36)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
                         .background(app.theme.filledAccentColor, in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
 
-            if !playlists.isEmpty {
+            if playlists.isEmpty {
+                Button {
+                    HapticTap.light()
+                    onCreateTap()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "music.note.list")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .frame(width: 44, height: 44)
+                            .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Tạo Playlist Nhạc đầu tiên")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(app.theme.inkColor)
+                            Text("Gom bài từ mọi nguồn · Phát liền mạch bằng DJ Automix")
+                                .font(.caption)
+                                .foregroundStyle(app.theme.secondaryInkColor)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(app.theme.filledAccentColor)
+                    }
+                    .padding(12)
+                    .frame(minHeight: 62)
+                    .liquidGlassCard(cornerRadius: 18, border: app.theme.hairlineBorderColor)
+                }
+                .buttonStyle(.plain)
+            } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
                         ForEach(Array(playlists.enumerated()), id: \.element.id) { idx, col in
@@ -189,15 +220,15 @@ struct MusicPlaylistShelfView: View {
                                         .lineLimit(1)
                                 }
 
-                                HStack(spacing: 6) {
+                                HStack(spacing: 8) {
                                     Button {
                                         HapticTap.medium()
                                         app.playPlaylist(col, startIndex: 0, automix: false)
                                     } label: {
                                         Label("Phát", systemImage: "play.fill")
-                                            .font(.caption2.weight(.bold))
+                                            .font(.caption.weight(.bold))
                                             .foregroundStyle(app.theme.filledAccentInkColor)
-                                            .frame(maxWidth: .infinity, minHeight: 34)
+                                            .frame(maxWidth: .infinity, minHeight: 44)
                                             .background(app.theme.filledAccentColor, in: Capsule())
                                     }
                                     .buttonStyle(.plain)
@@ -208,9 +239,9 @@ struct MusicPlaylistShelfView: View {
                                         app.playPlaylist(col, startIndex: 0, automix: true)
                                     } label: {
                                         Image(systemName: "infinity")
-                                            .font(.caption.weight(.bold))
+                                            .font(.subheadline.weight(.bold))
                                             .foregroundStyle(app.theme.filledAccentColor)
-                                            .frame(width: 34, height: 34)
+                                            .frame(width: 44, height: 44)
                                             .background(app.theme.filledAccentColor.opacity(0.14), in: Circle())
                                     }
                                     .buttonStyle(.plain)

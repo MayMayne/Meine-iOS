@@ -974,6 +974,7 @@ struct NovelReaderView: View {
                         addPhoneticRule()
                     } label: {
                         Image(systemName: "plus")
+                            .foregroundStyle(app.theme.filledAccentInkColor)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }

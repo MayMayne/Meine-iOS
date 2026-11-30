@@ -670,6 +670,7 @@ struct SourceImportSheet: View {
                         } label: {
                             Label("Xuất tệp .md", systemImage: "square.and.arrow.up")
                                 .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentInkColor)
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.borderedProminent)

@@ -171,7 +171,8 @@ struct SourceManagerView: View {
                                     } label: {
                                         Text("Mở khóa")
                                             .font(.footnote.weight(.medium))
-                                            .frame(minHeight: 36)
+                                            .foregroundStyle(app.theme.filledAccentInkColor)
+                                            .frame(minHeight: 44)
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .tint(app.theme.filledAccentColor)

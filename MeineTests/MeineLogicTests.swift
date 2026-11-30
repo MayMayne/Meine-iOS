@@ -1125,5 +1125,157 @@ final class MeineLogicTests: XCTestCase {
         let promptVI = AIRequestBuilder.systemPrompt(for: ctx)
         XCTAssertTrue(promptVI.contains("tiếng Việt"))
     }
+
+    func testFastEmbeddedLyricReaderStreamingSeekSkipsMultiMegabyteArtwork() throws {
+        let tmp = FileManager.default.temporaryDirectory
+        let expected = "[00:08.50]Ánh kim mượt mà sau ảnh bìa 1.5MB"
+        let expectedBytes = Array(expected.utf8)
+
+        // 1) ID3v2.3 MP3 with a 1.5 MB APIC artwork frame BEFORE USLT — old 256KB reader would miss this!
+        let apicSize = 1_500_000
+        let usltPayload = [UInt8(3), 0x76, 0x69, 0x65, 0x00] + expectedBytes
+        let usltSize = usltPayload.count
+        let totalTagSize = (10 + apicSize) + (10 + usltSize)
+        var mp3Data = Data(capacity: totalTagSize + 64)
+        mp3Data.append(contentsOf: [
+            0x49, 0x44, 0x33, 0x03, 0x00, 0x00,
+            UInt8((totalTagSize >> 21) & 0x7F), UInt8((totalTagSize >> 14) & 0x7F),
+            UInt8((totalTagSize >> 7) & 0x7F), UInt8(totalTagSize & 0x7F)
+        ])
+        mp3Data.append(contentsOf: Array("APIC".utf8))
+        mp3Data.append(contentsOf: [
+            UInt8((apicSize >> 24) & 0xFF), UInt8((apicSize >> 16) & 0xFF),
+            UInt8((apicSize >> 8) & 0xFF), UInt8(apicSize & 0xFF), 0, 0
+        ])
+        mp3Data.append(Data(repeating: 0xAA, count: apicSize))
+        mp3Data.append(contentsOf: Array("USLT".utf8))
+        mp3Data.append(contentsOf: [
+            UInt8((usltSize >> 24) & 0xFF), UInt8((usltSize >> 16) & 0xFF),
+            UInt8((usltSize >> 8) & 0xFF), UInt8(usltSize & 0xFF), 0, 0
+        ])
+        mp3Data.append(contentsOf: usltPayload)
+        let mp3URL = tmp.appendingPathComponent("meine-big-apic-\(UUID().uuidString).mp3")
+        try mp3Data.write(to: mp3URL)
+        defer { try? FileManager.default.removeItem(at: mp3URL) }
+        XCTAssertEqual(FastEmbeddedLyricReader.readLocal(url: mp3URL), expected)
+
+        // 2) FLAC with a 1.5 MB PICTURE block (type 6) BEFORE VORBIS_COMMENT (type 4)
+        let picSize = 1_500_000
+        let vcEntry = Array("LYRICS=\(expected)".utf8)
+        var vcPayload = Data([4, 0, 0, 0, 0x4D, 0x65, 0x69, 0x6E, 1, 0, 0, 0]) // vendor + 1 comment
+        vcPayload.append(contentsOf: [
+            UInt8(vcEntry.count & 0xFF), UInt8((vcEntry.count >> 8) & 0xFF),
+            UInt8((vcEntry.count >> 16) & 0xFF), UInt8((vcEntry.count >> 24) & 0xFF)
+        ])
+        vcPayload.append(contentsOf: vcEntry)
+        var flacData = Data(capacity: picSize + vcPayload.count + 32)
+        flacData.append(contentsOf: Array("fLaC".utf8))
+        // PICTURE metadata block header (not last, type 6, 24-bit big-endian length)
+        flacData.append(contentsOf: [0x06, UInt8((picSize >> 16) & 0xFF), UInt8((picSize >> 8) & 0xFF), UInt8(picSize & 0xFF)])
+        flacData.append(Data(repeating: 0x55, count: picSize))
+        // VORBIS_COMMENT metadata block header (last = 0x80 | 4 = 0x84)
+        let vcLen = vcPayload.count
+        flacData.append(contentsOf: [0x84, UInt8((vcLen >> 16) & 0xFF), UInt8((vcLen >> 8) & 0xFF), UInt8(vcLen & 0xFF)])
+        flacData.append(vcPayload)
+        let flacURL = tmp.appendingPathComponent("meine-big-pic-\(UUID().uuidString).flac")
+        try flacData.write(to: flacURL)
+        defer { try? FileManager.default.removeItem(at: flacURL) }
+        XCTAssertEqual(FastEmbeddedLyricReader.readLocal(url: flacURL), expected)
+
+        // 3) MP4/M4A with a 1.5 MB `mdat` audio box BEFORE `moov/udta/meta/ilst/©lyr`
+        let dataBoxLen = 16 + expectedBytes.count
+        let lyrAtomLen = 8 + dataBoxLen
+        let ilstLen = 8 + lyrAtomLen
+        let metaLen = 12 + ilstLen // FullBox (+4 version/flags)
+        let udtaLen = 8 + metaLen
+        let moovLen = 8 + udtaLen
+        let mdatPayloadLen = 1_500_000
+        let mdatLen = 8 + mdatPayloadLen
+        func be32(_ v: Int) -> [UInt8] {
+            [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        }
+        var m4aData = Data(capacity: mdatLen + moovLen + 32)
+        m4aData.append(contentsOf: be32(12) + Array("ftypM4A ".utf8))
+        m4aData.append(contentsOf: be32(mdatLen) + Array("mdat".utf8))
+        m4aData.append(Data(repeating: 0x33, count: mdatPayloadLen))
+        m4aData.append(contentsOf: be32(moovLen) + Array("moov".utf8))
+        m4aData.append(contentsOf: be32(udtaLen) + Array("udta".utf8))
+        m4aData.append(contentsOf: be32(metaLen) + Array("meta".utf8) + [0, 0, 0, 0])
+        m4aData.append(contentsOf: be32(ilstLen) + Array("ilst".utf8))
+        m4aData.append(contentsOf: be32(lyrAtomLen) + [0xA9, 0x6C, 0x79, 0x72])
+        m4aData.append(contentsOf: be32(dataBoxLen) + [0x64, 0x61, 0x74, 0x61, 0, 0, 0, 1, 0, 0, 0, 0])
+        m4aData.append(contentsOf: expectedBytes)
+        let m4aURL = tmp.appendingPathComponent("meine-big-mdat-\(UUID().uuidString).m4a")
+        try m4aData.write(to: m4aURL)
+        defer { try? FileManager.default.removeItem(at: m4aURL) }
+        XCTAssertEqual(FastEmbeddedLyricReader.readLocal(url: m4aURL), expected)
+    }
+
+    func testAutoHeadroomPreampAnd5msSlidingWindowLimiterZeroClipping() {
+        // 1) Flat params apply 0 dB preamp (100% transparent)
+        XCTAssertEqual(MeineAudioDSPProcessor.autoHeadroomPreampDB(for: AudioDSPParameters()), 0.0, accuracy: 0.001)
+
+        // 2) Extreme Bass Boost +12 dB + Drill + EQ +10 dB automatically engages clean headroom attenuation
+        let hotParams = AudioDSPParameters(
+            eqGains: [10, 8, 4, 0, 0, 2, 4, 6, 8, 8],
+            bassBoostDB: 12,
+            spatialMode: .concertHall,
+            vibeMode: .drill,
+            reverbMix: 0.45,
+            outputGain: 1.0,
+            stereoWidth: 1.3
+        )
+        let preampDB = MeineAudioDSPProcessor.autoHeadroomPreampDB(for: hotParams)
+        XCTAssertLessThan(preampDB, -8.0, "Extreme EQ + Bass + Drill must engage automatic headroom attenuation")
+
+        // 3) Process 0 dBFS multi-tone (60Hz bass + 1kHz vocal) through full 64-bit DSP + 8-comb Hall + 5ms Limiter
+        let dsp = MeineAudioDSPProcessor()
+        dsp.updateParameters(hotParams)
+        let sr = 48_000.0
+        let count = 8192
+        var bufL = [Float](repeating: 0, count: count)
+        var bufR = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let t = Double(i) / sr
+            let s = Float(0.55 * sin(2.0 * Double.pi * 60.0 * t) + 0.42 * sin(2.0 * Double.pi * 1000.0 * t))
+            bufL[i] = s
+            bufR[i] = s
+        }
+        bufL.withUnsafeMutableBufferPointer { lPtr in
+            bufR.withUnsafeMutableBufferPointer { rPtr in
+                dsp.processStereo(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        var maxPeak: Float = 0
+        for i in 0..<count {
+            XCTAssertTrue(bufL[i].isFinite && bufR[i].isFinite)
+            maxPeak = max(maxPeak, max(abs(bufL[i]), abs(bufR[i])))
+        }
+        XCTAssertLessThanOrEqual(maxPeak, 0.986, "Auto-Headroom + 5ms sliding-window limiter must hold extreme full-scale boosts strictly distortion-free")
+        XCTAssertGreaterThan(maxPeak, 0.25, "Signal must remain full and dynamic under headroom protection")
+
+        // 4) Stereo-preserving 8D Binaural keeps distinct L/R spatial energy without NaN or mono collapse
+        let p8d = AudioDSPParameters(spatialMode: .eightD, reverbMix: 0.14)
+        dsp.resetState()
+        dsp.updateParameters(p8d)
+        var l8 = [Float](repeating: 0, count: 4096)
+        var r8 = [Float](repeating: 0, count: 4096)
+        for i in 0..<4096 {
+            l8[i] = Float(0.5 * sin(2.0 * Double.pi * 440.0 * Double(i) / sr))
+            r8[i] = Float(0.5 * cos(2.0 * Double.pi * 660.0 * Double(i) / sr))
+        }
+        l8.withUnsafeMutableBufferPointer { lp in
+            r8.withUnsafeMutableBufferPointer { rp in
+                dsp.processStereo(left: lp.baseAddress!, right: rp.baseAddress!, frameCount: 4096, sampleRate: sr)
+            }
+        }
+        var stereoDiff: Float = 0
+        for i in 512..<4096 {
+            XCTAssertTrue(l8[i].isFinite && r8[i].isFinite)
+            stereoDiff += abs(l8[i] - r8[i])
+        }
+        XCTAssertGreaterThan(stereoDiff / 3584.0, 0.05, "8D binaural processor must preserve stereo width")
+    }
 }
+
 
