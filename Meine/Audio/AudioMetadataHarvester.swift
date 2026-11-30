@@ -18,8 +18,38 @@ struct HarvestedAudioMetadata: Sendable {
 actor AudioMetadataHarvester {
     static let shared = AudioMetadataHarvester()
 
+    private let maxConcurrent = 3
+    private var activeCount = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
     private var inFlight: Set<String> = []
     private var completedKeys: Set<String> = []
+
+    private func acquireSlot() async {
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    private func releaseSlot() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            activeCount = max(0, activeCount - 1)
+        }
+    }
+
+    /// Returns `false` if `urlString` points to a local cached artwork file that has been evicted or removed.
+    nonisolated static func artworkFileExists(for urlString: String?) -> Bool {
+        guard let urlString, !urlString.isEmpty else { return false }
+        guard let url = MediaLocator.url(for: urlString) else { return false }
+        if !url.isFileURL { return true }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
 
     private var artworkDirectoryURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -61,7 +91,7 @@ actor AudioMetadataHarvester {
     }
 
     /// Reads MP4/ID3/FLAC metadata headers (cover art, title, artist, album, duration, embedded lyrics)
-    /// using local file / cached track / HTTP Byte-Range AVURLAsset without downloading the full song.
+    /// using local file / cached track / HTTP Byte-Range AVURLAsset with strict 3-way concurrency throttling.
     func harvest(item: CatalogItem, force: Bool = false) async -> HarvestedAudioMetadata? {
         guard item.kind == .music else { return nil }
         let key = stableHash(for: item)
@@ -81,6 +111,10 @@ actor AudioMetadataHarvester {
         }
         guard inFlight.insert(key).inserted else { return nil }
         defer { inFlight.remove(key) }
+
+        await acquireSlot()
+        defer { releaseSlot() }
+        if Task.isCancelled { return nil }
 
         let assetURL: URL?
         if let cachedLocal = await AudioStreamCache.shared.cachedURL(for: item) {
@@ -172,8 +206,6 @@ actor AudioMetadataHarvester {
             try? await LRUDiskCache.shared.put(key: "embedded-lyrics:\(item.id)", data: Data(lyr.utf8))
         }
 
-        completedKeys.insert(key)
-
         let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = artist?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanAlbum = album?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -185,6 +217,9 @@ actor AudioMetadataHarvester {
             || savedCoverURL != nil
             || embeddedLyrics != nil
         guard hasAny else { return nil }
+
+        // Only mark completed once at least one metadata field succeeded so transient network failures retry cleanly.
+        completedKeys.insert(key)
 
         return HarvestedAudioMetadata(
             title: (cleanTitle?.isEmpty ?? true) ? nil : cleanTitle,

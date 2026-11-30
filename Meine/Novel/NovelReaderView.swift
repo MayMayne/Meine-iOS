@@ -128,11 +128,6 @@ struct NovelReaderView: View {
         .contextualDrawer(isPresented: $showDisplay) { displayDrawer }
         .contextualDrawer(isPresented: $showTranslate) { translateDrawer }
         .contextualDrawer(isPresented: $showTTS) { ttsDrawer }
-        .sheet(isPresented: $showFontPicker) {
-            DocumentPicker(contentTypes: [.font, .data]) { url in
-                importCustomFont(url)
-            }
-        }
         .translationPresentation(isPresented: $showAppleSheet, text: appleText)
         .onAppear(perform: restore)
         .task { await periodicAutosave() }
@@ -552,6 +547,11 @@ struct NovelReaderView: View {
                     Slider(value: $autoScrollSpeed, in: 12...140, step: 4)
                         .tint(app.theme.filledAccentColor)
                 }
+            }
+        }
+        .sheet(isPresented: $showFontPicker) {
+            DocumentPicker(contentTypes: [.font, .data, .item]) { url in
+                importCustomFont(url)
             }
         }
     }
@@ -1320,6 +1320,9 @@ struct NovelReaderView: View {
     private func extractPreviousChapterContext(before targetIdx: Int) -> String? {
         let prevIdx = targetIdx - 1
         guard prevIdx >= 0, bodies.indices.contains(prevIdx) else { return nil }
+        if bodies[prevIdx].isEmpty {
+            inflateLazyChapterIfNeeded(index: prevIdx)
+        }
         let raw = bodies[prevIdx].trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
         let parts = NovelParagraphs.split(raw).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }

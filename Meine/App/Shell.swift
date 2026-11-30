@@ -93,7 +93,8 @@ struct RootTabView: View {
             guard app.audioEngine.playing && !app.isAudioPlayerVisible else { return }
             while !Task.isCancelled && app.audioEngine.playing && !app.isAudioPlayerVisible {
                 app.tickBackgroundAudio(now: Date())
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                let sleepNS: UInt64 = app.audioSpatialMode == .eightD ? 45_000_000 : 250_000_000
+                try? await Task.sleep(nanoseconds: sleepNS)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -455,6 +456,34 @@ struct HomeView: View {
 
             // Creator-owned SDUI layout takes full control when provided and layout is auto/sdui
             if let home = source.home, (preferredLayout == "auto" || preferredLayout == "sdui") {
+                HStack(spacing: 8) {
+                    XyrisEyebrowPill(
+                        text: source.design?.eyebrow ?? "\(source.catalog.count) MỤC · SDUI TỰ DO",
+                        isLive: true,
+                        accent: accent
+                    )
+                    Spacer()
+                    Button {
+                        HapticTap.light()
+                        designStudioSource = source
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "paintbrush.pointed")
+                                .font(.caption2.weight(.semibold))
+                            Text("Thiết kế")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 44)
+                        .background(accent.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Tùy biến thiết kế nguồn \(source.name)")
+                }
+                .progressiveReveal(index: 1)
+
                 SDUIView(
                     node: home,
                     source: source,
@@ -495,8 +524,7 @@ struct HomeView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .progressiveReveal(index: min(idx + 2, 10))
-                            .scrollReveal()
+                            .catalogReveal(index: idx, aboveFold: 6)
                         }
                     }
                 } else if preferredLayout == "editorial" {
@@ -753,8 +781,7 @@ struct HomeView: View {
                     MediaCard(sourceID: source.id, item: item, design: source.design, sourceNameBadge: nil)
                 }
                 .buttonStyle(.plain)
-                .progressiveReveal(index: min(idx + 2, 10))
-                .scrollReveal()
+                .catalogReveal(index: idx, aboveFold: 6)
             }
         }
     }
@@ -879,7 +906,7 @@ struct HomeView: View {
                                 }
                             }
                         }
-                        .scrollReveal()
+                        .catalogReveal(index: idx, aboveFold: 4)
                     }
                 }
 
@@ -897,8 +924,7 @@ struct HomeView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .progressiveReveal(index: min(idx + 1, 9))
-                        .scrollReveal()
+                        .catalogReveal(index: idx, aboveFold: 6)
                     }
                 }
                 .id("catalog-\(mergedKindFilter?.rawValue ?? "all")")
@@ -912,8 +938,7 @@ struct HomeView: View {
                             MediaCard(sourceID: pair.0.id, item: pair.1, design: nil, sourceNameBadge: pair.0.name)
                         }
                         .buttonStyle(.plain)
-                        .progressiveReveal(index: min(idx + 1, 9))
-                        .scrollReveal()
+                        .catalogReveal(index: idx, aboveFold: 6)
                     }
                 }
                 .id("gallery-\(mergedKindFilter?.rawValue ?? "all")")
@@ -964,8 +989,7 @@ struct HomeView: View {
                                     }
                                 }
                             }
-                            .progressiveReveal(index: min(idx + 2, 8))
-                            .scrollReveal()
+                            .catalogReveal(index: idx + 1, aboveFold: 3)
                         }
                     }
                 }
@@ -1383,7 +1407,7 @@ struct TrackRowView: View {
         .liquidGlassCard(cornerRadius: 18, border: isNowPlaying ? accent.opacity(0.45) : app.theme.hairlineBorderColor)
         .accessibilityElement(children: .combine)
         .task(id: item.id) {
-            if item.kind == .music && (item.coverURL == nil || item.duration == nil) {
+            if item.kind == .music && (item.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: item.coverURL) || item.duration == nil) {
                 await app.harvestMetadataForItem(sourceID: sourceID, itemID: item.id)
             }
         }
@@ -1649,7 +1673,7 @@ struct MediaCard: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(item.title), \(item.kind.accessibilityName)")
         .task(id: item.id) {
-            if item.kind == .music && (item.coverURL == nil || item.duration == nil) {
+            if item.kind == .music && (item.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: item.coverURL) || item.duration == nil) {
                 await app.harvestMetadataForItem(sourceID: sourceID, itemID: item.id)
             }
         }

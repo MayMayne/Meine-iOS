@@ -258,7 +258,7 @@ final class AppModel {
             publishBackgroundNowPlaying()
             let followingIdx = activeAudioQueueIndex + 1
             let following = activeAudioQueue.indices.contains(followingIdx) ? activeAudioQueue[followingIdx] : nil
-            Task.detached(priority: .utility) {
+            Task.detached(priority: .utility) { [weak self] in
                 let saved = await AudioStreamCache.shared.cacheInBackground(item: track)
                 if let saved {
                     await MainActor.run { [weak self] in
@@ -408,7 +408,7 @@ final class AppModel {
 
     func updateContext(_ ctx: StoryAIContext) {
         contexts[ctx.storyID] = ctx
-        persistSoon()
+        scheduleDebouncedPersist()
     }
 
     func inVault(sourceID: SourceID, item: CatalogItem) -> Bool {
@@ -484,15 +484,48 @@ final class AppModel {
 
     private func preserveHarvestedMetadata(incoming: [CatalogItem], existing: [CatalogItem]) -> [CatalogItem] {
         guard !existing.isEmpty else { return incoming }
-        let byID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        let byID = Dictionary(existing.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         return incoming.map { item in
             guard let old = byID[item.id] else { return item }
             var copy = item
-            if copy.coverURL == nil { copy.coverURL = old.coverURL }
+            if copy.coverURL == nil, AudioMetadataHarvester.artworkFileExists(for: old.coverURL) {
+                copy.coverURL = old.coverURL
+            }
             if copy.duration == nil { copy.duration = old.duration }
             if copy.album == nil { copy.album = old.album }
             if copy.artist == nil { copy.artist = old.artist }
             return copy
+        }
+    }
+
+    /// Removes stale local `meine-artwork-cache` file URLs whose underlying files were evicted or container-relocated.
+    func sanitizeStaleCacheCovers() {
+        var changed = false
+        for sIdx in sources.indices {
+            for iIdx in sources[sIdx].catalog.indices {
+                if let cover = sources[sIdx].catalog[iIdx].coverURL,
+                   cover.contains("meine-artwork-cache"),
+                   !AudioMetadataHarvester.artworkFileExists(for: cover) {
+                    sources[sIdx].catalog[iIdx].coverURL = nil
+                    changed = true
+                }
+            }
+        }
+        if let active = activeAudioItem,
+           let cover = active.coverURL,
+           cover.contains("meine-artwork-cache"),
+           !AudioMetadataHarvester.artworkFileExists(for: cover) {
+            activeAudioItem?.coverURL = nil
+            changed = true
+        }
+        if changed { scheduleDebouncedPersist() }
+    }
+
+    /// Clears harvested local artwork cache references after user empties cache in Settings so tracks cleanly re-harvest.
+    func clearHarvestedArtworkReferences() {
+        sanitizeStaleCacheCovers()
+        if let active = selectedHomeSource, active.catalog.contains(where: { $0.kind == .music }) {
+            harvestMetadataForSource(active.id)
         }
     }
 
@@ -501,7 +534,10 @@ final class AppModel {
     func harvestMetadataForSource(_ sourceID: SourceID, limit: Int = 24) {
         guard let src = sources.first(where: { $0.id == sourceID }) else { return }
         let targets = src.catalog
-            .filter { $0.kind == .music && $0.streamURL != nil && ($0.coverURL == nil || $0.duration == nil) }
+            .filter {
+                $0.kind == .music && $0.streamURL != nil
+                    && ($0.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: $0.coverURL) || $0.duration == nil)
+            }
             .prefix(limit)
         let snapshot = Array(targets)
         guard !snapshot.isEmpty else { return }
@@ -539,12 +575,13 @@ final class AppModel {
         }
     }
 
-    /// Lazily harvests metadata for a single visible music item (triggered by scrolling rows/cards into view).
+    /// Lazily harvests metadata for a single visible music item (throttled internally by AudioMetadataHarvester's 3-slot gate).
     func harvestMetadataForItem(sourceID: SourceID, itemID: String) async {
         guard let item = item(sourceID: sourceID, itemID: itemID),
               item.kind == .music,
-              item.streamURL != nil,
-              (item.coverURL == nil || item.duration == nil) else { return }
+              item.streamURL != nil else { return }
+        let coverMissing = item.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: item.coverURL)
+        guard coverMissing || item.duration == nil else { return }
         if let meta = await AudioMetadataHarvester.shared.harvest(item: item) {
             applyHarvestedMetadata(meta, sourceID: sourceID, itemID: itemID)
         }
@@ -1119,6 +1156,9 @@ final class AppModel {
             guard let self else { return true }
             return await self.runBackgroundTranslationQueue()
         }
+
+        // Clean up any stale local artwork cache paths (e.g. after cache eviction or container UUID change)
+        sanitizeStaleCacheCovers()
 
         // Automatically harvest embedded album artwork & track durations for the active source on startup
         if let active = selectedHomeSource, active.catalog.contains(where: { $0.kind == .music }) {

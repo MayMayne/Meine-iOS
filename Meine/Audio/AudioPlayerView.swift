@@ -163,6 +163,8 @@ struct AudioPlayerView: View {
             metadataTask?.cancel()
             prefetchTask?.cancel()
             dspCacheTask?.cancel()
+            dspCacheTask = nil
+            engine.preparingLocalDSP = false
             app.isAudioPlayerVisible = false
             persist()
         }
@@ -171,14 +173,6 @@ struct AudioPlayerView: View {
         .contextualDrawer(isPresented: $styleOpen) { styleDrawer }
         .contextualDrawer(isPresented: $sleepOpen) { sleepDrawer }
         .sheet(isPresented: $shareOpen) { shareCardSheet }
-        .sheet(isPresented: $showLyricFontPicker) {
-            DocumentPicker(contentTypes: [.font, .data, .item]) { url in
-                importCustomLyricFont(url)
-            }
-        }
-        .sheet(isPresented: $showDiagnosticShare) {
-            ShareSheet(items: [diagnosticLogText])
-        }
     }
 
     private func playbackPollLoop() async {
@@ -961,6 +955,11 @@ struct AudioPlayerView: View {
                     .tint(app.theme.filledAccentColor)
             }
         }
+        .sheet(isPresented: $showLyricFontPicker) {
+            DocumentPicker(contentTypes: [.font, .data, .item]) { url in
+                importCustomLyricFont(url)
+            }
+        }
     }
 
     private func lyricFontChip(_ id: String, _ title: String, vnOK: Bool) -> some View {
@@ -1116,7 +1115,6 @@ struct AudioPlayerView: View {
             Button {
                 HapticTap.light()
                 diagnosticLogText = engine.exportDiagnosticLog(track: current)
-                audioModeOpen = false
                 showDiagnosticShare = true
             } label: {
                 Label("Gửi nhật ký âm thanh (dò lỗi)", systemImage: "ladybug")
@@ -1125,6 +1123,9 @@ struct AudioPlayerView: View {
             }
             .buttonStyle(.bordered)
             .tint(app.theme.filledAccentColor)
+        }
+        .sheet(isPresented: $showDiagnosticShare) {
+            ShareSheet(items: [diagnosticLogText])
         }
     }
 
@@ -1332,10 +1333,15 @@ struct AudioPlayerView: View {
         // If the user returned to the track already playing in background, resume UI smoothly without restarting playback!
         if app.activeAudioSourceID == sourceID && app.activeAudioItem?.id == current.id && (engine.playing || engine.seconds > 0.5) {
             restored = true
+            engine.preparingLocalDSP = false
             Task { await AudioSessionCoordinator.shared.request(.music) }
             loadArtworkAndColors(for: current)
             loadLyricsAndMetadata(for: current)
-            updateNowPlaying()
+            if (spatialMode != .normal || speedPreset.requiresLocalEngineDSP) && !engine.isUsingLocalDSPEngine {
+                applySelectedAudioMode(spatial: spatialMode, speed: speedPreset)
+            } else {
+                updateNowPlaying()
+            }
             return
         }
 
@@ -1360,8 +1366,13 @@ struct AudioPlayerView: View {
             dspCacheTask?.cancel()
             engine.preparingLocalDSP = true
             dspCacheTask = Task {
-                let local = await AudioStreamCache.shared.cachedURL(for: track)
-                    ?? (await AudioStreamCache.shared.cacheInBackground(item: track))
+                let cached = await AudioStreamCache.shared.cachedURL(for: track)
+                let local: URL?
+                if let cached {
+                    local = cached
+                } else {
+                    local = await AudioStreamCache.shared.cacheInBackground(item: track)
+                }
                 guard !Task.isCancelled, current.id == trackID else { return }
                 if let local {
                     engine.upgradeToLocalDSPIfNeeded(localURL: local, originalItem: track)
@@ -1488,7 +1499,7 @@ struct AudioPlayerView: View {
             // Tier 1.5: Harvested embedded lyrics cached in LRUDiskCache
             if parsedLines.isEmpty,
                let cachedEmb = await LRUDiskCache.shared.get(key: "embedded-lyrics:\(track.id)") {
-                let parsed = LyricParser.parseData(cachedEmb, filenameHint: track.lyricsURL)
+                let parsed = LyricParser.parseData(cachedEmb, filenameHint: track.lyricsURL, formatHint: tagFormatHint)
                 if !parsed.lines.isEmpty, !Task.isCancelled, current.id == trackID {
                     parsedLines = parsed.lines
                     lyricSyncMode = parsed.syncMode
@@ -1501,7 +1512,7 @@ struct AudioPlayerView: View {
             if parsedLines.isEmpty, let rawLRC = track.lyricsURL, let lrcURL = MediaLocator.url(for: rawLRC) {
                 if let rawData = await Self.fetchLyricData(from: lrcURL) {
                     let hintName = lrcURL.lastPathComponent.isEmpty ? track.lyricsURL : lrcURL.lastPathComponent
-                    let parsed = LyricParser.parseData(rawData, filenameHint: hintName)
+                    let parsed = LyricParser.parseData(rawData, filenameHint: hintName, formatHint: tagFormatHint)
                     if !parsed.lines.isEmpty, !Task.isCancelled, current.id == trackID {
                         parsedLines = parsed.lines
                         lyricSyncMode = parsed.syncMode
@@ -1682,22 +1693,23 @@ struct AudioPlayerView: View {
     private func scheduleBackgroundCacheAndPrefetch(currentTrack: CatalogItem) {
         prefetchTask?.cancel()
         let trackID = currentTrack.id
+        let alreadyLocal = engine.isUsingLocalDSPEngine
         let needsDSP = spatialMode != .normal || speedPreset.requiresLocalEngineDSP
-        if needsDSP && !engine.isUsingLocalDSPEngine {
+        if needsDSP && !alreadyLocal {
             engine.preparingLocalDSP = true
         }
         let nextTrack: CatalogItem? = nextIndex(forward: true).flatMap { queue.indices.contains($0) ? queue[$0] : nil }
-        prefetchTask = Task.detached(priority: needsDSP ? .userInitiated : .utility) {
-            let saved = await AudioStreamCache.shared.cacheInBackground(item: currentTrack)
-            if let saved, !Task.isCancelled {
-                await MainActor.run {
-                    guard current.id == trackID else { return }
-                    engine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: currentTrack)
-                    updateNowPlaying()
-                }
-            } else if !Task.isCancelled {
-                await MainActor.run {
-                    if current.id == trackID { engine.preparingLocalDSP = false }
+        prefetchTask = Task(priority: needsDSP ? .userInitiated : .utility) {
+            if !alreadyLocal {
+                let saved = await AudioStreamCache.shared.cacheInBackground(item: currentTrack)
+                guard !Task.isCancelled else { return }
+                if let saved {
+                    if current.id == trackID {
+                        engine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: currentTrack)
+                        updateNowPlaying()
+                    }
+                } else if current.id == trackID {
+                    engine.preparingLocalDSP = false
                 }
             }
             if !Task.isCancelled, let nextTrack, nextTrack.id != currentTrack.id {
@@ -2025,11 +2037,14 @@ final class AudioPlaybackEngine {
     private var player: AVPlayer?
     private nonisolated(unsafe) var endObserver: NSObjectProtocol?
     private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var remainingMirrors: [URL] = []
     private var originalStreamURL: URL?
     private var streamGeneration: UInt64 = 0
+    private var engineGeneration: UInt64 = 0
     private var lastBands: [Float] = []
     private var lastBass: Float = 0
     private var lastReplayGain = true
@@ -2048,6 +2063,8 @@ final class AudioPlaybackEngine {
     private var eightDPhase: Double = 0
     private var lastTickDate: Date = Date()
     private var usingEngine = false
+    private var wasPlayingBeforeInterruption = false
+    private var needsRescheduleOnResume = false
     private var duck: Float = 1
     private var sleepGain: Float = 1
     private var userVolume: Float = 1
@@ -2073,11 +2090,24 @@ final class AudioPlaybackEngine {
                 self?.handleAudioPolicy(policy)
             }
         }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            Task { @MainActor [weak self] in
+                self?.handleAudioSessionInterruption(typeRaw: typeRaw, optionsRaw: optionsRaw)
+            }
+        }
     }
 
     deinit {
         if let policyObserver { NotificationCenter.default.removeObserver(policyObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+        if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
     }
 
     private func log(_ category: String, _ message: String) {
@@ -2162,6 +2192,8 @@ final class AudioPlaybackEngine {
 
     /// Seamlessly hot-swaps a remote AVPlayer stream into local AVAudioEngine at the exact live second once cached,
     /// activating full 8D stereo panning, Concert Hall / Slowed+Reverb DSP, and 10-band EQ.
+    /// Builds and starts the new AVAudioEngine BEFORE tearing down the active AVPlayer so any decode/engine error
+    /// keeps streaming playback alive without silence or state desync.
     func upgradeToLocalDSPIfNeeded(localURL: URL, originalItem: CatalogItem) {
         let needsLocalDSP = spatialMode != .normal || speedPreset.requiresLocalEngineDSP
         guard needsLocalDSP else {
@@ -2172,27 +2204,22 @@ final class AudioPlaybackEngine {
             preparingLocalDSP = false
             return
         }
-        let livePos = currentLiveSeconds(at: Date())
-        let wasPlaying = playing
-        var localItem = originalItem
-        localItem.streamURL = localURL.absoluteString
-
-        log("HOTSWAP", "Upgrading remote stream to local AVAudioEngine at \(String(format: "%.2f", livePos))s (playing=\(wasPlaying))")
-        streamGeneration &+= 1
-        clearStreamPlayerAndObservers()
         do {
-            try startEngine(
-                item: localItem,
-                seek: livePos,
+            let prepared = try prepareAndStartEngineGraph(
+                url: localURL,
                 bands: lastBands,
                 bass: lastBass,
-                replayGain: lastReplayGain,
-                autoPlay: wasPlaying
+                replayGain: lastReplayGain
             )
-            preparingLocalDSP = false
+            let livePos = currentLiveSeconds(at: Date())
+            let wasPlaying = playing
+            log("HOTSWAP", "Upgrading remote stream to local AVAudioEngine at \(String(format: "%.2f", livePos))s (playing=\(wasPlaying))")
+            streamGeneration &+= 1
+            clearStreamPlayerAndObservers()
+            commitPreparedEngine(prepared, seek: livePos, autoPlay: wasPlaying)
         } catch {
             preparingLocalDSP = false
-            log("HOTSWAP_ERR", "Local DSP upgrade failed: \(error.localizedDescription)")
+            log("HOTSWAP_ERR", "Local DSP upgrade failed (keeping AVPlayer stream): \(error.localizedDescription)")
         }
     }
 
@@ -2219,6 +2246,79 @@ final class AudioPlaybackEngine {
             setDuck(1.0)
         default:
             break
+        }
+    }
+
+    private func handleAudioSessionInterruption(typeRaw: UInt?, optionsRaw: UInt) {
+        guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+        switch type {
+        case .began:
+            log("INTERRUPTION", "AudioSession interruption began (wasPlaying=\(playing))")
+            wasPlayingBeforeInterruption = playing
+            if playing {
+                pause()
+            }
+        case .ended:
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            let shouldResume = options.contains(.shouldResume) && wasPlayingBeforeInterruption
+            log("INTERRUPTION", "AudioSession interruption ended (shouldResume=\(shouldResume))")
+            wasPlayingBeforeInterruption = false
+            if shouldResume {
+                resume()
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    private func observeEngineConfigurationChange(_ audioEngine: AVAudioEngine, generation gen: UInt64) {
+        if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.engineGeneration == gen else { return }
+                self.handleEngineConfigurationChange()
+            }
+        }
+    }
+
+    private func handleEngineConfigurationChange() {
+        guard usingEngine, engine != nil, file != nil else { return }
+        let now = Date()
+        let livePos = currentLiveSeconds(at: now)
+        let shouldResume = playing
+        anchorMediaSeconds = livePos
+        anchorWallDate = now
+        seconds = livePos
+        log("ROUTE", "AVAudioEngineConfigurationChange at \(String(format: "%.2f", livePos))s (wasPlaying=\(shouldResume))")
+        if shouldResume {
+            if ensureEngineRunning() {
+                scheduleEngine(from: livePos, play: true)
+            } else {
+                needsRescheduleOnResume = true
+                playing = false
+            }
+        } else {
+            needsRescheduleOnResume = true
+        }
+    }
+
+    private func ensureEngineRunning() -> Bool {
+        guard let engine else { return false }
+        if engine.isRunning { return true }
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try AVAudioSession.sharedInstance().setActive(true)
+            engine.prepare()
+            try engine.start()
+            log("ENGINE", "AVAudioEngine restarted cleanly")
+            return true
+        } catch {
+            log("ENGINE_ERR", "AVAudioEngine restart failed: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -2454,9 +2554,22 @@ final class AudioPlaybackEngine {
         }
         #endif
         if usingEngine {
-            anchorWallDate = now
-            lastTickDate = now
-            node?.play()
+            let wasEngineRunning = engine?.isRunning ?? false
+            guard ensureEngineRunning() else {
+                playing = false
+                return
+            }
+            if !wasEngineRunning || needsRescheduleOnResume {
+                // CoreAudio clears scheduled playerNode buffers whenever AVAudioEngine stops; reschedule safely.
+                scheduleEngine(from: anchorMediaSeconds, play: true)
+            } else {
+                anchorWallDate = now
+                lastTickDate = now
+                node?.play()
+                playing = true
+            }
+            applyVolume()
+            return
         } else {
             player?.currentItem?.audioTimePitchAlgorithm = .varispeed
             player?.playImmediately(atRate: speedPreset.varispeedRate)
@@ -2468,7 +2581,12 @@ final class AudioPlaybackEngine {
     func stop() {
         scheduleGeneration &+= 1
         streamGeneration &+= 1
+        engineGeneration &+= 1
+        wasPlayingBeforeInterruption = false
+        needsRescheduleOnResume = false
         clearStreamPlayerAndObservers()
+        if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
+        configChangeObserver = nil
         #if canImport(VLCKitSPM)
         vlcPlayer?.stop()
         vlcPlayer = nil
@@ -2503,7 +2621,11 @@ final class AudioPlaybackEngine {
         }
         #endif
         if usingEngine {
-            scheduleEngine(from: target, play: playing)
+            if playing || (engine?.isRunning ?? false) {
+                scheduleEngine(from: target, play: playing)
+            } else {
+                needsRescheduleOnResume = true
+            }
         } else {
             player?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
         }
@@ -2604,20 +2726,28 @@ final class AudioPlaybackEngine {
         }
     }
 
-    private func startEngine(
-        item: CatalogItem,
-        seek: Double,
+    private struct PreparedEngineGraph {
+        let file: AVAudioFile
+        let engine: AVAudioEngine
+        let node: AVAudioPlayerNode
+        let panMixer: AVAudioMixerNode
+        let varispeed: AVAudioUnitVarispeed
+        let eq: AVAudioUnitEQ
+        let reverb: AVAudioUnitReverb
+        let rms: Float
+        let peak: Float
+        let replayGainLinear: Float
+    }
+
+    private func prepareAndStartEngineGraph(
+        url: URL,
         bands: [Float],
         bass: Float,
-        replayGain: Bool,
-        autoPlay: Bool
-    ) throws {
-        let url = try previewURL(for: item)
+        replayGain: Bool
+    ) throws -> PreparedEngineGraph {
         let file = try AVAudioFile(forReading: url)
         let loudness = Self.measureLoudness(of: file)
-        self.measuredRMS = loudness.rms
-        self.measuredPeak = loudness.peak
-        self.replayGainLinear = replayGain ? ReplayGainDSP.linearGain(rms: loudness.rms, peak: loudness.peak) : 1.0
+        let rgLinear = replayGain ? ReplayGainDSP.linearGain(rms: loudness.rms, peak: loudness.peak) : 1.0
 
         let audioEngine = AVAudioEngine()
         let playerNode = AVAudioPlayerNode()
@@ -2655,35 +2785,91 @@ final class AudioPlaybackEngine {
         audioEngine.connect(eqUnit, to: reverbUnit, format: stereoFormat)
         audioEngine.connect(reverbUnit, to: audioEngine.mainMixerNode, format: stereoFormat)
 
+        audioEngine.prepare()
         try audioEngine.start()
-        self.file = file
-        self.engine = audioEngine
-        self.node = playerNode
-        self.panMixer = mixer
-        self.varispeed = speedUnit
-        self.eq = eqUnit
-        self.reverb = reverbUnit
+
+        return PreparedEngineGraph(
+            file: file,
+            engine: audioEngine,
+            node: playerNode,
+            panMixer: mixer,
+            varispeed: speedUnit,
+            eq: eqUnit,
+            reverb: reverbUnit,
+            rms: loudness.rms,
+            peak: loudness.peak,
+            replayGainLinear: rgLinear
+        )
+    }
+
+    private func commitPreparedEngine(_ prepared: PreparedEngineGraph, seek: Double, autoPlay: Bool) {
+        engineGeneration &+= 1
+        let gen = engineGeneration
+        node?.stop()
+        engine?.stop()
+
+        self.measuredRMS = prepared.rms
+        self.measuredPeak = prepared.peak
+        self.replayGainLinear = prepared.replayGainLinear
+        self.file = prepared.file
+        self.engine = prepared.engine
+        self.node = prepared.node
+        self.panMixer = prepared.panMixer
+        self.varispeed = prepared.varispeed
+        self.eq = prepared.eq
+        self.reverb = prepared.reverb
         self.usingEngine = true
         self.usingVLC = false
+        self.isBuffering = false
         self.preparingLocalDSP = false
-        sampleRate = file.processingFormat.sampleRate
-        duration = sampleRate > 0 ? Double(file.length) / sampleRate : 12
+        self.needsRescheduleOnResume = false
+        sampleRate = prepared.file.processingFormat.sampleRate
+        duration = sampleRate > 0 ? Double(prepared.file.length) / sampleRate : 12
+        observeEngineConfigurationChange(prepared.engine, generation: gen)
         applySpatialParameters()
         scheduleEngine(from: seek, play: autoPlay)
-        playing = autoPlay
+        if !autoPlay {
+            playing = false
+        }
         applyVolume()
-        log("ENGINE", "AVAudioEngine started sr=\(Int(sampleRate))Hz dur=\(String(format: "%.1f", duration))s rate=\(speedPreset.varispeedRate)x reverb=\(Int(reverbUnit.wetDryMix))%")
+        log("ENGINE", "AVAudioEngine started sr=\(Int(sampleRate))Hz dur=\(String(format: "%.1f", duration))s rate=\(speedPreset.varispeedRate)x reverb=\(Int(prepared.reverb.wetDryMix))%")
+    }
+
+    private func startEngine(
+        item: CatalogItem,
+        seek: Double,
+        bands: [Float],
+        bass: Float,
+        replayGain: Bool,
+        autoPlay: Bool
+    ) throws {
+        let url = try previewURL(for: item)
+        let prepared = try prepareAndStartEngineGraph(
+            url: url,
+            bands: bands,
+            bass: bass,
+            replayGain: replayGain
+        )
+        commitPreparedEngine(prepared, seek: seek, autoPlay: autoPlay)
     }
 
     private func scheduleEngine(from seek: Double, play: Bool) {
         guard let node, let file, file.length > 0 else { return }
         scheduleGeneration &+= 1
         let expectedGen = scheduleGeneration
+        needsRescheduleOnResume = false
         node.stop()
         let maxStart = max(AVAudioFramePosition(0), file.length - 1)
         let startFrame = min(AVAudioFramePosition(max(0, seek) * sampleRate), maxStart)
         let remain = max(AVAudioFramePosition(1), file.length - startFrame)
-        node.scheduleSegment(file, startingFrame: startFrame, frameCount: AVAudioFrameCount(remain), at: nil) { [weak self] in
+        let frameCount = AVAudioFrameCount(min(remain, AVAudioFramePosition(UInt32.max)))
+        node.scheduleSegment(
+            file,
+            startingFrame: startFrame,
+            frameCount: frameCount,
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.scheduleGeneration == expectedGen else { return }
                 self.shouldAdvance = true
@@ -2694,7 +2880,13 @@ final class AudioPlaybackEngine {
         anchorWallDate = Date()
         seconds = seek
         if play {
-            node.play()
+            if ensureEngineRunning() {
+                node.play()
+                playing = true
+            } else {
+                needsRescheduleOnResume = true
+                playing = false
+            }
         }
     }
 

@@ -649,4 +649,65 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(AudioSpeedPreset.normal.varispeedRate, 1.0, accuracy: 0.001)
         XCTAssertEqual(AudioSpeedPreset.nightcore.varispeedRate, 1.28, accuracy: 0.001)
     }
+
+    func testLyricParserEdgeCasesAndArtworkCacheValidation() {
+        // 1) ELRC prefix word before the first inline `<mm:ss.xx>` tag
+        let elrcPrefix = "[00:10.00]Hello <00:10.50>world"
+        let elrcRes = LyricParser.parseWithMode(elrcPrefix)
+        XCTAssertEqual(elrcRes.format, .elrc)
+        XCTAssertEqual(elrcRes.syncMode, .wordSynced)
+        XCTAssertEqual(elrcRes.lines.count, 1)
+        XCTAssertEqual(elrcRes.lines[0].text, "Hello world")
+        XCTAssertEqual(elrcRes.lines[0].words.count, 2)
+        XCTAssertEqual(elrcRes.lines[0].words[0].text, "Hello")
+        XCTAssertTrue(elrcRes.lines[0].words[0].trailingSpace)
+        XCTAssertEqual(elrcRes.lines[0].words[0].time, 10.0, accuracy: 0.01)
+        XCTAssertEqual(elrcRes.lines[0].words[1].text, "world")
+        XCTAssertEqual(elrcRes.lines[0].words[1].time, 10.5, accuracy: 0.01)
+
+        // 2) Leading-space ASS karaoke + `{\k0}` zero-duration space + non-karaoke inline `{\i1}` tag
+        let assEdge = """
+        [Events]
+        Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}Xin{\\k50} chào
+        Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\k50}{\\i1}Đêm{\\k0} {\\k60}nay
+        """
+        let assRes = LyricParser.parseWithMode(assEdge)
+        XCTAssertEqual(assRes.format, .ass)
+        XCTAssertEqual(assRes.syncMode, .wordSynced)
+        XCTAssertEqual(assRes.lines.count, 2)
+        XCTAssertEqual(assRes.lines[0].words.count, 2)
+        XCTAssertEqual(assRes.lines[0].words[0].text, "Xin")
+        XCTAssertTrue(assRes.lines[0].words[0].trailingSpace)
+        XCTAssertEqual(assRes.lines[0].words[1].text, "chào")
+        XCTAssertEqual(assRes.lines[1].words.count, 2)
+        XCTAssertEqual(assRes.lines[1].words[0].text, "Đêm")
+        XCTAssertTrue(assRes.lines[1].words[0].trailingSpace)
+        XCTAssertEqual(assRes.lines[1].words[1].text, "nay")
+        XCTAssertEqual(assRes.lines[1].words[1].time, 4.5, accuracy: 0.01)
+
+        // 3) TTML inner-span whitespace without inter-span space
+        let ttmlInner = #"<tt><body><div><p begin="1s" end="4s"><span begin="1s" end="2s">Hello </span><span begin="2s" end="3s">world</span></p></div></body></tt>"#
+        let ttmlRes = LyricParser.parseWithMode(ttmlInner)
+        XCTAssertEqual(ttmlRes.format, .ttml)
+        XCTAssertEqual(ttmlRes.syncMode, .wordSynced)
+        XCTAssertEqual(ttmlRes.lines.count, 1)
+        XCTAssertEqual(ttmlRes.lines[0].text, "Hello world")
+        XCTAssertEqual(ttmlRes.lines[0].words.count, 2)
+        XCTAssertTrue(ttmlRes.lines[0].words[0].trailingSpace)
+
+        // 4) YRC beat-aligned lead-in (4980ms < 5000ms line start MUST remain absolute 4.98s, NOT 9.98s)
+        let yrcLead = "[5000,3000](4980,400,0)Hi (5400,500,0)there"
+        let yrcRes = LyricParser.parseWithMode(yrcLead)
+        XCTAssertEqual(yrcRes.format, .yrc)
+        XCTAssertEqual(yrcRes.syncMode, .wordSynced)
+        XCTAssertEqual(yrcRes.lines.count, 1)
+        XCTAssertEqual(yrcRes.lines[0].words.count, 2)
+        XCTAssertEqual(yrcRes.lines[0].words[0].time, 4.98, accuracy: 0.01)
+        XCTAssertEqual(yrcRes.lines[0].words[1].time, 5.40, accuracy: 0.01)
+
+        // 5) Artwork cache existence helper
+        XCTAssertFalse(AudioMetadataHarvester.artworkFileExists(for: nil))
+        XCTAssertTrue(AudioMetadataHarvester.artworkFileExists(for: "https://example.com/cover.jpg"))
+        XCTAssertFalse(AudioMetadataHarvester.artworkFileExists(for: "file:///tmp/definitely-missing-meine-art-xyz.jpg"))
+    }
 }

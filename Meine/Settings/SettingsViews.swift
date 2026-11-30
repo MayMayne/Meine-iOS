@@ -496,6 +496,7 @@ struct CacheQuotaView: View {
                         await LRUDiskCache.shared.clearAll()
                         await AudioStreamCache.shared.clearAll()
                         await AudioMetadataHarvester.shared.clearAll()
+                        app.clearHarvestedArtworkReferences()
                         usedBytes = await totalCacheUsageBytes()
                         app.showHUD("Đã giải phóng bộ nhớ đệm")
                     }

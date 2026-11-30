@@ -272,7 +272,7 @@ actor AudioStreamCache {
     static let shared = AudioStreamCache()
 
     private let maxBytes: Int64 = 450 * 1024 * 1024 // 450 MB rolling audio cache
-    private var inFlight: Set<String> = []
+    private var inFlightTasks: [String: Task<URL?, Never>] = [:]
 
     private var directoryURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -306,46 +306,55 @@ actor AudioStreamCache {
     }
 
     /// Downloads remote audio track in background without blocking streaming playback.
-    /// Guards against saving Google Drive HTML interstitial pages by verifying Content-Type & magic bytes.
+    /// Concurrent callers for the same track await the same in-flight task instead of colliding.
     @discardableResult
     func cacheInBackground(item: CatalogItem) async -> URL? {
         if let existing = cachedURL(for: item) { return existing }
         guard let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL else { return nil }
         let key = cacheKey(for: item)
-        guard inFlight.insert(key).inserted else { return nil }
-        defer { inFlight.remove(key) }
+        if let existingTask = inFlightTasks[key] {
+            return await existingTask.value
+        }
 
         let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: url)
         let destination = fileURL(cacheKey: key, ext: ext)
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 120
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        let downloadTask = Task<URL?, Never> {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 120
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
 
-        do {
-            let (tmpURL, response) = try await URLSession.shared.download(for: req)
-            defer { try? FileManager.default.removeItem(at: tmpURL) }
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return nil
-            }
-            if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
-               ct.contains("text/html") {
-                return nil
-            }
-            if let handle = try? FileHandle(forReadingFrom: tmpURL) {
-                let head = (try? handle.read(upToCount: 64)) ?? Data()
-                try? handle.close()
-                if let textHead = String(data: head, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                   textHead.hasPrefix("<!doctype html") || textHead.hasPrefix("<html") {
+            do {
+                let (tmpURL, response) = try await URLSession.shared.download(for: req)
+                defer { try? FileManager.default.removeItem(at: tmpURL) }
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                     return nil
                 }
+                if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+                   ct.contains("text/html") {
+                    return nil
+                }
+                if let handle = try? FileHandle(forReadingFrom: tmpURL) {
+                    let head = (try? handle.read(upToCount: 64)) ?? Data()
+                    try? handle.close()
+                    if let textHead = String(data: head, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       textHead.hasPrefix("<!doctype html") || textHead.hasPrefix("<html") {
+                        return nil
+                    }
+                }
+                try? FileManager.default.removeItem(at: destination)
+                try FileManager.default.moveItem(at: tmpURL, to: destination)
+                return destination
+            } catch {
+                return nil
             }
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: tmpURL, to: destination)
-            evictIfNeeded()
-            return destination
-        } catch {
-            return nil
         }
+        inFlightTasks[key] = downloadTask
+        let saved = await downloadTask.value
+        inFlightTasks.removeValue(forKey: key)
+        if saved != nil {
+            evictIfNeeded()
+        }
+        return saved
     }
 
     /// Prefetches the next track's lyrics and audio gently in the background.
@@ -372,11 +381,12 @@ actor AudioStreamCache {
     }
 
     func clearAll() {
+        for task in inFlightTasks.values { task.cancel() }
+        inFlightTasks.removeAll()
         let fm = FileManager.default
         if let urls = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) {
             for u in urls { try? fm.removeItem(at: u) }
         }
-        inFlight.removeAll()
     }
 
     private func evictIfNeeded() {
@@ -519,14 +529,14 @@ enum LyricParser {
         parseWithMode(raw).lines
     }
 
-    static func parseData(_ data: Data, filenameHint: String? = nil) -> LyricParseResult {
+    static func parseData(_ data: Data, filenameHint: String? = nil, formatHint: LyricFormat? = nil) -> LyricParseResult {
         if KRCBinaryDecoder.isBinaryKRC(data), let decoded = KRCBinaryDecoder.decodeIfBinaryKRC(data) {
             return parseWithMode(decoded, formatHint: .krc)
         }
         guard let text = TextEncodingDecoder.decode(data) else {
             return LyricParseResult(lines: [], syncMode: .unsynced, format: .plain)
         }
-        let hint = filenameHint.flatMap(formatFromFilename)
+        let hint = formatHint ?? filenameHint.flatMap(formatFromFilename)
         return parseWithMode(text, formatHint: hint)
     }
 
@@ -688,37 +698,44 @@ enum LyricParser {
             guard !rawText.isEmpty else { continue }
 
             // Detect real Enhanced LRC `<mm:ss.xx>` word timings ONLY when explicitly present.
-            var enhancedWords: [LyricWord] = []
-            if let wordRegex {
-                let rNS = rawText as NSString
-                let wMatches = wordRegex.matches(in: rawText, range: NSRange(location: 0, length: rNS.length))
-                for (wIdx, wm) in wMatches.enumerated() where wm.numberOfRanges >= 5 {
-                    let wt = max(0, parseTimestamp(ns: rNS, mRange: wm.range(at: 1), sRange: wm.range(at: 2), fRange: wm.range(at: 3)) - offsetSeconds)
-                    let token = rNS.substring(with: wm.range(at: 4))
-                    let nextWT: Double?
-                    if wIdx + 1 < wMatches.count, wMatches[wIdx + 1].numberOfRanges >= 4 {
-                        let nxt = wMatches[wIdx + 1]
-                        nextWT = max(wt, parseTimestamp(ns: rNS, mRange: nxt.range(at: 1), sRange: nxt.range(at: 2), fRange: nxt.range(at: 3)) - offsetSeconds)
-                    } else {
-                        nextWT = nil
-                    }
-                    if let word = makeWord(time: wt, endTime: nextWT, rawToken: token) {
-                        enhancedWords.append(word)
-                    }
-                }
+            let lineTimes = matches.map {
+                max(0, parseTimestamp(ns: ns, mRange: $0.range(at: 1), sRange: $0.range(at: 2), fRange: $0.range(at: 3)) - offsetSeconds)
             }
+            let rNS = rawText as NSString
+            let wMatches = wordRegex?.matches(in: rawText, range: NSRange(location: 0, length: rNS.length)) ?? []
 
-            if !enhancedWords.isEmpty {
+            if !wMatches.isEmpty {
                 hasWordTags = true
-            }
-            let cleanText = enhancedWords.isEmpty
-                ? rawText
-                : enhancedWords.map(\.displaySegment).joined().trimmingCharacters(in: .whitespaces)
-
-            for match in matches {
-                let time = max(0, parseTimestamp(ns: ns, mRange: match.range(at: 1), sRange: match.range(at: 2), fRange: match.range(at: 3)) - offsetSeconds)
-                // IMPORTANT: Standard LRC has NO word timings (`words: []`) so UI renders pure sentence/line sync!
-                lines.append(LyricLine(id: lines.count, time: time, endTime: nil, text: cleanText, words: enhancedWords))
+                for lineTime in lineTimes {
+                    var enhancedWords: [LyricWord] = []
+                    // Preserve any prefix word appearing before the first `<mm:ss.xx>` tag (e.g. `[00:10.00]Hello <00:10.50>world`)
+                    if let firstMatch = wMatches.first, firstMatch.range.location > 0 {
+                        let prefix = rNS.substring(to: firstMatch.range.location)
+                        let firstWT = max(lineTime, parseTimestamp(ns: rNS, mRange: firstMatch.range(at: 1), sRange: firstMatch.range(at: 2), fRange: firstMatch.range(at: 3)) - offsetSeconds)
+                        appendWord(to: &enhancedWords, time: lineTime, endTime: firstWT, rawToken: prefix)
+                    }
+                    for (wIdx, wm) in wMatches.enumerated() where wm.numberOfRanges >= 5 {
+                        let wt = max(0, parseTimestamp(ns: rNS, mRange: wm.range(at: 1), sRange: wm.range(at: 2), fRange: wm.range(at: 3)) - offsetSeconds)
+                        let token = rNS.substring(with: wm.range(at: 4))
+                        let nextWT: Double?
+                        if wIdx + 1 < wMatches.count, wMatches[wIdx + 1].numberOfRanges >= 4 {
+                            let nxt = wMatches[wIdx + 1]
+                            nextWT = max(wt, parseTimestamp(ns: rNS, mRange: nxt.range(at: 1), sRange: nxt.range(at: 2), fRange: nxt.range(at: 3)) - offsetSeconds)
+                        } else {
+                            nextWT = nil
+                        }
+                        appendWord(to: &enhancedWords, time: wt, endTime: nextWT, rawToken: token)
+                    }
+                    let cleanText = enhancedWords.isEmpty
+                        ? rawText
+                        : enhancedWords.map(\.displaySegment).joined().trimmingCharacters(in: .whitespaces)
+                    lines.append(LyricLine(id: lines.count, time: lineTime, endTime: nil, text: cleanText, words: enhancedWords))
+                }
+            } else {
+                for lineTime in lineTimes {
+                    // IMPORTANT: Standard LRC has NO word timings (`words: []`) so UI renders pure sentence/line sync!
+                    lines.append(LyricLine(id: lines.count, time: lineTime, endTime: nil, text: rawText, words: []))
+                }
             }
         }
 
@@ -750,9 +767,9 @@ enum LyricParser {
             let wMatches = wordRegex?.matches(in: body, range: NSRange(location: 0, length: bNS.length)) ?? []
 
             var words: [LyricWord] = []
-            // Detect whether word timestamps are absolute (standard NetEase) or relative to line start.
+            // Only treat timestamps as relative if first word is far below line start (guards beat-aligned lead-in like 4980 vs 5000).
             let firstWordMs: Double? = wMatches.first.flatMap { Double(bNS.substring(with: $0.range(at: 1))) }
-            let isRelative = (firstWordMs ?? startMs) < startMs && startMs > 0
+            let isRelative = (firstWordMs ?? startMs) < startMs * 0.5 && startMs >= 1000
 
             for wm in wMatches where wm.numberOfRanges >= 4 {
                 let rawWStart = Double(bNS.substring(with: wm.range(at: 1))) ?? 0
@@ -761,9 +778,7 @@ enum LyricParser {
                 let absStartMs = isRelative ? (startMs + rawWStart) : rawWStart
                 let t0 = absStartMs / 1000.0
                 let t1 = (absStartMs + max(wDur, 40)) / 1000.0
-                if let word = makeWord(time: t0, endTime: t1, rawToken: token) {
-                    words.append(word)
-                }
+                appendWord(to: &words, time: t0, endTime: t1, rawToken: token)
             }
 
             let text = words.isEmpty
@@ -811,9 +826,7 @@ enum LyricParser {
                 let token = bNS.substring(with: wm.range(at: 3))
                 let t0 = (startMs + offMs) / 1000.0
                 let t1 = (startMs + offMs + max(wDurMs, 40)) / 1000.0
-                if let word = makeWord(time: t0, endTime: t1, rawToken: token) {
-                    words.append(word)
-                }
+                appendWord(to: &words, time: t0, endTime: t1, rawToken: token)
             }
 
             let text = words.isEmpty
@@ -884,7 +897,7 @@ enum LyricParser {
 
             var words: [LyricWord] = []
             let firstWordMs: Double? = wMatches.first.flatMap { Double(bNS.substring(with: $0.range(at: 2))) }
-            let isRelative = (firstWordMs ?? startMs) < startMs && startMs > 0
+            let isRelative = (firstWordMs ?? startMs) < startMs * 0.5 && startMs >= 1000
 
             for wm in wMatches where wm.numberOfRanges >= 4 {
                 let token = bNS.substring(with: wm.range(at: 1))
@@ -893,9 +906,7 @@ enum LyricParser {
                 let absStartMs = isRelative ? (startMs + rawWStart) : rawWStart
                 let t0 = absStartMs / 1000.0
                 let t1 = (absStartMs + max(wDurMs, 40)) / 1000.0
-                if let word = makeWord(time: t0, endTime: t1, rawToken: token) {
-                    words.append(word)
-                }
+                appendWord(to: &words, time: t0, endTime: t1, rawToken: token)
             }
 
             let text = words.isEmpty
@@ -920,6 +931,7 @@ enum LyricParser {
     private static func parseASS(_ raw: String) -> [LyricLine] {
         var lines: [LyricLine] = []
         let karaokeRegex = try? NSRegularExpression(pattern: #"\{[^}]*\\[kK][fo]?(\d+)[^}]*\}([^{]*)"#)
+        let nonKaraokeTagRegex = try? NSRegularExpression(pattern: #"\{(?![^}]*\\[kK][fo]?\d+)[^}]*\}"#)
 
         for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
             let line = String(rawLine).trimmingCharacters(in: .whitespaces)
@@ -930,27 +942,37 @@ enum LyricParser {
             guard fields.count >= 10 else { continue }
             let start = clockTime(fields[1])
             let end = clockTime(fields[2])
-            let rawText = fields[9]
+            let normalizedText = fields[9]
                 .replacingOccurrences(of: "\\N", with: " ")
                 .replacingOccurrences(of: "\\n", with: " ")
+            // Remove non-karaoke inline styling blocks (e.g. `{\i1}`) so karaoke syllable capture never truncates mid-word.
+            let karaokeReady: String
+            if let nonKaraokeTagRegex {
+                let nNS = normalizedText as NSString
+                karaokeReady = nonKaraokeTagRegex.stringByReplacingMatches(
+                    in: normalizedText,
+                    range: NSRange(location: 0, length: nNS.length),
+                    withTemplate: ""
+                )
+            } else {
+                karaokeReady = normalizedText
+            }
 
             var words: [LyricWord] = []
             if let karaokeRegex {
-                let rNS = rawText as NSString
-                let kMatches = karaokeRegex.matches(in: rawText, range: NSRange(location: 0, length: rNS.length))
+                let rNS = karaokeReady as NSString
+                let kMatches = karaokeRegex.matches(in: karaokeReady, range: NSRange(location: 0, length: rNS.length))
                 var cursor = start
                 for km in kMatches where km.numberOfRanges >= 3 {
                     let centiseconds = Double(rNS.substring(with: km.range(at: 1))) ?? 0
-                    let durSec = max(0.02, centiseconds / 100.0)
+                    let durSec = max(0.0, centiseconds / 100.0)
                     let token = rNS.substring(with: km.range(at: 2))
-                    if let word = makeWord(time: cursor, endTime: cursor + durSec, rawToken: token) {
-                        words.append(word)
-                    }
+                    appendWord(to: &words, time: cursor, endTime: cursor + max(durSec, 0.04), rawToken: token)
                     cursor += durSec
                 }
             }
 
-            let cleaned = rawText
+            let cleaned = normalizedText
                 .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
@@ -1010,7 +1032,8 @@ enum LyricParser {
                 let wordMatches = wordRegex.matches(in: rawInner, range: NSRange(location: 0, length: innerNS.length))
                 for (wIdx, wm) in wordMatches.enumerated() where wm.numberOfRanges >= 3 {
                     let wAttrs = innerNS.substring(with: wm.range(at: 1))
-                    let wBody = stripTags(innerNS.substring(with: wm.range(at: 2))).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawSpanText = stripTags(innerNS.substring(with: wm.range(at: 2)))
+                    let wBody = rawSpanText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if let role = xmlAttr("ttm:role", in: wAttrs)?.lowercased(), role.contains("translation") {
                         if !wBody.isEmpty { translationParts.append(wBody) }
                         primaryInner = primaryInner.replacingOccurrences(of: innerNS.substring(with: wm.range), with: "")
@@ -1018,15 +1041,19 @@ enum LyricParser {
                     }
                     guard let wBegin = xmlAttr("begin", in: wAttrs), !wBody.isEmpty else { continue }
                     let wEnd = xmlAttr("end", in: wAttrs).map(clockTime)
-                    // Preserve whitespace that appeared immediately after `</span>` in TTML via trailingSpace!
+                    // Preserve BOTH inner-span leading/trailing spaces (`<span>Hello </span><span>world</span>`) AND inter-span spaces!
+                    if rawSpanText.first?.isWhitespace == true, !words.isEmpty {
+                        words[words.count - 1].trailingSpace = true
+                    }
                     let afterLoc = wm.range.location + wm.range.length
-                    let hasTrailingSpace: Bool
+                    let hasInterSpanSpace: Bool
                     if afterLoc < innerNS.length && wIdx + 1 < wordMatches.count {
                         let nextChar = innerNS.substring(with: NSRange(location: afterLoc, length: 1))
-                        hasTrailingSpace = nextChar.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+                        hasInterSpanSpace = nextChar.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
                     } else {
-                        hasTrailingSpace = false
+                        hasInterSpanSpace = false
                     }
+                    let hasTrailingSpace = (rawSpanText.last?.isWhitespace == true) || hasInterSpanSpace
                     words.append(LyricWord(time: clockTime(wBegin), endTime: wEnd, text: wBody, trailingSpace: hasTrailingSpace))
                 }
             }
@@ -1044,11 +1071,15 @@ enum LyricParser {
 
     // MARK: - Ordering, End-Time Resolution & Bilingual Merge
 
-    private static func makeWord(time: Double, endTime: Double?, rawToken: String) -> LyricWord? {
+    private static func appendWord(to words: inout [LyricWord], time: Double, endTime: Double?, rawToken: String) {
+        let hasLeading = rawToken.first?.isWhitespace ?? false
         let hasTrailing = rawToken.last?.isWhitespace ?? false
+        if hasLeading && !words.isEmpty {
+            words[words.count - 1].trailingSpace = true
+        }
         let clean = rawToken.trimmingCharacters(in: .whitespaces)
-        guard !clean.isEmpty else { return nil }
-        return LyricWord(time: time, endTime: endTime, text: clean, trailingSpace: hasTrailing)
+        guard !clean.isEmpty else { return }
+        words.append(LyricWord(time: time, endTime: endTime, text: clean, trailingSpace: hasTrailing))
     }
 
     private static func finalizeOrder(_ raw: [LyricLine], mergeBilingual: Bool) -> [LyricLine] {

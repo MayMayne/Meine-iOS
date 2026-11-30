@@ -355,6 +355,16 @@ extension View {
         modifier(ScrollRevealModifier())
     }
 
+    /// Combines above-the-fold mount stagger with scroll-linked reveal for below-the-fold lazy rows without 440ms scroll blanks.
+    @ViewBuilder
+    func catalogReveal(index: Int, aboveFold: Int = 6) -> some View {
+        if index < aboveFold {
+            modifier(ProgressiveRevealModifier(index: index, active: true))
+        } else {
+            modifier(ScrollRevealModifier())
+        }
+    }
+
     func liquidGlassCard(cornerRadius: CGFloat = 22, border: Color = .primary.opacity(0.08)) -> some View {
         background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
