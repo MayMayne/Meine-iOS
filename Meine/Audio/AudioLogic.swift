@@ -139,6 +139,129 @@ enum AudioSpeedPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum AudioVibeMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case lofi
+    case remix
+    case drill
+    case bassBoosted
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: return "Nguyên bản"
+        case .lofi: return "Lo-Fi Chill"
+        case .remix: return "Remix Club"
+        case .drill: return "Drill 808"
+        case .bassBoosted: return "Bass Đậm"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .none: return "Gốc"
+        case .lofi: return "LO-FI"
+        case .remix: return "REMIX"
+        case .drill: return "DRILL"
+        case .bassBoosted: return "BASS+"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .none: return "Âm thanh trung thực gốc"
+        case .lofi: return "Âm ấm kiểu băng từ · lọc cao êm dịu + vinyl nhẹ"
+        case .remix: return "Sub-bass căng · stereo rộng · nhịp đẩy club 124 BPM"
+        case .drill: return "808 siêu trầm 55Hz · tách mid · hi-hat sắc + analog grit"
+        case .bassBoosted: return "Tăng âm trầm 70Hz sâu chắc không vỡ tiếng"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .none: return "waveform"
+        case .lofi: return "cup.and.saucer.fill"
+        case .remix: return "sparkles"
+        case .drill: return "bolt.fill"
+        case .bassBoosted: return "speaker.wave.3.fill"
+        }
+    }
+}
+
+enum AmbientBeatLayer: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case rain
+    case vinylCrackle
+    case lofiBeat
+    case drillBeat
+    case clubBeat
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: return "Tắt lớp nền"
+        case .rain: return "Mưa Lo-Fi"
+        case .vinylCrackle: return "Đĩa than Vinyl"
+        case .lofiBeat: return "Trống Lo-Fi 82 BPM"
+        case .drillBeat: return "Trống Drill 140 BPM"
+        case .clubBeat: return "Trống Club 124 BPM"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .none: return "speaker.slash"
+        case .rain: return "cloud.rain.fill"
+        case .vinylCrackle: return "opticaldisc"
+        case .lofiBeat: return "metronome"
+        case .drillBeat: return "bolt.circle.fill"
+        case .clubBeat: return "music.quarternote.3"
+        }
+    }
+}
+
+enum AudioPlayerTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
+    case appleMusic
+    case spotify
+    case vinyl
+    case lmp
+    case everPlay
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .appleMusic: return "Apple Music"
+        case .spotify: return "Spotify"
+        case .vinyl: return "Đĩa than 120Hz"
+        case .lmp: return "LMP Minimal"
+        case .everPlay: return "EverPlay Studio"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .appleMusic: return "Bìa album lớn co giãn vật lý, điều khiển tinh gọn chuẩn iOS"
+        case .spotify: return "Ảnh bìa rực rỡ kèm thẻ lời bài hát nổi ngay dưới thanh phát"
+        case .vinyl: return "Đĩa than xoay mượt 120fps kèm cần kim & lời nửa màn hình"
+        case .lmp: return "Tối giản Audiophile · nhãn chuẩn âm thanh & dải lời tinh tế"
+        case .everPlay: return "Sóng nhạc thời gian thực & nút bật nhanh Lo-Fi / 8D / Drill"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .appleMusic: return "music.note.house.fill"
+        case .spotify: return "waveform.circle.fill"
+        case .vinyl: return "opticaldisc.fill"
+        case .lmp: return "hifispeaker.fill"
+        case .everPlay: return "slider.horizontal.below.square.filled.and.square"
+        }
+    }
+}
+
 struct AudioDiagnosticEntry: Identifiable, Sendable {
     let id = UUID()
     let timestamp: Date
@@ -146,7 +269,8 @@ struct AudioDiagnosticEntry: Identifiable, Sendable {
     let message: String
 }
 
-enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable {
+enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case blurredArtwork
     case fluidMesh
     case solidHSB
     case personalPhoto
@@ -154,6 +278,7 @@ enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
     var symbol: String {
         switch self {
+        case .blurredArtwork: return "photo.artframe"
         case .fluidMesh: return "water.waves"
         case .solidHSB: return "paintpalette"
         case .personalPhoto: return "photo.on.rectangle"
@@ -161,6 +286,7 @@ enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable {
     }
     var title: String {
         switch self {
+        case .blurredArtwork: return "Ảnh bìa mờ nhẹ"
         case .fluidMesh: return "Sóng màu 120fps"
         case .solidHSB: return "Đơn sắc HSB"
         case .personalPhoto: return "Ảnh cá nhân"
@@ -305,48 +431,56 @@ actor AudioStreamCache {
         return candidate
     }
 
-    /// Downloads remote audio track in background without blocking streaming playback.
+    /// Downloads remote audio track in background (with automatic mirror failover) without blocking streaming playback.
     /// Concurrent callers for the same track await the same in-flight task instead of colliding.
     @discardableResult
     func cacheInBackground(item: CatalogItem) async -> URL? {
         if let existing = cachedURL(for: item) { return existing }
-        guard let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL else { return nil }
+        guard let raw = item.streamURL, let primaryURL = MediaLocator.url(for: raw), !primaryURL.isFileURL else { return nil }
         let key = cacheKey(for: item)
         if let existingTask = inFlightTasks[key] {
             return await existingTask.value
         }
 
-        let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: url)
+        let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: primaryURL)
         let destination = fileURL(cacheKey: key, ext: ext)
-        let downloadTask = Task<URL?, Never> {
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 120
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        let candidates: [URL] = [primaryURL] + item.mirrors.compactMap(MediaLocator.url).filter { !$0.isFileURL && $0 != primaryURL }
 
-            do {
-                let (tmpURL, response) = try await URLSession.shared.download(for: req)
-                defer { try? FileManager.default.removeItem(at: tmpURL) }
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    return nil
-                }
-                if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
-                   ct.contains("text/html") {
-                    return nil
-                }
-                if let handle = try? FileHandle(forReadingFrom: tmpURL) {
-                    let head = (try? handle.read(upToCount: 64)) ?? Data()
-                    try? handle.close()
-                    if let textHead = String(data: head, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                       textHead.hasPrefix("<!doctype html") || textHead.hasPrefix("<html") {
-                        return nil
+        let downloadTask = Task<URL?, Never> {
+            for candidate in candidates {
+                guard !Task.isCancelled else { return nil }
+                var req = URLRequest(url: candidate)
+                req.timeoutInterval = 120
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+
+                do {
+                    let (tmpURL, response) = try await URLSession.shared.download(for: req)
+                    defer { try? FileManager.default.removeItem(at: tmpURL) }
+                    guard !Task.isCancelled else { return nil }
+                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                        continue
                     }
+                    if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+                       ct.contains("text/html") {
+                        continue
+                    }
+                    if let handle = try? FileHandle(forReadingFrom: tmpURL) {
+                        let head = (try? handle.read(upToCount: 64)) ?? Data()
+                        try? handle.close()
+                        if let textHead = String(data: head, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                           textHead.hasPrefix("<!doctype html") || textHead.hasPrefix("<html") {
+                            continue
+                        }
+                    }
+                    guard !Task.isCancelled else { return nil }
+                    try? FileManager.default.removeItem(at: destination)
+                    try FileManager.default.moveItem(at: tmpURL, to: destination)
+                    return destination
+                } catch {
+                    continue
                 }
-                try? FileManager.default.removeItem(at: destination)
-                try FileManager.default.moveItem(at: tmpURL, to: destination)
-                return destination
-            } catch {
-                return nil
             }
+            return nil
         }
         inFlightTasks[key] = downloadTask
         let saved = await downloadTask.value

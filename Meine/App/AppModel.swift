@@ -162,6 +162,11 @@ final class AppModel {
     var audioPreset: AudioEQPreset = .flat
     var audioSpatialMode: SpatialAudioMode = .normal
     var audioSpeedPreset: AudioSpeedPreset = .normal
+    var audioVibeMode: AudioVibeMode = .none
+    var audioAmbientLayer: AmbientBeatLayer = .none
+    var audioAmbientLevel: Float = 0.35
+    var audioPlayerTemplate: AudioPlayerTemplate = .appleMusic
+    var audioBackdropMode: AudioBackdropMode = .blurredArtwork
 
     private var didLoad = false
     private var didCheckETags = false
@@ -253,7 +258,13 @@ final class AppModel {
             if let cachedLocal {
                 playable.streamURL = cachedLocal.absoluteString
             }
-            audioEngine.applyAudioMode(spatial: audioSpatialMode, speed: audioSpeedPreset)
+            audioEngine.applyAudioMode(
+                spatial: audioSpatialMode,
+                speed: audioSpeedPreset,
+                vibe: audioVibeMode,
+                ambientLayer: audioAmbientLayer,
+                ambientLevel: audioAmbientLevel
+            )
             audioEngine.play(item: playable, seek: 0, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
             publishBackgroundNowPlaying()
             let followingIdx = activeAudioQueueIndex + 1
@@ -694,6 +705,54 @@ final class AppModel {
         }
     }
 
+    /// Saves a newly cut, spliced, or mixed `.m4a` export from AudioMixStudioSheet into the dedicated "Meine Studio" local source.
+    func saveExportedStudioTrack(
+        url: URL,
+        title: String,
+        artist: String,
+        coverURL: String?,
+        duration: Double
+    ) {
+        let studioSourceID = SourceID(rawValue: "local.meine.studio")
+        let item = CatalogItem(
+            id: "studio-\(UUID().uuidString)",
+            title: title,
+            subtitle: artist,
+            kind: .music,
+            symbol: "waveform.badge.plus",
+            streamURL: url.absoluteString,
+            coverURL: coverURL,
+            badge: "M4A",
+            tags: ["Nhạc", "STUDIO", "MIX"],
+            duration: duration > 0 ? duration : nil,
+            artist: artist,
+            album: "Meine Studio",
+            seriesID: "meine-studio-mixes"
+        )
+        if let idx = sources.firstIndex(where: { $0.id == studioSourceID }) {
+            sources[idx].catalog.insert(item, at: 0)
+        } else {
+            let manifest = SourceManifest(
+                id: studioSourceID,
+                name: "Meine Studio",
+                version: "studio-1",
+                design: SourceDesignTheme(
+                    eyebrow: "STUDIO MIX & CUT",
+                    tagline: "Các bản cắt ghép và phối nhạc cá nhân",
+                    iconSymbol: "waveform.badge.plus",
+                    accentHex: "#6D78F9",
+                    defaultLayout: "trackList"
+                ),
+                upstreams: [],
+                mirrors: [],
+                home: nil,
+                catalog: [item]
+            )
+            sources.insert(manifest, at: 0)
+        }
+        persistSoon()
+    }
+
     func rescanLocalBookmarksAsync() {
         let bookmarks = localBookmarks
         guard !bookmarks.isEmpty else { return }
@@ -1101,7 +1160,19 @@ final class AppModel {
             mergedSourceIDs = Set(blob.mergedSourceIDs ?? [])
             if let spatial = blob.audioSpatialMode { audioSpatialMode = spatial }
             if let speed = blob.audioSpeedPreset { audioSpeedPreset = speed }
-            audioEngine.applyAudioMode(spatial: audioSpatialMode, speed: audioSpeedPreset)
+            if let vibe = blob.audioVibeMode { audioVibeMode = vibe }
+            if let tpl = blob.audioPlayerTemplate { audioPlayerTemplate = tpl }
+            if let bg = blob.audioBackdropMode { audioBackdropMode = bg }
+            if let savedBands = blob.audioBands, savedBands.count == 10 { audioBands = savedBands }
+            if let savedBass = blob.audioBassBoost { audioBassBoost = savedBass }
+            audioEngine.apply(bands: audioBands, bass: audioBassBoost)
+            audioEngine.applyAudioMode(
+                spatial: audioSpatialMode,
+                speed: audioSpeedPreset,
+                vibe: audioVibeMode,
+                ambientLayer: audioAmbientLayer,
+                ambientLevel: audioAmbientLevel
+            )
         }
 
         CustomFontManager.registerAllSaved(customFonts)
@@ -1211,7 +1282,12 @@ final class AppModel {
             mergedTemplate: mergedTemplate,
             mergedSourceIDs: Array(mergedSourceIDs),
             audioSpatialMode: audioSpatialMode,
-            audioSpeedPreset: audioSpeedPreset
+            audioSpeedPreset: audioSpeedPreset,
+            audioVibeMode: audioVibeMode,
+            audioPlayerTemplate: audioPlayerTemplate,
+            audioBackdropMode: audioBackdropMode,
+            audioBands: audioBands,
+            audioBassBoost: audioBassBoost
         )
         let dir = supportDir()
         if let data = try? JSONEncoder().encode(blob) {
@@ -1324,6 +1400,11 @@ struct LibraryBlob: Codable {
     var mergedSourceIDs: [String]?
     var audioSpatialMode: SpatialAudioMode?
     var audioSpeedPreset: AudioSpeedPreset?
+    var audioVibeMode: AudioVibeMode?
+    var audioPlayerTemplate: AudioPlayerTemplate?
+    var audioBackdropMode: AudioBackdropMode?
+    var audioBands: [Float]?
+    var audioBassBoost: Float?
 }
 
 @MainActor

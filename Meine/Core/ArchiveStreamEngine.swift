@@ -333,19 +333,19 @@ enum LocalFolderScanner {
                         episode: parsed.episode
                     ))
                 } else if audioExts.contains(ext) {
-                    let sidecar = findSidecarFile(
-                        near: fileURL,
-                        extensions: ["ttml", "yrc", "krc", "qrc", "elrc", "lrc", "vi.lrc", "synced.lrc", "ass", "srt"]
-                    )
+                    let allSidecars = findAllSidecarLyrics(near: fileURL)
+                    let primarySidecar = allSidecars.first
                     let cover = findSiblingFile(in: parent, names: ["cover.jpg", "cover.png", "folder.jpg", "artwork.jpg"])
                     let album = parent.lastPathComponent
                     let parentArtist = parent.deletingLastPathComponent().lastPathComponent
                     let split = MediaFolderGrouper.splitArtistAndTitle(parsed.title)
                     let resolvedArtist = split.artist ?? (parentArtist == folderURL.lastPathComponent ? nil : parentArtist)
                     var tags = [MediaKind.music.accessibilityName]
-                    if let sc = sidecar {
-                        let tag = sc.url.pathExtension.uppercased()
-                        tags.append(tag.isEmpty ? "LRC" : tag)
+                    for sc in allSidecars {
+                        let tag = sc.formatRaw.uppercased()
+                        if !tag.isEmpty && !tags.contains(tag) {
+                            tags.append(tag)
+                        }
                     }
                     items.append(CatalogItem(
                         id: "local-aud-\(stableID(fileURL))",
@@ -357,8 +357,9 @@ enum LocalFolderScanner {
                         coverURL: cover?.absoluteString,
                         badge: ext.uppercased(),
                         tags: tags,
-                        lyrics: sidecar?.text,
-                        lyricsURL: sidecar?.url.absoluteString,
+                        lyrics: primarySidecar?.inlineText,
+                        lyricsURL: primarySidecar?.url,
+                        lyricOptions: allSidecars,
                         artist: resolvedArtist,
                         album: album == folderURL.lastPathComponent ? nil : album,
                         seriesID: "album-\(stableID(parent))"
@@ -431,6 +432,93 @@ enum LocalFolderScanner {
             home: nil,
             catalog: items
         )
+    }
+
+    static let allLyricSidecarExts: Set<String> = ["ttml", "yrc", "krc", "qrc", "elrc", "lrc", "ass", "ssa", "srt", "vtt"]
+
+    /// Finds EVERY matching sidecar lyric file in the same folder as `fileURL` (exact name, normalized stem,
+    /// or stripped track-prefix stem like `01 - Song.mp3` <-> `Song.lrc` / `Song.yrc` / `Song.ttml`).
+    static func findAllSidecarLyrics(near fileURL: URL) -> [LyricTrackOption] {
+        guard fileURL.isFileURL else { return [] }
+        let parent = fileURL.deletingLastPathComponent()
+        let wantedStem = MediaFolderGrouper.normalizedStem(fileURL.lastPathComponent)
+        let wantedStripped = MediaFolderGrouper.strippedTrackPrefixStem(wantedStem)
+        let exactBaseLower = fileURL.deletingPathExtension().lastPathComponent
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+
+        var seenPaths = Set<String>()
+        var found: [(priority: Int, option: LyricTrackOption)] = []
+
+        func consider(_ candidate: URL) {
+            let canonical = candidate.standardizedFileURL.path
+            guard seenPaths.insert(canonical).inserted else { return }
+            let ext = candidate.pathExtension.lowercased()
+            guard allLyricSidecarExts.contains(ext) else { return }
+            guard let data = try? Data(contentsOf: candidate), !data.isEmpty else { return }
+            let decodedText: String?
+            if KRCBinaryDecoder.isBinaryKRC(data) {
+                decodedText = KRCBinaryDecoder.decodeIfBinaryKRC(data)
+            } else {
+                decodedText = TextEncodingDecoder.decode(data)
+            }
+            guard let text = decodedText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let fmt = LyricParser.formatFromFilename(candidate.lastPathComponent) ?? .lrc
+            let prio = MediaFolderGrouper.lyricFormatPriority(ext)
+            let nameNoExt = candidate.deletingPathExtension().lastPathComponent
+            let suffixTag: String
+            if nameNoExt.lowercased().hasSuffix(".vi") || nameNoExt.lowercased().hasSuffix(".vie") {
+                suffixTag = " (VI)"
+            } else if nameNoExt.lowercased().hasSuffix(".en") || nameNoExt.lowercased().hasSuffix(".eng") {
+                suffixTag = " (EN)"
+            } else {
+                suffixTag = ""
+            }
+            let opt = LyricTrackOption(
+                id: "local:\(stableID(candidate))",
+                label: "\(fmt.badge)\(suffixTag) · Cùng thư mục",
+                formatRaw: fmt.rawValue,
+                url: candidate.absoluteString,
+                inlineText: text,
+                isEmbedded: false
+            )
+            found.append((prio, opt))
+        }
+
+        // Fast direct-name check first
+        let basePath = fileURL.deletingPathExtension().path
+        for ext in ["ttml", "yrc", "krc", "qrc", "elrc", "lrc", "vi.lrc", "synced.lrc", "ass", "srt"] {
+            let direct = URL(fileURLWithPath: basePath + "." + ext)
+            if FileManager.default.fileExists(atPath: direct.path) {
+                consider(direct)
+            }
+        }
+
+        // Full directory sibling sweep (case-insensitive, supports stripped track numbers & multiple formats)
+        if let siblings = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
+            for sibling in siblings {
+                let sExt = sibling.pathExtension.lowercased()
+                guard allLyricSidecarExts.contains(sExt) else { continue }
+                let sibBaseLower = sibling.deletingPathExtension().lastPathComponent
+                    .precomposedStringWithCanonicalMapping
+                    .lowercased()
+                let sibStem = MediaFolderGrouper.normalizedStem(sibling.lastPathComponent)
+                let sibStripped = MediaFolderGrouper.strippedTrackPrefixStem(sibStem)
+                let matches = sibBaseLower == exactBaseLower
+                    || sibStem == wantedStem
+                    || (!wantedStripped.isEmpty && (sibStem == wantedStripped || sibStripped == wantedStripped))
+                if matches {
+                    consider(sibling)
+                }
+            }
+        }
+
+        return found
+            .sorted {
+                if $0.priority != $1.priority { return $0.priority > $1.priority }
+                return $0.option.label < $1.option.label
+            }
+            .map(\.option)
     }
 
     private static func findSidecarText(near fileURL: URL, extensions: [String]) -> String? {

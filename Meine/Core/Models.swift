@@ -148,6 +148,31 @@ enum MergedHomeTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
+    var id: String
+    var label: String
+    var formatRaw: String
+    var url: String?
+    var inlineText: String?
+    var isEmbedded: Bool
+
+    init(
+        id: String,
+        label: String,
+        formatRaw: String,
+        url: String? = nil,
+        inlineText: String? = nil,
+        isEmbedded: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.formatRaw = formatRaw
+        self.url = url
+        self.inlineText = inlineText
+        self.isEmbedded = isEmbedded
+    }
+}
+
 struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var id: String
     var title: String
@@ -165,6 +190,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var pageURLs: [String]
     var lyrics: String?
     var lyricsURL: String?
+    var lyricOptions: [LyricTrackOption]
     var subtitles: String?
     var subtitleURL: String?
     var duration: Double?
@@ -191,6 +217,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         pageURLs: [String] = [],
         lyrics: String? = nil,
         lyricsURL: String? = nil,
+        lyricOptions: [LyricTrackOption] = [],
         subtitles: String? = nil,
         subtitleURL: String? = nil,
         duration: Double? = nil,
@@ -216,6 +243,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         self.pageURLs = pageURLs
         self.lyrics = lyrics
         self.lyricsURL = lyricsURL
+        self.lyricOptions = lyricOptions
         self.subtitles = subtitles
         self.subtitleURL = subtitleURL
         self.duration = duration
@@ -228,7 +256,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, subtitle, kind, symbol, streamURL, coverURL, rating, badge, tags, mirrors
-        case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, subtitles, subtitleURL
+        case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, lyricOptions, subtitles, subtitleURL
         case duration, artist, album, seriesID, episode, episodeTotal
     }
 
@@ -250,6 +278,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         pageURLs = try c.decodeIfPresent([String].self, forKey: .pageURLs) ?? []
         lyrics = try c.decodeIfPresent(String.self, forKey: .lyrics)
         lyricsURL = try c.decodeIfPresent(String.self, forKey: .lyricsURL)
+        lyricOptions = try c.decodeIfPresent([LyricTrackOption].self, forKey: .lyricOptions) ?? []
         subtitles = try c.decodeIfPresent(String.self, forKey: .subtitles)
         subtitleURL = try c.decodeIfPresent(String.self, forKey: .subtitleURL)
         duration = try c.decodeIfPresent(Double.self, forKey: .duration)

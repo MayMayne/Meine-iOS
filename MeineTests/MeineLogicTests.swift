@@ -710,4 +710,185 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(AudioMetadataHarvester.artworkFileExists(for: "https://example.com/cover.jpg"))
         XCTAssertFalse(AudioMetadataHarvester.artworkFileExists(for: "file:///tmp/definitely-missing-meine-art-xyz.jpg"))
     }
+
+    func testRealSignalDSP10BandEQBassBoost8DConcertHallAndVibes() {
+        let sr = 44_100.0
+        let count = 4096
+
+        func makeSine(freq: Double, amp: Float = 0.20) -> ([Float], [Float]) {
+            var l = [Float](repeating: 0, count: count)
+            var r = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                let s = amp * Float(sin(2.0 * Double.pi * freq * Double(i) / sr))
+                l[i] = s
+                r[i] = s
+            }
+            return (l, r)
+        }
+
+        func rms(_ buf: [Float], skip: Int = 512) -> Float {
+            var sum: Float = 0
+            let n = max(1, buf.count - skip)
+            for i in skip..<buf.count { sum += buf[i] * buf[i] }
+            return sqrt(sum / Float(n))
+        }
+
+        // 1) 10-Band EQ: +10 dB at 125 Hz (band index 2) must genuinely boost a 125 Hz sine wave!
+        let procEQ = MeineAudioDSPProcessor()
+        var (eqL, eqR) = makeSine(freq: 125)
+        let baseRMS125 = rms(eqL)
+        var eqParams = AudioDSPParameters()
+        eqParams.eqGains[2] = 10.0
+        procEQ.updateParameters(eqParams)
+        eqL.withUnsafeMutableBufferPointer { lBuf in
+            eqR.withUnsafeMutableBufferPointer { rBuf in
+                procEQ.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertGreaterThan(rms(eqL), baseRMS125 * 2.2, "10-band EQ +10 dB @ 125Hz must produce real measurable gain")
+
+        // 2) Bass Boost (72Hz Low-Shelf): boosts 60 Hz strongly while keeping 4 kHz near unity
+        let procBass = MeineAudioDSPProcessor()
+        var bassParams = AudioDSPParameters()
+        bassParams.bassBoostDB = 10.0
+        procBass.updateParameters(bassParams)
+        var (lowL, lowR) = makeSine(freq: 60)
+        let baseLow = rms(lowL)
+        lowL.withUnsafeMutableBufferPointer { lBuf in
+            lowR.withUnsafeMutableBufferPointer { rBuf in
+                procBass.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertGreaterThan(rms(lowL), baseLow * 2.0, "Bass Boost must substantially amplify 60Hz sub-bass")
+
+        procBass.resetState()
+        var (hiL, hiR) = makeSine(freq: 4000)
+        let baseHi = rms(hiL)
+        hiL.withUnsafeMutableBufferPointer { lBuf in
+            hiR.withUnsafeMutableBufferPointer { rBuf in
+                procBass.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertEqual(rms(hiL), baseHi, accuracy: baseHi * 0.25, "Bass Boost must NOT act as flat full-band volume gain")
+
+        // 3) 8D Binaural Audio: sweeps strongly Left (-pi/2) and strongly Right (+pi/2)
+        let proc8D = MeineAudioDSPProcessor()
+        var p8D = AudioDSPParameters()
+        p8D.spatialMode = .eightD
+        p8D.reverbMix = 0.0
+        proc8D.updateParameters(p8D)
+
+        proc8D.set8DPhase(-Double.pi / 2.0) // Hard Left orbit quadrant
+        var (l8L, r8L) = makeSine(freq: 440)
+        l8L.withUnsafeMutableBufferPointer { lBuf in
+            r8L.withUnsafeMutableBufferPointer { rBuf in
+                proc8D.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertGreaterThan(rms(l8L), rms(r8L) * 2.5, "8D Left orbit quadrant must dominate Left channel")
+
+        proc8D.resetState()
+        proc8D.set8DPhase(Double.pi / 2.0) // Hard Right orbit quadrant
+        var (l8R, r8R) = makeSine(freq: 440)
+        l8R.withUnsafeMutableBufferPointer { lBuf in
+            r8R.withUnsafeMutableBufferPointer { rBuf in
+                proc8D.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertGreaterThan(rms(r8R), rms(l8R) * 2.5, "8D Right orbit quadrant must dominate Right channel")
+
+        // 4) Concert Hall Reverb: impulse followed by silence must yield audible decaying reverb tail
+        let procHall = MeineAudioDSPProcessor()
+        var pHall = AudioDSPParameters()
+        pHall.spatialMode = .concertHall
+        procHall.updateParameters(pHall)
+        var hallL = [Float](repeating: 0, count: 8192)
+        var hallR = [Float](repeating: 0, count: 8192)
+        for i in 0..<64 { hallL[i] = 0.6; hallR[i] = 0.6 }
+        hallL.withUnsafeMutableBufferPointer { lBuf in
+            hallR.withUnsafeMutableBufferPointer { rBuf in
+                procHall.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: 8192, sampleRate: sr)
+            }
+        }
+        XCTAssertGreaterThan(rms(hallL, skip: 2500), 0.01, "Concert Hall must produce real stereo reverb tail")
+        XCTAssertGreaterThan(rms(hallR, skip: 2500), 0.01)
+
+        // 5) Lo-Fi attenuates 10 kHz highs; Drill boosts 55 Hz 808 sub; Remix widens stereo side energy
+        let procLofi = MeineAudioDSPProcessor()
+        var pLofi = AudioDSPParameters()
+        pLofi.vibeMode = .lofi
+        procLofi.updateParameters(pLofi)
+        var (lofiL, lofiR) = makeSine(freq: 10_000)
+        let base10k = rms(lofiL)
+        lofiL.withUnsafeMutableBufferPointer { lBuf in
+            lofiR.withUnsafeMutableBufferPointer { rBuf in
+                procLofi.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertLessThan(rms(lofiL), base10k * 0.35, "Lo-Fi mode must warmly roll off harsh 10 kHz highs")
+
+        let procDrill = MeineAudioDSPProcessor()
+        var pDrill = AudioDSPParameters()
+        pDrill.vibeMode = .drill
+        procDrill.updateParameters(pDrill)
+        var (drillL, drillR) = makeSine(freq: 55, amp: 0.12)
+        let base55 = rms(drillL)
+        drillL.withUnsafeMutableBufferPointer { lBuf in
+            drillR.withUnsafeMutableBufferPointer { rBuf in
+                procDrill.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertGreaterThan(rms(drillL), base55 * 2.0, "Drill mode must heavily boost 55 Hz 808 sub-bass")
+
+        // 6) Procedural Beat Synth layers generate bounded, finite, non-silent audio
+        let synth = ProceduralBeatSynth()
+        for layer in [AmbientBeatLayer.rain, .lofiBeat, .drillBeat, .clubBeat] {
+            synth.reset()
+            var maxAbs: Float = 0
+            for _ in 0..<4096 {
+                let (l, r) = synth.sample(layer: layer, sampleRate: sr)
+                XCTAssertTrue(l.isFinite && r.isFinite)
+                maxAbs = max(maxAbs, max(abs(l), abs(r)))
+            }
+            XCTAssertGreaterThan(maxAbs, 0.02, "Beat layer \(layer.rawValue) must produce real audio")
+        }
+    }
+
+    func testLocalSameFolderMultiFormatLyricsAndDefaults() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("meine-lyric-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let audioURL = tmpDir.appendingPathComponent("01 - Midnight Rain.mp3")
+        try Data(repeating: 0, count: 64).write(to: audioURL)
+        try "[00:01.00]Mưa đêm rơi nhẹ\n".write(to: tmpDir.appendingPathComponent("01 - Midnight Rain.lrc"), atomically: true, encoding: .utf8)
+        try "[1000,2000](1000,500,0)Mưa (1500,500,0)đêm\n".write(to: tmpDir.appendingPathComponent("Midnight Rain.yrc"), atomically: true, encoding: .utf8)
+        try #"<tt><body><div><p begin="1s" end="3s"><span begin="1s" end="2s">Mưa </span><span begin="2s" end="3s">đêm</span></p></div></body></tt>"#
+            .write(to: tmpDir.appendingPathComponent("01 - Midnight Rain.ttml"), atomically: true, encoding: .utf8)
+
+        let localOptions = LocalFolderScanner.findAllSidecarLyrics(near: audioURL)
+        XCTAssertEqual(localOptions.count, 3, "Must discover ALL matching local same-folder lyric formats (TTML, YRC, LRC)")
+        let fmts = Set(localOptions.map(\.formatRaw))
+        XCTAssertTrue(fmts.contains("ttml"))
+        XCTAssertTrue(fmts.contains("yrc"))
+        XCTAssertTrue(fmts.contains("lrc"))
+        XCTAssertEqual(localOptions.first?.formatRaw, "ttml", "Highest-precision word-synced format should default first")
+
+        // Remote folder multi-format preservation
+        let remoteEntries: [MediaFolderGrouper.RemoteFileEntry] = [
+            .init(id: "r1", filename: "Artist - Song.flac", url: "https://example.com/song.flac", mirrorURL: nil),
+            .init(id: "r2", filename: "Artist - Song.lrc", url: "https://example.com/song.lrc", mirrorURL: nil),
+            .init(id: "r3", filename: "Artist - Song.yrc", url: "https://example.com/song.yrc", mirrorURL: nil),
+            .init(id: "r4", filename: "Artist - Song.krc", url: "https://example.com/song.krc", mirrorURL: nil)
+        ]
+        let grouped = MediaFolderGrouper.group(entries: remoteEntries, seriesID: "multi-fmt", sourceLabel: "Drive")
+        XCTAssertEqual(grouped.count, 1)
+        XCTAssertEqual(grouped[0].lyricOptions.count, 3, "All 3 remote lyric formats must be preserved for user switching")
+
+        // Player templates & default blurred artwork backdrop
+        XCTAssertEqual(AudioBackdropMode.allCases.first, .blurredArtwork)
+        XCTAssertEqual(AudioPlayerTemplate.allCases.count, 5)
+        XCTAssertEqual(AudioVibeMode.allCases.count, 5)
+    }
 }

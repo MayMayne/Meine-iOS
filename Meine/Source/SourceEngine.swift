@@ -393,7 +393,7 @@ enum MediaFolderGrouper {
     static let coverSidecarExts: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
 
     /// Priority rank when multiple lyric files exist for the same track (word-synced formats outrank plain LRC).
-    private static func lyricFormatPriority(_ ext: String) -> Int {
+    static func lyricFormatPriority(_ ext: String) -> Int {
         switch ext.lowercased() {
         case "ttml": return 6
         case "yrc": return 5
@@ -401,7 +401,7 @@ enum MediaFolderGrouper {
         case "krc": return 5
         case "elrc": return 4
         case "lrc": return 3
-        case "ass": return 2
+        case "ass", "ssa": return 2
         default: return 1
         }
     }
@@ -506,24 +506,31 @@ enum MediaFolderGrouper {
         seriesID: String,
         sourceLabel: String
     ) -> [CatalogItem] {
-        var lyricByStem: [String: (entry: RemoteFileEntry, ext: String)] = [:]
-        var lyricByStripped: [String: (entry: RemoteFileEntry, ext: String)] = [:]
-        var subByStem: [String: (entry: RemoteFileEntry, ext: String)] = [:]
-        var subByStripped: [String: (entry: RemoteFileEntry, ext: String)] = [:]
+        var lyricsByStem: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
+        var lyricsByStripped: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
+        var subsByStem: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
+        var subsByStripped: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
         var coverByStem: [String: RemoteFileEntry] = [:]
         var folderCover: RemoteFileEntry?
         var primaries: [(entry: RemoteFileEntry, ext: String, kind: MediaKind)] = []
 
-        func insertPreferred(
-            _ map: inout [String: (entry: RemoteFileEntry, ext: String)],
+        func appendSidecar(
+            _ map: inout [String: [(entry: RemoteFileEntry, ext: String)]],
             key: String,
             entry: RemoteFileEntry,
             ext: String
         ) {
-            if let existing = map[key], lyricFormatPriority(existing.ext) > lyricFormatPriority(ext) {
-                return
+            var bucket = map[key] ?? []
+            if !bucket.contains(where: { $0.entry.url == entry.url }) {
+                bucket.append((entry, ext))
+                bucket.sort {
+                    let p0 = lyricFormatPriority($0.ext)
+                    let p1 = lyricFormatPriority($1.ext)
+                    if p0 != p1 { return p0 > p1 }
+                    return $0.entry.filename < $1.entry.filename
+                }
+                map[key] = bucket
             }
-            map[key] = (entry, ext)
         }
 
         for rawEntry in entries {
@@ -534,13 +541,13 @@ enum MediaFolderGrouper {
             let stripped = strippedTrackPrefixStem(stem)
 
             if lyricSidecarExts.contains(ext) {
-                insertPreferred(&lyricByStem, key: stem, entry: entry, ext: ext)
-                if !stripped.isEmpty { insertPreferred(&lyricByStripped, key: stripped, entry: entry, ext: ext) }
+                appendSidecar(&lyricsByStem, key: stem, entry: entry, ext: ext)
+                if !stripped.isEmpty { appendSidecar(&lyricsByStripped, key: stripped, entry: entry, ext: ext) }
                 continue
             }
             if subtitleSidecarExts.contains(ext) {
-                insertPreferred(&subByStem, key: stem, entry: entry, ext: ext)
-                if !stripped.isEmpty { insertPreferred(&subByStripped, key: stripped, entry: entry, ext: ext) }
+                appendSidecar(&subsByStem, key: stem, entry: entry, ext: ext)
+                if !stripped.isEmpty { appendSidecar(&subsByStripped, key: stripped, entry: entry, ext: ext) }
                 continue
             }
             if coverSidecarExts.contains(ext) {
@@ -596,16 +603,50 @@ enum MediaFolderGrouper {
             let stem = normalizedStem(row.entry.filename)
             let stripped = strippedTrackPrefixStem(stem)
 
-            let matchedLyric = row.kind == .music
-                ? (lyricByStem[stem] ?? lyricByStripped[stripped] ?? subByStem[stem] ?? subByStripped[stripped])
-                : nil
-            let matchedSub = row.kind == .cinema ? (subByStem[stem] ?? subByStripped[stripped]) : nil
+            // Collect ALL matching lyric/subtitle files for music tracks so user can switch formats freely!
+            var allMusicSidecars: [(entry: RemoteFileEntry, ext: String)] = []
+            if row.kind == .music {
+                var seenURLs = Set<String>()
+                let buckets = [
+                    lyricsByStem[stem] ?? [],
+                    lyricsByStripped[stripped] ?? [],
+                    subsByStem[stem] ?? [],
+                    subsByStripped[stripped] ?? []
+                ]
+                for bucket in buckets {
+                    for item in bucket where seenURLs.insert(item.entry.url).inserted {
+                        allMusicSidecars.append(item)
+                    }
+                }
+                allMusicSidecars.sort {
+                    let p0 = lyricFormatPriority($0.ext)
+                    let p1 = lyricFormatPriority($1.ext)
+                    if p0 != p1 { return p0 > p1 }
+                    return $0.entry.filename < $1.entry.filename
+                }
+            }
+
+            let matchedLyric = allMusicSidecars.first
+            let lyricOptions: [LyricTrackOption] = allMusicSidecars.map { pair in
+                let fmt = LyricParser.formatFromFilename(pair.entry.filename) ?? .lrc
+                return LyricTrackOption(
+                    id: "remote:\(pair.entry.id)",
+                    label: "\(fmt.badge) · \(sourceLabel)",
+                    formatRaw: fmt.rawValue,
+                    url: pair.entry.url,
+                    inlineText: nil,
+                    isEmbedded: false
+                )
+            }
+            let matchedSub = row.kind == .cinema ? ((subsByStem[stem] ?? subsByStripped[stripped])?.first) : nil
             let matchedCover = coverByStem[stem] ?? folderCover
 
             var tags: [String] = [row.kind.accessibilityName]
-            if let ml = matchedLyric {
-                let tag = ml.ext.uppercased()
-                tags.append(tag.isEmpty ? "LRC" : tag)
+            for sc in allMusicSidecars {
+                let tag = sc.ext.uppercased()
+                if !tag.isEmpty && !tags.contains(tag) {
+                    tags.append(tag)
+                }
             }
             if matchedSub != nil { tags.append("SUB") }
 
@@ -642,6 +683,7 @@ enum MediaFolderGrouper {
                 tags: tags,
                 mirrors: row.entry.mirrorURL.map { [$0] } ?? [],
                 lyricsURL: matchedLyric?.entry.url,
+                lyricOptions: lyricOptions,
                 subtitleURL: matchedSub?.entry.url,
                 artist: artist,
                 seriesID: row.kind == .music ? "\(seriesID)-music" : seriesID,

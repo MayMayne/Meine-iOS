@@ -456,12 +456,17 @@ struct HomeView: View {
 
             // Creator-owned SDUI layout takes full control when provided and layout is auto/sdui
             if let home = source.home, (preferredLayout == "auto" || preferredLayout == "sdui") {
-                HStack(spacing: 8) {
-                    XyrisEyebrowPill(
-                        text: source.design?.eyebrow ?? "\(source.catalog.count) MỤC · SDUI TỰ DO",
-                        isLive: true,
-                        accent: accent
-                    )
+                HStack(spacing: 10) {
+                    Image("MeineLogo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 26, height: 26)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .shadow(color: accent.opacity(0.22), radius: 6, y: 2)
+                    Text(source.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ink.opacity(0.75))
+                        .lineLimit(1)
                     Spacer()
                     Button {
                         HapticTap.light()
