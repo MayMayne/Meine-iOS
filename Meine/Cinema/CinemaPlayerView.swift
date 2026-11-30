@@ -26,9 +26,17 @@ struct CinemaPlayerView: View {
     @State private var playbackRate: Float = 1.0
     @State private var smartSkipEnabled = true
 
-    // Subtitles & Danmaku
+    // Subtitles, AI Translation & Danmaku
     @State private var cues: [SubtitleCue] = []
     @State private var importedCues: [SubtitleCue] = []
+    @State private var subtitleTranslator = MovieSubtitleTranslator()
+    @State private var subtitleDisplayMode: SubtitleDisplayMode = .bilingual
+    @State private var aiSubSheet = false
+    @State private var exportSRTURL: URL?
+    @State private var showExportSRT = false
+    @State private var newGlossaryOrig = ""
+    @State private var newGlossaryTrans = ""
+    @State private var newGlossaryPronoun = ""
     @State private var cueFontSize: Double = 18
     @State private var cueFontChoice: String = "system-sans"
     @State private var cueInk = Color.white
@@ -118,10 +126,14 @@ struct CinemaPlayerView: View {
         .persistentSystemOverlays(chrome ? .automatic : .hidden)
         .onAppear { boot(for: activeItem) }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background || phase == .inactive { persist() }
+            if phase == .background || phase == .inactive {
+                persist()
+                subtitleTranslator.saveContextMetadata()
+            }
         }
         .onDisappear {
             persist()
+            subtitleTranslator.pause()
             host.stopAll()
             if landscapeLocked { unlockOrientation() }
         }
@@ -129,6 +141,7 @@ struct CinemaPlayerView: View {
         .contextualDrawer(isPresented: $captionsOpen) { captionDrawer }
         .contextualDrawer(isPresented: $optionsOpen) { optionsDrawer }
         .sheet(isPresented: $openSubSheet) { openSubtitlesSheet }
+        .sheet(isPresented: $aiSubSheet) { aiSubtitleSheet }
         .sheet(isPresented: $showSubFilePicker) {
             DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
                 loadSubtitleFile(url)
@@ -181,19 +194,28 @@ struct CinemaPlayerView: View {
         VStack {
             Spacer()
             if let cue = activeCues.last(where: { seconds >= $0.start && seconds <= $0.end }) {
-                Text(cue.text)
-                    .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: cueFontSize, fallbackDesign: .default).weight(.semibold))
-                    .foregroundStyle(cueInk.opacity(cueInkOpacity))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(
-                        cueBox.opacity(cueBoxOpacity),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                    .padding(.horizontal, 36)
-                    .padding(.bottom, chrome ? 124 : 38)
-                    .accessibilityLabel(cue.text)
+                let rendered = subtitleTranslator.displayLines(for: cue, mode: subtitleDisplayMode)
+                VStack(spacing: 4) {
+                    Text(rendered.primary)
+                        .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: cueFontSize, fallbackDesign: .default).weight(.semibold))
+                        .foregroundStyle(cueInk.opacity(cueInkOpacity))
+                        .multilineTextAlignment(.center)
+                    if let secondary = rendered.secondary, !secondary.isEmpty {
+                        Text(secondary)
+                            .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: max(11, cueFontSize * 0.76), fallbackDesign: .default).weight(.regular))
+                            .foregroundStyle(cueInk.opacity(cueInkOpacity * 0.80))
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(
+                    cueBox.opacity(cueBoxOpacity),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .padding(.horizontal, 36)
+                .padding(.bottom, chrome ? 124 : 38)
+                .accessibilityLabel(rendered.secondary.map { "\(rendered.primary). \($0)" } ?? rendered.primary)
             }
         }
         .allowsHitTesting(false)
@@ -261,6 +283,15 @@ struct CinemaPlayerView: View {
                         .background(app.theme.filledAccentColor, in: Capsule())
                 }
                 Spacer(minLength: 6)
+                IconButton(
+                    systemName: "sparkles",
+                    tooltip: "AI Dịch phụ đề phim",
+                    isActive: subtitleTranslator.isTranslating || subtitleTranslator.translatedCount > 0,
+                    activeColor: Color(hex: "#7DD3FC")
+                ) {
+                    syncSubtitleTranslator()
+                    aiSubSheet = true
+                }
                 IconButton(systemName: "captions.bubble", tooltip: "Phụ đề & Đạn mạc") {
                     captionsOpen = true
                 }
@@ -285,6 +316,27 @@ struct CinemaPlayerView: View {
             .foregroundStyle(.white)
             .padding(.horizontal, EdgeDeadzone.margin)
             .padding(.top, 8)
+
+            if subtitleTranslator.isTranslating {
+                Button {
+                    aiSubSheet = true
+                } label: {
+                    HStack(spacing: 7) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(Color(hex: "#7DD3FC"))
+                        Text("AI đang dịch phụ đề \(subtitleTranslator.translatedCount)/\(subtitleTranslator.totalCueCount) câu…")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.66), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color(hex: "#7DD3FC").opacity(0.45), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 6)
+            }
 
             Spacer()
 
@@ -428,6 +480,62 @@ struct CinemaPlayerView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Phụ đề mềm & Đạn mạc")
                 .font(.headline)
+
+            // AI Movie Subtitle Translation Card
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AI Dịch phụ đề phim dài")
+                            .font(.subheadline.weight(.semibold))
+                        Text(
+                            activeCues.isEmpty
+                            ? "Nạp tệp .srt / .ass / .vtt để AI dịch giữ trọn bối cảnh phim"
+                            : (subtitleTranslator.translatedCount > 0
+                               ? "Đã dịch \(subtitleTranslator.translatedCount)/\(activeCues.count) câu (\(subtitleTranslator.targetLanguage.title))"
+                               : "Sẵn sàng dịch \(activeCues.count) câu — tự chia lô & lưu tiến độ")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                if !activeCues.isEmpty {
+                    Picker("Hiển thị phụ đề", selection: $subtitleDisplayMode) {
+                        ForEach(SubtitleDisplayMode.allCases) { m in
+                            Text(m.title).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Button {
+                    HapticTap.light()
+                    syncSubtitleTranslator()
+                    captionsOpen = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                        aiSubSheet = true
+                    }
+                } label: {
+                    Label(
+                        subtitleTranslator.isTranslating
+                        ? "Xem tiến độ dịch (\(subtitleTranslator.translatedCount)/\(activeCues.count))"
+                        : (subtitleTranslator.translatedCount > 0 && !subtitleTranslator.isComplete
+                           ? "Tiếp tục dịch AI & Chỉnh bối cảnh"
+                           : "Mở AI Dịch phụ đề & Bối cảnh phim"),
+                        systemImage: "sparkles"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentInkColor)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(app.theme.filledAccentColor)
+            }
+            .padding(14)
+            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -737,6 +845,357 @@ struct CinemaPlayerView: View {
         .presentationDetents([.medium, .large])
     }
 
+    // MARK: - AI Long-Movie Subtitle Translation Sheet (Context-Locked & Checkpoint-Resumable)
+
+    private var aiSubtitleSheet: some View {
+        let cuesList = activeCues
+        let recentPreviewCues: [SubtitleCue] = Array(
+            cuesList.filter { subtitleTranslator.translatedByCueID[$0.id]?.isEmpty == false }.suffix(4)
+        )
+
+        return NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    SheetFeedbackBanner()
+
+                    // 1. Progress & Resume Controls Card
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label("Tiến độ dịch phim", systemImage: "sparkles")
+                                .font(.headline)
+                            Spacer()
+                            Text("\(subtitleTranslator.translatedCount) / \(cuesList.count) câu")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+
+                        if cuesList.isEmpty {
+                            Text("Chưa có phụ đề nào được nạp cho phim này. Hãy nạp tệp .srt / .ass / .vtt hoặc tải từ OpenSubtitles trước.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 10) {
+                                Button {
+                                    aiSubSheet = false
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                                        showSubFilePicker = true
+                                    }
+                                } label: {
+                                    Label("Nạp .srt/.ass", systemImage: "doc.badge.plus")
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(app.theme.filledAccentColor)
+
+                                Button {
+                                    aiSubSheet = false
+                                    openSubQuery = activeItem.title
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                                        openSubSheet = true
+                                    }
+                                } label: {
+                                    Label("OpenSubtitles", systemImage: "text.magnifyingglass")
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        } else {
+                            ProgressView(value: subtitleTranslator.progressFraction)
+                                .tint(app.theme.filledAccentColor)
+
+                            if let status = subtitleTranslator.statusMessage, !status.isEmpty {
+                                Text(status)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            if let err = subtitleTranslator.lastError, !err.isEmpty {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+
+                            HStack(spacing: 10) {
+                                if subtitleTranslator.isTranslating {
+                                    Button {
+                                        HapticTap.light()
+                                        subtitleTranslator.pause()
+                                    } label: {
+                                        Label("Tạm dừng (đã lưu)", systemImage: "pause.fill")
+                                            .font(.subheadline.weight(.semibold))
+                                            .frame(maxWidth: .infinity, minHeight: 46)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.orange)
+                                } else {
+                                    Button {
+                                        HapticTap.medium()
+                                        app.syncActiveAIProviderToGateway()
+                                        syncSubtitleTranslator()
+                                        if subtitleDisplayMode == .original {
+                                            subtitleDisplayMode = .bilingual
+                                        }
+                                        subtitleTranslator.startOrResume(cues: cuesList, config: app.aiConfig)
+                                    } label: {
+                                        Label(
+                                            subtitleTranslator.isComplete
+                                            ? "Đã dịch đủ \(cuesList.count) câu"
+                                            : (subtitleTranslator.translatedCount > 0
+                                               ? "Tiếp tục dịch (còn \(subtitleTranslator.remainingCount) câu)"
+                                               : "Bắt đầu dịch toàn bộ phim"),
+                                            systemImage: subtitleTranslator.translatedCount > 0 ? "play.fill" : "sparkles"
+                                        )
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentInkColor)
+                                        .frame(maxWidth: .infinity, minHeight: 46)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(app.theme.filledAccentColor)
+                                    .disabled(subtitleTranslator.isComplete)
+                                }
+                            }
+
+                            Picker("Chế độ hiển thị", selection: $subtitleDisplayMode) {
+                                ForEach(SubtitleDisplayMode.allCases) { mode in
+                                    Text(mode.title).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                    }
+                    .padding(16)
+                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                    // 2. Target Language & Film Genre Presets
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Ngôn ngữ đích")
+                            .font(.subheadline.weight(.semibold))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(LyricTranslationLanguage.allCases) { lang in
+                                    let active = subtitleTranslator.targetLanguage == lang
+                                    Button {
+                                        HapticTap.selection()
+                                        subtitleTranslator.switchTargetLanguage(lang, cues: cuesList)
+                                    } label: {
+                                        Text(lang.title)
+                                            .font(.caption.weight(active ? .bold : .medium))
+                                            .foregroundStyle(active ? app.theme.filledAccentInkColor : .primary)
+                                            .padding(.horizontal, 14)
+                                            .frame(minHeight: 44)
+                                            .background(
+                                                active ? app.theme.filledAccentColor : Color.secondary.opacity(0.16),
+                                                in: Capsule()
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        Text("Thể loại phim (Khóa văn phong & xưng hô)")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.top, 4)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(FilmGenreLibrary.all) { genre in
+                                    let selected = subtitleTranslator.selectedGenreID == genre.id
+                                    Button {
+                                        HapticTap.selection()
+                                        subtitleTranslator.selectedGenreID = genre.id
+                                        subtitleTranslator.saveContextMetadata()
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: genre.symbol)
+                                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                                                Text(genre.name)
+                                                    .font(.caption.weight(.bold))
+                                                    .lineLimit(1)
+                                            }
+                                            Text(genre.summary)
+                                                .font(.caption2)
+                                                .opacity(selected ? 0.90 : 0.72)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                        .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                        .padding(12)
+                                        .frame(width: 196, alignment: .leading)
+                                        .background(
+                                            selected ? app.theme.filledAccentColor : Color.secondary.opacity(0.14),
+                                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Film Synopsis & Character Pronoun Glossary (Context Continuity Engine)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Bối cảnh phim & Tóm tắt cốt truyện")
+                            .font(.subheadline.weight(.semibold))
+                        TextField(
+                            "VD: Phim hành động năm 2049, nhân vật chính K là cảnh sát đi tìm sự thật…",
+                            text: Binding(
+                                get: { subtitleTranslator.synopsis },
+                                set: {
+                                    subtitleTranslator.synopsis = $0
+                                    subtitleTranslator.saveContextMetadata()
+                                }
+                            ),
+                            axis: .vertical
+                        )
+                        .lineLimit(2...5)
+                        .textFieldStyle(.roundedBorder)
+
+                        Text("Bảng nhân vật & xưng hô cố định")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.top, 4)
+
+                        HStack(spacing: 6) {
+                            TextField("Tên gốc", text: $newGlossaryOrig)
+                                .textFieldStyle(.roundedBorder)
+                            TextField("Tên dịch", text: $newGlossaryTrans)
+                                .textFieldStyle(.roundedBorder)
+                            TextField("Xưng hô", text: $newGlossaryPronoun)
+                                .textFieldStyle(.roundedBorder)
+                            Button {
+                                HapticTap.light()
+                                subtitleTranslator.addGlossaryEntry(
+                                    original: newGlossaryOrig,
+                                    translated: newGlossaryTrans,
+                                    pronoun: newGlossaryPronoun
+                                )
+                                newGlossaryOrig = ""
+                                newGlossaryTrans = ""
+                                newGlossaryPronoun = ""
+                            } label: {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(newGlossaryOrig.trimmingCharacters(in: .whitespaces).isEmpty || newGlossaryTrans.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .accessibilityLabel("Thêm nhân vật vào bảng xưng hô")
+                        }
+
+                        if !subtitleTranslator.glossaryEntries.isEmpty {
+                            VStack(spacing: 6) {
+                                ForEach(subtitleTranslator.glossaryEntries) { entry in
+                                    HStack(spacing: 8) {
+                                        Text("\(entry.original) → \(entry.translated)")
+                                            .font(.caption.weight(.semibold))
+                                        if !entry.pronoun.isEmpty {
+                                            Text("[\(entry.pronoun)]")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                        }
+                                        Spacer()
+                                        Button {
+                                            subtitleTranslator.removeGlossaryEntry(entry)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 44, height: 44)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("Xóa \(entry.original)")
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 4)
+                                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                            }
+                        }
+
+                        Text("Cơ chế chống ngắt phiên & giữ mạch phim dài: Meine tự cắt phụ đề theo khoảng nghỉ chuyển cảnh (~24 câu/lô), lưu tiến độ xuống bộ nhớ ngay sau từng lô và tự động nối kèm 6 câu thoại liền kề + mốc các cảnh trước để xưng hô không bao giờ bị trôi dù phải dừng giữa chừng.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    // 4. Live Preview & SRT Export
+                    if !recentPreviewCues.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Bản dịch mới nhất")
+                                .font(.subheadline.weight(.semibold))
+                            ForEach(recentPreviewCues) { cue in
+                                let translated = subtitleTranslator.translatedByCueID[cue.id] ?? ""
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("\(TimeCodes.format(cue.start)) · \(translated)")
+                                        .font(.caption.weight(.semibold))
+                                    Text(cue.text)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                HapticTap.light()
+                                let exportMode: SubtitleDisplayMode = subtitleDisplayMode == .original ? .translated : subtitleDisplayMode
+                                if let url = SRTExporter.writeTemporarySRT(
+                                    title: activeItem.title,
+                                    cues: cuesList,
+                                    translatedByCueID: subtitleTranslator.translatedByCueID,
+                                    mode: exportMode
+                                ) {
+                                    exportSRTURL = url
+                                    showExportSRT = true
+                                }
+                            } label: {
+                                Label("Xuất tệp .srt", systemImage: "square.and.arrow.up")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button(role: .destructive) {
+                                HapticTap.light()
+                                subtitleTranslator.clearSavedTranslations(cues: cuesList)
+                            } label: {
+                                Label("Xóa bản dịch", systemImage: "trash")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .navigationTitle("AI Dịch Phụ Đề Phim")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { aiSubSheet = false }
+                }
+            }
+            .sheet(isPresented: $showExportSRT) {
+                if let url = exportSRTURL {
+                    ShareSheet(items: [url])
+                }
+            }
+        }
+        .presentationDetents([.large])
+    }
+
     // MARK: - Gestures (True 24pt Edge Passthrough + >60° Vertical Lock + Non-Cumulative Drag)
 
     private func gestureCatcher(in size: CGSize) -> some View {
@@ -840,9 +1299,15 @@ struct CinemaPlayerView: View {
         return rows.indices.contains(next) ? rows[next] : nil
     }
 
+    private func syncSubtitleTranslator() {
+        let key = "\(sourceID.rawValue)::\(activeItem.id)"
+        subtitleTranslator.bind(mediaKey: key, movieTitle: activeItem.title, cues: activeCues)
+    }
+
     private func boot(for target: CatalogItem) {
         cues = SubtitleParser.parse(target.subtitles ?? "")
         importedCues = []
+        syncSubtitleTranslator()
         length = target.duration ?? 0
         if cues.isEmpty, let subRaw = target.subtitleURL, let subURL = MediaLocator.url(for: subRaw) {
             let targetID = target.id
@@ -851,6 +1316,7 @@ struct CinemaPlayerView: View {
                     let parsed = SubtitleParser.parse(decoded)
                     if !parsed.isEmpty && activeItem.id == targetID {
                         cues = parsed
+                        syncSubtitleTranslator()
                     }
                 }
             }
@@ -1100,13 +1566,14 @@ struct CinemaPlayerView: View {
     private func downloadSubtitle(_ hit: OpenSubtitleHit) async {
         guard let url = hit.downloadURL,
               let (data, _) = try? await URLSession.shared.data(from: url),
-              let raw = String(data: data, encoding: .utf8) else {
+              let raw = TextEncodingDecoder.decode(data) else {
             app.showHUD("Không tải được phụ đề trực tiếp; thử dán hoặc nạp tệp .srt")
             return
         }
         let parsed = SubtitleParser.parse(raw)
         if !parsed.isEmpty {
             importedCues = parsed
+            syncSubtitleTranslator()
             openSubSheet = false
             app.showHUD("Đã nạp \(parsed.count) dòng phụ đề")
         }
@@ -1115,7 +1582,8 @@ struct CinemaPlayerView: View {
     private func loadSubtitleFile(_ url: URL) {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+        guard let data = try? Data(contentsOf: url),
+              let text = TextEncodingDecoder.decode(data) else {
             app.showHUD("Không đọc được tệp phụ đề")
             return
         }
@@ -1125,6 +1593,7 @@ struct CinemaPlayerView: View {
             return
         }
         importedCues = parsed
+        syncSubtitleTranslator()
         app.showHUD("Đã nạp \(parsed.count) dòng phụ đề")
     }
 
@@ -1139,6 +1608,7 @@ struct CinemaPlayerView: View {
             return
         }
         importedCues = parsed
+        syncSubtitleTranslator()
         openSubSheet = false
         app.showHUD("Đã nạp \(parsed.count) dòng phụ đề")
     }

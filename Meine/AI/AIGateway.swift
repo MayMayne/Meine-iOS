@@ -377,28 +377,37 @@ enum AIRequestBuilder {
     }
 
     static func splitTranslated(_ text: String, expected: Int) -> [String] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = stripCodeFences(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard expected > 0 else { return [] }
         if expected == 1 {
             return [stripIndexPrefix(trimmed)]
         }
 
-        // First try matching explicit [i] anchors so multi-line translated paragraphs stay intact
+        // First try matching explicit [i] anchors so multi-line segments & partial responses NEVER shift indices!
         let anchorPattern = #"(?m)^\[(\d+)\]\s*"#
         if let regex = try? NSRegularExpression(pattern: anchorPattern) {
             let ns = trimmed as NSString
             let matches = regex.matches(in: trimmed, range: NSRange(location: 0, length: ns.length))
-            if matches.count == expected {
-                var parsed: [String] = []
-                parsed.reserveCapacity(expected)
+            if !matches.isEmpty {
+                var slotted = Array(repeating: "", count: expected)
+                var validCount = 0
                 for (i, match) in matches.enumerated() {
+                    let numRange = match.range(at: 1)
+                    guard numRange.location != NSNotFound,
+                          let idx = Int(ns.substring(with: numRange)),
+                          idx >= 0, idx < expected else { continue }
                     let start = match.range.location + match.range.length
                     let end = i + 1 < matches.count ? matches[i + 1].range.location : ns.length
                     let chunk = ns.substring(with: NSRange(location: start, length: max(0, end - start)))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    parsed.append(chunk)
+                    if !chunk.isEmpty {
+                        slotted[idx] = chunk
+                        validCount += 1
+                    }
                 }
-                return parsed
+                if validCount > 0 {
+                    return slotted
+                }
             }
         }
 
@@ -415,6 +424,19 @@ enum AIRequestBuilder {
             lines = head + [tail]
         }
         return lines.map(stripIndexPrefix)
+    }
+
+    private static func stripCodeFences(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("```") {
+            if let nl = s.firstIndex(of: "\n") {
+                s = String(s[s.index(after: nl)...])
+            }
+            if s.hasSuffix("```") {
+                s = String(s.dropLast(3))
+            }
+        }
+        return s
     }
 
     private static func stripIndexPrefix(_ line: String) -> String {

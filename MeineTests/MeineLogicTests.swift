@@ -1425,7 +1425,7 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testPlayerCustomArtStoreAndRingBufferExactDuration() throws {
-        XCTAssertEqual(LyricDisplayStyle.allCases.count, 2)
+        XCTAssertEqual(LyricDisplayStyle.allCases.count, 6)
         XCTAssertEqual(AudioEffectPalette.allCases.count, 6)
 
         // 1) Custom per-track cover persistence round-trip
@@ -1676,7 +1676,212 @@ final class MeineLogicTests: XCTestCase {
             XCTFail("SampleCatalog must define a valid SDUI home layout")
         }
     }
+
+    func testV28LyricDisplayStyleSixModesAndBackwardDecoding() throws {
+        XCTAssertEqual(LyricDisplayStyle.allCases.count, 6)
+        for style in LyricDisplayStyle.allCases {
+            XCTAssertFalse(style.title.isEmpty)
+            XCTAssertFalse(style.symbol.isEmpty)
+            XCTAssertFalse(style.detailDescription.isEmpty)
+        }
+        let legacyStandard = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""standard""#.utf8))
+        XCTAssertEqual(legacyStandard, .standard)
+        let legacyFull = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""fullScreenFlow""#.utf8))
+        XCTAssertEqual(legacyFull, .fullScreenFlow)
+        let karaoke = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""karaokeSweep""#.utf8))
+        XCTAssertEqual(karaoke, .karaokeSweep)
+        let unknown = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""futureStyle""#.utf8))
+        XCTAssertEqual(unknown, .standard)
+    }
+
+    func testV28SubtitleBatchPlannerSceneSplitCharCapAndResumeSkip() {
+        // 1) Scene gap split after minSceneSplit (>= maxCues/2 = 4) when gap >= 2.5s
+        var cues: [SubtitleCue] = []
+        for i in 0..<10 {
+            let start: Double = i < 5 ? Double(i) * 2.0 : 20.0 + Double(i - 5) * 2.0
+            cues.append(SubtitleCue(id: i, start: start, end: start + 1.5, text: "Line \(i) dialogue"))
+        }
+        let sceneBatches = SubtitleBatchPlanner.plan(cues: cues, excluding: [], maxCues: 8, maxChars: 2000, sceneGapSeconds: 2.5)
+        XCTAssertEqual(sceneBatches.count, 2, "Must cut cleanly at 10.5s scene break between cue 4 and cue 5")
+        XCTAssertEqual(sceneBatches[0].cues.map(\.id), [0, 1, 2, 3, 4])
+        XCTAssertEqual(sceneBatches[1].cues.map(\.id), [5, 6, 7, 8, 9])
+
+        // 2) Resume skips already-translated cues cleanly
+        let resumed = SubtitleBatchPlanner.plan(cues: cues, excluding: [0, 1, 2, 3, 4, 5], maxCues: 8, maxChars: 2000)
+        XCTAssertEqual(resumed.count, 1)
+        XCTAssertEqual(resumed[0].cues.map(\.id), [6, 7, 8, 9])
+
+        // 3) Strict character budget cap
+        let longCues = (0..<6).map { i in
+            SubtitleCue(id: i, start: Double(i) * 2, end: Double(i) * 2 + 1.5, text: String(repeating: "A", count: 80))
+        }
+        let charBatches = SubtitleBatchPlanner.plan(cues: longCues, excluding: [], maxCues: 24, maxChars: 200)
+        XCTAssertGreaterThanOrEqual(charBatches.count, 3)
+        for batch in charBatches {
+            XCTAssertLessThanOrEqual(batch.cues.count, 2)
+        }
+    }
+
+    func testV28SubtitleContextMemoryAndSRTExporterAndCheckpointStore() throws {
+        XCTAssertEqual(FilmGenreLibrary.all.count, 8)
+        let genre = FilmGenreLibrary.template(id: "anime")
+        XCTAssertEqual(genre.id, "anime")
+
+        let ctx = SubtitleContextMemory.buildStoryContext(
+            movieTitle: "Spirited Journey",
+            genre: genre,
+            synopsis: "Cô bé Chihiro lạc vào thế giới linh hồn.",
+            glossaryEntries: [GlossaryEntry(original: "Haku", translated: "Haku", pronoun: "Cậu/Mình")],
+            targetLanguage: .vi
+        )
+        XCTAssertTrue(ctx.storySynopsis.contains("Spirited Journey"))
+        XCTAssertEqual(ctx.glossaryEntries.count, 1)
+
+        // Dual rolling context window: 12 prior cues -> includes BOTH earlier macro anchors AND last 6 micro lines!
+        let cues = (0..<14).map { i in
+            SubtitleCue(id: i, start: Double(i * 10), end: Double(i * 10 + 4), text: "English cue \(i)")
+        }
+        var translated: [Int: String] = [:]
+        for i in 0..<12 {
+            translated[i] = "Câu Việt \(i)"
+        }
+        let rolling = try XCTUnwrap(
+            SubtitleContextMemory.buildRollingPreviousContext(allCues: cues, translatedByCueID: translated, beforeCueID: 12)
+        )
+        XCTAssertTrue(rolling.contains("MỐC NGỮ CẢNH"), "Must include macro earlier scene anchors for long movies")
+        XCTAssertTrue(rolling.contains("LỜI THOẠI LIỀN KỀ"), "Must include micro window of immediate preceding cues")
+        XCTAssertTrue(rolling.contains("Câu Việt 11"))
+        XCTAssertTrue(rolling.contains("Câu Việt 6"))
+
+        // SRTExporter timestamps & bilingual mode
+        XCTAssertEqual(SRTExporter.formatTimestamp(3661.25), "01:01:01,250")
+        let srtBilingual = SRTExporter.export(cues: Array(cues.prefix(2)), translatedByCueID: [0: "Xin chào"], mode: .bilingual)
+        XCTAssertTrue(srtBilingual.contains("00:00:00,000 --> 00:00:04,000"))
+        XCTAssertTrue(srtBilingual.contains("Xin chào\nEnglish cue 0"))
+        XCTAssertTrue(srtBilingual.contains("English cue 1"))
+
+        // Atomic disk checkpoint round-trip
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-sub-cp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SubtitleTranslationStore(directory: tmpDir)
+        let fp = SubtitleBatchPlanner.fingerprint(for: cues)
+        let cp = SubtitleTranslationCheckpoint(
+            mediaKey: "src::movie1",
+            subtitleFingerprint: fp,
+            targetLanguage: .vi,
+            genreID: "anime",
+            synopsis: "Test synopsis",
+            glossaryEntries: [GlossaryEntry(original: "K", translated: "K", pronoun: "Tôi")],
+            translatedByCueID: [0: "Câu 0", 1: "Câu 1"],
+            updatedAt: Date()
+        )
+        store.save(cp)
+        let loaded = store.load(mediaKey: "src::movie1", subtitleFingerprint: fp, targetLanguage: .vi)
+        XCTAssertEqual(loaded?.translatedByCueID, [0: "Câu 0", 1: "Câu 1"])
+        XCTAssertEqual(loaded?.genreID, "anime")
+        store.clear(mediaKey: "src::movie1", subtitleFingerprint: fp, targetLanguage: .vi)
+        XCTAssertNil(store.load(mediaKey: "src::movie1", subtitleFingerprint: fp, targetLanguage: .vi))
+    }
+
+    func testV28AIGatewaySplitTranslatedPartialAnchorAlignmentAndFences() {
+        let fencedPartial = """
+        ```
+        [0] Dòng một
+        [1] Dòng hai
+        [3] Dòng bốn
+        ```
+        """
+        let result = AIRequestBuilder.splitTranslated(fencedPartial, expected: 4)
+        XCTAssertEqual(result.count, 4)
+        XCTAssertEqual(result[0], "Dòng một")
+        XCTAssertEqual(result[1], "Dòng hai")
+        XCTAssertEqual(result[2], "", "Missing [2] must remain empty rather than shifting [3] into slot 2")
+        XCTAssertEqual(result[3], "Dòng bốn")
+    }
+
+    @MainActor
+    func testV28MovieSubtitleTranslatorResilientResumeAndStrict429Transparency() async throws {
+        actor MockSubtitleTransport {
+            var callCount = 0
+            var failSecondCallWith429 = true
+            var capturedBodies: [String] = []
+
+            func setFail429(_ flag: Bool) { failSecondCallWith429 = flag }
+
+            func handle(_ request: URLRequest) -> (Int, Data) {
+                callCount += 1
+                let bodyStr = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                capturedBodies.append(bodyStr)
+                if failSecondCallWith429 && callCount == 2 {
+                    return (429, Data("rate limited".utf8))
+                }
+                let content: String
+                if callCount == 1 {
+                    content = "[0] Xin chào\n[1] Bạn khỏe không\n[2] Tôi ổn\n[3] Đi thôi nào"
+                } else {
+                    content = "[0] Cảnh tiếp theo\n[1] Trời sắp mưa rồi\n[2] Vào trong đi\n[3] Kết thúc tốt đẹp"
+                }
+                let escaped = content.replacingOccurrences(of: "\n", with: "\\n")
+                let json = #"{"choices":[{"message":{"content":"\#(escaped)"}}]}"#
+                return (200, Data(json.utf8))
+            }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-sub-live-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SubtitleTranslationStore(directory: tmpDir)
+        let client = AIGatewayClient()
+        let mock = MockSubtitleTransport()
+        let cfg = AIGatewayConfig(provider: .openAICompatible, baseURL: "https://primary.example", model: "gpt-4o-mini", apiKey: "test-key")
+        await client.setConfig(cfg)
+        await client.setTransport { req in
+            await mock.handle(req)
+        }
+
+        let cues = (0..<8).map { i in
+            SubtitleCue(id: i, start: Double(i * 3), end: Double(i * 3 + 2), text: "Original dialogue \(i)")
+        }
+
+        // Phase 1: Batch 1 succeeds (cues 0..3), Batch 2 hits HTTP 429 -> MUST halt immediately and save checkpoint!
+        let firstTranslator = MovieSubtitleTranslator(store: store, client: client)
+        firstTranslator.bind(mediaKey: "src::long-film", movieTitle: "Long Film", cues: cues)
+        firstTranslator.synopsis = "Phim viễn tưởng tương lai"
+        firstTranslator.addGlossaryEntry(original: "Aria", translated: "Aria", pronoun: "Cô/Tôi")
+        firstTranslator.startOrResume(cues: cues, config: cfg, maxCuesPerBatch: 4, maxCharsPerBatch: 2000)
+        await firstTranslator.waitUntilFinished()
+
+        XCTAssertEqual(firstTranslator.translatedCount, 4, "Batch 1 cues must survive HTTP 429 on batch 2")
+        XCTAssertEqual(firstTranslator.translatedByCueID[0], "Xin chào")
+        XCTAssertEqual(firstTranslator.translatedByCueID[3], "Đi thôi nào")
+        XCTAssertTrue(firstTranslator.lastError?.contains("429") == true, "Must surface transparent HTTP 429 error")
+        let hostsAfter429 = await client.hostsTouched()
+        XCTAssertEqual(hostsAfter429, ["primary.example", "primary.example"], "Must NEVER silently fallback to a second host on HTTP 429")
+
+        // Phase 2: Fresh MovieSubtitleTranslator simulates reopening the movie after interruption -> restores 4/8 cues & resumes cleanly with rolling context!
+        await mock.setFail429(false)
+        let resumedTranslator = MovieSubtitleTranslator(store: store, client: client)
+        resumedTranslator.bind(mediaKey: "src::long-film", movieTitle: "Long Film", cues: cues)
+        XCTAssertEqual(resumedTranslator.translatedCount, 4, "Must restore persisted checkpoint from disk on reopen")
+        XCTAssertEqual(resumedTranslator.synopsis, "Phim viễn tưởng tương lai")
+        XCTAssertEqual(resumedTranslator.glossaryEntries.first?.original, "Aria")
+
+        resumedTranslator.startOrResume(cues: cues, config: cfg, maxCuesPerBatch: 4, maxCharsPerBatch: 2000)
+        await resumedTranslator.waitUntilFinished()
+
+        XCTAssertTrue(resumedTranslator.isComplete)
+        XCTAssertEqual(resumedTranslator.translatedCount, 8)
+        XCTAssertEqual(resumedTranslator.translatedByCueID[4], "Cảnh tiếp theo")
+        XCTAssertEqual(resumedTranslator.translatedByCueID[7], "Kết thúc tốt đẹp")
+
+        // Verify resumed batch payload carried prior dialogue continuity ("Đi thôi nào") + synopsis + glossary!
+        let bodies = await mock.capturedBodies
+        let resumedBody = try XCTUnwrap(bodies.last)
+        XCTAssertTrue(resumedBody.contains("Đi thôi nào"), "Resumed batch must carry prior translated dialogue for context continuity")
+        XCTAssertTrue(resumedBody.contains("Phim viễn tưởng tương lai"), "Resumed batch must preserve film synopsis")
+        XCTAssertTrue(resumedBody.contains("Aria"), "Resumed batch must preserve character glossary")
+    }
 }
+
 
 
 

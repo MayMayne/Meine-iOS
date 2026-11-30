@@ -5,6 +5,7 @@ struct MangaReaderView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let sourceID: SourceID
     let item: CatalogItem
@@ -14,6 +15,8 @@ struct MangaReaderView: View {
     @State private var mode: ReadingMode = .webtoon
     @State private var zonePreset: TapZonePreset = .kindle
     @State private var pageIndex = 0
+    @State private var pageScrubPreview: Int?
+    @State private var webtoonJumpID: Int?
     @State private var webtoonOffset: CGFloat = 0
     @State private var scrollPosition = ScrollPosition(edge: .top)
     @State private var webtoonGap: Double = 0
@@ -109,6 +112,27 @@ struct MangaReaderView: View {
                 if chromeVisible {
                     chrome(safeInsets: insets)
                         .transition(.opacity)
+                } else {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Text("\(min(pageIndex + 1, pageCount)) / \(pageCount)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.black.opacity(0.62))
+                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7))
+                                )
+                                .padding(.trailing, 14)
+                                .padding(.bottom, max(insets.bottom, 10) + 6)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
 
                 if let stopMinutes, autoscroll {
@@ -174,24 +198,36 @@ struct MangaReaderView: View {
 
     private func webtoonStage(size: CGSize) -> some View {
         let contentWidth = max(120, size.width - CGFloat(horizontalPadding * 2))
-        return ScrollView(.vertical, showsIndicators: false) {
-            LazyVStack(spacing: webtoonGap) {
-                ForEach(0..<pageCount, id: \.self) { index in
-                    pageSlot(index: index, width: contentWidth, height: nil)
-                        .onAppear {
-                            pageIndex = index
-                            Task { await ringCache.updateWindow(around: index, autoCrop: autoCrop) }
-                        }
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(spacing: webtoonGap) {
+                    ForEach(0..<pageCount, id: \.self) { index in
+                        pageSlot(index: index, width: contentWidth, height: nil)
+                            .id(index)
+                            .onAppear {
+                                if pageScrubPreview == nil {
+                                    pageIndex = index
+                                }
+                                Task { await ringCache.updateWindow(around: index, autoCrop: autoCrop) }
+                            }
+                    }
                 }
+                .padding(.horizontal, horizontalPadding)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, horizontalPadding)
-            .frame(maxWidth: .infinity)
-        }
-        .scrollPosition($scrollPosition)
-        .onScrollGeometryChange(for: CGFloat.self) { geo in
-            geo.contentOffset.y
-        } action: { _, newY in
-            webtoonOffset = max(0, newY)
+            .scrollPosition($scrollPosition)
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentOffset.y
+            } action: { _, newY in
+                webtoonOffset = max(0, newY)
+            }
+            .onChange(of: webtoonJumpID) { _, target in
+                guard let target else { return }
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.22)) {
+                    proxy.scrollTo(target, anchor: .top)
+                }
+                webtoonJumpID = nil
+            }
         }
     }
 
@@ -302,77 +338,239 @@ struct MangaReaderView: View {
         pageIndex = min(max(pageIndex + delta * strideStep, 0), max(pageCount - 1, 0))
     }
 
-    // MARK: - Safe-Area Aware Floating Liquid Glass Chrome
+    // MARK: - High-Contrast Safe-Area Aware Floating Reader HUD
+
+    private var readingModeShortLabel: String {
+        switch mode {
+        case .webtoon: return "Webtoon"
+        case .singleVertical: return "Cuộn dọc"
+        case .singleHorizontalLTR: return "Trái → Phải"
+        case .singleHorizontalRTL: return "Manga RTL"
+        case .dualPage: return "Trang đôi"
+        }
+    }
+
+    private func jumpToPage(_ target: Int) {
+        let clamped = min(max(target, 0), max(pageCount - 1, 0))
+        pageIndex = clamped
+        if mode == .webtoon {
+            webtoonJumpID = clamped
+        }
+    }
 
     private func chrome(safeInsets: EdgeInsets) -> some View {
-        VStack {
-            HStack(spacing: 4) {
-                IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
-                    persist()
-                    dismiss()
-                }
-                Spacer(minLength: 4)
-                Text("\(min(pageIndex + 1, pageCount)) / \(pageCount)")
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(app.theme.hsbInkColor)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(app.theme.primaryColor.opacity(0.24), in: Capsule())
-                    .accessibilityLabel("Trang \(min(pageIndex + 1, pageCount)) trên \(pageCount)")
-                Spacer(minLength: 4)
-                IconButton(systemName: "rectangle.split.2x1", tooltip: "Chế độ đọc & Màu HSB") {
-                    modeDrawer = true
-                }
-                IconButton(systemName: "hand.tap", tooltip: "Bản đồ vùng chạm") {
-                    zoneDrawer = true
-                }
-            }
-            .foregroundStyle(app.theme.hsbInkColor)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
-            .padding(.horizontal, 16)
-            .padding(.top, max(safeInsets.top, 12) + 4)
+        let activeCyan = Color(hex: "#7DD3FC")
+        let hudSurface = Color(hex: "#0D1018").opacity(0.88)
+        let hudStroke = Color.white.opacity(0.24)
+        let shownPage = pageScrubPreview ?? min(pageIndex, max(pageCount - 1, 0))
+        let hasActiveFilter = smartInvert || enhanceUnsharp || autoCrop
+        let statusBarScrim = app.theme.hsbInk == .light ? Color.black.opacity(0.50) : Color.white.opacity(0.36)
 
-            Spacer()
+        return ZStack {
+            // Polarity-aware subtle status bar scrim + bottom depth scrim
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [statusBarScrim, statusBarScrim.opacity(0.25), .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: max(safeInsets.top, 20) + 18)
 
-            HStack(spacing: 6) {
-                IconButton(
-                    systemName: "crop",
-                    tooltip: "Bộ lọc Metal & Cắt viền",
-                    isActive: smartInvert || enhanceUnsharp || autoCrop
-                ) {
-                    filterDrawer = true
-                }
-                IconButton(
-                    systemName: "timer",
-                    tooltip: "Tự cuộn & Hẹn giờ tắt",
-                    isActive: autoscroll
-                ) {
-                    scrollDrawer = true
-                }
                 Spacer()
-                if item.localArchivePath != nil {
-                    Image(systemName: "doc.zipper")
-                        .font(.caption)
-                        .foregroundStyle(app.theme.activeColor)
-                        .accessibilityLabel("Đọc stream không giải nén")
-                }
-                IconButton(
-                    systemName: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
-                    tooltip: "Thư viện riêng",
-                    isActive: app.inVault(sourceID: sourceID, item: item)
-                ) {
-                    app.toggleVault(sourceID: sourceID, item: item)
-                }
+
+                LinearGradient(
+                    colors: [.clear, Color.black.opacity(0.18), Color.black.opacity(0.42)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: max(safeInsets.bottom, 20) + 128)
             }
-            .foregroundStyle(app.theme.hsbInkColor)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-            .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
-            .padding(.horizontal, 16)
-            .padding(.bottom, max(safeInsets.bottom, 12) + 4)
+            .allowsHitTesting(false)
+
+            VStack(spacing: 0) {
+                // TOP READER HUD BAR
+                HStack(spacing: 6) {
+                    IconButton(
+                        systemName: "chevron.backward",
+                        tooltip: "Quay lại",
+                        hierarchical: false,
+                        activeColor: activeCyan
+                    ) {
+                        persist()
+                        dismiss()
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text("Trang \(min(shownPage + 1, pageCount)) / \(pageCount)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Color.white.opacity(0.80))
+                            .accessibilityLabel("Trang \(min(shownPage + 1, pageCount)) trên \(pageCount)")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    IconButton(
+                        systemName: "rectangle.split.2x1",
+                        tooltip: "Chế độ đọc & Màu HSB",
+                        hierarchical: false,
+                        activeColor: activeCyan
+                    ) {
+                        modeDrawer = true
+                    }
+                    IconButton(
+                        systemName: "hand.tap",
+                        tooltip: "Bản đồ vùng chạm",
+                        hierarchical: false,
+                        activeColor: activeCyan
+                    ) {
+                        zoneDrawer = true
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(hudSurface)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(hudStroke, lineWidth: 0.9))
+                )
+                .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+                .padding(.horizontal, 14)
+                .padding(.top, max(safeInsets.top, 12) + 6)
+
+                Spacer()
+
+                // BOTTOM READER HUD BAR (Interactive Scrubber + High-Contrast Tool Row)
+                VStack(spacing: 6) {
+                    if pageCount > 1 {
+                        HStack(spacing: 10) {
+                            Text("\(min(shownPage + 1, pageCount))")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(minWidth: 26, alignment: .leading)
+
+                            Slider(
+                                value: Binding(
+                                    get: { Double(shownPage) },
+                                    set: { val in
+                                        let idx = Int(val.rounded())
+                                        if idx != pageScrubPreview {
+                                            pageScrubPreview = idx
+                                        }
+                                    }
+                                ),
+                                in: 0...Double(max(pageCount - 1, 1)),
+                                step: 1,
+                                onEditingChanged: { editing in
+                                    if !editing, let target = pageScrubPreview {
+                                        HapticTap.selection()
+                                        jumpToPage(target)
+                                        pageScrubPreview = nil
+                                    }
+                                }
+                            )
+                            .tint(activeCyan)
+                            .accessibilityLabel("Thanh chuyển nhanh trang truyện")
+
+                            Text("\(pageCount)")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.white.opacity(0.74))
+                                .frame(minWidth: 26, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                    }
+
+                    HStack(spacing: 4) {
+                        IconButton(
+                            systemName: "crop",
+                            tooltip: "Bộ lọc Metal & Cắt viền",
+                            isActive: hasActiveFilter,
+                            hierarchical: false,
+                            activeColor: activeCyan
+                        ) {
+                            filterDrawer = true
+                        }
+                        IconButton(
+                            systemName: "timer",
+                            tooltip: "Tự cuộn & Hẹn giờ tắt",
+                            isActive: autoscroll,
+                            hierarchical: false,
+                            activeColor: activeCyan
+                        ) {
+                            scrollDrawer = true
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            HapticTap.light()
+                            modeDrawer = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: mode.symbol)
+                                    .font(.caption.weight(.semibold))
+                                Text(readingModeShortLabel)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.14))
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.7))
+                            )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Đổi chế độ đọc: \(mode.accessibilityName)")
+
+                        Spacer(minLength: 4)
+
+                        if item.localArchivePath != nil {
+                            Image(systemName: "doc.zipper")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(activeCyan)
+                                .padding(.trailing, 2)
+                                .accessibilityLabel("Đọc stream không giải nén")
+                        }
+                        IconButton(
+                            systemName: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
+                            tooltip: "Thư viện riêng",
+                            isActive: app.inVault(sourceID: sourceID, item: item),
+                            hierarchical: false,
+                            activeColor: activeCyan
+                        ) {
+                            app.toggleVault(sourceID: sourceID, item: item)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 4)
+                    .padding(.top, pageCount > 1 ? 0 : 4)
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(hudSurface)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                .strokeBorder(hudStroke, lineWidth: 0.9)
+                        )
+                )
+                .shadow(color: .black.opacity(0.45), radius: 16, y: 6)
+                .padding(.horizontal, 14)
+                .padding(.bottom, max(safeInsets.bottom, 12) + 4)
+            }
         }
+        // Force dark color scheme strictly on floating reader HUD so IconButton .primary ink is ALWAYS crisp white
+        .environment(\.colorScheme, .dark)
+        .foregroundStyle(.white)
     }
 
     private func timerBadge(minutes: Int, safeTop: CGFloat) -> some View {

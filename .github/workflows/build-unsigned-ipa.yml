@@ -147,19 +147,61 @@ jobs:
           mkdir -p "$RUNNER_TEMP/export/Payload"
           cp -R "$RUNNER_TEMP/Meine.xcarchive/Products/Applications/"*.app "$RUNNER_TEMP/export/Payload/"
           APP_DIR=$(find "$RUNNER_TEMP/export/Payload" -maxdepth 1 -name "*.app" | head -n 1)
-          echo "App bundle: $APP_DIR"
-          ls -la "$APP_DIR"
+          echo "=== App bundle BEFORE IPA optimization ==="
+          du -sh "$APP_DIR"
+          ls -lh "$APP_DIR"
           if [ -d "$APP_DIR/Frameworks" ]; then
-            echo "Embedded Frameworks:"
+            echo "Embedded Frameworks (before):"
+            find "$APP_DIR/Frameworks" -maxdepth 3 -ls
+          fi
+
+          # 1. Strip unused simulator/non-arm64 slices & debug/local symbols safely
+          if [ -f "$APP_DIR/Meine" ]; then
+            echo "Meine archs: $(lipo -info "$APP_DIR/Meine" 2>&1 || true)"
+            strip -u -r "$APP_DIR/Meine" 2>/dev/null || strip -x "$APP_DIR/Meine" 2>/dev/null || true
+          fi
+
+          if [ -d "$APP_DIR/Frameworks" ]; then
+            # Remove developer-only headers, modulemaps, bitcode symbol maps & dSYMs inside embedded frameworks
+            find "$APP_DIR/Frameworks" -type d \( -name "Headers" -o -name "PrivateHeaders" -o -name "Modules" -o -name "*.dSYM" \) -exec rm -rf {} + 2>/dev/null || true
+            find "$APP_DIR/Frameworks" -type f \( -name "*.bcsymbolmap" -o -name "*.modulemap" -o -name ".DS_Store" \) -delete 2>/dev/null || true
+
+            for fw in "$APP_DIR/Frameworks/"*.framework; do
+              [ -d "$fw" ] || continue
+              fw_name=$(basename "$fw" .framework)
+              fw_bin="$fw/$fw_name"
+              if [ -f "$fw_bin" ]; then
+                archs=$(lipo -archs "$fw_bin" 2>/dev/null || echo "")
+                echo "Framework $fw_name archs: $archs"
+                if echo "$archs" | grep -q "arm64" && [ "$(echo "$archs" | wc -w | tr -d ' ')" -gt 1 ]; then
+                  lipo "$fw_bin" -thin arm64 -output "${fw_bin}.arm64" && mv "${fw_bin}.arm64" "$fw_bin"
+                fi
+                # Safe dynamic framework strip: strips debug (-S) & local (-x) symbols while keeping all exported globals
+                strip -S -x "$fw_bin" 2>/dev/null || true
+              fi
+            done
+          fi
+
+          # Remove macOS finder metadata junk
+          find "$APP_DIR" -name ".DS_Store" -delete 2>/dev/null || true
+
+          echo "=== App bundle AFTER IPA optimization ==="
+          du -sh "$APP_DIR"
+          ls -lh "$APP_DIR"
+          if [ -d "$APP_DIR/Frameworks" ]; then
             ls -lh "$APP_DIR/Frameworks"
           fi
           if [ -f "$APP_DIR/default.metallib" ]; then
             echo "Metal shader library verified: $APP_DIR/default.metallib"
+          else
+            echo "ERROR: default.metallib missing!" >&2
+            exit 1
           fi
+
           cd "$RUNNER_TEMP/export"
-          zip -qry Meine-v2-unsigned.ipa Payload
+          zip -qry9 Meine-v2-unsigned.ipa Payload
           ls -lh Meine-v2-unsigned.ipa
-          unzip -l Meine-v2-unsigned.ipa | head -30
+          unzip -l Meine-v2-unsigned.ipa | head -35
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4

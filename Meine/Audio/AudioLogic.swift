@@ -425,13 +425,27 @@ enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
 enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case standard
     case fullScreenFlow
+    case karaokeSweep
+    case centerSpotlight
+    case editorialWave
+    case bilingualFocus
 
     var id: String { rawValue }
 
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = LyricDisplayStyle(rawValue: raw) ?? .standard
+    }
+
     var title: String {
         switch self {
-        case .standard: return "Bình thường"
+        case .standard: return "Cổ điển"
         case .fullScreenFlow: return "Toàn màn hình"
+        case .karaokeSweep: return "Karaoke Quét"
+        case .centerSpotlight: return "Sân khấu"
+        case .editorialWave: return "Tạp chí"
+        case .bilingualFocus: return "Song ngữ"
         }
     }
 
@@ -439,6 +453,27 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .standard: return "text.alignleft"
         case .fullScreenFlow: return "arrow.up.left.and.arrow.down.right"
+        case .karaokeSweep: return "sparkles.tv"
+        case .centerSpotlight: return "sun.max.fill"
+        case .editorialWave: return "text.book.closed"
+        case .bilingualFocus: return "character.book.closed"
+        }
+    }
+
+    var detailDescription: String {
+        switch self {
+        case .standard:
+            return "Cổ điển: cuộn lời căn trái phong cách Apple Music, làm mờ chiều sâu và chạm từng câu để tua."
+        case .fullScreenFlow:
+            return "Toàn màn hình: chạy lời xuyên suốt không vướng thanh công cụ; chạm màn hình để về ngay trình phát."
+        case .karaokeSweep:
+            return "Karaoke Quét: chữ câu đang hát được quét sáng mượt từ trái sang phải theo nhịp từng giây hoặc từng chữ."
+        case .centerSpotlight:
+            return "Sân khấu: tập trung cực đại vào câu đang hát ở tâm màn hình kèm câu trước và câu kế tiếp."
+        case .editorialWave:
+            return "Tạp chí: phông Serif nghệ thuật kèm thanh ánh sáng dọc và mốc thời gian câu đang hát."
+        case .bilingualFocus:
+            return "Song ngữ: thẻ kính mờ tách rõ lời gốc và bản dịch song ngữ (LRC song ngữ hoặc AI dịch)."
         }
     }
 }
