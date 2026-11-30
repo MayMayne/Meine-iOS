@@ -1,4 +1,5 @@
 import AVFoundation
+import ImageIO
 import MediaPlayer
 import PhotosUI
 import SwiftUI
@@ -98,7 +99,6 @@ struct AudioPlayerView: View {
     @State private var showPlayTip = false
     @State private var suppressPlayTap = false
     @State private var vinylClock = VinylRotationClock()
-    @Namespace private var lyricModeNS
 
     // Single Unified Modal Router (guarantees ZERO sibling .sheet collisions on iOS!)
     @State private var activeModal: AudioPlayerModal?
@@ -143,13 +143,18 @@ struct AudioPlayerView: View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
             let contentWidth = max(geo.size.width - 44, 240)
+            let stageHeight = max(geo.size.height - 252, 260)
 
             ZStack {
                 if lyricsFull && lyricViewStyle == .fullScreenFlow {
                     // MODE 2: Immersive Edge-to-Edge Full-Screen Continuous Lyrics — tap anywhere to return to player!
                     ZStack(alignment: .bottom) {
-                        dynamicLyricsList(centered: true, fullScreenFlow: true)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        dynamicLyricsList(
+                            centered: true,
+                            fullScreenFlow: true,
+                            viewportHeight: max(geo.size.height - 16, 360)
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                         if showFullScreenExitHint {
                             Text("Chạm màn hình để về trình phát nhạc")
@@ -165,8 +170,7 @@ struct AudioPlayerView: View {
                     }
                     .padding(.horizontal, 24)
                     .padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
+                    .accessibilityAction(named: "Về trình phát nhạc") {
                         closeFullLyrics()
                     }
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
@@ -191,11 +195,15 @@ struct AudioPlayerView: View {
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .foregroundStyle(stageSecondaryInk)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("Đóng thông báo lỗi dịch")
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
+                                .padding(.leading, 12)
+                                .padding(.trailing, 2)
+                                .padding(.vertical, 2)
                                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .padding(.bottom, 6)
                             }
@@ -223,7 +231,7 @@ struct AudioPlayerView: View {
                                             rotationClock: vinylClock,
                                             stageInk: stageInk,
                                             secondaryInk: stageSecondaryInk,
-                                            accent: app.theme.primaryColor,
+                                            accent: app.theme.filledAccentColor,
                                             reduceMotion: reduceMotion
                                         ) {
                                             openLyrics(style: lyricViewStyle)
@@ -245,7 +253,7 @@ struct AudioPlayerView: View {
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .padding(.vertical, 4)
                             } else {
-                                stageView(availableWidth: contentWidth)
+                                stageView(availableWidth: contentWidth, availableHeight: stageHeight)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
 
@@ -289,38 +297,43 @@ struct AudioPlayerView: View {
         }
         .onChange(of: customPhotoItem) { _, picked in
             guard let picked else { return }
+            customPhotoItem = nil
             Task {
-                if let data = try? await picked.loadTransferable(type: Data.self),
-                   let img = UIImage(data: data) {
-                    let jpeg = img.jpegData(compressionQuality: 0.86) ?? data
-                    await Task.detached(priority: .utility) {
-                        PlayerCustomArtStore.saveBackdropData(jpeg)
-                    }.value
-                    customPhotoImage = img
-                    backdropMode = .personalPhoto
-                    app.audioBackdropMode = .personalPhoto
-                    app.persistSoon()
-                    app.showHUD("Đã đổi ảnh nền trình phát")
-                }
+                guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
+                let processed = await Task.detached(priority: .userInitiated) {
+                    guard let res = Self.downsampleImageData(data, maxPixelSize: 1440, quality: 0.85) else {
+                        return nil as UIImage?
+                    }
+                    PlayerCustomArtStore.saveBackdropData(res.jpegData)
+                    return res.image
+                }.value
+                guard let img = processed else { return }
+                customPhotoImage = img
+                backdropMode = .personalPhoto
+                app.audioBackdropMode = .personalPhoto
+                app.persistSoon()
+                app.showHUD("Đã đổi ảnh nền trình phát")
             }
         }
         .onChange(of: customCoverItem) { _, picked in
             guard let picked else { return }
+            customCoverItem = nil
             let trackID = current.id
             let fallbackSeed = current.title
             Task {
-                if let data = try? await picked.loadTransferable(type: Data.self),
-                   let img = UIImage(data: data) {
-                    let jpeg = img.jpegData(compressionQuality: 0.88) ?? data
-                    await Task.detached(priority: .utility) {
-                        PlayerCustomArtStore.saveCoverData(jpeg, for: trackID)
-                    }.value
-                    guard current.id == trackID else { return }
-                    customCoverImage = img
-                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
-                    updateNowPlaying()
-                    app.showHUD("Đã đổi ảnh bìa bài hát")
-                }
+                guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
+                let processed = await Task.detached(priority: .userInitiated) {
+                    guard let res = Self.downsampleImageData(data, maxPixelSize: 1024, quality: 0.88) else {
+                        return nil as UIImage?
+                    }
+                    PlayerCustomArtStore.saveCoverData(res.jpegData, for: trackID)
+                    return res.image
+                }.value
+                guard let img = processed, current.id == trackID else { return }
+                customCoverImage = img
+                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                updateNowPlaying()
+                app.showHUD("Đã đổi ảnh bìa bài hát")
             }
         }
         .onDisappear {
@@ -454,7 +467,8 @@ struct AudioPlayerView: View {
                 persist()
                 lastSaved = now
             }
-            try? await Task.sleep(nanoseconds: 40_000_000) // 25 Hz millisecond-locked scrubber & lyrics sync
+            let sleepNanos: UInt64 = (engine.playing || engine.isBuffering || scrubPreview != nil) ? 40_000_000 : 250_000_000
+            try? await Task.sleep(nanoseconds: sleepNanos)
         }
     }
 
@@ -843,9 +857,10 @@ struct AudioPlayerView: View {
 
             Spacer(minLength: 4)
 
-            // 1-Tap Switch to Full-Screen Continuous Lyrics Flow
+            // 1-Tap Switch to Full-Screen Continuous Lyrics Flow (keeps user's preferred default intact)
             Button {
-                switchLyricStyle(to: .fullScreenFlow)
+                HapticTap.selection()
+                openLyrics(style: .fullScreenFlow)
             } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                     .font(.caption.weight(.bold))
@@ -939,7 +954,7 @@ struct AudioPlayerView: View {
             } label: {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(lyricSyncMode == .wordSynced ? Color.green : (lyricSyncMode == .lineSynced ? app.theme.primaryColor : stageSecondaryInk))
+                        .fill(lyricSyncMode == .wordSynced ? Color.green : (lyricSyncMode == .lineSynced ? app.theme.filledAccentColor : stageSecondaryInk))
                         .frame(width: 6, height: 6)
                     Text(availableLyricOptions.count > 1 ? "\(lyricFormat.badge) (\(availableLyricOptions.count)) ▾" : lyricFormat.badge)
                         .font(.system(.caption2, design: .monospaced).weight(.bold))
@@ -995,6 +1010,7 @@ struct AudioPlayerView: View {
                 } label: {
                     Label("Trình phát", systemImage: "music.note")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                         .foregroundStyle(stageInk)
                         .padding(.horizontal, 13)
                         .frame(minHeight: 44)
@@ -1123,6 +1139,11 @@ struct AudioPlayerView: View {
                         Label("Đổi hình · Matrix · Hollow Gradient · Mẫu phát", systemImage: "paintbrush.pointed")
                     }
                     Button {
+                        openLyrics(style: .standard)
+                    } label: {
+                        Label("Xem lời chuẩn (dịch AI · tua theo câu)", systemImage: "text.alignleft")
+                    }
+                    Button {
                         openLyrics(style: .fullScreenFlow)
                     } label: {
                         Label("Xem lời toàn màn hình xuyên suốt", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -1243,7 +1264,7 @@ struct AudioPlayerView: View {
     // MARK: - 10 Multi-Template Stage View with Smooth Morphing Transitions
 
     @ViewBuilder
-    private func stageView(availableWidth: CGFloat) -> some View {
+    private func stageView(availableWidth: CGFloat, availableHeight: CGFloat) -> some View {
         if showQueue {
             queuePanel
                 .padding(.vertical, 8)
@@ -1264,9 +1285,10 @@ struct AudioPlayerView: View {
                             isBookmarked: app.inVault(sourceID: currentSourceID, item: current),
                             stageInk: stageInk,
                             secondaryInk: stageSecondaryInk,
-                            accent: app.theme.primaryColor,
+                            accent: app.theme.filledAccentColor,
                             reduceMotion: reduceMotion,
                             availableWidth: availableWidth,
+                            availableHeight: availableHeight,
                             onTapArtwork: { openLyrics(style: app.audioLyricDisplayStyle) },
                             onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
                             onOpenAudioMode: { activeModal = .audioMode }
@@ -1276,7 +1298,7 @@ struct AudioPlayerView: View {
                         VStack(spacing: 14) {
                             if showHalfLyrics && !lines.isEmpty {
                                 dynamicLyricsList(centered: true, fullScreenFlow: false)
-                                    .frame(maxHeight: 210)
+                                    .frame(maxHeight: min(210, max(120, availableHeight * 0.42)))
                             }
                             VinylTurntableStageView(
                                 title: embeddedTitle ?? current.title,
@@ -1284,13 +1306,13 @@ struct AudioPlayerView: View {
                                 statusText: playbackStatusText,
                                 artwork: displayedArtwork,
                                 palette: meshColors,
-                                discSize: (showHalfLyrics && !lines.isEmpty) ? 168 : min(availableWidth - 36, 252),
+                                discSize: (showHalfLyrics && !lines.isEmpty) ? 164 : min(availableWidth - 36, availableHeight - 130, 252),
                                 isPlaying: engine.playing,
                                 speedRate: engine.effectiveVarispeedRate,
                                 rotationClock: vinylClock,
                                 stageInk: stageInk,
                                 secondaryInk: stageSecondaryInk,
-                                accent: app.theme.primaryColor,
+                                accent: app.theme.filledAccentColor,
                                 reduceMotion: reduceMotion
                             ) {
                                 withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
@@ -1307,13 +1329,13 @@ struct AudioPlayerView: View {
                             statusText: playbackStatusText,
                             artwork: displayedArtwork,
                             palette: meshColors,
-                            discSize: min(availableWidth - 48, 256),
+                            discSize: min(availableWidth - 48, availableHeight - 134, 256),
                             isPlaying: engine.playing,
                             speedRate: engine.effectiveVarispeedRate,
                             rotationClock: vinylClock,
                             stageInk: stageInk,
                             secondaryInk: stageSecondaryInk,
-                            accent: app.theme.primaryColor,
+                            accent: app.theme.filledAccentColor,
                             reduceMotion: reduceMotion
                         ) {
                             openLyrics(style: app.audioLyricDisplayStyle)
@@ -1331,7 +1353,7 @@ struct AudioPlayerView: View {
                             engine: engine,
                             stageInk: stageInk,
                             secondaryInk: stageSecondaryInk,
-                            accent: app.theme.primaryColor,
+                            accent: app.theme.filledAccentColor,
                             reduceMotion: reduceMotion,
                             availableWidth: availableWidth
                         ) {
@@ -1350,7 +1372,7 @@ struct AudioPlayerView: View {
                             progress: playbackProgress,
                             stageInk: stageInk,
                             secondaryInk: stageSecondaryInk,
-                            accent: app.theme.primaryColor,
+                            accent: app.theme.filledAccentColor,
                             availableWidth: availableWidth,
                             onTogglePlay: {
                                 engine.toggle()
@@ -1376,7 +1398,8 @@ struct AudioPlayerView: View {
                             rotationClock: vinylClock,
                             stageInk: stageInk,
                             secondaryInk: stageSecondaryInk,
-                            accent: app.theme.primaryColor,
+                            accent: app.theme.filledAccentColor,
+                            accentInk: app.theme.filledAccentInkColor,
                             reduceMotion: reduceMotion,
                             availableWidth: availableWidth
                         ) {
@@ -1395,7 +1418,7 @@ struct AudioPlayerView: View {
                             engine: engine,
                             stageInk: stageInk,
                             secondaryInk: stageSecondaryInk,
-                            accent: app.theme.primaryColor,
+                            accent: app.theme.filledAccentColor,
                             reduceMotion: reduceMotion,
                             availableWidth: availableWidth
                         ) {
@@ -1416,8 +1439,9 @@ struct AudioPlayerView: View {
                             lyricBadge: lines.isEmpty ? nil : lyricFormat.badge,
                             stageInk: stageInk,
                             secondaryInk: stageSecondaryInk,
-                            accent: app.theme.primaryColor,
+                            accent: app.theme.filledAccentColor,
                             availableWidth: availableWidth,
+                            availableHeight: availableHeight,
                             onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
                             onOpenFullLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
                         )
@@ -1434,8 +1458,9 @@ struct AudioPlayerView: View {
                             palette: meshColors,
                             stageInk: stageInk,
                             secondaryInk: stageSecondaryInk,
-                            accent: app.theme.primaryColor,
+                            accent: app.theme.filledAccentColor,
                             availableWidth: availableWidth,
+                            availableHeight: availableHeight,
                             onOpenFullLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
                         )
 
@@ -1454,9 +1479,10 @@ struct AudioPlayerView: View {
                             stageInk: stageInk,
                             secondaryInk: stageSecondaryInk,
                             stageInverseInk: stageInverseInk,
-                            accent: app.theme.primaryColor,
+                            accent: app.theme.filledAccentColor,
                             reduceMotion: reduceMotion,
                             availableWidth: availableWidth,
+                            availableHeight: availableHeight,
                             onQuickSelectSpatial: { mode in
                                 spatialMode = mode
                                 engine.clearCustomReverbOverride()
@@ -1504,7 +1530,7 @@ struct AudioPlayerView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(stageInk)
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                             .background(stageInk.opacity(0.14), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -1521,7 +1547,7 @@ struct AudioPlayerView: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: isPlayingTrack ? "waveform" : "music.note")
-                                .foregroundStyle(isPlayingTrack ? app.theme.primaryColor : stageSecondaryInk)
+                                .foregroundStyle(isPlayingTrack ? app.theme.filledAccentColor : stageSecondaryInk)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(track.title)
@@ -1537,7 +1563,7 @@ struct AudioPlayerView: View {
                             if let tag = lyricBadgeLabel(for: track) {
                                 Text(tag)
                                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                                    .foregroundStyle(app.theme.primaryColor)
+                                    .foregroundStyle(app.theme.filledAccentColor)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(stageInk.opacity(0.08), in: Capsule())
@@ -1578,7 +1604,7 @@ struct AudioPlayerView: View {
 
     // MARK: - Multi-Format Sync-Granularity Lyrics List (Standard + Full-Screen Continuous Flow)
 
-    private func dynamicLyricsList(centered: Bool, fullScreenFlow: Bool) -> some View {
+    private func dynamicLyricsList(centered: Bool, fullScreenFlow: Bool, viewportHeight: CGFloat = 0) -> some View {
         let currentActive = activeLine
         return ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
@@ -1591,7 +1617,7 @@ struct AudioPlayerView: View {
                                 .foregroundStyle(stageSecondaryInk)
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 56)
+                        .padding(.top, fullScreenFlow ? 140 : 56)
                     } else if lines.isEmpty {
                         VStack(spacing: 12) {
                             Image(systemName: "quote.bubble")
@@ -1600,7 +1626,13 @@ struct AudioPlayerView: View {
                             Text("Chưa có lời cho bài hát này")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(stageSecondaryInk)
-                            if !fullScreenFlow {
+                            if fullScreenFlow {
+                                Text("Chạm bất kỳ đâu trên màn hình để quay lại trình phát nhạc")
+                                    .font(.caption)
+                                    .foregroundStyle(stageSecondaryInk.opacity(0.78))
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 20)
+                            } else {
                                 Text("Đặt file .lrc / .yrc / .krc / .qrc / .ttml cùng thư mục & cùng tên, hoặc nhập trực tiếp từ Tệp.")
                                     .font(.caption)
                                     .foregroundStyle(stageSecondaryInk.opacity(0.8))
@@ -1649,7 +1681,7 @@ struct AudioPlayerView: View {
                             } else {
                                 HStack(spacing: 6) {
                                     Circle()
-                                        .fill(lyricSyncMode == .wordSynced ? Color.green : (lyricSyncMode == .lineSynced ? app.theme.primaryColor : stageSecondaryInk.opacity(0.5)))
+                                        .fill(lyricSyncMode == .wordSynced ? Color.green : (lyricSyncMode == .lineSynced ? app.theme.filledAccentColor : stageSecondaryInk.opacity(0.5)))
                                         .frame(width: 6, height: 6)
                                     Text("\(lyricFormat.badge) · \(lyricSyncMode.label.uppercased())")
                                         .font(.system(.caption2, design: .monospaced).weight(.semibold))
@@ -1709,7 +1741,13 @@ struct AudioPlayerView: View {
                     }
                 }
                 .padding(.vertical, 6)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, minHeight: fullScreenFlow ? viewportHeight : 0, alignment: .top)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if fullScreenFlow {
+                        closeFullLyrics()
+                    }
+                }
             }
             .onAppear {
                 guard lyricsAreSynced, !lines.isEmpty else { return }
@@ -1804,7 +1842,7 @@ struct AudioPlayerView: View {
             currentSeconds: engine.effectiveAudioSeconds,
             duration: max(engine.duration, 1),
             trackID: current.id,
-            tint: playerTemplate == .spotify ? Color.green : app.theme.primaryColor,
+            tint: playerTemplate == .spotify ? Color.green : app.theme.filledAccentColor,
             stageInk: stageInk,
             secondaryInk: stageSecondaryInk,
             reduceMotion: reduceMotion,
@@ -1878,7 +1916,7 @@ struct AudioPlayerView: View {
             if let left = sleepLeftText {
                 Text("Hẹn tắt · \(left)")
                     .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(app.theme.primaryColor)
+                    .foregroundStyle(app.theme.filledAccentColor)
                     .offset(y: -20)
             }
         }
@@ -2095,6 +2133,7 @@ struct AudioPlayerView: View {
                             Button(role: .destructive) {
                                 let trackID = current.id
                                 customCoverImage = nil
+                                customCoverItem = nil
                                 Task.detached(priority: .utility) {
                                     PlayerCustomArtStore.clearCover(for: trackID)
                                 }
@@ -2115,6 +2154,7 @@ struct AudioPlayerView: View {
                         if customPhotoImage != nil {
                             Button(role: .destructive) {
                                 customPhotoImage = nil
+                                customPhotoItem = nil
                                 Task.detached(priority: .utility) {
                                     PlayerCustomArtStore.clearBackdrop()
                                 }
@@ -3222,11 +3262,18 @@ struct AudioPlayerView: View {
                       activeTranslationToken == token,
                       current.id == trackID else { return }
                 lyricTranslationError = err.hudText
+                if !lyricsFull || lyricViewStyle == .fullScreenFlow {
+                    app.showError(err.hudText)
+                }
             } catch {
                 guard !Task.isCancelled,
                       activeTranslationToken == token,
                       current.id == trackID else { return }
-                lyricTranslationError = "Không thể dịch lời bài hát: \(error.localizedDescription)"
+                let msg = "Không thể dịch lời bài hát: \(error.localizedDescription)"
+                lyricTranslationError = msg
+                if !lyricsFull || lyricViewStyle == .fullScreenFlow {
+                    app.showError(msg)
+                }
             }
         }
     }
@@ -3360,6 +3407,29 @@ struct AudioPlayerView: View {
             return sec
         }
         return sec > ResumePolicy.minResumeSeconds ? sec : 0
+    }
+
+    private nonisolated static func downsampleImageData(
+        _ rawData: Data,
+        maxPixelSize: Int,
+        quality: CGFloat
+    ) -> (image: UIImage, jpegData: Data)? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let src = CGImageSourceCreateWithData(rawData as CFData, sourceOptions as CFDictionary) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(256, maxPixelSize)
+            ]
+            if let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary) {
+                let uiImg = UIImage(cgImage: cgImg)
+                let jpeg = uiImg.jpegData(compressionQuality: quality) ?? rawData
+                return (uiImg, jpeg)
+            }
+        }
+        guard let fallback = UIImage(data: rawData) else { return nil }
+        return (fallback, fallback.jpegData(compressionQuality: quality) ?? rawData)
     }
 
     private func loadArtworkAndColors(for track: CatalogItem) {
@@ -4222,6 +4292,7 @@ final class AudioPlaybackEngine {
     private nonisolated(unsafe) var endObserver: NSObjectProtocol?
     private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
     private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var routeChangeObserver: NSObjectProtocol?
     private nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
@@ -4236,6 +4307,7 @@ final class AudioPlaybackEngine {
     private var pendingSeekTarget: Double?
     private var pendingSeekDeadline: Date?
     private var seekRequestID: UInt64 = 0
+    private var cachedOutputLatencySeconds: Double = 0.02
     private var lastDeckBGainA: Float = 1.0
     private var lastDeckBGainB: Float = 0.0
     private var lastDeckBOffset: Double = 0
@@ -4294,6 +4366,16 @@ final class AudioPlaybackEngine {
                 self?.handleAudioSessionInterruption(typeRaw: typeRaw, optionsRaw: optionsRaw)
             }
         }
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshOutputLatencyCache()
+            }
+        }
+        refreshOutputLatencyCache()
         syncDSPParameters()
     }
 
@@ -4301,6 +4383,7 @@ final class AudioPlaybackEngine {
         if let policyObserver { NotificationCenter.default.removeObserver(policyObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+        if let routeChangeObserver { NotificationCenter.default.removeObserver(routeChangeObserver) }
         if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
     }
 
@@ -4315,11 +4398,15 @@ final class AudioPlaybackEngine {
         dspProcessor.snapshotSpectrumBars()
     }
 
+    /// Reads hardware DAC / AirPods latency from AVAudioSession ONLY on lifecycle & route events (zero hot-path XPC!).
+    private func refreshOutputLatencyCache() {
+        let session = AVAudioSession.sharedInstance()
+        cachedOutputLatencySeconds = max(0, session.outputLatency) + max(0, session.ioBufferDuration) + 0.005
+    }
+
     private func currentEngineOutputLatencySeconds() -> Double {
         guard playing else { return 0 }
-        let session = AVAudioSession.sharedInstance()
-        let rawLatency = max(0, session.outputLatency) + max(0, session.ioBufferDuration) + 0.005
-        return min(0.45, rawLatency * Double(effectiveVarispeedRate))
+        return min(0.45, cachedOutputLatencySeconds * Double(effectiveVarispeedRate))
     }
 
     func exportDiagnosticLog(track: CatalogItem?) -> String {
@@ -4355,6 +4442,7 @@ final class AudioPlaybackEngine {
         if let target = pendingSeekTarget, let deadline = pendingSeekDeadline, date < deadline {
             return target
         }
+        guard playing else { return effectiveAudioSeconds }
         if usingEngine, let core = ringCore {
             return core.currentSeconds(latencyCompensationSeconds: currentEngineOutputLatencySeconds())
         }
@@ -4620,6 +4708,7 @@ final class AudioPlaybackEngine {
     }
 
     private func handleEngineConfigurationChange() {
+        refreshOutputLatencyCache()
         guard usingEngine, engine != nil else { return }
         let shouldResume = playing
         let livePos = currentLiveSeconds(at: Date())
@@ -4680,6 +4769,7 @@ final class AudioPlaybackEngine {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
             try AVAudioSession.sharedInstance().setActive(true)
+            refreshOutputLatencyCache()
             engine.prepare()
             try engine.start()
             log("ENGINE", "AVAudioEngine restarted cleanly")
@@ -4722,6 +4812,7 @@ final class AudioPlaybackEngine {
 
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
         try? AVAudioSession.sharedInstance().setActive(true)
+        refreshOutputLatencyCache()
 
         let url = item.streamURL.flatMap(MediaLocator.url)
         self.originalStreamURL = url
@@ -4792,6 +4883,12 @@ final class AudioPlaybackEngine {
         tapHandle = nil
         streamPlaybackStartedAt = nil
         isBuffering = true
+        if seek > 0 {
+            pendingSeekTarget = seek
+            pendingSeekDeadline = Date().addingTimeInterval(4.0)
+            seconds = seek
+            effectiveAudioSeconds = seek
+        }
         syncDSPParameters()
 
         var options: [String: Any] = [
@@ -4841,12 +4938,12 @@ final class AudioPlaybackEngine {
                     self.isBuffering = false
                     if self.streamPlaybackStartedAt == nil { self.streamPlaybackStartedAt = Date() }
                     self.log("STREAM", "AVPlayer readyToPlay")
-                    let initialSeek = self.pendingSeekTarget ?? seek
-                    if initialSeek > 0 {
+                    let initialSeek = self.pendingSeekTarget ?? (seek > 0 ? seek : nil)
+                    if let initialSeek, initialSeek > 0 {
                         self.seekRequestID &+= 1
                         let reqID = self.seekRequestID
                         self.pendingSeekTarget = initialSeek
-                        self.pendingSeekDeadline = Date().addingTimeInterval(0.85)
+                        self.pendingSeekDeadline = Date().addingTimeInterval(1.2)
                         self.seconds = initialSeek
                         self.effectiveAudioSeconds = initialSeek
                         self.player?.seek(
@@ -4855,13 +4952,15 @@ final class AudioPlaybackEngine {
                             toleranceAfter: .zero
                         ) { [weak self] _ in
                             Task { @MainActor [weak self] in
-                                guard let self, self.seekRequestID == reqID else { return }
+                                guard let self, self.streamGeneration == gen, self.seekRequestID == reqID else { return }
                                 self.pendingSeekTarget = nil
                                 self.pendingSeekDeadline = nil
+                                if self.playing {
+                                    self.player?.playImmediately(atRate: self.effectiveVarispeedRate)
+                                }
                             }
                         }
-                    }
-                    if self.playing {
+                    } else if self.playing {
                         self.player?.playImmediately(atRate: self.effectiveVarispeedRate)
                     }
                 case .failed:
@@ -4888,7 +4987,9 @@ final class AudioPlaybackEngine {
             }
         }
 
-        player.playImmediately(atRate: effectiveVarispeedRate)
+        if seek <= 0 {
+            player.playImmediately(atRate: effectiveVarispeedRate)
+        }
         Task { await loadDuration(player, generation: gen) }
     }
 
@@ -4988,6 +5089,7 @@ final class AudioPlaybackEngine {
     }
 
     func resume() {
+        refreshOutputLatencyCache()
         #if canImport(VLCKitSPM)
         if usingVLC {
             vlcPlayer?.play()
@@ -5006,13 +5108,19 @@ final class AudioPlaybackEngine {
                 }
                 return
             }
+            if effectiveAudioSeconds > 0.05 {
+                pendingSeekTarget = effectiveAudioSeconds
+                pendingSeekDeadline = Date().addingTimeInterval(0.40)
+            }
             ringCore?.setPlaying(true)
             playing = true
             applyVolume(force: true)
             return
         } else {
             player?.currentItem?.audioTimePitchAlgorithm = .varispeed
-            player?.playImmediately(atRate: effectiveVarispeedRate)
+            if player?.currentItem?.status == .readyToPlay || pendingSeekTarget == nil {
+                player?.playImmediately(atRate: effectiveVarispeedRate)
+            }
         }
         playing = true
         applyVolume(force: true)
@@ -5083,10 +5191,10 @@ final class AudioPlaybackEngine {
         }
         #endif
         if usingEngine {
-            pendingSeekDeadline = Date().addingTimeInterval(0.35)
+            pendingSeekDeadline = Date().addingTimeInterval(0.40)
             ringCore?.seek(to: target)
-        } else if let player {
-            pendingSeekDeadline = Date().addingTimeInterval(0.85)
+        } else if let player, player.currentItem?.status == .readyToPlay {
+            pendingSeekDeadline = Date().addingTimeInterval(1.0)
             player.seek(
                 to: CMTime(seconds: target, preferredTimescale: 600),
                 toleranceBefore: .zero,
@@ -5099,8 +5207,8 @@ final class AudioPlaybackEngine {
                 }
             }
         } else {
-            // Engine or stream is still booting; commitPreparedRingEngine / readyToPlay will honor pendingSeekTarget
-            pendingSeekDeadline = Date().addingTimeInterval(2.5)
+            // Engine or AVPlayerItem is still loading (.unknown); commitPreparedRingEngine / readyToPlay will honor pendingSeekTarget!
+            pendingSeekDeadline = Date().addingTimeInterval(4.0)
         }
     }
 
@@ -5334,10 +5442,16 @@ final class AudioPlaybackEngine {
             if abs(effectiveSeek - seek) > 0.15 {
                 prepared.core.seek(to: effectiveSeek)
             }
-            pendingSeekDeadline = Date().addingTimeInterval(0.35)
+            pendingSeekTarget = autoPlay && effectiveSeek > 0.05 ? effectiveSeek : nil
+            pendingSeekDeadline = autoPlay && effectiveSeek > 0.05 ? Date().addingTimeInterval(0.40) : nil
         } else {
             effectiveSeek = min(max(0, seek), max(effDur - 0.05, 0))
+            if autoPlay && effectiveSeek > 0.05 {
+                pendingSeekTarget = effectiveSeek
+                pendingSeekDeadline = Date().addingTimeInterval(0.40)
+            }
         }
+        refreshOutputLatencyCache()
 
         self.currentLocalEngineURL = url
         self.measuredRMS = prepared.rms

@@ -211,8 +211,8 @@ static inline float meineHash21(float2 p) {
 
     // Distance behind bright leading rain drop (0 = bright phosphor head, 1 = faded tail)
     float tail = clamp(streamPos, 0.0, 1.0);
-    float headGlow = smoothstep(0.08, 0.0, tail);
-    float trailFade = pow(max(1.0 - tail, 1e-4), 2.35) * smoothstep(0.95, 0.05, tail);
+    float headGlow = 1.0 - smoothstep(0.0, 0.08, tail);
+    float trailFade = pow(max(1.0 - tail, 1e-4), 2.35) * (1.0 - smoothstep(0.05, 0.95, tail));
 
     // Procedural 5x5 digital cyber glyph inside each cell (mutates subtly over time)
     float2 sub = floor(local * 5.0);
@@ -320,7 +320,7 @@ static inline float meineHash21(float2 p) {
         float2 localStar = fract(position / 26.0) - float2(0.5);
         float d = length(localStar);
         float twinkle = 0.45 + 0.55 * sin(time * (1.8 + starRnd * 3.0) + starRnd * 62.8);
-        float star = smoothstep(0.14, 0.01, d) * twinkle;
+        float star = (1.0 - smoothstep(0.01, 0.14, d)) * twinkle;
         col += float3(0.92, 0.96, 1.0) * star * 0.85;
     }
 

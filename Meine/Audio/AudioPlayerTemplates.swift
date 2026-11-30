@@ -93,14 +93,15 @@ struct AppleMusicStageView: View {
     var accent: Color
     var reduceMotion: Bool
     var availableWidth: CGFloat
+    var availableHeight: CGFloat = 520
     var onTapArtwork: () -> Void
     var onToggleBookmark: () -> Void
     var onOpenAudioMode: () -> Void
 
     var body: some View {
-        let artSize = min(max(availableWidth - 16, 220), 336)
+        let artSize = min(max(min(availableWidth - 16, availableHeight - 134), 172), 320)
 
-        VStack(spacing: 24) {
+        VStack(spacing: 20) {
             Spacer(minLength: 4)
 
             PlayerCoverArtView(
@@ -188,14 +189,17 @@ struct SpotifyStageView: View {
     var secondaryInk: Color
     var accent: Color
     var availableWidth: CGFloat
+    var availableHeight: CGFloat = 520
     var onToggleBookmark: () -> Void
     var onOpenFullLyrics: () -> Void
 
     var body: some View {
-        let artSize = min(max(availableWidth - 20, 210), 296)
+        let hasLyrics = (currentLyric?.isEmpty == false) || (nextLyric?.isEmpty == false)
+        let maxHeightBudget = hasLyrics ? (availableHeight - 238) : (availableHeight - 124)
+        let artSize = min(max(min(availableWidth - 20, maxHeightBudget), 144), 268)
         let cardTint = palette.indices.contains(0) ? palette[0] : Color(hex: "#1E3A5F")
 
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             Spacer(minLength: 2)
 
             PlayerCoverArtView(
@@ -237,8 +241,8 @@ struct SpotifyStageView: View {
                 .accessibilityLabel(isBookmarked ? "Bỏ yêu thích" : "Yêu thích")
             }
 
-            // Spotify-inspired live expandable Lyrics Preview Card
-            if let currentLyric, !currentLyric.isEmpty {
+            // Spotify-inspired live expandable Lyrics Preview Card (stable during intro too!)
+            if hasLyrics {
                 Button {
                     HapticTap.light()
                     onOpenFullLyrics()
@@ -265,7 +269,7 @@ struct SpotifyStageView: View {
                                 .padding(.vertical, 4)
                                 .background(.black.opacity(0.26), in: Capsule())
                         }
-                        Text(currentLyric)
+                        Text((currentLyric?.isEmpty == false) ? (currentLyric ?? "") : "♪ Nhạc dạo…")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
                             .lineLimit(2)
@@ -459,12 +463,15 @@ struct LMPMinimalStageView: View {
     var secondaryInk: Color
     var accent: Color
     var availableWidth: CGFloat
+    var availableHeight: CGFloat = 520
     var onOpenFullLyrics: () -> Void
 
     var body: some View {
-        let artSize = min(max(availableWidth - 44, 196), 272)
+        let hasLyricLine = (currentLyric?.isEmpty == false)
+        let heightBudget = hasLyricLine ? (availableHeight - 224) : (availableHeight - 156)
+        let artSize = min(max(min(availableWidth - 44, heightBudget), 140), 252)
 
-        VStack(spacing: 18) {
+        VStack(spacing: 14) {
             Spacer(minLength: 4)
 
             PlayerCoverArtView(
@@ -549,14 +556,15 @@ struct EverPlayStudioStageView: View {
     var accent: Color
     var reduceMotion: Bool
     var availableWidth: CGFloat
+    var availableHeight: CGFloat = 520
     var onQuickSelectSpatial: (SpatialAudioMode) -> Void
     var onQuickSelectVibe: (AudioVibeMode) -> Void
     var onOpenMixStudio: () -> Void
 
     var body: some View {
-        let artSize = min(max(availableWidth - 76, 172), 232)
+        let artSize = min(max(min(availableWidth - 76, availableHeight - 236), 130), 216)
 
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             Spacer(minLength: 2)
 
             PlayerCoverArtView(
@@ -686,6 +694,7 @@ struct AudioTimelineScrubber: View {
     var onPreviewChange: (Double?) -> Void
     var onCommitSeek: (Double) -> Void
 
+    @GestureState private var gestureActive = false
     @State private var dragSeconds: Double?
     @State private var isDragging = false
 
@@ -697,8 +706,16 @@ struct AudioTimelineScrubber: View {
         CGFloat(min(max(displayedSeconds / safeDuration, 0), 1))
     }
 
+    private func resetScrubState() {
+        if isDragging || dragSeconds != nil {
+            isDragging = false
+            dragSeconds = nil
+            onPreviewChange(nil)
+        }
+    }
+
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 2) {
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
                 let fillWidth = max(isDragging ? 10 : 6, width * progressRatio)
@@ -718,6 +735,9 @@ struct AudioTimelineScrubber: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
+                        .updating($gestureActive) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { value in
                             let ratio = Double(min(max(value.location.x / width, 0), 1))
                             let target = ratio * safeDuration
@@ -739,7 +759,7 @@ struct AudioTimelineScrubber: View {
                 )
                 .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.80), value: isDragging)
             }
-            .frame(height: 36)
+            .frame(height: 44)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Tiến trình bài hát")
             .accessibilityValue("\(TimeCodes.format(displayedSeconds)) trên \(TimeCodes.format(safeDuration))")
@@ -765,10 +785,17 @@ struct AudioTimelineScrubber: View {
                     .foregroundStyle(secondaryInk)
             }
         }
+        .onChange(of: gestureActive) { _, active in
+            // Auto-recover if iOS cancels an active drag (incoming call, edge swipe, alert) so scrubber & lyrics never freeze!
+            if !active && isDragging {
+                resetScrubState()
+            }
+        }
         .onChange(of: trackID) { _, _ in
-            isDragging = false
-            dragSeconds = nil
-            onPreviewChange(nil)
+            resetScrubState()
+        }
+        .onDisappear {
+            resetScrubState()
         }
     }
 }
@@ -787,7 +814,7 @@ struct AnimatedTemplateIconStrip: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
+                HStack(spacing: 2) {
                     ForEach(AudioPlayerTemplate.allCases) { tpl in
                         let isSelected = selected == tpl
                         Button {
@@ -808,16 +835,17 @@ struct AnimatedTemplateIconStrip: View {
                                 }
                             }
                             .foregroundStyle(isSelected ? stageInverseInk : stageInk.opacity(0.76))
-                            .padding(.horizontal, isSelected ? 11 : 9)
-                            .frame(minWidth: 38, minHeight: 38)
+                            .padding(.horizontal, isSelected ? 12 : 10)
+                            .frame(minWidth: 44, minHeight: 44)
                             .background {
                                 if isSelected {
                                     Capsule()
                                         .fill(stageInk)
+                                        .padding(.vertical, 3)
                                         .matchedGeometryEffect(id: "activeTemplateCapsule", in: highlightNS)
                                 }
                             }
-                            .contentShape(Capsule())
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .id(tpl)
@@ -825,11 +853,11 @@ struct AnimatedTemplateIconStrip: View {
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
-                .padding(3)
+                .padding(.horizontal, 3)
             }
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.6))
-            .frame(maxWidth: 258, maxHeight: 44)
+            .frame(maxWidth: 262, maxHeight: 44)
             .onChange(of: selected) { _, next in
                 withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82)) {
                     proxy.scrollTo(next, anchor: .center)
@@ -1411,6 +1439,7 @@ struct CassetteDeckStageView: View {
     var stageInk: Color
     var secondaryInk: Color
     var accent: Color
+    var accentInk: Color = .white
     var reduceMotion: Bool
     var availableWidth: CGFloat
     var onTapTape: () -> Void
@@ -1456,7 +1485,7 @@ struct CassetteDeckStageView: View {
                             HStack(spacing: 6) {
                                 Text("SIDE A")
                                     .font(.system(size: 8.5, weight: .black, design: .monospaced))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(accentInk)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1.5)
                                     .background(accent, in: Capsule())

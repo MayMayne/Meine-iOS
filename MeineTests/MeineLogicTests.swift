@@ -1445,7 +1445,10 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(core.duration, 185.4, accuracy: 0.01)
         XCTAssertEqual(core.effectiveDuration(), 185.4, accuracy: 0.01)
         core.seek(to: 42.0)
-        XCTAssertEqual(core.currentSeconds(latencyCompensationSeconds: 0.0), 42.0, accuracy: 0.05)
+        XCTAssertEqual(core.currentSeconds(latencyCompensationSeconds: 0.25), 42.0, accuracy: 0.05, "Paused state must not subtract hardware latency")
+        core.setPlaying(true)
+        XCTAssertEqual(core.currentSeconds(latencyCompensationSeconds: 0.25), 41.75, accuracy: 0.05, "Playing state must subtract hardware output latency")
+        core.setPlaying(false)
     }
 }
 

@@ -1896,11 +1896,12 @@ final class AudioRingBufferCore: @unchecked Sendable {
 
             let toRead: AVAudioFrameCount
             if isLoop {
-                let loopEndFile = fileFramePosition(forSeconds: Double(lEnd) / sampleRate)
-                let loopStartFile = fileFramePosition(forSeconds: Double(lStart) / sampleRate)
+                let loopStartFile = min(fileFramePosition(forSeconds: Double(lStart) / sampleRate), max(0, fileA.length - 1))
+                let loopEndFile = max(loopStartFile + 1, min(fileFramePosition(forSeconds: Double(lEnd) / sampleRate), fileA.length))
                 let remaining = loopEndFile - fileA.framePosition
                 if remaining <= 0 {
-                    fileA.framePosition = min(loopStartFile, max(0, fileA.length - 1))
+                    if loopStartFile >= fileA.length - 1 { return }
+                    fileA.framePosition = loopStartFile
                     continue
                 }
                 toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkFrames), remaining))
