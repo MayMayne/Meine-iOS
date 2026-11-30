@@ -90,12 +90,32 @@ jobs:
           ")
           echo "Eligible Simulator UDID: $SIM_UDID"
           if [ -n "$SIM_UDID" ]; then
+            echo "Pre-booting iOS Simulator $SIM_UDID..."
+            python3 -c '
+          import subprocess, sys
+          udid = sys.argv[1]
+          for attempt in (1, 2):
+              subprocess.run(["xcrun", "simctl", "boot", udid], check=False)
+              try:
+                  subprocess.run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=120, check=True)
+                  print(f"Simulator {udid} booted cleanly on attempt {attempt}")
+                  sys.exit(0)
+              except Exception as exc:
+                  print(f"Simulator boot attempt {attempt} failed: {exc}")
+                  subprocess.run(["xcrun", "simctl", "shutdown", "all"], check=False)
+                  subprocess.run(["killall", "-9", "com.apple.CoreSimulator.CoreSimulatorService"], check=False)
+          print("Proceeding to xcodebuild test after boot retries")
+          ' "$SIM_UDID"
             xcodebuild test \
               -project Meine.xcodeproj \
               -scheme Meine \
               -configuration Debug \
               -destination "id=$SIM_UDID" \
               -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+              -parallel-testing-enabled NO \
+              -test-timeouts-enabled YES \
+              -default-test-execution-time-allowance 60 \
+              -maximum-test-execution-time-allowance 120 \
               CODE_SIGNING_ALLOWED=NO \
               CODE_SIGNING_REQUIRED=NO \
               ENABLE_USER_SCRIPT_SANDBOXING=NO
