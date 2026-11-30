@@ -434,7 +434,7 @@ enum LocalFolderScanner {
         )
     }
 
-    static let allLyricSidecarExts: Set<String> = ["ttml", "yrc", "krc", "qrc", "elrc", "lrc", "ass", "ssa", "srt", "vtt"]
+    static let allLyricSidecarExts: Set<String> = ["ttml", "xml", "yrc", "krc", "qrc", "elrc", "lrcx", "lrc", "ass", "ssa", "srt", "vtt"]
 
     /// Finds EVERY matching sidecar lyric file in the same folder as `fileURL` in < 1ms
     /// (zero full-file reads during discovery — only checks non-empty file size & filename stems!).
@@ -448,8 +448,9 @@ enum LocalFolderScanner {
             if fileAccessed { fileURL.stopAccessingSecurityScopedResource() }
         }
 
-        let wantedStem = MediaFolderGrouper.normalizedStem(fileURL.lastPathComponent)
-        let wantedStripped = MediaFolderGrouper.strippedTrackPrefixStem(wantedStem)
+        let wantedKeys = MediaFolderGrouper.matchKeys(for: fileURL.lastPathComponent)
+        let wantedStrictSet = Set(wantedKeys.strict)
+        let wantedFuzzySet = Set(wantedKeys.fuzzy)
         let exactBaseLower = fileURL.deletingPathExtension().lastPathComponent
             .precomposedStringWithCanonicalMapping
             .lowercased()
@@ -491,17 +492,20 @@ enum LocalFolderScanner {
             found.append((prio, opt))
         }
 
-        // Fast direct-name check first
+        // Fast direct-name check first (including double extension like Song.m4a.lrc)
         let basePath = fileURL.deletingPathExtension().path
-        for ext in ["ttml", "yrc", "krc", "qrc", "elrc", "lrc", "vi.lrc", "synced.lrc", "ass", "srt"] {
+        for ext in ["ttml", "yrc", "krc", "qrc", "elrc", "lrcx", "lrc", "vi.lrc", "synced.lrc", "ass", "srt"] {
             let direct = URL(fileURLWithPath: basePath + "." + ext)
             if FileManager.default.fileExists(atPath: direct.path) {
                 consider(direct)
             }
+            let doubleExt = URL(fileURLWithPath: fileURL.path + "." + ext)
+            if FileManager.default.fileExists(atPath: doubleExt.path) {
+                consider(doubleExt)
+            }
         }
 
         // Fast sibling & subfolder sweep (`./`, `./Lyrics/`, `./LRC/`) deduplicated across case-insensitive iOS APFS
-        let cleanWantedNoBrackets = stripParentheticalTags(wantedStripped.isEmpty ? wantedStem : wantedStripped)
         var searchDirs: [URL] = []
         var seenDirIDs = Set<AnyHashable>()
         var seenDirPaths = Set<String>()
@@ -535,13 +539,10 @@ enum LocalFolderScanner {
                 let sibBaseLower = sibling.deletingPathExtension().lastPathComponent
                     .precomposedStringWithCanonicalMapping
                     .lowercased()
-                let sibStem = MediaFolderGrouper.normalizedStem(sibling.lastPathComponent)
-                let sibStripped = MediaFolderGrouper.strippedTrackPrefixStem(sibStem)
-                let sibNoBrackets = stripParentheticalTags(sibStripped.isEmpty ? sibStem : sibStripped)
+                let sibKeys = MediaFolderGrouper.matchKeys(for: sibling.lastPathComponent)
                 let matches = sibBaseLower == exactBaseLower
-                    || sibStem == wantedStem
-                    || (!wantedStripped.isEmpty && (sibStem == wantedStripped || sibStripped == wantedStripped))
-                    || (!cleanWantedNoBrackets.isEmpty && cleanWantedNoBrackets.count >= 2 && sibNoBrackets == cleanWantedNoBrackets)
+                    || sibKeys.strict.contains(where: { wantedStrictSet.contains($0) })
+                    || sibKeys.fuzzy.contains(where: { wantedFuzzySet.contains($0) })
                 if matches {
                     consider(sibling)
                 }

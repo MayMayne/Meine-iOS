@@ -547,11 +547,12 @@ struct CinemaPlayerView: View {
     // MARK: - In-Context Drawer 2: Decoder Engine, AirPlay/PiP/Rotation, Speed & Sleep Timer
 
     private var optionsDrawer: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: activeItem.id)
+        return VStack(alignment: .leading, spacing: 18) {
             Text("Giải mã & Tùy chọn phát")
                 .font(.headline)
 
-            // Quick display & cast actions (accessible on both portrait & landscape)
+            // Quick display, cast & offline download actions (accessible on both portrait & landscape)
             HStack(spacing: 10) {
                 Button {
                     toggleLandscapeLock()
@@ -565,7 +566,7 @@ struct CinemaPlayerView: View {
                 Button {
                     togglePiP()
                 } label: {
-                    Label(pipWanted ? "Tắt PiP" : "Hình trong hình", systemImage: pipWanted ? "pip.exit" : "pip.enter")
+                    Label(pipWanted ? "Tắt PiP" : "PiP", systemImage: pipWanted ? "pip.exit" : "pip.enter")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
@@ -575,6 +576,39 @@ struct CinemaPlayerView: View {
                     .frame(width: 44, height: 44)
                     .background(Color.secondary.opacity(0.14), in: Circle())
                     .accessibilityLabel("AirPlay xuất TV")
+            }
+
+            if activeItem.streamURL != nil {
+                Button {
+                    HapticTap.light()
+                    switch dlStatus {
+                    case .completed:
+                        app.showHUD("Đã lưu offline trong Thư viện")
+                    case .downloading:
+                        app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: activeItem.id))
+                        app.showHUD("Đã huỷ tải")
+                    case .idle, .failed:
+                        app.downloads.download(sourceID: sourceID, item: activeItem) { app.showHUD($0) }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        switch dlStatus {
+                        case .downloading(let p):
+                            ProgressView(value: p).progressViewStyle(.circular).controlSize(.small)
+                            Text("Đang tải offline (\(Int((p * 100).rounded()))%) — Chạm để huỷ")
+                        case .completed:
+                            Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color(hex: "#4ADE80"))
+                            Text("Đã tải xem offline")
+                        case .idle, .failed:
+                            Image(systemName: "arrow.down.circle")
+                            Text("Tải phim xem offline")
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(dlStatus == .completed ? Color(hex: "#4ADE80") : app.theme.filledAccentColor)
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -788,7 +822,10 @@ struct CinemaPlayerView: View {
     // MARK: - Playback Lifecycle & Failover
 
     private var playURL: URL? {
-        MediaLocator.url(for: activeItem.streamURL ?? "")
+        if let offline = app.downloads.localMediaURL(sourceID: sourceID, itemID: activeItem.id) {
+            return offline
+        }
+        return MediaLocator.url(for: activeItem.streamURL ?? "")
     }
 
     private var activeCues: [SubtitleCue] {

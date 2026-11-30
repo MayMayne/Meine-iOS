@@ -66,6 +66,18 @@ enum LyricFormat: String, Codable, Equatable, Sendable {
         case .plain: return "TEXT"
         }
     }
+
+    var syncPriority: Int {
+        switch self {
+        case .ttml: return 7
+        case .yrc, .qrc, .krc: return 6
+        case .elrc: return 5
+        case .lrc: return 4
+        case .ass: return 3
+        case .srt: return 2
+        case .plain: return 0
+        }
+    }
 }
 
 enum SpatialAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -349,37 +361,64 @@ struct AudioDiagnosticEntry: Identifiable, Sendable {
 
 enum AudioBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case blurredArtwork
-    case hollowGradient
-    case matrixRain
-    case metallicSilk
+    case bokehOrbs
+    case nebulaMist
+    case prismWave
     case auroraHalo
+    case hollowGradient
     case fluidMesh
+    case metallicSilk
     case personalPhoto
     case solidHSB
 
     var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        if raw == "matrixRain" {
+            self = .bokehOrbs
+        } else {
+            self = AudioBackdropMode(rawValue: raw) ?? .blurredArtwork
+        }
+    }
+
     var symbol: String {
         switch self {
         case .blurredArtwork: return "photo.artframe"
-        case .hollowGradient: return "circle.dashed"
-        case .matrixRain: return "chevron.left.forwardslash.chevron.right"
-        case .metallicSilk: return "sparkles"
+        case .bokehOrbs: return "sparkle"
+        case .nebulaMist: return "cloud.moon.fill"
+        case .prismWave: return "waveform.path.ecg"
         case .auroraHalo: return "moon.stars.fill"
+        case .hollowGradient: return "circle.dashed"
         case .fluidMesh: return "water.waves"
+        case .metallicSilk: return "sparkles"
         case .personalPhoto: return "photo.on.rectangle"
         case .solidHSB: return "paintpalette"
         }
     }
+
     var title: String {
         switch self {
-        case .blurredArtwork: return "Ảnh bìa mờ nhẹ"
-        case .hollowGradient: return "Hollow Gradient"
-        case .matrixRain: return "Matrix Rain"
-        case .metallicSilk: return "Lụa Ánh Kim"
+        case .blurredArtwork: return "Bìa mờ"
+        case .bokehOrbs: return "Đèn Bokeh"
+        case .nebulaMist: return "Tinh Vân"
+        case .prismWave: return "Sóng Kính"
         case .auroraHalo: return "Cực Quang"
-        case .fluidMesh: return "Sóng màu 120fps"
-        case .personalPhoto: return "Ảnh tự chọn"
-        case .solidHSB: return "Đơn sắc HSB"
+        case .hollowGradient: return "Hollow"
+        case .fluidMesh: return "Sóng màu"
+        case .metallicSilk: return "Ánh Kim"
+        case .personalPhoto: return "Ảnh riêng"
+        case .solidHSB: return "Màu HSB"
+        }
+    }
+
+    var usesPaletteTint: Bool {
+        switch self {
+        case .bokehOrbs, .nebulaMist, .prismWave, .auroraHalo, .hollowGradient:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -881,7 +920,7 @@ enum LyricParser {
         case "yrc": return .yrc
         case "krc": return .krc
         case "qrc": return .qrc
-        case "elrc": return .elrc
+        case "elrc", "lrcx": return .elrc
         case "lrc": return .lrc
         case "ass", "ssa": return .ass
         case "srt", "vtt": return .srt

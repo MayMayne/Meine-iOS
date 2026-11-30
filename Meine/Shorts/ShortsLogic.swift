@@ -11,12 +11,29 @@ final class ShortsPlayerPool {
     private var player: AVPlayer
     private var activeLoader: ShortsCachingResourceLoader?
     private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
+    private var endObserver: NSObjectProtocol?
+    private var preferredRate: Float = 1.0
+    var autoLoop: Bool = true
     var count: Int { 1 }
 
     init() {
         player = AVPlayer()
-        player.actionAtItemEnd = .pause
+        player.actionAtItemEnd = .none
         player.automaticallyWaitsToMinimizeStalling = false
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, self.autoLoop,
+                  let finishedItem = note.object as? AVPlayerItem,
+                  finishedItem === self.player.currentItem else { return }
+            self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            self.player.play()
+            if abs(self.preferredRate - 1.0) > 0.01 {
+                self.player.rate = self.preferredRate
+            }
+        }
     }
 
     func currentTime() -> Double {
@@ -33,13 +50,22 @@ final class ShortsPlayerPool {
         player.timeControlStatus == .playing
     }
 
-    func bind(_ canvas: ShortsPlayerCanvas) {
-        canvas.playerLayer.player = player
-        canvas.playerLayer.videoGravity = .resizeAspectFill
+    func isBuffering() -> Bool {
+        player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+    }
+
+    func bind(_ canvas: ShortsPlayerCanvas, videoGravity: AVLayerVideoGravity = .resizeAspectFill) {
+        if canvas.playerLayer.player !== player {
+            canvas.playerLayer.player = player
+        }
+        if canvas.playerLayer.videoGravity != videoGravity {
+            canvas.playerLayer.videoGravity = videoGravity
+        }
         canvas.backgroundColor = .black
     }
 
     func attach(url: URL?, cacheKey: String? = nil) {
+        preferredRate = 1.0
         guard let url else {
             player.replaceCurrentItem(with: nil)
             activeLoader?.cancelAll()
@@ -79,8 +105,25 @@ final class ShortsPlayerPool {
         player.replaceCurrentItem(with: item)
     }
 
-    func play() { player.play() }
-    func pause() { player.pause() }
+    func play() {
+        player.play()
+        if abs(preferredRate - 1.0) > 0.01 {
+            player.rate = preferredRate
+        }
+    }
+
+    func pause() {
+        preferredRate = 1.0
+        player.pause()
+    }
+
+    func setRate(_ rate: Float) {
+        let clamped = min(max(rate, 0.5), 2.5)
+        preferredRate = clamped
+        if player.timeControlStatus == .playing || player.rate > 0 {
+            player.rate = clamped
+        }
+    }
 
     func seek(_ seconds: Double) {
         let safe = seconds.isFinite ? max(0, seconds) : 0

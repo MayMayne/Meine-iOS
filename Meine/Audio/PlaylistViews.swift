@@ -123,29 +123,24 @@ struct MusicPlaylistShelfView: View {
 
     var body: some View {
         let playlists = app.musicPlaylists
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Playlist Nhạc")
-                        .font(.system(.headline, design: .serif).weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
-                    Text(playlists.isEmpty ? "Gom bài yêu thích từ mọi nguồn & bật Automix" : "\(playlists.count) playlist · Chạm để phát hoặc bật Automix")
-                        .font(.caption)
-                        .foregroundStyle(app.theme.secondaryInkColor)
-                }
+                Text("Playlist")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(app.theme.inkColor)
                 Spacer()
                 Button {
                     HapticTap.light()
                     onCreateTap()
                 } label: {
-                    Label("Tạo mới", systemImage: "plus")
+                    Label("Tạo", systemImage: "plus")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(app.theme.filledAccentInkColor)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 13)
                         .frame(minHeight: 44)
                         .background(app.theme.filledAccentColor, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
             }
 
             if playlists.isEmpty {
@@ -157,38 +152,35 @@ struct MusicPlaylistShelfView: View {
                         Image(systemName: "music.note.list")
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 42, height: 42)
                             .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Tạo Playlist Nhạc đầu tiên")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(app.theme.inkColor)
-                            Text("Gom bài từ mọi nguồn · Phát liền mạch bằng DJ Automix")
-                                .font(.caption)
-                                .foregroundStyle(app.theme.secondaryInkColor)
-                                .lineLimit(1)
-                        }
+                        Text("Tạo Playlist nhạc đầu tiên")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.inkColor)
                         Spacer(minLength: 4)
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
                             .foregroundStyle(app.theme.filledAccentColor)
                     }
                     .padding(12)
-                    .frame(minHeight: 62)
+                    .frame(minHeight: 58)
                     .liquidGlassCard(cornerRadius: 18, border: app.theme.hairlineBorderColor)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
                         ForEach(Array(playlists.enumerated()), id: \.element.id) { idx, col in
                             let resolved = app.playlistItems(for: col)
                             let firstCover = resolved.first?.item.coverURL
-                            VStack(alignment: .leading, spacing: 10) {
+                            let allOffline = !resolved.isEmpty && resolved.allSatisfy {
+                                app.downloads.isDownloaded(sourceID: $0.sourceID, itemID: $0.item.id)
+                            }
+                            VStack(alignment: .leading, spacing: 9) {
                                 NavigationLink(value: Route.collection(col.id)) {
                                     ZStack(alignment: .bottomTrailing) {
                                         CachedCoverImage(urlString: firstCover, fallbackSymbol: "music.note.list")
-                                            .frame(width: 158, height: 112)
+                                            .frame(width: 162, height: 108)
                                             .background(
                                                 LinearGradient(
                                                     colors: [app.theme.filledAccentColor.opacity(0.72), app.theme.primaryColor.opacity(0.65)],
@@ -196,43 +188,38 @@ struct MusicPlaylistShelfView: View {
                                                     endPoint: .bottomTrailing
                                                 )
                                             )
-                                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
 
                                         Text("\(resolved.count) bài")
                                             .font(.caption2.weight(.bold).monospacedDigit())
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 8)
-                                            .padding(.vertical, 4)
+                                            .padding(.vertical, 3.5)
                                             .background(.black.opacity(0.55), in: Capsule())
                                             .padding(8)
                                     }
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactileCardButtonStyle())
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(col.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(app.theme.inkColor)
-                                        .lineLimit(1)
-                                    Text(resolved.first?.item.title ?? "Chưa có bài hát")
-                                        .font(.caption2)
-                                        .foregroundStyle(app.theme.secondaryInkColor)
-                                        .lineLimit(1)
-                                }
+                                Text(col.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(app.theme.inkColor)
+                                    .lineLimit(1)
 
-                                HStack(spacing: 8) {
+                                HStack(spacing: 6) {
                                     Button {
                                         HapticTap.medium()
                                         app.playPlaylist(col, startIndex: 0, automix: false)
                                     } label: {
-                                        Label("Phát", systemImage: "play.fill")
-                                            .font(.caption.weight(.bold))
+                                        Image(systemName: "play.fill")
+                                            .font(.subheadline.weight(.bold))
                                             .foregroundStyle(app.theme.filledAccentInkColor)
                                             .frame(maxWidth: .infinity, minHeight: 44)
                                             .background(app.theme.filledAccentColor, in: Capsule())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                                     .disabled(resolved.isEmpty)
+                                    .accessibilityLabel("Phát \(col.title)")
 
                                     Button {
                                         HapticTap.medium()
@@ -244,13 +231,30 @@ struct MusicPlaylistShelfView: View {
                                             .frame(width: 44, height: 44)
                                             .background(app.theme.filledAccentColor.opacity(0.14), in: Circle())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
                                     .disabled(resolved.isEmpty)
-                                    .accessibilityLabel("Phát Playlist với Automix")
+                                    .accessibilityLabel("Phát \(col.title) với Automix")
+
+                                    Button {
+                                        HapticTap.light()
+                                        app.downloads.downloadPlaylist(entries: resolved) { app.showHUD($0) }
+                                    } label: {
+                                        Image(systemName: allOffline ? "arrow.down.circle.fill" : "arrow.down.circle")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(allOffline ? Color(hex: "#4ADE80") : app.theme.filledAccentColor)
+                                            .frame(width: 44, height: 44)
+                                            .background(
+                                                (allOffline ? Color(hex: "#4ADE80") : app.theme.filledAccentColor).opacity(0.14),
+                                                in: Circle()
+                                            )
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
+                                    .disabled(resolved.isEmpty)
+                                    .accessibilityLabel(allOffline ? "Đã tải toàn bộ \(col.title)" : "Tải \(col.title) offline")
                                 }
                             }
                             .padding(10)
-                            .frame(width: 178)
+                            .frame(width: 182)
                             .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
                             .catalogReveal(index: idx)
                         }

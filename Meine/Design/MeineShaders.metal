@@ -327,5 +327,126 @@ static inline float meineHash21(float2 p) {
     return half4(half3(clamp(col, 0.012, 0.98)), 1.0h);
 }
 
+/// 120fps Nocturnal Bokeh Orbs Shader (calm, out-of-focus cinematic light bokeh softly breathing behind lyrics).
+[[ stitchable ]] half4 meineBokehOrbs(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 c0,
+    half4 c1,
+    half4 c2
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+
+    float t = time * 0.18;
+    float3 bgTop = mix(float3(0.025, 0.032, 0.056), float3(c2.rgb) * 0.16, 0.55);
+    float3 bgBot = float3(0.012, 0.014, 0.024);
+    float3 col = mix(bgTop, bgBot, uv.y);
+
+    // 7 layered soft bokeh discs drifting gently at independent parallax speeds
+    for (int i = 0; i < 7; ++i) {
+        float fi = float(i);
+        float s1 = meineHash21(float2(fi * 3.17, 11.41));
+        float s2 = meineHash21(float2(fi * 7.53, 29.87));
+        float s3 = meineHash21(float2(fi * 5.91, 47.13));
+
+        float ox = sin(t * (0.55 + s1 * 0.55) + fi * 1.9) * (0.36 * aspect);
+        float oy = cos(t * (0.45 + s2 * 0.50) + fi * 2.3) * 0.42;
+        float2 center = float2(ox, oy);
+
+        float radius = 0.14 + s3 * 0.18 + 0.02 * sin(t * 1.2 + fi);
+        float d = length(p - center);
+
+        // Soft bokeh disc with subtle luminous rim (strictly ascending smoothstep)
+        float disc = 1.0 - smoothstep(radius * 0.20, radius, d);
+        float halo = exp(-pow(max(d / max(radius * 1.35, 0.02), 1e-4), 2.0)) * 0.45;
+        float rim = (1.0 - smoothstep(0.0, radius * 0.26, abs(d - radius * 0.72))) * 0.16;
+
+        float3 orbCol = mix(float3(c0.rgb), float3(c1.rgb), s1);
+        orbCol = mix(orbCol, float3(c2.rgb), s2 * 0.55);
+        float breathe = 0.62 + 0.38 * sin(t * (1.1 + s2) + fi * 1.4);
+
+        col += orbCol * (disc * 0.24 + halo * 0.28 + rim) * breathe;
+    }
+
+    // Subtle dark vignette for effortless lyric legibility
+    float vig = 1.0 - smoothstep(0.35, 1.05, length((uv - 0.5) * float2(1.0, 1.15)));
+    col *= (0.72 + 0.28 * vig);
+
+    return half4(half3(clamp(col, 0.012, 0.96)), 1.0h);
+}
+
+/// 120fps Cosmic Nebula Mist Shader (ultra-calm multi-octave drifting mist clouds & gentle ambient glow).
+[[ stitchable ]] half4 meineNebulaMist(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 c0,
+    half4 c1,
+    half4 c2
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+    float2 q = float2((uv.x - 0.5) * aspect, uv.y - 0.5) * 1.85;
+
+    float t = time * 0.14;
+    float f1 = sin(q.x * 1.8 + t) * cos(q.y * 1.6 - t * 0.8);
+    float2 wq = q + float2(f1 * 0.42, cos(q.x * 1.4 - q.y * 1.7 + t * 0.7) * 0.42);
+    float f2 = sin(wq.x * 2.6 - wq.y * 2.1 + t * 0.65);
+    float f3 = cos(wq.x * 3.8 + wq.y * 3.2 - t * 0.50 + f2 * 0.85);
+
+    float mistA = smoothstep(-0.65, 0.85, 0.55 * f1 + 0.45 * f2);
+    float mistB = smoothstep(-0.55, 0.90, 0.50 * f2 + 0.50 * f3);
+
+    float3 deepVoid = float3(0.018, 0.022, 0.042);
+    float3 col = deepVoid;
+    col = mix(col, float3(c0.rgb) * 0.56, mistA * 0.72);
+    col = mix(col, float3(c1.rgb) * 0.52, mistB * 0.58);
+    col += float3(c2.rgb) * smoothstep(0.30, 0.98, mistA * mistB) * 0.34;
+
+    return half4(half3(clamp(col, 0.014, 0.94)), 1.0h);
+}
+
+/// 120fps Liquid Prism Wave Shader (gentle translucent optical caustics gliding across midnight glass).
+[[ stitchable ]] half4 meinePrismWave(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 c0,
+    half4 c1,
+    half4 c2
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float t = time * 0.24;
+
+    float3 col = mix(float3(0.018, 0.024, 0.044), float3(0.010, 0.014, 0.026), uv.y);
+
+    // Three intersecting silky optical ribbon waves
+    for (int i = 0; i < 3; ++i) {
+        float fi = float(i);
+        float phase = t * (0.85 + fi * 0.22) + fi * 2.1;
+        float centerY = 0.24 + fi * 0.26
+            + 0.11 * sin(uv.x * (2.6 + fi * 0.8) + phase)
+            + 0.045 * cos(uv.x * (5.2 - fi * 0.6) - phase * 0.75);
+        float dist = abs(uv.y - centerY);
+        float ribbon = exp(-pow(max(dist / (0.11 + fi * 0.02), 1e-4), 1.65));
+        float crest = exp(-pow(max(dist / 0.024, 1e-4), 1.5)) * 0.22;
+
+        float3 tint = (i == 0) ? float3(c0.rgb) : ((i == 1) ? float3(c1.rgb) : float3(c2.rgb));
+        float shimmer = 0.72 + 0.28 * sin(uv.x * 6.5 - phase * 1.1);
+        col += tint * ribbon * shimmer * 0.44 + mix(tint, float3(1.0), 0.45) * crest;
+    }
+
+    return half4(half3(clamp(col, 0.012, 0.96)), 1.0h);
+}
+
 
 

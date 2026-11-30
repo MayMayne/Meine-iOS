@@ -384,25 +384,27 @@ enum SimpleYAMLConverter {
     }
 }
 
-/// Pairs media entries with sidecar lyrics (`.lrc`, `.elrc`, `.yrc`, `.krc`, `.qrc`, `.ttml`),
+/// Pairs media entries with sidecar lyrics (`.lrc`, `.elrc`, `.lrcx`, `.yrc`, `.krc`, `.qrc`, `.ttml`, `.xml`),
 /// subtitles (`.srt`, `.ass`, `.vtt`), and cover artwork (`.jpg`, `.png`, `.webp`)
 /// so sidecar files never appear as standalone cards.
 enum MediaFolderGrouper {
-    static let lyricSidecarExts: Set<String> = ["lrc", "elrc", "ttml", "yrc", "krc", "qrc"]
+    static let lyricSidecarExts: Set<String> = ["lrc", "elrc", "lrcx", "ttml", "xml", "yrc", "krc", "qrc"]
     static let subtitleSidecarExts: Set<String> = ["srt", "ass", "ssa", "vtt"]
     static let coverSidecarExts: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
+    private static let doubleAudioExts: [String] = [".m4a", ".mp3", ".flac", ".wav", ".aac", ".alac", ".ogg", ".opus", ".aiff", ".aif", ".wma", ".ape"]
 
     /// Priority rank when multiple lyric files exist for the same track (word-synced formats outrank plain LRC).
     static func lyricFormatPriority(_ ext: String) -> Int {
         switch ext.lowercased() {
-        case "ttml": return 6
+        case "ttml", "xml": return 6
         case "yrc": return 5
         case "qrc": return 5
         case "krc": return 5
-        case "elrc": return 4
+        case "elrc", "lrcx": return 4
         case "lrc": return 3
         case "ass", "ssa": return 2
-        default: return 1
+        case "srt", "vtt": return 1
+        default: return 0
         }
     }
 
@@ -417,39 +419,135 @@ enum MediaFolderGrouper {
         var base = (filename as NSString).deletingPathExtension
             .precomposedStringWithCanonicalMapping
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        // Strip common sidecar language suffixes like ".vi", ".en", ".synced"
+        // Strip double audio extensions on sidecars (e.g. "Song.m4a.lrc" -> "Song")
+        let lowerAfterExt = base.lowercased()
+        for aExt in doubleAudioExts {
+            if lowerAfterExt.hasSuffix(aExt), base.count > aExt.count {
+                base = String(base.dropLast(aExt.count))
+                break
+            }
+        }
+        // Strip common sidecar language/mode suffixes like ".vi", ".en", ".synced", ".karaoke"
         let lower = base.lowercased()
-        for suffix in [".vi", ".vie", ".en", ".eng", ".synced", ".lyrics", ".lyric"] {
+        for suffix in [".vi", ".vie", ".vn", ".en", ".eng", ".synced", ".sync", ".lyrics", ".lyric", ".karaoke", " (synced)", " [lrc]"] {
             if lower.hasSuffix(suffix), base.count > suffix.count {
                 base = String(base.dropLast(suffix.count))
                 break
             }
         }
         return base
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "‘", with: "'")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
             .replacingOccurrences(of: "_", with: " ")
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
     }
 
-    /// Secondary stem with leading track numbers stripped ("01 - Song" / "01 Nxde" -> "song" / "nxde") for fuzzy sidecar match.
+    /// Secondary stem with leading disc/track numbers stripped ("1-01 Song" / "01 - Song" / "01 Nxde" -> "song" / "nxde")
+    /// while preserving single-digit song titles like "0 ai nghĩ".
     static func strippedTrackPrefixStem(_ stem: String) -> String {
-        // Match either "01 - Title" / "1. Title" or two-digit "01 Title" (preserving single-digit titles like "0 ai nghĩ")
+        // Disc-track prefixes like "1-01 ", "01-02 - ", "1.01 "
+        let noDisc = stem.replacingOccurrences(
+            of: #"^\d{1,2}[-.]\d{1,3}(?:[\s]*[._–—-]+[\s]*|\s+)"#,
+            with: "",
+            options: .regularExpression
+        )
+        if noDisc != stem, !noDisc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return noDisc.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Bracketed track prefixes like "[01] Song", "(01) Song"
+        let noBracket = stem.replacingOccurrences(
+            of: #"^[\[\(]\d{1,3}[\]\)]\s*"#,
+            with: "",
+            options: .regularExpression
+        )
+        if noBracket != stem, !noBracket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return noBracket.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Standard "01 - Title" / "1. Title"
         let withSep = stem.replacingOccurrences(of: #"^\d{1,3}[\s]*[._–—-]+[\s]*"#, with: "", options: .regularExpression)
-        if withSep != stem {
+        if withSep != stem, !withSep.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return withSep.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return stem.replacingOccurrences(of: #"^\d{2,3}\s+"#, with: "", options: .regularExpression)
+        // Two-digit space prefix "01 Nxde" -> "nxde" (never strips single-digit "0 ai nghĩ")
+        let twoDigit = stem.replacingOccurrences(of: #"^\d{2,3}\s+"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return twoDigit.isEmpty ? stem : twoDigit
+    }
+
+    /// Strips parenthetical/bracketed quality or version tags like "(Official Audio)", "[FLAC]", "(feat. ...)" for fuzzy matching.
+    static func strippedBracketNoise(_ text: String) -> String {
+        let cleaned = text
+            .replacingOccurrences(of: #"\s*[\(\[\{][^\)\]\}]*[\)\]\}]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? text : cleaned
+    }
+
+    /// Punctuation-insensitive, diacritic-folded key for resilient cross-platform filename pairing (macOS NFD vs Drive NFC).
+    static func foldedAlphanumericKey(_ text: String) -> String {
+        let folded = text
+            .precomposedStringWithCanonicalMapping
+            .folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: Locale(identifier: "vi"))
+            .replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "Đ", with: "d")
+            .replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return folded
+    }
+
+    /// Generates all prioritized canonical matching keys for a filename (exact -> prefix-stripped -> title-only -> bracket-stripped -> folded).
+    static func matchKeys(for filename: String) -> (strict: [String], fuzzy: [String]) {
+        let stem = normalizedStem(filename)
+        let stripped = strippedTrackPrefixStem(stem)
+        let noBrackets = strippedBracketNoise(stripped)
+
+        var strict: [String] = []
+        func addStrict(_ k: String) {
+            let clean = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty, !strict.contains(clean) { strict.append(clean) }
+        }
+        addStrict(stem)
+        addStrict(stripped)
+        addStrict(noBrackets)
+
+        // If "Artist - Title" or "Title - Artist", also index the split components when unambiguous (>= 3 chars)
+        let split = splitArtistAndTitle(stripped)
+        if split.artist != nil {
+            let tClean = strippedBracketNoise(split.title.lowercased())
+            if tClean.count >= 3 { addStrict(tClean) }
+            if let artClean = split.artist?.lowercased(), artClean.count >= 3 {
+                // Also support reversed naming ("Title - Artist.lrc" vs "Artist - Title.m4a")
+                addStrict("\(tClean) - \(artClean)")
+            }
+        }
+
+        var fuzzy: [String] = []
+        for s in strict {
+            let f = foldedAlphanumericKey(s)
+            if f.count >= 2, !fuzzy.contains(f) {
+                fuzzy.append(f)
+            }
+        }
+        return (strict, fuzzy)
     }
 
     private static func stripTwoDigitTrackPrefix(_ text: String) -> String {
-        let stripped = text.replacingOccurrences(
+        let noDisc = text.replacingOccurrences(
+            of: #"^\d{1,2}[-.]\d{1,3}(?:[\s]*[._–—-]+[\s]*|\s+)"#,
+            with: "",
+            options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = noDisc.isEmpty ? text : noDisc
+        let stripped = candidate.replacingOccurrences(
             of: #"^\d{2,3}(?:[\s]*[._–—-]+[\s]*|\s+)"#,
             with: "",
             options: .regularExpression
         ).trimmingCharacters(in: .whitespacesAndNewlines)
-        return stripped.isEmpty ? text : stripped
+        return stripped.isEmpty ? candidate : stripped
     }
 
     static func splitArtistAndTitle(_ rawBase: String) -> (artist: String?, title: String) {
@@ -459,8 +557,8 @@ enum MediaFolderGrouper {
                 let left = String(decoded[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let right = stripTwoDigitTrackPrefix(String(decoded[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines))
                 if !left.isEmpty, !right.isEmpty, left.count <= 60 {
-                    // Avoid mistaking numeric track prefix ("01 - Song") for artist
-                    if left.allSatisfy({ $0.isNumber || $0 == "." }) {
+                    // Avoid mistaking numeric disc/track prefix ("01 - Song" / "1-01 - Song") for artist
+                    if left.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) {
                         return (nil, right)
                     }
                     return (left, right)
@@ -506,12 +604,13 @@ enum MediaFolderGrouper {
         seriesID: String,
         sourceLabel: String
     ) -> [CatalogItem] {
-        var lyricsByStem: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
-        var lyricsByStripped: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
-        var subsByStem: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
-        var subsByStripped: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
-        var coverByStem: [String: RemoteFileEntry] = [:]
+        var lyricsByStrict: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
+        var lyricsByFuzzy: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
+        var subsByStrict: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
+        var subsByFuzzy: [String: [(entry: RemoteFileEntry, ext: String)]] = [:]
+        var coverByStrict: [String: RemoteFileEntry] = [:]
         var folderCover: RemoteFileEntry?
+        var txtCandidates: [RemoteFileEntry] = []
         var primaries: [(entry: RemoteFileEntry, ext: String, kind: MediaKind)] = []
 
         func appendSidecar(
@@ -520,6 +619,7 @@ enum MediaFolderGrouper {
             entry: RemoteFileEntry,
             ext: String
         ) {
+            guard !key.isEmpty else { return }
             var bucket = map[key] ?? []
             if !bucket.contains(where: { $0.entry.url == entry.url }) {
                 bucket.append((entry, ext))
@@ -537,25 +637,31 @@ enum MediaFolderGrouper {
             var entry = rawEntry
             entry.filename = decodeHTMLEntities(rawEntry.filename)
             let ext = (entry.filename as NSString).pathExtension.lowercased()
+            let keys = matchKeys(for: entry.filename)
             let stem = normalizedStem(entry.filename)
-            let stripped = strippedTrackPrefixStem(stem)
 
             if lyricSidecarExts.contains(ext) {
-                appendSidecar(&lyricsByStem, key: stem, entry: entry, ext: ext)
-                if !stripped.isEmpty { appendSidecar(&lyricsByStripped, key: stripped, entry: entry, ext: ext) }
+                for k in keys.strict { appendSidecar(&lyricsByStrict, key: k, entry: entry, ext: ext) }
+                for k in keys.fuzzy { appendSidecar(&lyricsByFuzzy, key: k, entry: entry, ext: ext) }
                 continue
             }
             if subtitleSidecarExts.contains(ext) {
-                appendSidecar(&subsByStem, key: stem, entry: entry, ext: ext)
-                if !stripped.isEmpty { appendSidecar(&subsByStripped, key: stripped, entry: entry, ext: ext) }
+                for k in keys.strict { appendSidecar(&subsByStrict, key: k, entry: entry, ext: ext) }
+                for k in keys.fuzzy { appendSidecar(&subsByFuzzy, key: k, entry: entry, ext: ext) }
                 continue
             }
             if coverSidecarExts.contains(ext) {
                 if stem == "cover" || stem == "folder" || stem == "poster" || stem == "artwork" || stem == "front" {
                     folderCover = entry
                 } else {
-                    coverByStem[stem] = entry
+                    for k in keys.strict {
+                        if coverByStrict[k] == nil { coverByStrict[k] = entry }
+                    }
                 }
+                continue
+            }
+            if ext == "txt" {
+                txtCandidates.append(entry)
                 continue
             }
 
@@ -574,16 +680,37 @@ enum MediaFolderGrouper {
             primaries.append((entry, ext, kind))
         }
 
+        // Pair `.txt` files that match a music track as lyric sidecars; expose unmatched `.txt` files as novels.
+        let musicStrictKeys: Set<String> = Set(
+            primaries.filter { $0.kind == .music }.flatMap { matchKeys(for: $0.entry.filename).strict }
+        )
+        let musicFuzzyKeys: Set<String> = Set(
+            primaries.filter { $0.kind == .music }.flatMap { matchKeys(for: $0.entry.filename).fuzzy }
+        )
+        for txt in txtCandidates {
+            let keys = matchKeys(for: txt.filename)
+            let matchesMusic = keys.strict.contains(where: { musicStrictKeys.contains($0) })
+                || keys.fuzzy.contains(where: { musicFuzzyKeys.contains($0) })
+            if matchesMusic {
+                for k in keys.strict { appendSidecar(&lyricsByStrict, key: k, entry: txt, ext: "lrc") }
+                for k in keys.fuzzy { appendSidecar(&lyricsByFuzzy, key: k, entry: txt, ext: "lrc") }
+            } else {
+                primaries.append((txt, "txt", .novel))
+            }
+        }
+
         // If folder only had images (e.g. a manga chapter folder on Google Drive), expose as single manga item
-        if primaries.isEmpty && !coverByStem.isEmpty {
-            let pages = coverByStem.values.sorted {
+        if primaries.isEmpty && !coverByStrict.isEmpty {
+            var uniqueByID: [String: RemoteFileEntry] = [:]
+            for v in coverByStrict.values { uniqueByID[v.id] = v }
+            let pages = uniqueByID.values.sorted {
                 $0.filename.localizedStandardCompare($1.filename) == .orderedAscending
             }
             if pages.count >= 2 {
                 return [CatalogItem(
                     id: "\(seriesID)-manga",
                     title: sourceLabel,
-                    subtitle: "\(pages.count) trang ảnh",
+                    subtitle: "\(pages.count) trang",
                     kind: .manga,
                     symbol: MediaKind.manga.symbol,
                     coverURL: pages.first?.url,
@@ -600,20 +727,28 @@ enum MediaFolderGrouper {
 
         return primaries.map { row in
             let base = (row.entry.filename as NSString).deletingPathExtension
-            let stem = normalizedStem(row.entry.filename)
-            let stripped = strippedTrackPrefixStem(stem)
+            let keys = matchKeys(for: row.entry.filename)
 
-            // Collect ALL matching lyric/subtitle files for music tracks so user can switch formats freely!
+            // Collect ALL matching lyric/subtitle files for music tracks (strict keys first, then fuzzy NFC/NFD fallback!)
             var allMusicSidecars: [(entry: RemoteFileEntry, ext: String)] = []
             if row.kind == .music {
                 var seenURLs = Set<String>()
-                let buckets = [
-                    lyricsByStem[stem] ?? [],
-                    lyricsByStripped[stripped] ?? [],
-                    subsByStem[stem] ?? [],
-                    subsByStripped[stripped] ?? []
-                ]
-                for bucket in buckets {
+                var orderedBuckets: [[(entry: RemoteFileEntry, ext: String)]] = []
+                for k in keys.strict {
+                    if let hit = lyricsByStrict[k] { orderedBuckets.append(hit) }
+                }
+                for k in keys.strict {
+                    if let hit = subsByStrict[k] { orderedBuckets.append(hit) }
+                }
+                if orderedBuckets.isEmpty {
+                    for k in keys.fuzzy {
+                        if let hit = lyricsByFuzzy[k] { orderedBuckets.append(hit) }
+                    }
+                    for k in keys.fuzzy {
+                        if let hit = subsByFuzzy[k] { orderedBuckets.append(hit) }
+                    }
+                }
+                for bucket in orderedBuckets {
                     for item in bucket where seenURLs.insert(item.entry.url).inserted {
                         allMusicSidecars.append(item)
                     }
@@ -647,12 +782,29 @@ enum MediaFolderGrouper {
                     isEmbedded: false
                 )
             }
-            let matchedSub = row.kind == .cinema ? ((subsByStem[stem] ?? subsByStripped[stripped])?.first) : nil
-            let matchedCover = coverByStem[stem] ?? folderCover
+
+            let matchedSub: (entry: RemoteFileEntry, ext: String)? = {
+                guard row.kind == .cinema else { return nil }
+                for k in keys.strict {
+                    if let hit = subsByStrict[k]?.first { return hit }
+                }
+                for k in keys.fuzzy {
+                    if let hit = subsByFuzzy[k]?.first { return hit }
+                }
+                return nil
+            }()
+
+            let matchedCover: RemoteFileEntry? = {
+                for k in keys.strict {
+                    if let hit = coverByStrict[k] { return hit }
+                }
+                return folderCover
+            }()
 
             var tags: [String] = [row.kind.accessibilityName]
             for sc in allMusicSidecars {
-                let tag = sc.ext.uppercased()
+                let fmt = LyricParser.formatFromFilename(sc.entry.filename)
+                let tag = fmt?.badge ?? sc.ext.uppercased()
                 if !tag.isEmpty && !tags.contains(tag) {
                     tags.append(tag)
                 }
@@ -672,12 +824,12 @@ enum MediaFolderGrouper {
                 let split = splitArtistAndTitle(base)
                 artist = split.artist
                 cleanTitle = split.title
-                subtitle = split.artist ?? (matchedLyric != nil ? "Có lời · \(row.ext.uppercased())" : row.ext.uppercased())
+                subtitle = split.artist ?? row.ext.uppercased()
             } else if row.kind == .cinema {
                 let parsed = LocalFolderScanner.parseFilename(row.entry.filename)
                 cleanTitle = parsed.title
                 ep = parsed.episode
-                subtitle = matchedSub != nil ? "Có phụ đề · \(row.ext.uppercased())" : sourceLabel
+                subtitle = matchedSub != nil ? "Phụ đề · \(row.ext.uppercased())" : sourceLabel
             }
 
             return CatalogItem(
@@ -703,28 +855,30 @@ enum MediaFolderGrouper {
     }
 
     /// Repairs previously persisted Google Drive catalogs where `.lrc`/`.yrc`/`.krc`/`.qrc`/`.srt` files were erroneously stored as separate items,
-    /// cleans HTML entities (`&amp;` -> `&`) and 2-digit track prefixes, and upgrades legacy `drive.google.com/uc` URLs.
+    /// cleans HTML entities (`&amp;` -> `&`) and disc/track prefixes, and upgrades legacy `drive.google.com/uc` URLs.
     static func repairLegacyCatalog(_ catalog: [CatalogItem], sourceID: String) -> [CatalogItem] {
-        var lyricByStem: [String: (url: String, ext: String)] = [:]
-        var subByStem: [String: (url: String, ext: String)] = [:]
+        var lyricByKey: [String: (url: String, ext: String)] = [:]
+        var subByKey: [String: (url: String, ext: String)] = [:]
         var primaries: [CatalogItem] = []
 
         for item in catalog {
             let badgeLower = (item.badge ?? "").lowercased()
             let decodedTitle = decodeHTMLEntities(item.title)
-            let stem = normalizedStem(decodedTitle + "." + (badgeLower.isEmpty ? "bin" : badgeLower))
+            let fakeFilename = decodedTitle + "." + (badgeLower.isEmpty ? "bin" : badgeLower)
+            let keys = matchKeys(for: fakeFilename)
             if lyricSidecarExts.contains(badgeLower), let url = item.streamURL {
                 let upgraded = upgradeDriveURL(url)
-                lyricByStem[stem] = (upgraded, badgeLower)
-                let stripped = strippedTrackPrefixStem(stem)
-                if !stripped.isEmpty { lyricByStem[stripped] = (upgraded, badgeLower) }
+                for k in keys.strict + keys.fuzzy {
+                    if let prev = lyricByKey[k], lyricFormatPriority(prev.ext) > lyricFormatPriority(badgeLower) { continue }
+                    lyricByKey[k] = (upgraded, badgeLower)
+                }
                 continue
             }
             if subtitleSidecarExts.contains(badgeLower), let url = item.streamURL {
                 let upgraded = upgradeDriveURL(url)
-                subByStem[stem] = (upgraded, badgeLower)
-                let stripped = strippedTrackPrefixStem(stem)
-                if !stripped.isEmpty { subByStem[stripped] = (upgraded, badgeLower) }
+                for k in keys.strict + keys.fuzzy {
+                    subByKey[k] = (upgraded, badgeLower)
+                }
                 continue
             }
             primaries.append(item)
@@ -750,28 +904,46 @@ enum MediaFolderGrouper {
             if let lu = item.lyricsURL {
                 item.lyricsURL = upgradeDriveURL(lu)
             }
+            item.lyricOptions = item.lyricOptions.map { opt in
+                var copy = opt
+                if let u = copy.url { copy.url = upgradeDriveURL(u) }
+                return copy
+            }
             if let su = item.subtitleURL {
                 item.subtitleURL = upgradeDriveURL(su)
             }
             if let cu = item.coverURL {
                 item.coverURL = upgradeDriveURL(cu)
             }
-            let stem = normalizedStem(item.title + ".m4a")
-            let stripped = strippedTrackPrefixStem(stem)
+            let keys = matchKeys(for: item.title + ".m4a")
             if item.kind == .music {
                 mIdx += 1
-                if item.lyricsURL == nil,
-                   let matched = lyricByStem[stem] ?? lyricByStem[stripped] ?? subByStem[stem] ?? subByStem[stripped] {
-                    item.lyricsURL = matched.url
-                    let tag = matched.ext.uppercased()
-                    if !item.tags.contains(tag) { item.tags.append(tag) }
+                if item.lyricsURL == nil {
+                    let matched = (keys.strict + keys.fuzzy).compactMap { lyricByKey[$0] ?? subByKey[$0] }.first
+                    if let matched {
+                        item.lyricsURL = matched.url
+                        let tag = (LyricParser.formatFromFilename("x.\(matched.ext)")?.badge ?? matched.ext.uppercased())
+                        if !item.tags.contains(tag) { item.tags.append(tag) }
+                        if !item.lyricOptions.contains(where: { $0.url == matched.url }) {
+                            item.lyricOptions.insert(
+                                LyricTrackOption(
+                                    id: "repaired:\(matched.url.hashValue)",
+                                    label: "\(tag) · Google Drive",
+                                    formatRaw: LyricParser.formatFromFilename("x.\(matched.ext)")?.rawValue ?? "lrc",
+                                    url: matched.url,
+                                    inlineText: nil,
+                                    isEmbedded: false
+                                ),
+                                at: 0
+                            )
+                        }
+                    }
                 }
                 if item.seriesID == nil {
                     item.seriesID = "\(sourceID)-music"
                     item.episode = mIdx
                     item.episodeTotal = musicCount
                 }
-                // Strip leading 2-digit track numbers ("01 Nxde" -> "Nxde") when artist isn't populated yet
                 let split = splitArtistAndTitle(item.title)
                 if item.artist == nil, let art = split.artist {
                     item.artist = art
@@ -781,10 +953,10 @@ enum MediaFolderGrouper {
                     item.title = split.title
                 }
                 if item.subtitle.contains("Google Drive Public") {
-                    item.subtitle = item.artist ?? (item.lyricsURL != nil ? "Có lời · \(item.badge ?? "AUDIO")" : (item.badge ?? "AUDIO"))
+                    item.subtitle = item.artist ?? (item.badge ?? "AUDIO")
                 }
             } else if item.kind == .cinema, item.subtitleURL == nil,
-                      let matched = subByStem[stem] ?? subByStem[stripped] {
+                      let matched = (keys.strict + keys.fuzzy).compactMap({ subByKey[$0] }).first {
                 item.subtitleURL = matched.url
             }
             return item
@@ -824,38 +996,206 @@ enum DrivePublicResolver {
     }
 
     static func legacyFallbackDownload(fileID: String) -> URL? {
-        URL(string: "https://drive.google.com/uc?export=download&id=\(fileID)")
+        URL(string: "https://drive.google.com/uc?export=download&id=\(fileID)&confirm=t")
     }
 
-    /// Resolves public shared Google Drive folder entries without personal OAuth2 tokens,
-    /// pairing `.lrc`/`.ttml`/`.srt`/`.vtt`/cover sidecars directly onto their matching media tracks.
-    static func fetchPublicFolderItems(folderID: String) async -> [CatalogItem] {
-        guard let url = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)#list") else { return [] }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 20
-        guard let (data, response) = try? await URLSession.shared.data(for: req),
-              (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
-              let html = String(data: data, encoding: .utf8) else { return [] }
+    /// Extracts file ID from either `drive.usercontent.google.com/download?id=...` or `drive.google.com/uc?id=...`.
+    static func extractFileID(from url: URL) -> String? {
+        let host = (url.host ?? "").lowercased()
+        guard host.contains("google.com") || host.contains("googleusercontent.com") else { return nil }
+        if let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
+           !id.isEmpty {
+            return id
+        }
+        let parts = url.path.split(separator: "/").map(String.init)
+        if let dIdx = parts.firstIndex(of: "d"), parts.count > dIdx + 1 {
+            return parts[dIdx + 1]
+        }
+        return nil
+    }
 
-        let pattern = #"id="entry-([A-Za-z0-9_-]{10,})"[\s\S]*?<div class="flip-entry-title">([^<]+)</div>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+    /// Parses Google Drive `embeddedfolderview` HTML into BOTH files and nested subfolder IDs.
+    static func parseEmbeddedFolderHTML(_ html: String) -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolderIDs: [String]) {
+        // Split by each `id="entry-..."` block so every match stays strictly within its own entry element!
+        let blockPattern = #"id="entry-([A-Za-z0-9_-]{10,})"([\s\S]*?)(?=id="entry-[A-Za-z0-9_-]{10,}"|$)"#
+        guard let blockRegex = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive]),
+              let titleRegex = try? NSRegularExpression(pattern: #"<div class="flip-entry-title"[^>]*>([^<]+)</div>"#, options: [.caseInsensitive]) else {
+            return ([], [])
+        }
         let ns = html as NSString
-        var rawEntries: [MediaFolderGrouper.RemoteFileEntry] = []
-        regex.enumerateMatches(in: html, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
+        var files: [MediaFolderGrouper.RemoteFileEntry] = []
+        var subfolders: [String] = []
+        var seenFiles = Set<String>()
+        var seenFolders = Set<String>()
+
+        blockRegex.enumerateMatches(in: html, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
             guard let match, match.numberOfRanges >= 3 else { return }
-            let fileID = ns.substring(with: match.range(at: 1))
-            let rawTitle = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let entryID = ns.substring(with: match.range(at: 1))
+            let chunk = ns.substring(with: match.range(at: 2))
+            guard !entryID.isEmpty else { return }
+
+            let isSubfolder = chunk.contains("/drive/folders/\(entryID)")
+                || chunk.contains("folderview?id=\(entryID)")
+                || chunk.contains("drive.google.com/drive/folders/")
+            if isSubfolder {
+                if seenFolders.insert(entryID).inserted {
+                    subfolders.append(entryID)
+                }
+                return
+            }
+
+            let cNS = chunk as NSString
+            guard let tMatch = titleRegex.firstMatch(in: chunk, range: NSRange(location: 0, length: cNS.length)),
+                  tMatch.numberOfRanges >= 2 else { return }
+            let rawTitle = cNS.substring(with: tMatch.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
             let filename = MediaFolderGrouper.decodeHTMLEntities(rawTitle)
-            guard !fileID.isEmpty, !filename.isEmpty, let stream = directDownload(fileID: fileID) else { return }
-            rawEntries.append(MediaFolderGrouper.RemoteFileEntry(
-                id: "gdrive-\(fileID)",
+            guard !filename.isEmpty, seenFiles.insert(entryID).inserted, let stream = directDownload(fileID: entryID) else { return }
+            files.append(MediaFolderGrouper.RemoteFileEntry(
+                id: "gdrive-\(entryID)",
                 filename: filename,
                 url: stream.absoluteString,
-                mirrorURL: legacyFallbackDownload(fileID: fileID)?.absoluteString
+                mirrorURL: legacyFallbackDownload(fileID: entryID)?.absoluteString
             ))
         }
+        return (files, subfolders)
+    }
+
+    /// Supplemental extractor for Drive's standard folder page `_DRIVE_ivd` payload (recovers full filenames & >50-item folders).
+    static func parseDriveFolderPageHTML(_ html: String) -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolderIDs: [String]) {
+        // Unescape Drive's JS hex/unicode string encoding (`\x22` -> `"`, `\x5b` -> `[`, `\x5d` -> `]`, `\u0026` -> `&`)
+        var decoded = html
+            .replacingOccurrences(of: #"\\x22"#, with: "\"")
+            .replacingOccurrences(of: #"\x22"#, with: "\"")
+            .replacingOccurrences(of: #"\x5b"#, with: "[")
+            .replacingOccurrences(of: #"\x5d"#, with: "]")
+            .replacingOccurrences(of: #"\x27"#, with: "'")
+            .replacingOccurrences(of: #"\u0026"#, with: "&")
+            .replacingOccurrences(of: #"\u003d"#, with: "=")
+            .replacingOccurrences(of: #"\/"#, with: "/")
+
+        // Decode any `\uXXXX` sequences inside Vietnamese filenames (e.g. `\u01af` -> `Ư`)
+        if let uRegex = try? NSRegularExpression(pattern: #"\\u([0-9A-Fa-f]{4})"#) {
+            let matches = uRegex.matches(in: decoded, range: NSRange(location: 0, length: (decoded as NSString).length)).reversed()
+            for m in matches where m.numberOfRanges >= 2 {
+                let dNS = decoded as NSString
+                if let val = UInt32(dNS.substring(with: m.range(at: 1)), radix: 16),
+                   let scalar = UnicodeScalar(val) {
+                    decoded = dNS.replacingCharacters(in: m.range, with: String(Character(scalar)))
+                }
+            }
+        }
+
+        // Drive `_DRIVE_ivd` rows look like: `["<fileID>",["<parentID>"],"<filename>","<mimeType>",...`
+        let rowPattern = #"\["([A-Za-z0-9_-]{18,})",\s*\["[A-Za-z0-9_-]{10,}"\],\s*"([^"\\]{1,260})",\s*"([^"\\]{3,120})""#
+        guard let regex = try? NSRegularExpression(pattern: rowPattern) else { return ([], []) }
+        let ns = decoded as NSString
+        var files: [MediaFolderGrouper.RemoteFileEntry] = []
+        var subfolders: [String] = []
+        var seenFiles = Set<String>()
+        var seenFolders = Set<String>()
+
+        regex.enumerateMatches(in: decoded, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
+            guard let match, match.numberOfRanges >= 4 else { return }
+            let id = ns.substring(with: match.range(at: 1))
+            let name = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: match.range(at: 2))).trimmingCharacters(in: .whitespacesAndNewlines)
+            let mime = ns.substring(with: match.range(at: 3)).lowercased()
+            guard !id.isEmpty, !name.isEmpty else { return }
+            if mime == "application/vnd.google-apps.folder" {
+                if seenFolders.insert(id).inserted { subfolders.append(id) }
+                return
+            }
+            if seenFiles.insert(id).inserted, let stream = directDownload(fileID: id) {
+                files.append(MediaFolderGrouper.RemoteFileEntry(
+                    id: "gdrive-\(id)",
+                    filename: name,
+                    url: stream.absoluteString,
+                    mirrorURL: legacyFallbackDownload(fileID: id)?.absoluteString
+                ))
+            }
+        }
+        return (files, subfolders)
+    }
+
+    private static func fetchSingleFolderRaw(folderID: String) async -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolderIDs: [String]) {
+        var filesByID: [String: MediaFolderGrouper.RemoteFileEntry] = [:]
+        var subfolders: [String] = []
+        var seenFolders = Set<String>()
+
+        func merge(_ parsed: (files: [MediaFolderGrouper.RemoteFileEntry], subfolderIDs: [String])) {
+            for f in parsed.files {
+                // Prefer longer/non-truncated filename if the same fileID appears in both views
+                if let existing = filesByID[f.id] {
+                    if f.filename.count > existing.filename.count {
+                        filesByID[f.id] = f
+                    }
+                } else {
+                    filesByID[f.id] = f
+                }
+            }
+            for sub in parsed.subfolderIDs where sub != folderID && seenFolders.insert(sub).inserted {
+                subfolders.append(sub)
+            }
+        }
+
+        // Pass 1: embeddedfolderview (fast lightweight HTML list)
+        if let embedURL = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)#list") {
+            var req = URLRequest(url: embedURL)
+            req.timeoutInterval = 18
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let (data, response) = try? await URLSession.shared.data(for: req),
+               (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
+               let html = String(data: data, encoding: .utf8) {
+                merge(parseEmbeddedFolderHTML(html))
+            }
+        }
+
+        // Pass 2: Standard folder page `_DRIVE_ivd` supplement (recovers full filenames & >50-item listings!)
+        if let pageURL = URL(string: "https://drive.google.com/drive/folders/\(folderID)") {
+            var req = URLRequest(url: pageURL)
+            req.timeoutInterval = 18
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let (data, response) = try? await URLSession.shared.data(for: req),
+               (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
+               let html = String(data: data, encoding: .utf8) {
+                merge(parseDriveFolderPageHTML(html))
+            }
+        }
+
+        return (Array(filesByID.values), subfolders)
+    }
+
+    /// Resolves public shared Google Drive folder entries (including nested subfolders like `Lyrics/` up to depth 2!)
+    /// without personal OAuth2 tokens, pairing `.lrc`/`.elrc`/`.yrc`/`.krc`/`.qrc`/`.ttml`/`.srt`/cover sidecars cleanly.
+    static func fetchPublicFolderItems(folderID: String) async -> [CatalogItem] {
+        var allFilesByID: [String: MediaFolderGrouper.RemoteFileEntry] = [:]
+        var visitedFolders: Set<String> = [folderID]
+        var queue: [(id: String, depth: Int)] = [(folderID, 0)]
+        let maxDepth = 2
+        let maxFoldersToScan = 14
+        var scannedCount = 0
+
+        while !queue.isEmpty && scannedCount < maxFoldersToScan {
+            let current = queue.removeFirst()
+            scannedCount += 1
+            let res = await fetchSingleFolderRaw(folderID: current.id)
+            for f in res.files {
+                if let existing = allFilesByID[f.id] {
+                    if f.filename.count > existing.filename.count {
+                        allFilesByID[f.id] = f
+                    }
+                } else {
+                    allFilesByID[f.id] = f
+                }
+            }
+            if current.depth < maxDepth {
+                for sub in res.subfolderIDs where visitedFolders.insert(sub).inserted {
+                    queue.append((sub, current.depth + 1))
+                }
+            }
+        }
+
         return MediaFolderGrouper.group(
-            entries: rawEntries,
+            entries: Array(allFilesByID.values),
             seriesID: "gdrive-folder-\(folderID)",
             sourceLabel: "Google Drive"
         )

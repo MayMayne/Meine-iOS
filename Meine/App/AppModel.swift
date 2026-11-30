@@ -145,6 +145,8 @@ final class AppModel {
 
     // Shared background audio playback engine (survives navigating away from AudioPlayerView so Novel TTS ducking works)
     let audioEngine = AudioPlaybackEngine()
+    let downloads = OfflineDownloadManager()
+    var activeAudioArtwork: UIImage? = nil
     var isInMediaPlayer = false
     var isAudioPlayerVisible = false
     var presentMiniPlayer = false
@@ -360,8 +362,16 @@ final class AppModel {
         activeAutomixNextIndex = nil
         audioEngine.cancelAutomix()
         let trackID = track.id
+        let sid = activeAudioSourceID ?? SourceID(rawValue: "meine.demo")
+        activeAudioArtwork = nil
         backgroundAdvanceTask = Task {
-            let cachedLocal = await AudioStreamCache.shared.cachedURL(for: track)
+            let offlineURL = downloads.localMediaURL(sourceID: sid, itemID: trackID)
+            let cachedLocal: URL?
+            if let offlineURL {
+                cachedLocal = offlineURL
+            } else {
+                cachedLocal = await AudioStreamCache.shared.cachedURL(for: track)
+            }
             guard !Task.isCancelled, activeAudioItem?.id == trackID else { return }
             var playable = track
             if let cachedLocal {
@@ -1353,8 +1363,8 @@ final class AppModel {
            let blob = try? JSONDecoder().decode(LibraryBlob.self, from: data) {
             if !blob.sources.isEmpty {
                 var migratedSources = blob.sources
-                // Keep bundled sample upgraded to v2.1 editorial showcase
-                if let demoIdx = migratedSources.firstIndex(where: { $0.id.rawValue == "meine.demo" && ($0.version == "1.0" || $0.version == "2.0") }) {
+                // Keep bundled sample upgraded to v2.7 real playable catalog
+                if let demoIdx = migratedSources.firstIndex(where: { $0.id.rawValue == "meine.demo" && $0.version != SampleCatalog.currentVersion }) {
                     migratedSources[demoIdx] = SampleCatalog.bundledManifest()
                 }
                 // Automatically repair legacy Google Drive catalogs (pair stray LRC/SRT items + upgrade fast usercontent URLs)
@@ -1390,6 +1400,10 @@ final class AppModel {
             if let fName = blob.customFontName { theme.customFontName = fName }
             if let lName = blob.lyricFontName { theme.lyricFontName = lName }
             if let metal = blob.metallicFinish { theme.metallicFinish = metal }
+            if let hb = blob.homeBackdropMode { theme.homeBackdropMode = hb }
+            if let hp = blob.homeEffectPalette { theme.homeEffectPalette = hp }
+            if let go = blob.glassOpacity { theme.glassOpacity = min(max(go, 0.15), 1.0) }
+            if let gf = blob.glassFrost { theme.glassFrost = gf }
             cacheQuotaGB = blob.cacheQuotaGB
             allowBackgroundTranslate = blob.allowBackgroundTranslate
             if let providers = blob.aiProviders { aiProviders = providers }
@@ -1422,6 +1436,7 @@ final class AppModel {
             )
         }
 
+        theme.loadSavedHomeWallpaperAsync()
         CustomFontManager.registerAllSaved(customFonts)
         Task { await LRUDiskCache.shared.setQuota(gigabytes: cacheQuotaGB) }
 
@@ -1478,6 +1493,18 @@ final class AppModel {
         // Clean up any stale local artwork cache paths (e.g. after cache eviction or container UUID change)
         sanitizeStaleCacheCovers()
 
+        // Silently rehydrate public Google Drive sources on launch so newly added .lrc/.ttml/.yrc/.krc sidecars pair automatically!
+        let driveSources = visibleSources.filter { src in
+            src.upstreams.contains(where: { $0.kind == .googleDrivePublic })
+        }
+        if !driveSources.isEmpty {
+            Task(priority: .utility) { [weak self] in
+                for src in driveSources {
+                    await self?.rehydrateSource(src.id)
+                }
+            }
+        }
+
         // Automatically harvest embedded album artwork & track durations for the active source on startup
         if let active = selectedHomeSource, active.catalog.contains(where: { $0.kind == .music }) {
             harvestMetadataForSource(active.id)
@@ -1518,6 +1545,10 @@ final class AppModel {
             customFonts: customFonts,
             background: theme.background,
             metallicFinish: theme.metallicFinish,
+            homeBackdropMode: theme.homeBackdropMode,
+            homeEffectPalette: theme.homeEffectPalette,
+            glassOpacity: theme.glassOpacity,
+            glassFrost: theme.glassFrost,
             customFontName: theme.customFontName,
             lyricFontName: theme.lyricFontName,
             cacheQuotaGB: cacheQuotaGB,
@@ -1642,6 +1673,10 @@ struct LibraryBlob: Codable {
     var customFonts: [CustomFontRecord]?
     var background: HSBColor
     var metallicFinish: MetallicFinish?
+    var homeBackdropMode: HomeBackdropMode?
+    var homeEffectPalette: AudioEffectPalette?
+    var glassOpacity: Double?
+    var glassFrost: GlassFrostLevel?
     var customFontName: String?
     var lyricFontName: String?
     var cacheQuotaGB: Double

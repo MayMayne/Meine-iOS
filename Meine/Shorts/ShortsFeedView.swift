@@ -10,6 +10,7 @@ struct ShortsFeedView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var activeID: String?
     @State private var liked: Set<String> = []
@@ -17,11 +18,19 @@ struct ShortsFeedView: View {
     @State private var commentsByItem: [String: [String]] = [:]
     @State private var seconds: Double = 0
     @State private var pausedIndicator = false
+    @State private var isBuffering = false
+    @State private var cleanMode = false
+    @State private var isScrubbing = false
+    @State private var scrubPreviewSeconds: Double?
+    @State private var heartBursts: [ShortsHeartBurst] = []
+    @State private var lastTapTime: Date = .distantPast
+    @State private var singleTapTask: Task<Void, Never>?
     @State private var shareTitle: String?
     @State private var episodesOpen = false
     @State private var commentsOpen = false
     @State private var commentDraft = ""
     @State private var lastSaved = Date.distantPast
+    @GestureState private var isHolding2x = false
 
     private let pool = ShortsPlayerPool.shared
 
@@ -32,6 +41,8 @@ struct ShortsFeedView: View {
                 width: geo.size.width + insets.leading + insets.trailing,
                 height: geo.size.height + insets.top + insets.bottom
             )
+            let isLandscape = size.width > size.height
+
             ZStack {
                 Color.black.ignoresSafeArea()
                 if items.isEmpty {
@@ -40,7 +51,7 @@ struct ShortsFeedView: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(spacing: 0) {
                             ForEach(items) { item in
-                                shortCard(item, size: size, insets: insets)
+                                shortCard(item, size: size, insets: insets, isLandscape: isLandscape)
                                     .frame(width: size.width, height: size.height)
                                     .id(item.id)
                             }
@@ -51,7 +62,32 @@ struct ShortsFeedView: View {
                     .scrollPosition(id: $activeID)
                 }
 
-                topBar(safeTop: insets.top)
+                if !cleanMode {
+                    topBar(safeTop: insets.top, insets: insets, isLandscape: isLandscape)
+                        .transition(.opacity)
+                } else {
+                    cleanModeRestoreOverlay(insets: insets, isLandscape: isLandscape)
+                        .transition(.opacity)
+                }
+
+                if isHolding2x {
+                    VStack {
+                        HStack(spacing: 5) {
+                            Image(systemName: "forward.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("2x")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.top, max(insets.top, 14) + 8)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
             }
             .ignoresSafeArea()
         }
@@ -62,6 +98,14 @@ struct ShortsFeedView: View {
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(true)
         .onAppear(perform: boot)
+        .onChange(of: isHolding2x) { _, holding in
+            if holding {
+                HapticTap.light()
+                pool.setRate(2.0)
+            } else {
+                pool.setRate(1.0)
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 if let activeID { persist(activeID) }
@@ -69,10 +113,15 @@ struct ShortsFeedView: View {
             }
         }
         .onDisappear {
+            singleTapTask?.cancel()
+            pool.setRate(1.0)
             if let activeID { persist(activeID) }
             pool.pause()
         }
         .onChange(of: activeID) { old, new in
+            singleTapTask?.cancel()
+            heartBursts.removeAll()
+            pool.setRate(1.0)
             if let old, old != new { persist(old) }
             if let new, old != new { attach(new, resume: true) }
         }
@@ -86,22 +135,57 @@ struct ShortsFeedView: View {
 
     // MARK: - Top Floating Controls
 
-    private func topBar(safeTop: CGFloat) -> some View {
+    private func topBar(safeTop: CGFloat, insets: EdgeInsets, isLandscape: Bool) -> some View {
         VStack {
-            HStack {
+            HStack(spacing: 8) {
                 IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
                     if let activeID { persist(activeID) }
                     dismiss()
                 }
                 Spacer()
-                IconButton(systemName: "rectangle.grid.2x2", tooltip: "Khay chọn tập (1–100)") {
-                    episodesOpen = true
+                if items.count > 1 {
+                    IconButton(systemName: "rectangle.grid.2x2", tooltip: "Chọn tập") {
+                        episodesOpen = true
+                    }
+                }
+                IconButton(systemName: "eye.slash", tooltip: "Chế độ sạch (ẩn giao diện)") {
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                        cleanMode = true
+                    }
                 }
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, 16)
-            .padding(.top, max(safeTop, 12) + 4)
+            .padding(.leading, max(insets.leading, isLandscape ? 24 : 14))
+            .padding(.trailing, max(insets.trailing, isLandscape ? 24 : 14))
+            .padding(.top, max(safeTop, 10) + 4)
             Spacer()
+        }
+        .opacity(isScrubbing ? 0.0 : 1.0)
+        .animation(MeineMotion.quickState, value: isScrubbing)
+    }
+
+    private func cleanModeRestoreOverlay(insets: EdgeInsets, isLandscape: Bool) -> some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                Button {
+                    HapticTap.light()
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                        cleanMode = false
+                    }
+                } label: {
+                    Image(systemName: "eye.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 44, height: 44)
+                        .background(.ultraThinMaterial.opacity(0.75), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Hiện lại giao diện")
+                .padding(.trailing, max(insets.trailing, isLandscape ? 24 : 16))
+                .padding(.bottom, max(insets.bottom, 16) + 8)
+            }
         }
     }
 
@@ -115,63 +199,158 @@ struct ShortsFeedView: View {
         .foregroundStyle(.white.opacity(0.8))
     }
 
-    // MARK: - Single 9:16 Short Slot
+    // MARK: - Single Vertical Short Slot (TikTok / Douyin UX + Landscape Adaptive)
 
-    private func shortCard(_ item: CatalogItem, size: CGSize, insets: EdgeInsets) -> some View {
+    private func shortCard(_ item: CatalogItem, size: CGSize, insets: EdgeInsets, isLandscape: Bool) -> some View {
         let isCurrent = item.id == activeID
+        let leadPad = max(insets.leading, isLandscape ? 28 : 16)
+        let trailPad = max(insets.trailing, isLandscape ? 28 : 12)
+
         return ZStack {
+            staticPoster(item, isLandscape: isLandscape)
+
             if isCurrent && hasPlayableStream(item) {
-                ShortsVideoSurface(pool: pool)
-            } else {
-                staticPoster(item)
+                ShortsVideoSurface(
+                    pool: pool,
+                    videoGravity: isLandscape ? .resizeAspect : .resizeAspectFill
+                )
             }
 
+            // Subtle cinema vignette keeping bottom captions & right rail crisp on bright clips
             LinearGradient(
-                colors: [.black.opacity(0.28), .clear, .clear, .black.opacity(0.75)],
+                colors: [
+                    .black.opacity(cleanMode ? 0.0 : 0.30),
+                    .clear,
+                    .clear,
+                    .black.opacity(cleanMode ? 0.0 : 0.72)
+                ],
                 startPoint: .top,
                 endPoint: .bottom
             )
             .allowsHitTesting(false)
 
+            // Gesture surface for single-tap pause/play, double-tap heart burst, and hold-to-2x speed
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(
+                    SpatialTapGesture(count: 1)
+                        .onEnded { value in
+                            guard isCurrent else { return }
+                            handleVideoTap(item: item, location: value.location)
+                        }
+                )
+                .simultaneousGesture(
+                    LongPressGesture(minimumDuration: 0.36)
+                        .sequenced(before: DragGesture(minimumDistance: 0))
+                        .updating($isHolding2x) { value, state, _ in
+                            if case .second(true, _) = value {
+                                state = true
+                            }
+                        }
+                )
+
+            // Double-tap floating heart particles
+            if isCurrent {
+                ForEach(heartBursts) { burst in
+                    ShortsHeartBurstView(burst: burst, reduceMotion: reduceMotion)
+                }
+                .allowsHitTesting(false)
+            }
+
+            // Center Play / Buffering indicator
             if isCurrent && pausedIndicator {
                 Image(systemName: "play.fill")
-                    .font(.system(size: 46))
-                    .foregroundStyle(.white.opacity(0.86))
+                    .font(.system(size: 44, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.90))
                     .padding(22)
                     .background(.ultraThinMaterial, in: Circle())
-                    .transition(.scale.combined(with: .opacity))
+                    .transition(.scale(scale: 0.84).combined(with: .opacity))
+                    .allowsHitTesting(false)
+            } else if isCurrent && isBuffering && hasPlayableStream(item) {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                    .scaleEffect(1.15)
+                    .padding(16)
+                    .background(.black.opacity(0.35), in: Circle())
                     .allowsHitTesting(false)
             }
 
-            VStack(spacing: 0) {
-                Spacer()
-                HStack(alignment: .bottom, spacing: 14) {
-                    bottomInfoBlock(item)
-                    rightActionRail(item)
-                }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 8)
+            // TikTok / Douyin bottom metadata + right rail + slim interactive scrub bar
+            if !cleanMode {
+                VStack(spacing: 0) {
+                    Spacer()
 
-                bottomScrubBar(item, width: size.width, safeBottom: insets.bottom)
+                    HStack(alignment: .bottom, spacing: 14) {
+                        bottomInfoBlock(item, isLandscape: isLandscape)
+                        rightActionRail(item, isCurrent: isCurrent, isLandscape: isLandscape)
+                    }
+                    .padding(.leading, leadPad)
+                    .padding(.trailing, trailPad)
+                    .padding(.bottom, isLandscape ? 4 : 8)
+                    .opacity(isScrubbing ? 0.22 : 1.0)
+                    .animation(MeineMotion.quickState, value: isScrubbing)
+
+                    bottomScrubBar(item, width: size.width, safeBottom: insets.bottom)
+                }
+                .transition(.opacity)
             }
         }
         .frame(width: size.width, height: size.height)
         .clipped()
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard isCurrent else { return }
-            HapticTap.light()
-            if pool.isPlaying() {
-                pool.pause()
-                withAnimation(MeineMotion.quickState) { pausedIndicator = true }
-            } else {
-                pool.play()
-                withAnimation(MeineMotion.quickState) { pausedIndicator = false }
+    }
+
+    private func handleVideoTap(item: CatalogItem, location: CGPoint) {
+        let now = Date()
+        if now.timeIntervalSince(lastTapTime) < 0.27 {
+            singleTapTask?.cancel()
+            singleTapTask = nil
+            lastTapTime = now
+            triggerDoubleTapLike(item: item, at: location)
+        } else {
+            lastTapTime = now
+            singleTapTask?.cancel()
+            singleTapTask = Task {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { return }
+                togglePlayPause()
             }
         }
     }
 
-    private func staticPoster(_ item: CatalogItem) -> some View {
+    private func togglePlayPause() {
+        HapticTap.light()
+        if pool.isPlaying() {
+            pool.pause()
+            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                pausedIndicator = true
+            }
+        } else {
+            pool.play()
+            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                pausedIndicator = false
+            }
+        }
+    }
+
+    private func triggerDoubleTapLike(item: CatalogItem, at location: CGPoint) {
+        HapticTap.medium()
+        if !liked.contains(item.id) {
+            liked.insert(item.id)
+            hearts[item.id, default: 0] += 1
+        }
+        let burst = ShortsHeartBurst(
+            location: location,
+            angle: Double.random(in: -22...22)
+        )
+        heartBursts.append(burst)
+        Task {
+            try? await Task.sleep(nanoseconds: 780_000_000)
+            heartBursts.removeAll { $0.id == burst.id }
+        }
+    }
+
+    private func staticPoster(_ item: CatalogItem, isLandscape: Bool) -> some View {
         ZStack {
             LinearGradient(
                 colors: ArtworkColorExtractor.deterministicPalette(for: item.title),
@@ -179,18 +358,21 @@ struct ShortsFeedView: View {
                 endPoint: .bottomTrailing
             )
             if item.coverURL != nil {
-                CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
-            }
-            VStack(spacing: 12) {
-                if item.coverURL == nil {
-                    Image(systemName: item.symbol.contains(".") ? item.symbol : "rectangle.portrait")
-                        .font(.system(size: 56, weight: .ultraLight))
-                        .foregroundStyle(.white.opacity(0.84))
+                if isLandscape {
+                    CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
+                        .aspectRatio(9.0 / 16.0, contentMode: .fit)
+                } else {
+                    CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
                 }
-                if !hasPlayableStream(item) {
-                    Text("Tập mẫu · Nạp nguồn video 9:16 để phát")
+            }
+            if !hasPlayableStream(item) {
+                VStack(spacing: 10) {
+                    Image(systemName: "play.slash")
+                        .font(.system(size: 40, weight: .ultraLight))
+                        .foregroundStyle(.white.opacity(0.84))
+                    Text("Chưa có luồng phát cho video này")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
+                        .foregroundStyle(.white.opacity(0.85))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
                         .background(.ultraThinMaterial, in: Capsule())
@@ -199,9 +381,9 @@ struct ShortsFeedView: View {
         }
     }
 
-    private func bottomInfoBlock(_ item: CatalogItem) -> some View {
+    private func bottomInfoBlock(_ item: CatalogItem, isLandscape: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let ep = item.episode {
+            if let ep = item.episode, seriesItems.count > 1 {
                 let total = max(item.episodeTotal ?? seriesItems.count, ep)
                 Button {
                     HapticTap.light()
@@ -213,48 +395,78 @@ struct ShortsFeedView: View {
                         Image(systemName: "chevron.up").font(.caption2)
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial.opacity(0.82), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .frame(minHeight: 44, alignment: .bottomLeading)
                 .accessibilityLabel("Chọn tập, đang xem tập \(ep) trên \(total)")
             }
 
+            if let creator = item.artist, !creator.isEmpty {
+                Text(creator)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+                    .lineLimit(1)
+            }
+
             Text(item.title)
-                .font(.headline.weight(.bold))
-                .foregroundStyle(.white)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.96))
+                .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
                 .lineLimit(1)
 
-            if !item.subtitle.isEmpty {
+            if !item.subtitle.isEmpty && !isLandscape {
                 Text(item.subtitle)
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.86))
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.84))
                     .lineLimit(2)
             }
+
+            // Classic TikTok / Douyin original sound ticker
+            HStack(spacing: 6) {
+                Image(systemName: "music.note")
+                    .font(.caption2.weight(.semibold))
+                Text("Âm thanh gốc · \(item.artist ?? item.title)")
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white.opacity(0.86))
+            .padding(.top, 2)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: isLandscape ? 360 : .infinity, alignment: .leading)
     }
 
-    private func rightActionRail(_ item: CatalogItem) -> some View {
+    private func rightActionRail(_ item: CatalogItem, isCurrent: Bool, isLandscape: Bool) -> some View {
         let isLiked = liked.contains(item.id)
         let likeCount = hearts[item.id, default: 0]
         let commentCount = commentsByItem[item.id, default: []].count
+        let saved = app.inVault(sourceID: sourceID, item: item)
+        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: item.id)
 
-        return VStack(spacing: 14) {
+        return VStack(spacing: isLandscape ? 8 : 13) {
+            if !isLandscape {
+                creatorAvatarBadge(item, saved: saved)
+            }
+
             ShortsRailButton(
                 symbol: isLiked ? "heart.fill" : "heart",
-                tint: isLiked ? Color.pink : .white,
+                tint: isLiked ? Color(hex: "#FF3B6B") : .white,
                 tooltip: "Thích",
-                badge: likeCount > 0 ? "\(likeCount)" : nil
+                badge: likeCount > 0 ? "\(likeCount)" : nil,
+                compact: isLandscape
             ) {
                 HapticTap.medium()
-                if isLiked {
-                    liked.remove(item.id)
-                    hearts[item.id] = max(0, likeCount - 1)
-                } else {
-                    liked.insert(item.id)
-                    hearts[item.id] = likeCount + 1
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                    if isLiked {
+                        liked.remove(item.id)
+                        hearts[item.id] = max(0, likeCount - 1)
+                    } else {
+                        liked.insert(item.id)
+                        hearts[item.id] = likeCount + 1
+                    }
                 }
             }
 
@@ -262,60 +474,196 @@ struct ShortsFeedView: View {
                 symbol: "bubble.right.fill",
                 tint: .white,
                 tooltip: "Bình luận",
-                badge: commentCount > 0 ? "\(commentCount)" : nil
+                badge: commentCount > 0 ? "\(commentCount)" : nil,
+                compact: isLandscape
             ) {
                 commentsOpen = true
             }
 
             ShortsRailButton(
-                symbol: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
-                tint: app.inVault(sourceID: sourceID, item: item) ? Color(hex: "#8ECAE6") : .white,
-                tooltip: "Lưu vào Thư viện riêng",
-                badge: nil
+                symbol: saved ? "bookmark.fill" : "bookmark",
+                tint: saved ? Color(hex: "#FFD166") : .white,
+                tooltip: saved ? "Đã lưu" : "Lưu",
+                badge: nil,
+                compact: isLandscape
             ) {
                 app.toggleVault(sourceID: sourceID, item: item)
             }
 
-            ShortsRailButton(
-                symbol: "arrowshape.turn.up.right.fill",
-                tint: .white,
-                tooltip: "Chia sẻ",
-                badge: nil
-            ) {
-                shareTitle = item.title
+            // 1-tap Offline Download with live progress ring
+            downloadRailButton(item: item, status: dlStatus, compact: isLandscape)
+
+            if !isLandscape {
+                ShortsRailButton(
+                    symbol: "arrowshape.turn.up.right.fill",
+                    tint: .white,
+                    tooltip: "Chia sẻ",
+                    badge: nil,
+                    compact: false
+                ) {
+                    shareTitle = item.title
+                }
+
+                ShortsSpinningDisc(
+                    coverURL: item.coverURL,
+                    spinning: isCurrent && !pausedIndicator && !reduceMotion
+                )
+                .padding(.top, 2)
             }
         }
     }
 
-    /// Ultra-thin 2pt visual bar backed by a full 44pt HIG touch target hugging the safe bottom edge.
-    private func bottomScrubBar(_ item: CatalogItem, width: CGFloat, safeBottom: CGFloat) -> some View {
-        let fraction = item.id == activeID ? liveFraction(item) : savedFraction(item)
-        return VStack(spacing: 0) {
-            ZStack(alignment: .leading) {
-                Rectangle().fill(.white.opacity(0.26)).frame(height: 2)
-                Rectangle()
-                    .fill(Color(hex: "#8ECAE6"))
-                    .frame(width: max(2, width * fraction), height: 2)
+    private func creatorAvatarBadge(_ item: CatalogItem, saved: Bool) -> some View {
+        let initial = String((item.artist ?? item.title).trimmingCharacters(in: CharacterSet(charactersIn: "@ ")).prefix(1)).uppercased()
+        return Button {
+            HapticTap.light()
+            app.toggleVault(sourceID: sourceID, item: item)
+        } label: {
+            ZStack(alignment: .bottom) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: ArtworkColorExtractor.deterministicPalette(for: item.artist ?? item.title),
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    if item.coverURL != nil {
+                        CachedCoverImage(urlString: item.coverURL, fallbackSymbol: "person.fill")
+                            .clipShape(Circle())
+                    } else {
+                        Text(initial.isEmpty ? "M" : initial)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
+
+                Image(systemName: saved ? "checkmark" : "plus")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 18, height: 18)
+                    .background(saved ? Color.green : Color(hex: "#FF3B6B"), in: Circle())
+                    .offset(y: 7)
             }
+            .padding(.bottom, 6)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(saved ? "Đã theo dõi và lưu video" : "Lưu video này")
+    }
+
+    private func downloadRailButton(item: CatalogItem, status: DownloadItemStatus, compact: Bool) -> some View {
+        Button {
+            HapticTap.light()
+            switch status {
+            case .completed:
+                app.showHUD("Đã lưu offline trong Thư viện")
+            case .downloading:
+                app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: item.id))
+                app.showHUD("Đã huỷ tải")
+            case .idle, .failed:
+                app.downloads.download(sourceID: sourceID, item: item) { msg in
+                    app.showHUD(msg)
+                }
+            }
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(.ultraThinMaterial.opacity(0.65))
+                    .frame(width: compact ? 42 : 46, height: compact ? 42 : 46)
+                switch status {
+                case .downloading(let progress):
+                    ProgressView(value: progress)
+                        .progressViewStyle(.circular)
+                        .tint(.white)
+                        .controlSize(.small)
+                case .completed:
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(Color(hex: "#4ADE80"))
+                case .idle, .failed:
+                    Image(systemName: "arrow.down.circle")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .frame(minWidth: 44, minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(status == .completed ? "Đã tải offline" : "Tải video offline")
+    }
+
+    /// Slim TikTok/Douyin scrub bar (3pt at rest -> expands to 8pt with live timecode while dragging).
+    private func bottomScrubBar(_ item: CatalogItem, width: CGFloat, safeBottom: CGFloat) -> some View {
+        let total = max(item.duration ?? lengthFallback, 0.01)
+        let displayedSec = (item.id == activeID && isScrubbing) ? (scrubPreviewSeconds ?? seconds) : seconds
+        let fraction = item.id == activeID
+            ? min(1, max(0, displayedSec / total))
+            : savedFraction(item)
+        let barHeight: CGFloat = (item.id == activeID && isScrubbing) ? 8 : 3
+
+        return VStack(spacing: 6) {
+            if item.id == activeID && isScrubbing {
+                HStack(spacing: 6) {
+                    Text(TimeCodes.format(displayedSec))
+                        .foregroundStyle(.white)
+                    Text("/")
+                        .foregroundStyle(.white.opacity(0.55))
+                    Text(TimeCodes.format(total))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .font(.callout.monospacedDigit().weight(.bold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .transition(.opacity)
+            }
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(.white.opacity(0.28))
+                    .frame(height: barHeight)
+                Capsule()
+                    .fill(.white)
+                    .frame(width: max(barHeight, width * fraction), height: barHeight)
+                if item.id == activeID && isScrubbing {
+                    Circle()
+                        .fill(.white)
+                        .frame(width: 14, height: 14)
+                        .shadow(color: .black.opacity(0.4), radius: 4)
+                        .offset(x: min(max(0, width * fraction - 7), max(0, width - 14)))
+                }
+            }
+            .animation(MeineMotion.quickState, value: isScrubbing)
             .frame(height: 44, alignment: .bottom)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         guard item.id == activeID else { return }
+                        isScrubbing = true
                         let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
-                        let total = max(item.duration ?? lengthFallback, 1)
+                        let target = ratio * total
+                        scrubPreviewSeconds = target
+                    }
+                    .onEnded { value in
+                        guard item.id == activeID else { return }
+                        let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
                         let target = ratio * total
                         seconds = target
                         pool.seek(target)
+                        scrubPreviewSeconds = nil
+                        isScrubbing = false
                     }
             )
-            Color.clear.frame(height: max(safeBottom, 4))
+            Color.clear.frame(height: max(safeBottom, 6))
         }
         .accessibilityLabel("Thanh tiến trình video ngắn")
     }
 
-    // MARK: - PineDrama Bottom Sheet Episode Grid (1..100+)
+    // MARK: - Episode Grid Sheet
 
     private var episodeDrawerSheet: some View {
         let series = seriesItems
@@ -348,12 +696,12 @@ struct ShortsFeedView: View {
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                            .strokeBorder(isCurrent ? Color(hex: "#8ECAE6") : Color.clear, lineWidth: 1.5)
+                                            .strokeBorder(isCurrent ? Color.white.opacity(0.75) : Color.clear, lineWidth: 1.5)
                                     )
                                 if completed {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(.caption2)
-                                        .foregroundStyle(Color(hex: "#8ECAE6"))
+                                        .foregroundStyle(Color(hex: "#4ADE80"))
                                         .padding(5)
                                 } else if inProgress {
                                     Circle()
@@ -364,7 +712,7 @@ struct ShortsFeedView: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(isCurrent ? app.theme.filledAccentInkColor : .white)
                         .accessibilityLabel("Tập \(episodeLabel(row))")
                     }
                 }
@@ -384,11 +732,11 @@ struct ShortsFeedView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Local Comments Drawer (Keyboard-Friendly Medium + Large Detents)
+    // MARK: - Local Comments Drawer
 
     private var commentsSheet: some View {
         let currentKey = activeID ?? startID
-        let rows = commentsByItem[currentKey, default: ["Tập này mở màn cuốn thật!", "Tua mượt không độ trễ."]]
+        let rows = commentsByItem[currentKey, default: ["Góc quay đẹp quá!", "Chuyển cảnh mượt thật."]]
         return NavigationStack {
             VStack(spacing: 12) {
                 List(rows, id: \.self) { text in
@@ -428,7 +776,7 @@ struct ShortsFeedView: View {
         .presentationCornerRadius(28)
     }
 
-    // MARK: - Playback & 2MB Preload Management
+    // MARK: - Playback & Offline-First 2MB Preload Management
 
     private var seriesItems: [CatalogItem] {
         guard let current = items.first(where: { $0.id == activeID }) ?? items.first,
@@ -446,9 +794,16 @@ struct ShortsFeedView: View {
         )
     }
 
+    private func resolvedPlayURL(for item: CatalogItem) -> URL? {
+        if let local = app.downloads.localMediaURL(sourceID: sourceID, itemID: item.id) {
+            return local
+        }
+        guard let raw = item.streamURL, !raw.isEmpty else { return nil }
+        return MediaLocator.url(for: raw)
+    }
+
     private func hasPlayableStream(_ item: CatalogItem) -> Bool {
-        guard let raw = item.streamURL, !raw.isEmpty else { return false }
-        return MediaLocator.url(for: raw) != nil
+        resolvedPlayURL(for: item) != nil
     }
 
     private func boot() {
@@ -464,7 +819,7 @@ struct ShortsFeedView: View {
             pool.attach(url: nil)
             return
         }
-        let url = (item.streamURL ?? "").isEmpty ? nil : MediaLocator.url(for: item.streamURL ?? "")
+        let url = resolvedPlayURL(for: item)
         pool.attach(url: url, cacheKey: ShortsPreloader.cacheKey(item.id))
         if resume {
             applyResume(item)
@@ -486,11 +841,10 @@ struct ShortsFeedView: View {
         let playing = (item.duration ?? 0) > 0 ? Duration.seconds(item.duration ?? 0) : nil
         let decision = ResumePolicy.decide(snapshot: snapshot, nowPlayingDuration: playing)
         switch decision.action {
-        case .resume(let from, let toast):
+        case .resume(let from, _):
             let mark = Double(from.components.seconds) + Double(from.components.attoseconds) / 1e18
             pool.seek(mark)
             seconds = mark
-            app.showHUD(toast)
         default:
             pool.seek(0)
             seconds = 0
@@ -501,6 +855,7 @@ struct ShortsFeedView: View {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         for offset in [index + 1, index - 1] where items.indices.contains(offset) {
             let neighbor = items[offset]
+            if app.downloads.isDownloaded(sourceID: sourceID, itemID: neighbor.id) { continue }
             guard let raw = neighbor.streamURL, let url = MediaLocator.url(for: raw) else { continue }
             let key = ShortsPreloader.cacheKey(neighbor.id)
             Task { await ShortsPreloader.preload(url: url, key: key) }
@@ -510,12 +865,15 @@ struct ShortsFeedView: View {
     private func playbackClock() async {
         while !Task.isCancelled {
             if let currentID = activeID, !currentID.isEmpty {
-                seconds = pool.seconds
+                if !isScrubbing {
+                    seconds = pool.seconds
+                }
+                isBuffering = pool.isBuffering() && !pausedIndicator
                 if Date().timeIntervalSince(lastSaved) >= ResumePolicy.autosaveInterval {
                     persist(currentID)
                 }
             }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 
@@ -539,10 +897,6 @@ struct ShortsFeedView: View {
         return v.isFinite && v > 0 ? v : 1
     }
 
-    private func liveFraction(_ item: CatalogItem) -> Double {
-        min(1, max(0, seconds / max(item.duration ?? lengthFallback, 0.01)))
-    }
-
     private func savedFraction(_ item: CatalogItem) -> Double {
         min(1, savedSeconds(item) / max(item.duration ?? 1, 0.01))
     }
@@ -559,11 +913,106 @@ struct ShortsFeedView: View {
     }
 }
 
+// MARK: - Double-Tap Heart Burst Particle (TikTok / Douyin Signature)
+
+private struct ShortsHeartBurst: Identifiable {
+    let id = UUID()
+    let location: CGPoint
+    let angle: Double
+}
+
+private struct ShortsHeartBurstView: View {
+    var burst: ShortsHeartBurst
+    var reduceMotion: Bool
+    @State private var popped = false
+    @State private var faded = false
+
+    var body: some View {
+        Image(systemName: "heart.fill")
+            .font(.system(size: 76, weight: .bold))
+            .foregroundStyle(
+                LinearGradient(
+                    colors: [Color(hex: "#FF5C8D"), Color(hex: "#FF2D55")],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .shadow(color: Color(hex: "#FF2D55").opacity(0.45), radius: 14, y: 4)
+            .rotationEffect(.degrees(reduceMotion ? 0 : burst.angle))
+            .scaleEffect(faded ? 1.38 : (popped ? 1.0 : 0.35))
+            .offset(y: (faded && !reduceMotion) ? -42 : 0)
+            .opacity(faded ? 0.0 : (popped ? 0.96 : 0.0))
+            .position(burst.location)
+            .onAppear {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.62)) {
+                    popped = true
+                }
+                Task {
+                    try? await Task.sleep(nanoseconds: 340_000_000)
+                    withAnimation(.easeOut(duration: 0.36)) {
+                        faded = true
+                    }
+                }
+            }
+    }
+}
+
+// MARK: - Spinning Mini Audio Disc (TikTok / Douyin Bottom-Right Disc)
+
+private struct ShortsSpinningDisc: View {
+    var coverURL: String?
+    var spinning: Bool
+    @State private var startDate = Date()
+
+    var body: some View {
+        if spinning {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                let angle = ctx.date.timeIntervalSince(startDate).truncatingRemainder(dividingBy: 8.0) / 8.0 * 360.0
+                discBody
+                    .rotationEffect(.degrees(angle))
+            }
+        } else {
+            discBody
+        }
+    }
+
+    private var discBody: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    AngularGradient(
+                        colors: [Color(hex: "#1A1D24"), Color(hex: "#3A3F4B"), Color(hex: "#15181E"), Color(hex: "#3A3F4B"), Color(hex: "#1A1D24")],
+                        center: .center
+                    )
+                )
+                .frame(width: 42, height: 42)
+            if coverURL != nil {
+                CachedCoverImage(urlString: coverURL, fallbackSymbol: "music.note")
+                    .frame(width: 24, height: 24)
+                    .clipShape(Circle())
+            } else {
+                Circle()
+                    .fill(Color(hex: "#FF3B6B").opacity(0.85))
+                    .frame(width: 22, height: 22)
+                Image(systemName: "music.note")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            Circle()
+                .fill(.black)
+                .frame(width: 6, height: 6)
+        }
+        .overlay(Circle().strokeBorder(.white.opacity(0.28), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+    }
+}
+
 private struct ShortsRailButton: View {
     var symbol: String
     var tint: Color
     var tooltip: String
     var badge: String?
+    var compact: Bool = false
     var action: () -> Void
 
     @State private var showTip = false
@@ -580,16 +1029,19 @@ private struct ShortsRailButton: View {
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: symbol)
-                    .font(.title2.weight(.semibold))
+                    .font((compact ? Font.title3 : Font.title2).weight(.semibold))
                     .foregroundStyle(tint)
-                    .frame(width: 46, height: 46)
+                    .frame(width: compact ? 42 : 46, height: compact ? 42 : 46)
                     .background(.ultraThinMaterial.opacity(0.65), in: Circle())
+                    .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
                 if let badge {
                     Text(badge)
                         .font(.caption2.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.55), radius: 3)
                 }
             }
+            .frame(minWidth: 44, minHeight: 44)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(tooltip)
@@ -622,14 +1074,15 @@ private struct ShortsShareTicket: Identifiable {
 
 private struct ShortsVideoSurface: UIViewRepresentable {
     var pool: ShortsPlayerPool
+    var videoGravity: AVLayerVideoGravity = .resizeAspectFill
 
     func makeUIView(context: Context) -> ShortsPlayerCanvas {
         let canvas = ShortsPlayerCanvas()
-        pool.bind(canvas)
+        pool.bind(canvas, videoGravity: videoGravity)
         return canvas
     }
 
     func updateUIView(_ view: ShortsPlayerCanvas, context: Context) {
-        pool.bind(view)
+        pool.bind(view, videoGravity: videoGravity)
     }
 }

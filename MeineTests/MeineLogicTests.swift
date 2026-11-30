@@ -125,9 +125,9 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(lines[0].text, "Xin chào")
 
         let ttmlLines = LyricParser.parse(SampleCatalog.sampleTTML)
-        XCTAssertEqual(ttmlLines.count, 4)
+        XCTAssertEqual(ttmlLines.count, 6)
         XCTAssertGreaterThanOrEqual(ttmlLines[0].words.count, 4)
-        XCTAssertEqual(ttmlLines[0].words[0].text, "Mưa")
+        XCTAssertEqual(ttmlLines[0].words[0].text, "Ánh")
 
         let start = Date(timeIntervalSince1970: 0)
         XCTAssertEqual(SleepFade.gain(now: start, fadeStarted: nil), 1, accuracy: 0.001)
@@ -456,7 +456,7 @@ final class MeineLogicTests: XCTestCase {
         let demo = SampleCatalog.bundledManifest()
         let encoded = try JSONEncoder().encode(demo)
         let decoded = try JSONDecoder().decode(SourceManifest.self, from: encoded)
-        XCTAssertEqual(decoded.design?.fontStyle, "editorialSerif")
+        XCTAssertEqual(decoded.design?.fontStyle, "cleanSans")
         XCTAssertEqual(decoded.design?.defaultLayout, "sdui")
         XCTAssertNotNil(decoded.home)
         XCTAssertEqual(decoded.id, demo.id)
@@ -886,11 +886,13 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(grouped.count, 1)
         XCTAssertEqual(grouped[0].lyricOptions.count, 3, "All 3 remote lyric formats must be preserved for user switching")
 
-        // Player templates, visual effects & default blurred artwork backdrop
-        XCTAssertEqual(AudioBackdropMode.allCases.count, 8)
+        // Player templates, soothing visual effects & default blurred artwork backdrop (Matrix Rain moved to Home Screen!)
+        XCTAssertEqual(AudioBackdropMode.allCases.count, 10)
         XCTAssertEqual(AudioBackdropMode.allCases.first, .blurredArtwork)
+        XCTAssertTrue(AudioBackdropMode.allCases.contains(.bokehOrbs))
+        XCTAssertTrue(AudioBackdropMode.allCases.contains(.nebulaMist))
+        XCTAssertTrue(AudioBackdropMode.allCases.contains(.prismWave))
         XCTAssertTrue(AudioBackdropMode.allCases.contains(.metallicSilk))
-        XCTAssertTrue(AudioBackdropMode.allCases.contains(.matrixRain))
         XCTAssertTrue(AudioBackdropMode.allCases.contains(.hollowGradient))
         XCTAssertTrue(AudioBackdropMode.allCases.contains(.auroraHalo))
         XCTAssertEqual(AudioPlayerTemplate.allCases.count, 10)
@@ -1450,7 +1452,226 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(core.currentSeconds(latencyCompensationSeconds: 0.25), 41.75, accuracy: 0.05, "Playing state must subtract hardware output latency")
         core.setPlaying(false)
     }
+
+    @MainActor
+    func testV27AudioBackdropMigrationAndHomeBackdropGlassControls() throws {
+        // 1) Persisted legacy "matrixRain" inside AudioBackdropMode migrates seamlessly to soothing `.bokehOrbs`
+        let migrated = try JSONDecoder().decode(AudioBackdropMode.self, from: Data(#""matrixRain""#.utf8))
+        XCTAssertEqual(migrated, .bokehOrbs)
+
+        let unknown = try JSONDecoder().decode(AudioBackdropMode.self, from: Data(#""nonexistentMode""#.utf8))
+        XCTAssertEqual(unknown, .blurredArtwork)
+
+        // 2) HomeBackdropMode hosts Matrix Rain, Hollow, Aurora, Personal Wallpaper & forces dark canvas polarity
+        XCTAssertEqual(HomeBackdropMode.allCases.count, 6)
+        XCTAssertTrue(HomeBackdropMode.matrixRain.forcesDarkCanvas)
+        XCTAssertTrue(HomeBackdropMode.hollowGradient.forcesDarkCanvas)
+        XCTAssertTrue(HomeBackdropMode.auroraHalo.forcesDarkCanvas)
+        XCTAssertTrue(HomeBackdropMode.personalPhoto.forcesDarkCanvas)
+        XCTAssertFalse(HomeBackdropMode.metallicSilk.forcesDarkCanvas)
+        XCTAssertFalse(HomeBackdropMode.solidHSB.forcesDarkCanvas)
+
+        // 3) GlassFrostLevel & ThemeStore opacity clamping + automatic dark polarity
+        XCTAssertEqual(GlassFrostLevel.allCases.count, 5)
+        XCTAssertNil(GlassFrostLevel.clear.material)
+        XCTAssertNotNil(GlassFrostLevel.ultraThin.material)
+        XCTAssertNotNil(GlassFrostLevel.thick.material)
+
+        let theme = ThemeStore(background: .snowWhite, homeBackdropMode: .metallicSilk, glassOpacity: 0.01, glassFrost: .thin)
+        XCTAssertFalse(theme.isDarkCanvas)
+        XCTAssertEqual(theme.clampedGlassOpacity, 0.15, accuracy: 0.001, "Glass opacity must clamp to safe lower bound 0.15")
+        theme.glassOpacity = 2.0
+        XCTAssertEqual(theme.clampedGlassOpacity, 1.0, accuracy: 0.001)
+        theme.homeBackdropMode = .matrixRain
+        XCTAssertTrue(theme.isDarkCanvas, "Matrix Rain Home backdrop must automatically enforce light ink / dark canvas polarity")
+    }
+
+    func testV27DriveFolderEmbeddedSubfolderAndIVDParsing() throws {
+        // 1) File ID extraction across Drive URL formats
+        let u1 = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&export=download&confirm=t"))
+        XCTAssertEqual(DrivePublicResolver.extractFileID(from: u1), "1AbCdEfGhIjKlMnOpQrStUvWxYz")
+        let u2 = try XCTUnwrap(URL(string: "https://drive.google.com/file/d/9ZyXwVuTsRqPoNmLkJiHgFeDcBa/view?usp=sharing"))
+        XCTAssertEqual(DrivePublicResolver.extractFileID(from: u2), "9ZyXwVuTsRqPoNmLkJiHgFeDcBa")
+
+        // 2) Embedded folder view extracts BOTH audio/lrc files AND nested subfolder IDs
+        let embeddedHTML = """
+        <div class="flip-entry" id="entry-FILEAUDIO000012345">
+          <a href="https://drive.google.com/file/d/FILEAUDIO000012345/view"><div class="flip-entry-title">01 EM KH&#212;NG C&#211; &#431;A.m4a</div></a>
+        </div>
+        <div class="flip-entry" id="entry-FILELYRIC000012345">
+          <a href="https://drive.google.com/file/d/FILELYRIC000012345/view"><div class="flip-entry-title">EM KH&#212;NG C&#211; &#431;A.lrc</div></a>
+        </div>
+        <div class="flip-entry" id="entry-SUBFOLDER000099999">
+          <a href="https://drive.google.com/drive/folders/SUBFOLDER000099999"><div class="flip-entry-title">Lyrics</div></a>
+        </div>
+        """
+        let emb = DrivePublicResolver.parseEmbeddedFolderHTML(embeddedHTML)
+        XCTAssertEqual(emb.files.count, 2)
+        XCTAssertEqual(emb.subfolderIDs.count, 1)
+        XCTAssertEqual(emb.subfolderIDs.first, "SUBFOLDER000099999")
+        XCTAssertEqual(emb.files[0].filename, "01 EM KHÔNG CÓ ƯA.m4a")
+        XCTAssertEqual(emb.files[1].filename, "EM KHÔNG CÓ ƯA.lrc")
+
+        // 3) Drive standard folder page `_DRIVE_ivd` unescapes `\x22`, `\x5b`, `\uXXXX` and separates subfolders
+        let ivdHTML = #"<script>window['_DRIVE_ivd']='\x5b\x5b\x22FILEIVDAUDIO12345678\x22,\x5b\x22PARENTFOLDER123456\x22\x5d,\x22\u0110\u00eam M\u01b0a.flac\x22,\x22audio\/flac\x22\x5d,\x5b\x22FILEIVDLYRIC12345678\x22,\x5b\x22PARENTFOLDER123456\x22\x5d,\x22\u0110\u00eam M\u01b0a.lrc\x22,\x22application\/octet-stream\x22\x5d,\x5b\x22SUBFOLDERIVD12345678\x22,\x5b\x22PARENTFOLDER123456\x22\x5d,\x22Lyrics\x22,\x22application\/vnd.google-apps.folder\x22\x5d\x5d';</script>"#
+        let ivd = DrivePublicResolver.parseDriveFolderPageHTML(ivdHTML)
+        XCTAssertEqual(ivd.files.count, 2)
+        XCTAssertEqual(ivd.subfolderIDs, ["SUBFOLDERIVD12345678"])
+        XCTAssertEqual(ivd.files[0].filename, "Đêm Mưa.flac")
+        XCTAssertEqual(ivd.files[1].filename, "Đêm Mưa.lrc")
+    }
+
+    func testV27MediaFolderGrouperDoubleExtDiscPrefixVietnameseNFCNFDAndSyncPriority() {
+        XCTAssertGreaterThan(LyricFormat.ttml.syncPriority, LyricFormat.yrc.syncPriority)
+        XCTAssertGreaterThan(LyricFormat.yrc.syncPriority, LyricFormat.elrc.syncPriority)
+        XCTAssertGreaterThan(LyricFormat.elrc.syncPriority, LyricFormat.lrc.syncPriority)
+        XCTAssertGreaterThan(LyricFormat.lrc.syncPriority, LyricFormat.plain.syncPriority)
+
+        let nfdName = "Đêm Mưa.flac".decomposedStringWithCanonicalMapping
+        let nfcLyric = "Đêm Mưa.ttml".precomposedStringWithCanonicalMapping
+
+        let entries: [MediaFolderGrouper.RemoteFileEntry] = [
+            .init(id: "g1", filename: "01 EM KHÔNG CÓ ƯA.m4a", url: "https://example.com/1.m4a", mirrorURL: nil),
+            .init(id: "g2", filename: "EM KHÔNG CÓ ƯA.lrc", url: "https://example.com/1.lrc", mirrorURL: nil),
+            .init(id: "g3", filename: "1-02 Midnight Song.m4a", url: "https://example.com/2.m4a", mirrorURL: nil),
+            .init(id: "g4", filename: "Midnight Song.m4a.lrc", url: "https://example.com/2.m4a.lrc", mirrorURL: nil),
+            .init(id: "g5", filename: nfdName, url: "https://example.com/3.flac", mirrorURL: nil),
+            .init(id: "g6", filename: nfcLyric, url: "https://example.com/3.ttml", mirrorURL: nil),
+            .init(id: "g7", filename: "Solo Ballad.mp3", url: "https://example.com/4.mp3", mirrorURL: nil),
+            .init(id: "g8", filename: "Solo Ballad.txt", url: "https://example.com/4.txt", mirrorURL: nil),
+            .init(id: "g9", filename: "TieuThuyet.txt", url: "https://example.com/novel.txt", mirrorURL: nil)
+        ]
+
+        let items = MediaFolderGrouper.group(entries: entries, seriesID: "v27-drive", sourceLabel: "Google Drive")
+        let music = items.filter { $0.kind == .music }
+        let novels = items.filter { $0.kind == .novel }
+
+        XCTAssertEqual(music.count, 4)
+        XCTAssertEqual(novels.count, 1, "Standalone novel .txt must remain a novel while audio-matching .txt pairs as lyric sidecar")
+        XCTAssertEqual(novels.first?.id, "g9")
+
+        XCTAssertEqual(music.first(where: { $0.id == "g1" })?.lyricsURL, "https://example.com/1.lrc")
+        XCTAssertEqual(music.first(where: { $0.id == "g3" })?.lyricsURL, "https://example.com/2.m4a.lrc")
+        XCTAssertEqual(music.first(where: { $0.id == "g5" })?.lyricsURL, "https://example.com/3.ttml")
+        XCTAssertEqual(music.first(where: { $0.id == "g7" })?.lyricsURL, "https://example.com/4.txt")
+    }
+
+    @MainActor
+    func testV27OfflineDownloadManagerPersistenceAndDeletion() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("meine-dl-unit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let mgr = OfflineDownloadManager(directory: tmpDir)
+        let filesDir = tmpDir.appendingPathComponent("files", isDirectory: true)
+        try fm.createDirectory(at: filesDir, withIntermediateDirectories: true)
+
+        let sid = SourceID(rawValue: "meine.demo")
+        let itemID = "music-dem-mua"
+        let key = OfflineDownloadManager.makeKey(sourceID: sid, itemID: itemID)
+
+        let mediaName = "track.mp3"
+        let lyricName = "track.lrc"
+        let coverName = "track_cover.jpg"
+        try Data(repeating: 0x11, count: 2048).write(to: filesDir.appendingPathComponent(mediaName))
+        try Data("[00:01.00]Offline synced lyric".utf8).write(to: filesDir.appendingPathComponent(lyricName))
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: filesDir.appendingPathComponent(coverName))
+
+        let rec = DownloadedMediaRecord(
+            key: key,
+            sourceID: sid,
+            itemID: itemID,
+            title: "Đêm Mưa Phố Cũ",
+            subtitle: "SoundHelix",
+            artist: "SoundHelix",
+            kind: .music,
+            symbol: "music.note",
+            badge: "MP3",
+            localMediaFile: mediaName,
+            localLyricFile: lyricName,
+            localLyricExt: "lrc",
+            localCoverFile: coverName,
+            fileSizeBytes: 2048,
+            downloadedAt: Date()
+        )
+        mgr.registerDownloadedRecord(rec)
+
+        XCTAssertTrue(mgr.isDownloaded(sourceID: sid, itemID: itemID))
+        XCTAssertEqual(mgr.status(sourceID: sid, itemID: itemID), .completed)
+        XCTAssertNotNil(mgr.localMediaURL(sourceID: sid, itemID: itemID))
+        XCTAssertEqual(mgr.localLyricData(sourceID: sid, itemID: itemID)?.ext, "lrc")
+        XCTAssertNotNil(mgr.localCoverURL(sourceID: sid, itemID: itemID))
+        XCTAssertEqual(mgr.totalBytes, 2048)
+
+        // Reload from disk with a fresh instance
+        let reloaded = OfflineDownloadManager(directory: tmpDir)
+        XCTAssertEqual(reloaded.records.count, 1)
+        XCTAssertTrue(reloaded.isDownloaded(sourceID: sid, itemID: itemID))
+
+        reloaded.delete(key: key)
+        XCTAssertFalse(reloaded.isDownloaded(sourceID: sid, itemID: itemID))
+        XCTAssertTrue(reloaded.records.isEmpty)
+        XCTAssertFalse(fm.fileExists(atPath: filesDir.appendingPathComponent(mediaName).path))
+    }
+
+    func testV27SampleCatalogRealDiverseMediaAndValidReferences() {
+        XCTAssertEqual(SampleCatalog.currentVersion, "2.7")
+        let manifest = SampleCatalog.bundledManifest()
+        let items = manifest.catalog
+
+        // All 6 MediaKinds represented with real, non-empty playable/readable content
+        let shorts = items.filter { $0.kind == .shorts }
+        let cinema = items.filter { $0.kind == .cinema }
+        let shortFilms = items.filter { $0.kind == .shortFilm }
+        let manga = items.filter { $0.kind == .manga }
+        let novels = items.filter { $0.kind == .novel }
+        let music = items.filter { $0.kind == .music }
+
+        XCTAssertGreaterThanOrEqual(shorts.count, 5)
+        XCTAssertGreaterThanOrEqual(cinema.count, 2)
+        XCTAssertGreaterThanOrEqual(shortFilms.count, 2)
+        XCTAssertGreaterThanOrEqual(manga.count, 3)
+        XCTAssertGreaterThanOrEqual(novels.count, 2)
+        XCTAssertGreaterThanOrEqual(music.count, 2)
+
+        for v in shorts + cinema + shortFilms + music {
+            XCTAssertTrue(v.streamURL?.hasPrefix("https://") == true, "Item \(v.id) must have real HTTPS streamURL")
+            XCTAssertFalse(v.streamURL?.contains("commondatastorage.googleapis.com") == true, "Must not use 403-dead GTV bucket URLs")
+        }
+        for m in manga {
+            XCTAssertGreaterThanOrEqual(m.pageURLs.count, 5, "Manga \(m.id) must include real Vietnamese page URLs")
+            XCTAssertTrue(m.pageURLs.allSatisfy { $0.hasPrefix("https://") })
+        }
+        for n in novels {
+            XCTAssertGreaterThanOrEqual(n.chapters.count, 1)
+        }
+
+        // Every SDUI itemID reference in `home` MUST resolve to an existing catalog item
+        let validIDs = Set(items.map(\.id))
+        func assertNodeIDs(_ node: SDUINode) {
+            switch node {
+            case .mediaCard(let id), .parallaxBanner(let id, _):
+                XCTAssertTrue(validIDs.contains(id), "Broken SDUI reference: \(id)")
+            case .hero(let ids, _), .deckCarousel(let ids), .trackList(let ids, _):
+                for id in ids {
+                    XCTAssertTrue(validIDs.contains(id), "Broken SDUI reference: \(id)")
+                }
+            case .vStack(let children, _), .hStack(let children, _), .zStack(let children), .glassCard(let children, _), .grid(_, let children):
+                children.forEach(assertNodeIDs)
+            case .scroll(_, let child):
+                assertNodeIDs(child)
+            default:
+                break
+            }
+        }
+        if let home = manifest.home {
+            assertNodeIDs(home)
+        } else {
+            XCTFail("SampleCatalog must define a valid SDUI home layout")
+        }
+    }
 }
+
 
 
 

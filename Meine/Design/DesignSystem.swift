@@ -94,6 +94,104 @@ enum MetallicFinish: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// MARK: - Home Screen Backdrop Modes & Customizable Frosted Glass (Opacity + Frost)
+
+enum HomeBackdropMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case metallicSilk
+    case matrixRain
+    case hollowGradient
+    case auroraHalo
+    case personalPhoto
+    case solidHSB
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .metallicSilk: return "Ánh Kim"
+        case .matrixRain: return "Matrix"
+        case .hollowGradient: return "Hollow"
+        case .auroraHalo: return "Cực Quang"
+        case .personalPhoto: return "Ảnh nền"
+        case .solidHSB: return "Màu HSB"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .metallicSilk: return "sparkles"
+        case .matrixRain: return "chevron.left.forwardslash.chevron.right"
+        case .hollowGradient: return "circle.dashed"
+        case .auroraHalo: return "moon.stars.fill"
+        case .personalPhoto: return "photo.on.rectangle"
+        case .solidHSB: return "paintpalette"
+        }
+    }
+
+    var forcesDarkCanvas: Bool {
+        switch self {
+        case .matrixRain, .hollowGradient, .auroraHalo, .personalPhoto: return true
+        case .metallicSilk, .solidHSB: return false
+        }
+    }
+}
+
+enum GlassFrostLevel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case clear
+    case ultraThin
+    case thin
+    case regular
+    case thick
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .clear: return "Trong"
+        case .ultraThin: return "Nhẹ"
+        case .thin: return "Vừa"
+        case .regular: return "Mịn"
+        case .thick: return "Dày"
+        }
+    }
+
+    var material: Material? {
+        switch self {
+        case .clear: return nil
+        case .ultraThin: return .ultraThinMaterial
+        case .thin: return .thinMaterial
+        case .regular: return .regularMaterial
+        case .thick: return .thickMaterial
+        }
+    }
+}
+
+enum HomeWallpaperStore {
+    private static func folderURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = base.appendingPathComponent("Meine/CustomHomeArt", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func wallpaperURL() -> URL {
+        folderURL().appendingPathComponent("home_wallpaper.jpg")
+    }
+
+    static func saveWallpaperData(_ data: Data) {
+        try? data.write(to: wallpaperURL(), options: .atomic)
+    }
+
+    static func loadWallpaperData() -> Data? {
+        try? Data(contentsOf: wallpaperURL())
+    }
+
+    static func clearWallpaper() {
+        try? FileManager.default.removeItem(at: wallpaperURL())
+    }
+}
+
 // MARK: - Theme Store
 
 @MainActor
@@ -101,6 +199,11 @@ enum MetallicFinish: String, Codable, CaseIterable, Identifiable, Sendable {
 final class ThemeStore {
     var background: HSBColor
     var metallicFinish: MetallicFinish
+    var homeBackdropMode: HomeBackdropMode
+    var homeEffectPalette: AudioEffectPalette
+    var homeWallpaperImage: UIImage?
+    var glassOpacity: Double
+    var glassFrost: GlassFrostLevel
     var fontScale: Double
     var customFontName: String
     var lyricFontName: String
@@ -108,19 +211,37 @@ final class ThemeStore {
     init(
         background: HSBColor = .snowWhite,
         metallicFinish: MetallicFinish = .pearlOpal,
+        homeBackdropMode: HomeBackdropMode = .metallicSilk,
+        homeEffectPalette: AudioEffectPalette = .matrixEmerald,
+        glassOpacity: Double = 0.68,
+        glassFrost: GlassFrostLevel = .ultraThin,
         fontScale: Double = 18,
         customFontName: String = "system-serif",
         lyricFontName: String = "system-sans"
     ) {
         self.background = background
         self.metallicFinish = metallicFinish
+        self.homeBackdropMode = homeBackdropMode
+        self.homeEffectPalette = homeEffectPalette
+        self.glassOpacity = min(max(glassOpacity, 0.15), 1.0)
+        self.glassFrost = glassFrost
         self.fontScale = fontScale
         self.customFontName = customFontName
         self.lyricFontName = lyricFontName
     }
 
-    var ink: ContrastInk { RelativeLuminance.ink(for: background) }
-    var luminance: Double { RelativeLuminance.luminance(for: background) }
+    var clampedGlassOpacity: Double { min(max(glassOpacity, 0.15), 1.0) }
+
+    var ink: ContrastInk {
+        if homeBackdropMode.forcesDarkCanvas { return .light }
+        return RelativeLuminance.ink(for: background)
+    }
+
+    var luminance: Double {
+        if homeBackdropMode.forcesDarkCanvas { return 0.06 }
+        return RelativeLuminance.luminance(for: background)
+    }
+
     var isDarkCanvas: Bool { ink == .light }
     var cornerSmall: CGFloat { 18 }
     var cornerLarge: CGFloat { 28 }
@@ -135,7 +256,13 @@ final class ThemeStore {
 
     /// Dark-canvas / dark-sheet luminous metallic accent (>= 9:1 WCAG AAA contrast on dark surfaces).
     var darkFilledAccentHex: String {
-        metallicFinish.darkAccentHex
+        if homeBackdropMode == .matrixRain {
+            return homeEffectPalette == .albumAuto ? "4ADE80" : homeEffectPalette.tertiaryHex
+        }
+        if homeBackdropMode == .hollowGradient || homeBackdropMode == .auroraHalo {
+            return homeEffectPalette == .albumAuto ? "7DD3FC" : homeEffectPalette.tertiaryHex
+        }
+        return metallicFinish.darkAccentHex
     }
 
     /// High-contrast adaptive accent hex matching current canvas polarity.
@@ -161,11 +288,15 @@ final class ThemeStore {
     }
 
     var elevatedSurfaceColor: Color {
-        if metallicFinish != .none {
-            return isDarkCanvas ? Color.white.opacity(0.095) : Color.white.opacity(0.68)
+        let alpha = clampedGlassOpacity
+        if isDarkCanvas {
+            return Color.white.opacity(0.06 + alpha * 0.11)
+        }
+        if metallicFinish != .none || homeBackdropMode == .metallicSilk {
+            return Color.white.opacity(0.28 + alpha * 0.44)
         }
         let rgb = background.elevatedSurfaceRGB()
-        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b).opacity(0.45 + alpha * 0.55)
     }
 
     var inkColor: Color {
@@ -174,16 +305,18 @@ final class ThemeStore {
             : Color(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0)
     }
 
-    /// Secondary ink raised to 0.76 opacity so it remains legible even on rich metallic satin folds.
+    /// Secondary ink raised to 0.74 opacity so it remains legible even on rich metallic satin folds.
     var secondaryInkColor: Color {
-        inkColor.opacity(0.76)
+        inkColor.opacity(0.74)
     }
 
+    /// Refined subtle hairline border — avoids harsh glaring white outlines on dark/translucent glass cards.
     var hairlineBorderColor: Color {
-        if metallicFinish != .none {
-            return isDarkCanvas ? Color.white.opacity(0.22) : Color.white.opacity(0.84)
+        let alpha = clampedGlassOpacity
+        if isDarkCanvas {
+            return Color.white.opacity(0.08 + alpha * 0.10)
         }
-        return inkColor.opacity(ink == .dark ? 0.10 : 0.16)
+        return Color.black.opacity(0.05 + alpha * 0.05)
     }
 
     var primaryColor: Color {
@@ -211,9 +344,9 @@ final class ThemeStore {
         let stops = isDarkCanvas ? metallicFinish.darkStops : metallicFinish.lightStops
         return LinearGradient(
             colors: [
-                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.45 : 0.92),
-                Color(hex: stops.mid).opacity(isDarkCanvas ? 0.22 : 0.42),
-                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.34 : 0.78)
+                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.34 : 0.72),
+                Color(hex: stops.mid).opacity(isDarkCanvas ? 0.16 : 0.32),
+                Color(hex: stops.specular).opacity(isDarkCanvas ? 0.24 : 0.56)
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
@@ -229,6 +362,16 @@ final class ThemeStore {
             )
         } else {
             background.baseHex = hex
+        }
+    }
+
+    func loadSavedHomeWallpaperAsync() {
+        Task.detached(priority: .userInitiated) {
+            guard let data = HomeWallpaperStore.loadWallpaperData(),
+                  let img = UIImage(data: data) else { return }
+            await MainActor.run {
+                self.homeWallpaperImage = img
+            }
         }
     }
 }
@@ -340,21 +483,35 @@ struct SheetFeedbackBanner: View {
     }
 }
 
-// MARK: - Progressive Reveal ("UI Hiện Dần") Motion System (Xyris-Inspired)
+// MARK: - Fluid 120fps ProMotion Choreography & Tactile Interaction System
 
 enum MeineMotion {
-    static let revealCurve = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.66)
-    static let quickState = Animation.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.26)
-    static let drawerSpring = Animation.spring(response: 0.38, dampingFraction: 0.86)
-    static let reducedFade = Animation.easeOut(duration: 0.18)
+    static let revealCurve = Animation.spring(response: 0.48, dampingFraction: 0.84, blendDuration: 0.08)
+    static let quickState = Animation.spring(response: 0.30, dampingFraction: 0.84)
+    static let drawerSpring = Animation.spring(response: 0.36, dampingFraction: 0.84)
+    static let pillSpring = Animation.spring(response: 0.32, dampingFraction: 0.78)
+    static let cardPress = Animation.spring(response: 0.22, dampingFraction: 0.76)
+    static let reducedFade = Animation.easeOut(duration: 0.16)
 
     static func staggerDelay(for index: Int) -> Double {
-        min(Double(max(0, index)) * 0.08, 0.48)
+        min(Double(max(0, index)) * 0.045, 0.24)
     }
 }
 
-/// Guaranteed progressive entrance reveal ("UI hiện dần" like ai.xyris.space).
-/// Commits initial blurred/offset state on frame 0 and cascades smoothly via `.task` so SwiftUI never coalesces away the entrance.
+/// Tactile iOS card/row press button style with crisp spring scale feedback (feels alive at 120Hz).
+struct TactileCardButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var pressScale: CGFloat = 0.975
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect((configuration.isPressed && !reduceMotion) ? pressScale : 1.0)
+            .opacity(configuration.isPressed ? 0.90 : 1.0)
+            .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.cardPress, value: configuration.isPressed)
+    }
+}
+
+/// Crisp, GPU-friendly progressive entrance choreography (zero expensive offscreen blur passes).
 struct ProgressiveRevealModifier: ViewModifier {
     var index: Int
     var active: Bool
@@ -365,16 +522,15 @@ struct ProgressiveRevealModifier: ViewModifier {
         let shown = active && revealed
         content
             .opacity(shown ? 1 : 0)
-            .offset(y: (shown || reduceMotion) ? 0 : 26)
-            .scaleEffect((shown || reduceMotion) ? 1.0 : 0.94, anchor: .top)
-            .blur(radius: (shown || reduceMotion) ? 0 : 10.0)
+            .offset(y: (shown || reduceMotion) ? 0 : 14)
+            .scaleEffect((shown || reduceMotion) ? 1.0 : 0.97, anchor: .top)
             .task(id: active) {
                 guard active else {
                     revealed = false
                     return
                 }
                 guard !revealed else { return }
-                let delaySec = reduceMotion ? 0.015 : (0.04 + MeineMotion.staggerDelay(for: index))
+                let delaySec = reduceMotion ? 0.01 : (0.02 + MeineMotion.staggerDelay(for: index))
                 try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.revealCurve) {
@@ -384,49 +540,39 @@ struct ProgressiveRevealModifier: ViewModifier {
     }
 }
 
-/// Native iOS 18+ scroll-linked progressive reveal ("UI hiện dần" smoothly emerging from blur + depth as you scroll).
-/// Uses `.threshold(.visible(0.24))` so incoming sections unmistakably de-blur and float into crisp focus just like ai.xyris.space!
+/// Silky 120fps GPU-only scroll depth reveal (uses transform + opacity ONLY — zero per-frame Gaussian blur lag!).
 struct ScrollRevealModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         let reduced = reduceMotion
         content.scrollTransition(
-            .interactive(timingCurve: .easeOut).threshold(.visible(0.24)),
+            .interactive(timingCurve: .easeOut).threshold(.visible(0.18)),
             axis: .vertical
         ) { view, phase in
-            let opacity: Double
-            let scale: CGFloat
-            let offsetY: CGFloat
-            let blurRadius: CGFloat
             if reduced || phase.isIdentity {
-                opacity = 1.0
-                scale = 1.0
-                offsetY = 0.0
-                blurRadius = 0.0
+                return view
+                    .opacity(1.0)
+                    .scaleEffect(1.0, anchor: .center)
+                    .offset(y: 0.0)
             } else if phase == .bottomTrailing {
                 let p = min(max(phase.value, 0.0), 1.0)
-                opacity = 1.0 - p * 0.94
-                scale = CGFloat(1.0 - p * 0.085)
-                offsetY = CGFloat(p * 40.0)
-                blurRadius = CGFloat(p * 8.5)
+                return view
+                    .opacity(1.0 - p * 0.65)
+                    .scaleEffect(CGFloat(1.0 - p * 0.045), anchor: .center)
+                    .offset(y: CGFloat(p * 20.0))
             } else {
                 let p = min(max(-phase.value, 0.0), 1.0)
-                opacity = 1.0 - p * 0.36
-                scale = CGFloat(1.0 - p * 0.035)
-                offsetY = CGFloat(-p * 10.0)
-                blurRadius = CGFloat(p * 2.0)
+                return view
+                    .opacity(1.0 - p * 0.25)
+                    .scaleEffect(CGFloat(1.0 - p * 0.02), anchor: .center)
+                    .offset(y: CGFloat(-p * 6.0))
             }
-            return view
-                .opacity(opacity)
-                .scaleEffect(scale, anchor: .center)
-                .offset(y: offsetY)
-                .blur(radius: blurRadius)
         }
     }
 }
 
-// MARK: - GPU Liquid Metallic Silk Canvas & Swatch Picker
+// MARK: - GPU Home Canvas Backdrops (Ánh Kim, Matrix Rain, Hollow Gradient, Aurora, Personal Photo, HSB)
 
 struct MetallicSilkBackdropView: View {
     var finish: MetallicFinish
@@ -474,32 +620,164 @@ struct MetallicSilkBackdropView: View {
     }
 }
 
-/// Full-bleed adaptive app canvas: renders Liquid Metallic silk at full specular richness with a subtle breathing vignette.
+/// Full-bleed adaptive Home & App Canvas: supports Liquid Metallic Silk, Matrix Rain, Hollow Gradient, Aurora, Personal Wallpaper & HSB!
 struct MetallicCanvasBackground: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var animated: Bool = true
+    @State private var startDate = Date()
+
+    private var paletteTri: (Color, Color, Color) {
+        let p = app.theme.homeEffectPalette
+        return (Color(hex: p.primaryHex), Color(hex: p.secondaryHex), Color(hex: p.tertiaryHex))
+    }
 
     var body: some View {
-        if app.theme.metallicFinish == .none {
-            app.theme.backgroundColor.ignoresSafeArea()
-        } else {
-            ZStack {
-                MetallicSilkBackdropView(
-                    finish: app.theme.metallicFinish,
-                    dark: app.theme.isDarkCanvas,
-                    animated: animated
-                )
-                LinearGradient(
-                    colors: app.theme.isDarkCanvas
-                        ? [Color.black.opacity(0.14), Color.clear, Color.black.opacity(0.18)]
-                        : [Color.white.opacity(0.12), Color.clear, Color.white.opacity(0.08)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+        Group {
+            switch app.theme.homeBackdropMode {
+            case .solidHSB:
+                app.theme.backgroundColor.ignoresSafeArea()
+
+            case .metallicSilk:
+                if app.theme.metallicFinish == .none {
+                    app.theme.backgroundColor.ignoresSafeArea()
+                } else {
+                    ZStack {
+                        MetallicSilkBackdropView(
+                            finish: app.theme.metallicFinish,
+                            dark: app.theme.isDarkCanvas,
+                            animated: animated
+                        )
+                        LinearGradient(
+                            colors: app.theme.isDarkCanvas
+                                ? [Color.black.opacity(0.14), Color.clear, Color.black.opacity(0.18)]
+                                : [Color.white.opacity(0.10), Color.clear, Color.white.opacity(0.06)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .ignoresSafeArea()
+                    }
+                }
+
+            case .matrixRain:
+                let pal = app.theme.homeEffectPalette
+                let headCol = pal == .albumAuto ? Color(hex: "#B7FFCF") : Color(hex: pal.tertiaryHex)
+                let trailCol = pal == .albumAuto ? Color(hex: "#00E65A") : Color(hex: pal.primaryHex)
+                if reduceMotion || !animated {
+                    LinearGradient(
+                        colors: [Color(hex: "#030B06"), trailCol.opacity(0.24), Color(hex: "#020604")],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea()
+                } else {
+                    GeometryReader { geo in
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                            let elapsed = Float(ctx.date.timeIntervalSince(startDate))
+                            Rectangle()
+                                .fill(.black)
+                                .colorEffect(
+                                    ShaderLibrary.meineMatrixRain(
+                                        .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
+                                        .float(elapsed),
+                                        .color(headCol),
+                                        .color(trailCol)
+                                    )
+                                )
+                        }
+                    }
+                    .ignoresSafeArea()
+                }
+
+            case .hollowGradient:
+                let (c0, c1, c2) = paletteTri
+                if reduceMotion || !animated {
+                    ZStack {
+                        Color(hex: "#05070E")
+                        RadialGradient(
+                            colors: [Color.clear, c0.opacity(0.35), c1.opacity(0.45)],
+                            center: .center,
+                            startRadius: 80,
+                            endRadius: 340
+                        )
+                    }
+                    .ignoresSafeArea()
+                } else {
+                    GeometryReader { geo in
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                            let elapsed = Float(ctx.date.timeIntervalSince(startDate))
+                            Rectangle()
+                                .fill(.black)
+                                .colorEffect(
+                                    ShaderLibrary.meineHollowGradient(
+                                        .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
+                                        .float(elapsed),
+                                        .color(c0),
+                                        .color(c1),
+                                        .color(c2)
+                                    )
+                                )
+                        }
+                    }
+                    .ignoresSafeArea()
+                }
+
+            case .auroraHalo:
+                let (c0, c1, c2) = paletteTri
+                if reduceMotion || !animated {
+                    LinearGradient(
+                        colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .ignoresSafeArea()
+                } else {
+                    GeometryReader { geo in
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                            let elapsed = Float(ctx.date.timeIntervalSince(startDate))
+                            Rectangle()
+                                .fill(.black)
+                                .colorEffect(
+                                    ShaderLibrary.meineAuroraHalo(
+                                        .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
+                                        .float(elapsed),
+                                        .color(c0),
+                                        .color(c1),
+                                        .color(c2)
+                                    )
+                                )
+                        }
+                    }
+                    .ignoresSafeArea()
+                }
+
+            case .personalPhoto:
+                ZStack {
+                    if let wallpaper = app.theme.homeWallpaperImage {
+                        Color.clear
+                            .overlay {
+                                Image(uiImage: wallpaper)
+                                    .resizable()
+                                    .scaledToFill()
+                            }
+                            .clipped()
+                        LinearGradient(
+                            colors: [Color.black.opacity(0.32), Color.black.opacity(0.24), Color.black.opacity(0.46)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    } else {
+                        LinearGradient(
+                            colors: [Color(hex: "#162030"), Color(hex: "#0A0F18")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    }
+                }
                 .ignoresSafeArea()
             }
-            .allowsHitTesting(false)
         }
+        .allowsHitTesting(false)
     }
 }
 
@@ -509,7 +787,7 @@ struct MetallicFinishPickerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Chất liệu Ánh Kim (Liquid Silk)")
+            Text("Chất liệu Ánh Kim")
                 .font(.subheadline.weight(.semibold))
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
@@ -573,7 +851,7 @@ struct MetallicFinishPickerView: View {
     }
 }
 
-/// Xyris-inspired monospace micro-eyebrow pill with subtle live pulsing status dot (`aiPulse`).
+/// Subtle pill label (reserved for compact live indicators).
 struct XyrisEyebrowPill: View {
     var text: String
     var isLive: Bool = true
@@ -584,38 +862,23 @@ struct XyrisEyebrowPill: View {
     var body: some View {
         HStack(spacing: 6) {
             if isLive {
-                ZStack {
-                    if !reduceMotion {
-                        Circle()
-                            .fill(Color.green.opacity(pulse ? 0.0 : 0.45))
-                            .frame(width: 12, height: 12)
-                            .scaleEffect(pulse ? 1.55 : 0.85)
-                    }
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 6, height: 6)
-                }
-                .onAppear {
-                    guard !reduceMotion else { return }
-                    withAnimation(.easeOut(duration: 1.8).repeatForever(autoreverses: false)) {
-                        pulse = true
-                    }
-                }
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 6, height: 6)
             }
-            Text(text.uppercased())
-                .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                .tracking(1.1)
+            Text(text)
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(accent.opacity(0.24), lineWidth: 0.75))
+        .overlay(Capsule().strokeBorder(accent.opacity(0.20), lineWidth: 0.6))
     }
 }
 
-/// Xyris-inspired numbered editorial section header (`[01]` monospace + Apple New York Serif display title).
+/// Clean minimalist section header (refined hierarchy, zero decorative index clutter).
 struct XyrisSectionHeader: View {
     var indexLabel: String? = nil
     var title: String
@@ -625,14 +888,9 @@ struct XyrisSectionHeader: View {
     var secondaryInk: Color = .secondary
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let indexLabel, !indexLabel.isEmpty {
-                Text(indexLabel)
-                    .font(.system(.caption, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(accent)
-            }
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.system(.title2, design: .serif).weight(.medium))
+                .font(.title3.weight(.bold))
                 .foregroundStyle(ink)
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
@@ -640,6 +898,87 @@ struct XyrisSectionHeader: View {
                     .foregroundStyle(secondaryInk)
             }
         }
+    }
+}
+
+/// Dynamic Liquid Glass card & capsule modifier honoring user-tuned Glass Opacity & Frost Level!
+private struct LiquidGlassCardModifier: ViewModifier {
+    @Environment(AppModel.self) private var app: AppModel?
+    var cornerRadius: CGFloat
+    var border: Color
+
+    func body(content: Content) -> some View {
+        let opacity = app?.theme.clampedGlassOpacity ?? 0.68
+        let frost = app?.theme.glassFrost ?? .ultraThin
+        let dark = app?.theme.isDarkCanvas ?? false
+        let tintFill: Color = dark
+            ? Color.black.opacity(0.14 + opacity * 0.32)
+            : Color.white.opacity(0.16 + opacity * 0.50)
+        let topEdge: Color = dark
+            ? Color.white.opacity(0.08 + opacity * 0.14)
+            : Color.white.opacity(0.42 + opacity * 0.30)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        content
+            .background {
+                ZStack {
+                    if let mat = frost.material {
+                        shape
+                            .fill(mat)
+                            .opacity(min(1.0, 0.25 + opacity * 0.75))
+                    }
+                    shape.fill(tintFill)
+                }
+            }
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [topEdge, border.opacity(0.65), topEdge.opacity(0.35)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.65
+                )
+            )
+    }
+}
+
+private struct LiquidGlassCapsuleModifier: ViewModifier {
+    @Environment(AppModel.self) private var app: AppModel?
+    var border: Color
+
+    func body(content: Content) -> some View {
+        let opacity = app?.theme.clampedGlassOpacity ?? 0.68
+        let frost = app?.theme.glassFrost ?? .ultraThin
+        let dark = app?.theme.isDarkCanvas ?? false
+        let tintFill: Color = dark
+            ? Color.black.opacity(0.18 + opacity * 0.34)
+            : Color.white.opacity(0.20 + opacity * 0.50)
+        let topEdge: Color = dark
+            ? Color.white.opacity(0.10 + opacity * 0.14)
+            : Color.white.opacity(0.45 + opacity * 0.30)
+
+        content
+            .background {
+                ZStack {
+                    if let mat = frost.material {
+                        Capsule()
+                            .fill(mat)
+                            .opacity(min(1.0, 0.28 + opacity * 0.72))
+                    }
+                    Capsule().fill(tintFill)
+                }
+            }
+            .overlay(
+                Capsule().strokeBorder(
+                    LinearGradient(
+                        colors: [topEdge, border.opacity(0.65), topEdge.opacity(0.35)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.65
+                )
+            )
     }
 }
 
@@ -652,7 +991,7 @@ extension View {
         modifier(ScrollRevealModifier())
     }
 
-    /// Combines above-the-fold mount stagger with scroll-linked reveal for below-the-fold lazy rows without scroll blanks.
+    /// Combines crisp entrance reveal with lightweight GPU scroll depth transition.
     @ViewBuilder
     func catalogReveal(index: Int, aboveFold: Int = 6) -> some View {
         if index < aboveFold {
@@ -664,33 +1003,11 @@ extension View {
     }
 
     func liquidGlassCard(cornerRadius: CGFloat = 22, border: Color = .primary.opacity(0.08)) -> some View {
-        background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [.white.opacity(0.65), border, .white.opacity(0.35)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.85
-                    )
-            )
+        modifier(LiquidGlassCardModifier(cornerRadius: cornerRadius, border: border))
     }
 
     func liquidGlassCapsule(border: Color = .primary.opacity(0.08)) -> some View {
-        background(.ultraThinMaterial, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [.white.opacity(0.65), border, .white.opacity(0.35)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.85
-                    )
-            )
+        modifier(LiquidGlassCapsuleModifier(border: border))
     }
 }
 

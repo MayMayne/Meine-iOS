@@ -172,7 +172,7 @@ struct AppleMusicStageView: View {
     }
 }
 
-// MARK: - Template 2: Spotify Stage (Bold Cover + Inline Live Lyrics Preview Card)
+// MARK: - Template 2: Spotify Stage (Bold Cover + Inline Live Synced Lyrics Card)
 
 struct SpotifyStageView: View {
     var title: String
@@ -184,17 +184,23 @@ struct SpotifyStageView: View {
     var isBookmarked: Bool
     var currentLyric: String?
     var nextLyric: String?
+    var activeLineID: Int = -1
+    var isSynced: Bool = true
+    var unsyncedPreview: String? = nil
     var lyricBadge: String?
     var stageInk: Color
     var secondaryInk: Color
     var accent: Color
+    var reduceMotion: Bool = false
     var availableWidth: CGFloat
     var availableHeight: CGFloat = 520
     var onToggleBookmark: () -> Void
     var onOpenFullLyrics: () -> Void
 
     var body: some View {
-        let hasLyrics = (currentLyric?.isEmpty == false) || (nextLyric?.isEmpty == false)
+        let hasLyrics = isSynced
+            ? ((currentLyric?.isEmpty == false) || (nextLyric?.isEmpty == false) || lyricBadge != nil)
+            : (unsyncedPreview?.isEmpty == false)
         let maxHeightBudget = hasLyrics ? (availableHeight - 238) : (availableHeight - 124)
         let artSize = min(max(min(availableWidth - 20, maxHeightBudget), 144), 268)
         let cardTint = palette.indices.contains(0) ? palette[0] : Color(hex: "#1E3A5F")
@@ -241,18 +247,17 @@ struct SpotifyStageView: View {
                 .accessibilityLabel(isBookmarked ? "Bỏ yêu thích" : "Yêu thích")
             }
 
-            // Spotify-inspired live expandable Lyrics Preview Card (stable during intro too!)
+            // Spotify-inspired live expandable Lyrics Preview Card (locked strictly to synced audio time; never fake-steps unsynced TEXT!)
             if hasLyrics {
                 Button {
                     HapticTap.light()
                     onOpenFullLyrics()
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("LỜI BÀI HÁT")
+                        HStack(spacing: 6) {
+                            Text(isSynced ? "Lời bài hát" : "Lời tĩnh")
                                 .font(.caption2.weight(.bold))
-                                .tracking(0.8)
-                                .foregroundStyle(.white.opacity(0.82))
+                                .foregroundStyle(.white.opacity(0.88))
                             if let lyricBadge {
                                 Text(lyricBadge)
                                     .font(.system(.caption2, design: .monospaced).weight(.bold))
@@ -262,23 +267,46 @@ struct SpotifyStageView: View {
                                     .background(.white.opacity(0.20), in: Capsule())
                             }
                             Spacer()
-                            Label("Mở rộng", systemImage: "arrow.up.left.and.arrow.down.right")
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(.black.opacity(0.26), in: Capsule())
+                                .padding(6)
+                                .background(.black.opacity(0.24), in: Circle())
                         }
-                        Text((currentLyric?.isEmpty == false) ? (currentLyric ?? "") : "♪ Nhạc dạo…")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        if let nextLyric, !nextLyric.isEmpty {
-                            Text(nextLyric)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.white.opacity(0.68))
-                                .lineLimit(1)
+
+                        if isSynced {
+                            ZStack(alignment: .leading) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text((currentLyric?.isEmpty == false) ? (currentLyric ?? "") : "♪ …")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if let nextLyric, !nextLyric.isEmpty {
+                                        Text(nextLyric)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.white.opacity(0.68))
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .id(activeLineID)
+                                .transition(reduceMotion ? .opacity : .asymmetric(
+                                    insertion: .opacity.combined(with: .offset(y: 6)),
+                                    removal: .opacity.combined(with: .offset(y: -6))
+                                ))
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.30, dampingFraction: 0.86), value: activeLineID)
+                        } else if let unsyncedPreview {
+                            Text(unsyncedPreview)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Text("Chạm để đọc toàn bộ lời")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.66))
                         }
                     }
                     .padding(14)
@@ -296,7 +324,7 @@ struct SpotifyStageView: View {
                             .strokeBorder(.white.opacity(0.16), lineWidth: 0.75)
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileCardButtonStyle())
             }
 
             Spacer(minLength: 2)
