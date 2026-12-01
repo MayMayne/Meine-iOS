@@ -3077,16 +3077,232 @@ final class MeineLogicTests: XCTestCase {
         let model = AppModel()
         let openAI = AIProviderInstance(vendor: .openAI)
         let gemini = AIProviderInstance(vendor: .gemini)
+        let anthropic = AIProviderInstance(vendor: .anthropic)
         let azure = AIProviderInstance(vendor: .azureSpeech)
-        model.aiProviders = [openAI, gemini, azure]
+        model.aiProviders = [openAI, gemini, anthropic, azure]
         model.activeTTSProviderID = openAI.id
         model.novelAIVoiceOverride = "coral"
 
         let capableIDs = Set(model.ttsCapableAIProviders.map(\.id))
         XCTAssertTrue(capableIDs.contains(openAI.id))
+        XCTAssertTrue(capableIDs.contains(gemini.id), "v4.0 Model-first AI: Gemini exposes native TTS speech models")
         XCTAssertTrue(capableIDs.contains(azure.id))
-        XCTAssertFalse(capableIDs.contains(gemini.id))
+        XCTAssertFalse(capableIDs.contains(anthropic.id), "Anthropic exposes text models only")
         XCTAssertEqual(model.activeTTSGatewayConfig().ttsVoiceID, "coral")
+    }
+
+    // MARK: - Meine v4.0 Unit Tests
+
+    @MainActor
+    func testV40AppUIStyleTemplatesAndSemanticTokens() throws {
+        // 1) All 5 cohesive full-app UI templates + safe fallback decoding
+        XCTAssertEqual(AppUIStyleTemplate.allCases.count, 5)
+        let fallback = try JSONDecoder().decode(AppUIStyleTemplate.self, from: Data(#""futureTemplate""#.utf8))
+        XCTAssertEqual(fallback, .liquidGlass)
+
+        // 2) Applying each template synchronizes theme polarity, corner radii, and accent hexes cleanly
+        let theme = ThemeStore()
+        for tpl in AppUIStyleTemplate.allCases {
+            theme.applyUITemplate(tpl)
+            XCTAssertEqual(theme.uiTemplate, tpl)
+            XCTAssertEqual(theme.controlCornerRadius, tpl.controlCornerRadius)
+            XCTAssertEqual(theme.cardCornerRadius, tpl.cardCornerRadius)
+            XCTAssertFalse(theme.lightFilledAccentHex.isEmpty)
+            XCTAssertFalse(theme.darkFilledAccentHex.isEmpty)
+        }
+
+        // 3) Cinema OLED & Hi-Fi Studio force dark polarity for cohesive deep surfaces
+        theme.applyUITemplate(.cinemaOLED)
+        XCTAssertTrue(theme.isDarkCanvas)
+        XCTAssertEqual(theme.background.brightness, 0.04, accuracy: 0.05)
+
+        theme.applyUITemplate(.hiFiStudio)
+        XCTAssertTrue(theme.isDarkCanvas)
+
+        theme.applyUITemplate(.softNordic)
+        XCTAssertFalse(theme.isDarkCanvas)
+    }
+
+    @MainActor
+    func testV40ModelFirstAICapabilitiesGeminiWAVAndClipboardAutoDetect() throws {
+        // 1) Model-first capability classification (text = translate, speech = TTS) — never hardcoded by provider!
+        XCTAssertEqual(AIModelCapability.classify(modelID: "gpt-4o-mini", providerKind: .openAICompatible), .text)
+        XCTAssertEqual(AIModelCapability.classify(modelID: "gemini-2.5-flash", providerKind: .gemini), .text)
+        XCTAssertEqual(AIModelCapability.classify(modelID: "claude-sonnet-4-20250514", providerKind: .claude), .text)
+        XCTAssertEqual(AIModelCapability.classify(modelID: "tts-1-hd", providerKind: .openAICompatible), .speech)
+        XCTAssertEqual(AIModelCapability.classify(modelID: "gpt-4o-mini-tts", providerKind: .openAICompatible), .speech)
+        XCTAssertEqual(AIModelCapability.classify(modelID: "gemini-2.5-flash-preview-tts", providerKind: .gemini), .speech)
+        XCTAssertEqual(AIModelCapability.classify(modelID: "playai-tts", providerKind: .openAICompatible), .speech)
+        XCTAssertEqual(AIModelCapability.classify(modelID: "kokoro-v1", providerKind: .localKokoro), .speech)
+
+        // 2) Single provider supports BOTH text & speech simultaneously when its model catalog has both
+        let openAI = AIProviderInstance(vendor: .openAI)
+        XCTAssertTrue(openAI.hasTextCapability)
+        XCTAssertTrue(openAI.hasSpeechCapability)
+        XCTAssertEqual(AIModelCapability.classify(modelID: openAI.effectiveTextModel, vendor: .openAI), .text)
+        XCTAssertEqual(AIModelCapability.classify(modelID: openAI.effectiveSpeechModel, vendor: .openAI), .speech)
+
+        let gemini = AIProviderInstance(vendor: .gemini)
+        XCTAssertTrue(gemini.hasTextCapability)
+        XCTAssertTrue(gemini.hasSpeechCapability)
+        XCTAssertTrue(gemini.effectiveSpeechModel.contains("tts"))
+        XCTAssertFalse(AIVoicePreset.presets(for: .gemini).isEmpty)
+
+        // Speech-only provider hasSpeechCapability == true && hasTextCapability == false
+        let eleven = AIProviderInstance(vendor: .elevenLabs)
+        XCTAssertFalse(eleven.hasTextCapability)
+        XCTAssertTrue(eleven.hasSpeechCapability)
+
+        // AppModel routes text vs speech strictly by model capability
+        let app = AppModel()
+        app.aiProviders = [openAI, gemini, eleven]
+        XCTAssertTrue(app.textCapableAIProviders.contains(where: { $0.id == openAI.id }))
+        XCTAssertTrue(app.textCapableAIProviders.contains(where: { $0.id == gemini.id }))
+        XCTAssertFalse(app.textCapableAIProviders.contains(where: { $0.id == eleven.id }))
+        XCTAssertEqual(app.ttsCapableAIProviders.count, 3)
+
+        // 3) Gemini native TTS raw PCM -> valid 44-byte RIFF/WAVE header wrapping
+        let rawPCM = Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
+        let wav = AIGatewayClient.wrapPCMAsWAV(rawPCM, sampleRate: 24_000, channels: 1, bitsPerSample: 16)
+        XCTAssertEqual(wav.count, 44 + rawPCM.count)
+        XCTAssertEqual(String(data: wav.prefix(4), encoding: .ascii), "RIFF")
+        XCTAssertEqual(String(data: wav.subdata(in: 8..<12), encoding: .ascii), "WAVE")
+        XCTAssertEqual(String(data: wav.subdata(in: 36..<40), encoding: .ascii), "data")
+        XCTAssertEqual(wav.suffix(rawPCM.count), rawPCM)
+
+        // Extract Gemini inlineData audio/L16 response JSON into playable WAV
+        let b64 = rawPCM.base64EncodedString()
+        let geminiAudioJSON = """
+        {"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"\(b64)"}}]}}]}
+        """
+        let extractedWAV = try AIGatewayClient.extractGeminiAudioData(from: Data(geminiAudioJSON.utf8))
+        XCTAssertEqual(String(data: extractedWAV.prefix(4), encoding: .ascii), "RIFF")
+        XCTAssertEqual(extractedWAV.count, 44 + rawPCM.count)
+
+        // 4) Zero-typing Clipboard API Key Auto-Detection
+        XCTAssertNotNil(AIKeyClipboardDetector.detect(from: "AIzaSyD1234567890abcdefghijkLMNOPQRSTUV", vendor: .gemini))
+        XCTAssertNotNil(AIKeyClipboardDetector.detect(from: "Bearer sk-or-v1-1234567890abcdef1234567890", vendor: .openRouter))
+        XCTAssertNotNil(AIKeyClipboardDetector.detect(from: "sk-ant-api03-abcdef1234567890abcdef1234", vendor: .anthropic))
+        XCTAssertNotNil(AIKeyClipboardDetector.detect(from: "gsk_1234567890abcdefghijklmnop", vendor: .groq))
+        XCTAssertNil(AIKeyClipboardDetector.detect(from: "https://aistudio.google.com/apikey", vendor: .gemini))
+        XCTAssertNil(AIKeyClipboardDetector.detect(from: "hello world normal text", vendor: .openAI))
+    }
+
+    func testV40CatalogWorkGroupingAndSeriesMetadata() throws {
+        // 1) Normalize episode/chapter suffixes cleanly
+        XCTAssertEqual(CatalogWorkGrouper.normalizeSeriesTitle("Pepper & Carrot · Chương 1: Thuốc Phép"), "Pepper & Carrot")
+        XCTAssertEqual(CatalogWorkGrouper.normalizeSeriesTitle("Hành Trình Ánh Sáng - Tập 02"), "Hành Trình Ánh Sáng")
+        XCTAssertEqual(CatalogWorkGrouper.normalizeSeriesTitle("Big Buck Bunny"), "Big Buck Bunny")
+
+        // 2) SampleCatalog manga chapters collapse into 1 single Work while keeping movies, novels, music & shorts intact
+        let sample = SampleCatalog.bundledManifest()
+        let works = CatalogWorkGrouper.group(items: sample.catalog, sourceID: sample.id)
+        let mangaWorks = works.filter { $0.kind == .manga }
+        XCTAssertEqual(mangaWorks.count, 1, "All 3 Pepper & Carrot manga chapters must collapse into 1 single Work card")
+        XCTAssertEqual(mangaWorks[0].episodes.count, 3)
+        XCTAssertEqual(mangaWorks[0].title, "Pepper & Carrot")
+        XCTAssertTrue(mangaWorks[0].shouldOpenDetailView)
+        XCTAssertFalse(mangaWorks[0].synopsis?.isEmpty ?? true)
+
+        // Movies open WorkDetailView; Music & Shorts play immediately
+        let cinemaWorks = works.filter { $0.kind == .cinema }
+        XCTAssertGreaterThanOrEqual(cinemaWorks.count, 2)
+        XCTAssertTrue(cinemaWorks.allSatisfy(\.shouldOpenDetailView))
+        XCTAssertTrue(works.filter { $0.kind == .music }.allSatisfy { !$0.shouldOpenDetailView })
+        XCTAssertTrue(works.filter { $0.kind == .shorts }.allSatisfy { !$0.shouldOpenDetailView })
+
+        // 3) Multi-episode series sorting by (season, episode) + rich work metadata
+        let ep2 = CatalogItem(
+            id: "ep2", title: "Tập 2", subtitle: "Tập 2", kind: .cinema, symbol: "film",
+            seriesID: "sci-fi-1", seriesTitle: "Ngân Hà", season: 1, episode: 2
+        )
+        let ep1 = CatalogItem(
+            id: "ep1", title: "Tập 1", subtitle: "Tập 1", kind: .cinema, symbol: "film",
+            synopsis: "Khởi đầu hành trình",
+            year: "2025", status: "Hoàn tất", director: "Lê Minh",
+            cast: ["An Nhiên", "Hoàng Nam"], genres: ["Viễn tưởng"],
+            seriesID: "sci-fi-1", seriesTitle: "Ngân Hà", season: 1, episode: 1
+        )
+        let groupedSeries = CatalogWorkGrouper.group(items: [ep2, ep1], sourceID: SourceID(rawValue: "test"))
+        XCTAssertEqual(groupedSeries.count, 1)
+        XCTAssertEqual(groupedSeries[0].episodes.map(\.id), ["ep1", "ep2"])
+        XCTAssertEqual(groupedSeries[0].title, "Ngân Hà")
+        XCTAssertEqual(groupedSeries[0].director, "Lê Minh")
+        XCTAssertEqual(groupedSeries[0].cast, ["An Nhiên", "Hoàng Nam"])
+        XCTAssertEqual(groupedSeries[0].year, "2025")
+    }
+
+    func testV40SourceSDUIv2AndFullThemeDecoding() throws {
+        // 1) All 8 new SDUI v2 creative source-owner nodes decode & encode cleanly
+        let sduiV2JSON = """
+        {
+          "type": "vStack",
+          "spacing": 16,
+          "children": [
+            { "type": "spotlightHero", "itemID": "ep-01", "height": 280 },
+            { "type": "genreStrip", "genres": ["Tất cả", "Hành động", "Viễn tưởng"] },
+            { "type": "continueRail", "title": "Tiếp tục" },
+            { "type": "bentoShowcase", "itemIDs": ["ep-01", "ep-02", "ep-03"] },
+            { "type": "workShelf", "title": "Phim bộ", "kind": "cinema", "limit": 12 },
+            { "type": "workGrid", "columns": 3, "kind": "manga", "limit": 18 },
+            {
+              "type": "sourceTabs",
+              "tabs": [
+                { "title": "Nổi bật", "symbol": "sparkles", "children": [{ "type": "workShelf", "title": "Mới", "limit": 6 }] },
+                { "title": "Tất cả", "symbol": "square.grid.2x2", "children": [{ "type": "workGrid", "columns": 2 }] }
+              ]
+            },
+            {
+              "type": "customBanner",
+              "title": "Tuyển tập đặc biệt",
+              "subtitle": "Cập nhật hằng tuần",
+              "accentHex": "#E11D48",
+              "actionItemID": "ep-01"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(SDUINode.self, from: Data(sduiV2JSON.utf8))
+        guard case .vStack(let children, _) = decoded else {
+            XCTFail("Expected root vStack")
+            return
+        }
+        XCTAssertEqual(children.count, 8)
+        let roundTrip = try JSONDecoder().decode(SDUINode.self, from: try JSONEncoder().encode(decoded))
+        XCTAssertEqual(roundTrip, decoded)
+
+        // 2) Extended SourceDesignTheme decodes all new v4.0 fields AND remains backward-compatible with v3.1 JSON
+        let fullThemeJSON = """
+        {
+          "accentHex": "#E11D48",
+          "secondaryAccentHex": "#FB7185",
+          "backgroundHex": "#09090D",
+          "surfaceHex": "#16161F",
+          "inkHex": "#F8FAFC",
+          "colorScheme": "dark",
+          "headerStyle": "banner",
+          "cardStyle": "posterBleed",
+          "fontStyle": "cleanSans",
+          "gridColumns": 3,
+          "posterAspect": "poster",
+          "cornerRadius": 18
+        }
+        """
+        let theme = try JSONDecoder().decode(SourceDesignTheme.self, from: Data(fullThemeJSON.utf8))
+        XCTAssertEqual(theme.backgroundHex, "#09090D")
+        XCTAssertEqual(theme.surfaceHex, "#16161F")
+        XCTAssertEqual(theme.inkHex, "#F8FAFC")
+        XCTAssertEqual(theme.colorScheme, "dark")
+        XCTAssertEqual(theme.headerStyle, "banner")
+        XCTAssertEqual(theme.cardStyle, "posterBleed")
+        XCTAssertEqual(theme.gridColumns, 3)
+        XCTAssertEqual(theme.posterAspect, "poster")
+
+        // Legacy v3.1 theme omitting all v4.0 keys still decodes cleanly
+        let legacyTheme = try JSONDecoder().decode(SourceDesignTheme.self, from: Data(#"{"accentHex":"#5A67D8","cardStyle":"glass"}"#.utf8))
+        XCTAssertEqual(legacyTheme.accentHex, "#5A67D8")
+        XCTAssertNil(legacyTheme.backgroundHex)
+        XCTAssertNil(legacyTheme.headerStyle)
     }
 }
 

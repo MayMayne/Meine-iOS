@@ -241,10 +241,10 @@ struct MusicPlaylistShelfView: View {
                                     } label: {
                                         Image(systemName: allOffline ? "arrow.down.circle.fill" : "arrow.down.circle")
                                             .font(.subheadline.weight(.bold))
-                                            .foregroundStyle(allOffline ? Color(hex: "#4ADE80") : app.theme.filledAccentColor)
+                                            .foregroundStyle(allOffline ? app.theme.successColor : app.theme.filledAccentColor)
                                             .frame(width: 44, height: 44)
                                             .background(
-                                                (allOffline ? Color(hex: "#4ADE80") : app.theme.filledAccentColor).opacity(0.14),
+                                                (allOffline ? app.theme.successColor : app.theme.filledAccentColor).opacity(0.14),
                                                 in: Circle()
                                             )
                                     }

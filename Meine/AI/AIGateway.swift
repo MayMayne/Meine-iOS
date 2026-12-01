@@ -58,6 +58,50 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
     }
 }
 
+/// Model-first capability classification: text models translate, speech models synthesize voice (TTS).
+enum AIModelCapability: String, Codable, Sendable, CaseIterable {
+    case text
+    case speech
+
+    var badge: String {
+        switch self {
+        case .text: return "Dịch"
+        case .speech: return "TTS"
+        }
+    }
+
+    static func classify(modelID: String, providerKind: ProviderKind = .openAICompatible) -> AIModelCapability {
+        if providerKind.isTTSOnly { return .speech }
+        return classifyModelName(modelID)
+    }
+
+    static func classify(modelID: String, vendor: AIProviderVendor?) -> AIModelCapability {
+        if let vendor {
+            switch vendor {
+            case .elevenLabs, .azureSpeech, .localTTS:
+                return .speech
+            default:
+                break
+            }
+        }
+        return classifyModelName(modelID)
+    }
+
+    private static func classifyModelName(_ raw: String) -> AIModelCapability {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return .text }
+        let speechTokens = [
+            "tts", "speech", "kokoro", "piper", "xtts", "eleven_",
+            "neural", "playai-tts", "cosyvoice", "fish-speech",
+            "orpheus", "chatterbox", "bark", "audio-preview", "voice"
+        ]
+        if speechTokens.contains(where: { lower.contains($0) }) {
+            return .speech
+        }
+        return .text
+    }
+}
+
 enum AIGatewayError: Error, Equatable {
     case rateLimited(http: Int)
     case unauthorized(http: Int)
@@ -536,7 +580,7 @@ actor AIGatewayClient {
         return AIRequestBuilder.splitTranslated(text, expected: segments.count)
     }
 
-    /// Synthesizes speech via OpenAI-compatible `/v1/audio/speech`, ElevenLabs, Azure Speech, or LAN Localhost TTS (Piper/Kokoro/XTTS).
+    /// Synthesizes speech via Gemini native audio generation, OpenAI-compatible `/v1/audio/speech`, ElevenLabs, Azure Speech, or LAN Localhost TTS (Piper/Kokoro/XTTS).
     func synthesizeSpeech(text: String, speed: Double = 1.0, pitch: Double = 1.0, using overrideConfig: AIGatewayConfig? = nil) async throws -> Data {
         let cfg = overrideConfig ?? config
         let url = try speechEndpoint(for: cfg)
@@ -550,6 +594,33 @@ actor AIGatewayClient {
         }
 
         switch cfg.provider {
+        case .gemini:
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if cfg.useBearerAuth, !cfg.apiKey.isEmpty {
+                request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            let voice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Kore" : cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body: [String: JSONValue] = [
+                "contents": .array([
+                    .object([
+                        "parts": .array([.object(["text": .string(text)])])
+                    ])
+                ]),
+                "generationConfig": .object([
+                    "responseModalities": .array([.string("AUDIO")]),
+                    "speechConfig": .object([
+                        "voiceConfig": .object([
+                            "prebuiltVoiceConfig": .object([
+                                "voiceName": .string(voice)
+                            ])
+                        ])
+                    ])
+                ])
+            ]
+            request.httpBody = try JSONEncoder().encode(body)
+            let (_, data) = try await perform(request: request, url: url, config: cfg)
+            return try Self.extractGeminiAudioData(from: data)
+
         case .elevenLabs:
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
@@ -619,10 +690,58 @@ actor AIGatewayClient {
         return data
     }
 
+    static func extractGeminiAudioData(from responseData: Data) throws -> Data {
+        guard let root = try? JSONDecoder().decode(JSONValue.self, from: responseData),
+              let part = root["candidates"]?[0]?["content"]?["parts"]?[0],
+              let inline = part["inlineData"],
+              let b64 = inline["data"]?.string,
+              let rawAudio = Data(base64Encoded: b64) else {
+            throw AIGatewayError.transport("Gemini TTS không trả về dữ liệu âm thanh hợp lệ.")
+        }
+        let mime = (inline["mimeType"]?.string ?? "audio/L16;codec=pcm;rate=24000").lowercased()
+        if mime.contains("pcm") || mime.contains("l16") {
+            let rate = parseSampleRate(fromMime: mime) ?? 24_000
+            return wrapPCMAsWAV(rawAudio, sampleRate: rate, channels: 1, bitsPerSample: 16)
+        }
+        return rawAudio
+    }
+
+    private static func parseSampleRate(fromMime mime: String) -> Int? {
+        guard let range = mime.range(of: #"rate=(\d+)"#, options: .regularExpression) else { return nil }
+        let matched = String(mime[range]).replacingOccurrences(of: "rate=", with: "")
+        return Int(matched)
+    }
+
+    /// Wraps raw signed 16-bit little-endian PCM bytes in a standard 44-byte RIFF/WAVE header for AVAudioPlayer.
+    static func wrapPCMAsWAV(_ pcm: Data, sampleRate: Int = 24_000, channels: Int = 1, bitsPerSample: Int = 16) -> Data {
+        let safeChannels = max(1, channels)
+        let safeBits = max(8, bitsPerSample)
+        let blockAlign = safeChannels * (safeBits / 8)
+        let byteRate = sampleRate * blockAlign
+        var wav = Data(capacity: 44 + pcm.count)
+        func ascii(_ value: String) { wav.append(contentsOf: value.utf8) }
+        func le32(_ value: UInt32) { var v = value.littleEndian; wav.append(Data(bytes: &v, count: 4)) }
+        func le16(_ value: UInt16) { var v = value.littleEndian; wav.append(Data(bytes: &v, count: 2)) }
+        ascii("RIFF")
+        le32(UInt32(36 + pcm.count))
+        ascii("WAVE")
+        ascii("fmt ")
+        le32(16)
+        le16(1)
+        le16(UInt16(safeChannels))
+        le32(UInt32(sampleRate))
+        le32(UInt32(byteRate))
+        le16(UInt16(blockAlign))
+        le16(UInt16(safeBits))
+        ascii("data")
+        le32(UInt32(pcm.count))
+        wav.append(pcm)
+        return wav
+    }
+
     static func resolvedOpenAISpeechModel(for cfg: AIGatewayConfig) -> String {
         let m = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = m.lowercased()
-        if lower.contains("tts") || lower.contains("speech") || lower.contains("kokoro") || lower.contains("piper") || lower.contains("xtts") {
+        if AIModelCapability.classify(modelID: m, providerKind: cfg.provider) == .speech && !m.isEmpty {
             return m
         }
         return "tts-1"
@@ -630,9 +749,9 @@ actor AIGatewayClient {
 
     func testConnection(using overrideConfig: AIGatewayConfig? = nil) async throws -> String {
         let cfg = overrideConfig ?? config
-        if cfg.provider.isTTSOnly {
+        if AIModelCapability.classify(modelID: cfg.model, providerKind: cfg.provider) == .speech {
             let audio = try await synthesizeSpeech(text: "Xin chào Meine.", speed: 1.0, pitch: 1.0, using: cfg)
-            return "Kết nối TTS thành công (\(audio.count) bytes)."
+            return "Kết nối giọng nói thành công (\(audio.count) bytes)."
         }
         let result = try await translate(segments: ["Hello"], context: .empty(storyID: "ping"), using: cfg)
         let sample = result.first ?? "OK"
@@ -650,8 +769,8 @@ actor AIGatewayClient {
     ) async throws -> [String] {
         guard !lines.isEmpty else { return [] }
         let cfg = overrideConfig ?? config
-        if cfg.provider.isTTSOnly {
-            throw AIGatewayError.transport("Provider hiện tại là dịch vụ TTS. Vui lòng chọn một AI LLM trong Cài đặt → AI & Providers để dịch lời.")
+        if AIModelCapability.classify(modelID: cfg.model, providerKind: cfg.provider) == .speech {
+            throw AIGatewayError.transport("Model hiện tại là model giọng nói (TTS). Vui lòng chọn model văn bản trong AI & Providers để dịch lời.")
         }
         let metaArtist = artist?.isEmpty == false ? " — \(artist!)" : ""
         let ctx = StoryAIContext(
@@ -762,6 +881,21 @@ actor AIGatewayClient {
         var path = components.path
         if path.hasSuffix("/") { path.removeLast() }
         switch cfg.provider {
+        case .gemini:
+            let m = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let speechModel = AIModelCapability.classify(modelID: m, providerKind: .gemini) == .speech && !m.isEmpty
+                ? m
+                : "gemini-2.5-flash-preview-tts"
+            if !path.contains(":generateContent") {
+                path += "/v1beta/models/\(speechModel):generateContent"
+            }
+            if !cfg.useBearerAuth, !cfg.apiKey.isEmpty {
+                var items = components.queryItems ?? []
+                if !items.contains(where: { $0.name == "key" }) {
+                    items.append(URLQueryItem(name: "key", value: cfg.apiKey))
+                }
+                components.queryItems = items
+            }
         case .elevenLabs:
             let voice = cfg.ttsVoiceID.isEmpty ? "21m00Tcm4TlvDq8ikWAM" : cfg.ttsVoiceID
             if !path.contains("/text-to-speech/") {
@@ -778,8 +912,12 @@ actor AIGatewayClient {
         case .localXTTS:
             if path.isEmpty { path = "/tts_to_audio" }
         default:
-            if !path.hasSuffix("/v1/audio/speech") {
-                path += "/v1/audio/speech"
+            if !path.hasSuffix("/audio/speech") {
+                if cfg.appendV1Suffix && !path.hasSuffix("/v1") {
+                    path += "/v1/audio/speech"
+                } else {
+                    path += "/audio/speech"
+                }
             }
         }
         components.path = path

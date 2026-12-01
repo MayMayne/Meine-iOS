@@ -34,13 +34,11 @@ enum SampleCatalog {
                             .mediaCard(itemID: "shortfilm-coast")
                         ]
                     ),
-                    .sectionHeader(indexLabel: nil, title: "Truyện tranh (Tiếng Việt)", subtitle: nil),
+                    .sectionHeader(indexLabel: nil, title: "Truyện tranh", subtitle: nil),
                     .grid(
                         columns: 2,
                         children: [
-                            .mediaCard(itemID: "manga-pc-01"),
-                            .mediaCard(itemID: "manga-pc-02"),
-                            .mediaCard(itemID: "manga-pc-03")
+                            .mediaCard(itemID: "manga-pc-01")
                         ]
                     ),
                     .sectionHeader(indexLabel: nil, title: "Truyện chữ", subtitle: nil),
@@ -66,7 +64,7 @@ enum SampleCatalog {
             CatalogItem(
                 id: "short-palm-sunset",
                 title: "Hoàng hôn rừng dừa",
-                subtitle: "Ánh nắng cuối chiều xuyên qua hàng dừa nhiệt đới · 9:16",
+                subtitle: "Ánh nắng cuối chiều xuyên qua hàng dừa nhiệt đới",
                 kind: .shorts,
                 symbol: "play.rectangle.fill",
                 streamURL: "https://assets.mixkit.co/videos/1170/1170-720.mp4",
@@ -148,85 +146,107 @@ enum SampleCatalog {
             CatalogItem(
                 id: "film-bbb",
                 title: "Big Buck Bunny",
-                subtitle: "Blender Foundation · Hoạt hình 3D",
+                subtitle: "Hoạt hình 3D · 2008",
                 kind: .cinema,
                 symbol: "film",
                 streamURL: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
                 coverURL: "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c5/Big_buck_bunny_poster_big.jpg/500px-Big_buck_bunny_poster_big.jpg",
+                backdropURL: "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c5/Big_buck_bunny_poster_big.jpg/800px-Big_buck_bunny_poster_big.jpg",
+                synopsis: "Chú thỏ khổng lồ hiền lành Big Buck Bunny tận hưởng buổi sáng yên bình trong khu rừng ngập nắng cho đến khi ba gã gặm nhấm tinh nghịch trêu chọc những cánh bướm của cậu, châm ngòi cho màn phản công hài hước đầy sáng tạo.",
+                year: "2008",
+                status: "Bản đầy đủ",
+                director: "Sacha Goedegebure",
+                cast: ["Big Buck Bunny", "Frank", "Rinky", "Gamera"],
+                genres: ["Hoạt hình", "Hài hước", "Gia đình"],
                 rating: 8.6,
                 badge: "1080p",
                 tags: ["Phim", "Hoạt hình"],
                 mirrors: ["https://media.w3.org/2010/05/bunny/trailer.mp4"],
                 subtitles: bbbSubtitles,
-                duration: 596,
-                seriesID: "open-movies",
-                episode: 1,
-                episodeTotal: 2
+                duration: 596
             ),
             CatalogItem(
                 id: "film-tos",
                 title: "Tears of Steel",
-                subtitle: "Blender Foundation · Khoa học viễn tưởng",
+                subtitle: "Khoa học viễn tưởng · 2012",
                 kind: .cinema,
                 symbol: "film",
                 streamURL: "https://test-streams.mux.dev/tos_ismc/main.m3u8",
                 coverURL: "https://upload.wikimedia.org/wikipedia/commons/thumb/7/70/Tos-poster.png/500px-Tos-poster.png",
+                backdropURL: "https://upload.wikimedia.org/wikipedia/commons/thumb/7/70/Tos-poster.png/800px-Tos-poster.png",
+                synopsis: "Giữa thành phố Amsterdam tương lai bị các cỗ máy hủy diệt bao vây, nhóm chiến binh và nhà khoa học cố gắng tái hiện khoảnh khắc định mệnh trong quá khứ để ngăn thảm họa và hàn gắn mối tình dang dở.",
+                year: "2012",
+                status: "Bản đầy đủ",
+                director: "Ian Hubert",
+                cast: ["Derek de Lint", "Sergio Hasselbaink", "Denise Rebergen", "Rogier Schippers"],
+                genres: ["Khoa học viễn tưởng", "Hành động", "Kịch tính"],
                 rating: 8.4,
                 badge: "HD",
                 tags: ["Phim", "Sci-Fi"],
                 subtitles: tosSubtitles,
-                duration: 734,
-                seriesID: "open-movies",
-                episode: 2,
-                episodeTotal: 2
+                duration: 734
             ),
 
             // MARK: - 3. Short Films (Verified MP4 streams — supports Offline Download too!)
             CatalogItem(
                 id: "shortfilm-sintel",
                 title: "Sintel",
-                subtitle: "Blender Foundation · Hành trình tìm rồng",
+                subtitle: "Giả tưởng · 2010",
                 kind: .shortFilm,
                 symbol: "film.stack",
                 streamURL: "https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4",
                 coverURL: "https://upload.wikimedia.org/wikipedia/commons/thumb/8/8f/Sintel_poster.jpg/500px-Sintel_poster.jpg",
+                backdropURL: "https://upload.wikimedia.org/wikipedia/commons/thumb/8/8f/Sintel_poster.jpg/800px-Sintel_poster.jpg",
+                synopsis: "Cô gái trẻ Sintel băng qua những vùng đất tuyết phủ hiểm trở để tìm lại chú rồng nhỏ Scales mà cô từng cứu sống — một hành trình đầy cảm xúc với cái kết bất ngờ.",
+                year: "2010",
+                status: "Phim ngắn",
+                director: "Colin Levy",
+                cast: ["Halina Reijn", "Thom Hoffman"],
+                genres: ["Giả tưởng", "Phiêu lưu", "Hoạt hình"],
                 rating: 9.1,
                 badge: "720p",
                 tags: ["Phim ngắn", "Giả tưởng"],
                 mirrors: ["https://media.w3.org/2010/05/sintel/trailer.mp4"],
                 subtitles: sintelSubtitles,
-                duration: 52,
-                seriesID: "short-cinema",
-                episode: 1,
-                episodeTotal: 2
+                duration: 52
             ),
             CatalogItem(
                 id: "shortfilm-coast",
                 title: "Bờ Biển Hoàng Hôn",
-                subtitle: "Phim ngắn điện ảnh · 720p MP4",
+                subtitle: "Thiên nhiên · 2024",
                 kind: .shortFilm,
                 symbol: "film.stack",
                 streamURL: "https://assets.mixkit.co/videos/41573/41573-720.mp4",
                 coverURL: "https://assets.mixkit.co/videos/41573/41573-thumb-720-0.jpg",
+                backdropURL: "https://assets.mixkit.co/videos/41573/41573-thumb-720-0.jpg",
+                synopsis: "Thước phim ngắn ghi lại khoảnh khắc ánh mặt trời buông xuống mặt biển tĩnh lặng với những con sóng ánh vàng nối tiếp nhau vào bờ.",
+                year: "2024",
+                status: "Phim ngắn",
+                director: "Mixkit Studio",
+                genres: ["Thiên nhiên", "Thư giãn"],
                 rating: 8.5,
-                badge: "MP4",
+                badge: "HD",
                 tags: ["Phim ngắn", "Thiên nhiên"],
-                duration: 24,
-                seriesID: "short-cinema",
-                episode: 2,
-                episodeTotal: 2
+                duration: 24
             ),
 
-            // MARK: - 4. Manga / Webcomic (Verified CC-BY 4.0 Vietnamese Pepper & Carrot Pages!)
+            // MARK: - 4. Manga / Webcomic (Grouped as 1 single Work "Pepper & Carrot" with 3 chapters inside!)
             CatalogItem(
                 id: "manga-pc-01",
                 title: "Pepper & Carrot · Tập 1",
-                subtitle: "Thuốc Bay · David Revoy (Tiếng Việt)",
+                subtitle: "Thuốc Bay",
                 kind: .manga,
                 symbol: "book.pages",
                 coverURL: "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P00.jpg",
+                backdropURL: "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P00.jpg",
+                synopsis: "Câu chuyện hài hước và giàu màu sắc về cô phù thủy nhỏ Pepper cùng chú mèo trung thành Carrot trong thế giới phép thuật Hereva, nơi những lọ thuốc pha chế luôn mang lại những tình huống dở khóc dở cười.",
+                year: "2014",
+                status: "Đang cập nhật",
+                author: "David Revoy",
+                cast: ["Pepper", "Carrot"],
+                genres: ["Phiêu lưu", "Phép thuật", "Hài hước"],
                 rating: 9.3,
-                badge: "5p",
+                badge: "5 trang",
                 tags: ["Truyện tranh", "Webtoon"],
                 pageURLs: [
                     "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P00.jpg",
@@ -236,18 +256,21 @@ enum SampleCatalog {
                     "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P04.jpg"
                 ],
                 seriesID: "pepper-carrot-vi",
+                seriesTitle: "Pepper & Carrot",
                 episode: 1,
                 episodeTotal: 3
             ),
             CatalogItem(
                 id: "manga-pc-02",
                 title: "Pepper & Carrot · Tập 2",
-                subtitle: "Thuốc Cầu Vồng · David Revoy",
+                subtitle: "Thuốc Cầu Vồng",
                 kind: .manga,
                 symbol: "book.pages",
                 coverURL: "https://www.peppercarrot.com/0_sources/ep02_Rainbow-potions/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E02P00.jpg",
+                author: "David Revoy",
+                genres: ["Phiêu lưu", "Phép thuật", "Hài hước"],
                 rating: 9.2,
-                badge: "7p",
+                badge: "7 trang",
                 tags: ["Truyện tranh", "Webtoon"],
                 pageURLs: [
                     "https://www.peppercarrot.com/0_sources/ep02_Rainbow-potions/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E02P00.jpg",
@@ -259,18 +282,21 @@ enum SampleCatalog {
                     "https://www.peppercarrot.com/0_sources/ep02_Rainbow-potions/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E02P06.jpg"
                 ],
                 seriesID: "pepper-carrot-vi",
+                seriesTitle: "Pepper & Carrot",
                 episode: 2,
                 episodeTotal: 3
             ),
             CatalogItem(
                 id: "manga-pc-03",
                 title: "Pepper & Carrot · Tập 3",
-                subtitle: "Nguyên Liệu Bí Mật · David Revoy",
+                subtitle: "Nguyên Liệu Bí Mật",
                 kind: .manga,
                 symbol: "book.pages",
                 coverURL: "https://www.peppercarrot.com/0_sources/ep03_The-secret-ingredients/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E03P00.jpg",
+                author: "David Revoy",
+                genres: ["Phiêu lưu", "Phép thuật", "Hài hước"],
                 rating: 9.4,
-                badge: "8p",
+                badge: "8 trang",
                 tags: ["Truyện tranh", "Webtoon"],
                 pageURLs: [
                     "https://www.peppercarrot.com/0_sources/ep03_The-secret-ingredients/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E03P00.jpg",
@@ -283,6 +309,7 @@ enum SampleCatalog {
                     "https://www.peppercarrot.com/0_sources/ep03_The-secret-ingredients/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E03P07.jpg"
                 ],
                 seriesID: "pepper-carrot-vi",
+                seriesTitle: "Pepper & Carrot",
                 episode: 3,
                 episodeTotal: 3
             ),
@@ -295,8 +322,14 @@ enum SampleCatalog {
                 kind: .novel,
                 symbol: "text.book.closed",
                 coverURL: "https://images.unsplash.com/photo-1518609878373-06d740f60d8b?auto=format&fit=crop&w=640&q=80",
+                backdropURL: "https://images.unsplash.com/photo-1518609878373-06d740f60d8b?auto=format&fit=crop&w=1080&q=80",
+                synopsis: "Một câu chuyện dịu nhẹ giữa mùa đông tuyết rơi sớm: cuộc hẹn ở sân ga cuối, chén trà ô long dưới tán bạch quả và lời hứa về ba thị trấn ven biển yên bình.",
+                year: "2025",
+                status: "Hoàn thành",
+                author: "Minh An",
+                genres: ["Văn học", "Đời thường", "Lãng mạn"],
                 rating: 9.2,
-                badge: "3C",
+                badge: "3 chương",
                 tags: ["Truyện chữ", "Văn học"],
                 chapters: [
                     TextChapter(
@@ -337,12 +370,18 @@ enum SampleCatalog {
             CatalogItem(
                 id: "novel-kiem-dao",
                 title: "Vân Đỉnh Kiếm Đạo",
-                subtitle: "Tiên hiệp raw · Sẵn sàng Dịch AI",
+                subtitle: "Tiên hiệp · 2 chương",
                 kind: .novel,
                 symbol: "text.book.closed",
                 coverURL: "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=640&q=80",
+                backdropURL: "https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=1080&q=80",
+                synopsis: "Thiếu niên ngoại môn Lâm Trần mang thanh thanh thiết kiếm bình thường bước lên đài thí kiếm Thanh Vân Phong, từng bước ngộ ra kiếm ý vô song giữa biển mây.",
+                year: "2025",
+                status: "Đang ra",
+                author: "Thanh Vân Khách",
+                genres: ["Tiên hiệp", "Kiếm đạo", "Tu chân"],
                 rating: 8.9,
-                badge: "RAW",
+                badge: "2 chương",
                 tags: ["Truyện chữ", "Tiên hiệp"],
                 chapters: [
                     TextChapter(

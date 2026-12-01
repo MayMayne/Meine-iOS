@@ -1549,9 +1549,10 @@ final class AppModel {
             aiProviders.append(instance)
         }
         if setActiveIfFirst {
-            if !instance.vendor.isTTSOnly && activeAIProviderID == nil {
+            if instance.hasTextCapability && activeAIProviderID == nil {
                 activeAIProviderID = instance.id
-            } else if instance.vendor.isTTSOnly && activeTTSProviderID == nil {
+            }
+            if instance.hasSpeechCapability && activeTTSProviderID == nil {
                 activeTTSProviderID = instance.id
             }
         }
@@ -1563,10 +1564,10 @@ final class AppModel {
         aiProviders.removeAll { $0.id == id }
         AIProviderSecretVault.delete(instanceID: id)
         if activeAIProviderID == id {
-            activeAIProviderID = aiProviders.first(where: { !$0.vendor.isTTSOnly && $0.isEnabled })?.id
+            activeAIProviderID = aiProviders.first(where: { $0.hasTextCapability && $0.isEnabled })?.id
         }
         if activeTTSProviderID == id {
-            activeTTSProviderID = aiProviders.first(where: { $0.vendor.isTTSOnly && $0.isEnabled })?.id
+            activeTTSProviderID = aiProviders.first(where: { $0.hasSpeechCapability && $0.isEnabled })?.id
         }
         syncActiveAIProviderToGateway()
         persistSoon()
@@ -1585,7 +1586,7 @@ final class AppModel {
         persistSoon()
     }
 
-    func gatewayConfig(for instance: AIProviderInstance) -> AIGatewayConfig {
+    func gatewayConfig(for instance: AIProviderInstance, forSpeech: Bool = false) -> AIGatewayConfig {
         let secret = AIProviderSecretVault.load(instanceID: instance.id)
         let cred = secret.effectiveCredential(for: instance.authMode)
         let useBearer = (instance.authMode == .oauthPKCE || instance.authMode == .oauthDeviceCode || instance.authMode == .manualBearer)
@@ -1601,10 +1602,23 @@ final class AppModel {
             }
             return .localKokoro
         }()
+        let resolvedModel: String
+        if forSpeech {
+            let speech = instance.effectiveSpeechModel
+            if !speech.isEmpty {
+                resolvedModel = speech
+            } else if resolvedKind == .gemini {
+                resolvedModel = "gemini-2.5-flash-preview-tts"
+            } else {
+                resolvedModel = instance.selectedModel
+            }
+        } else {
+            resolvedModel = instance.effectiveTextModel
+        }
         return AIGatewayConfig(
             provider: resolvedKind,
             baseURL: instance.baseURL,
-            model: instance.selectedModel,
+            model: resolvedModel,
             apiKey: cred,
             deepLApiKey: aiConfig.deepLApiKey,
             ttsVoiceID: instance.ttsVoiceID,
@@ -1615,18 +1629,14 @@ final class AppModel {
         )
     }
 
-    /// All enabled AI providers capable of speech synthesis (dedicated TTS engines + OpenAI-compatible `/v1/audio/speech` providers).
+    /// Model-first: any enabled provider exposing at least one text model can translate.
+    var textCapableAIProviders: [AIProviderInstance] {
+        aiProviders.filter { $0.isEnabled && $0.hasTextCapability }
+    }
+
+    /// Model-first: any enabled provider exposing at least one speech/audio model can run TTS.
     var ttsCapableAIProviders: [AIProviderInstance] {
-        aiProviders.filter { inst in
-            guard inst.isEnabled else { return false }
-            if inst.vendor.isTTSOnly { return true }
-            switch inst.vendor {
-            case .openAI, .customOpenAI, .xyris:
-                return true
-            default:
-                return false
-            }
-        }
+        aiProviders.filter { $0.isEnabled && $0.hasSpeechCapability }
     }
 
     var activeTTSProviderInstance: AIProviderInstance? {
@@ -1640,7 +1650,7 @@ final class AppModel {
     func activeTTSGatewayConfig() -> AIGatewayConfig {
         var cfg: AIGatewayConfig
         if let inst = activeTTSProviderInstance {
-            cfg = gatewayConfig(for: inst)
+            cfg = gatewayConfig(for: inst, forSpeech: true)
         } else {
             cfg = aiConfig
         }
@@ -1653,7 +1663,7 @@ final class AppModel {
 
     func syncActiveAIProviderToGateway() {
         if let active = aiProviders.first(where: { $0.id == activeAIProviderID }) {
-            aiConfig = gatewayConfig(for: active)
+            aiConfig = gatewayConfig(for: active, forSpeech: false)
             applyAIConfig()
         }
     }
@@ -1714,6 +1724,7 @@ final class AppModel {
             if let fName = blob.customFontName { theme.customFontName = fName }
             if let lName = blob.lyricFontName { theme.lyricFontName = lName }
             if let metal = blob.metallicFinish { theme.metallicFinish = metal }
+            if let tpl = blob.themeUITemplate { theme.uiTemplate = tpl }
             if let hb = blob.homeBackdropMode { theme.homeBackdropMode = hb }
             if let hp = blob.homeEffectPalette { theme.homeEffectPalette = hp }
             if let go = blob.glassOpacity { theme.glassOpacity = min(max(go, 0.0), 1.0) }
@@ -1878,6 +1889,7 @@ final class AppModel {
             customFonts: customFonts,
             background: theme.background,
             metallicFinish: theme.metallicFinish,
+            themeUITemplate: theme.uiTemplate,
             homeBackdropMode: theme.homeBackdropMode,
             homeEffectPalette: theme.homeEffectPalette,
             glassOpacity: theme.glassOpacity,
@@ -2025,6 +2037,7 @@ struct LibraryBlob: Codable {
     var customFonts: [CustomFontRecord]?
     var background: HSBColor
     var metallicFinish: MetallicFinish?
+    var themeUITemplate: AppUIStyleTemplate?
     var homeBackdropMode: HomeBackdropMode?
     var homeEffectPalette: AudioEffectPalette?
     var glassOpacity: Double?

@@ -105,12 +105,17 @@ struct SourceDesignTheme: Codable, Hashable, Sendable {
     var tagline: String?
     var iconSymbol: String?
     var accentHex: String?
+    var secondaryAccentHex: String?
     var backgroundHex: String?
     var surfaceHex: String?
     var inkHex: String?
     var fontStyle: String?       // "editorialSerif", "cleanSans", "rounded", "monoTech"
-    var cardStyle: String?       // "editorial", "glass", "compactList", "minimal"
+    var cardStyle: String?       // "editorial", "glass", "compactList", "minimal", "posterBleed", "outlined"
     var defaultLayout: String?   // "auto", "sdui", "editorial", "trackList", "grid2", "grid3"
+    var headerStyle: String?     // "minimal", "heroBanner", "magazine", "floating", "compact"
+    var colorScheme: String?     // "auto", "dark", "light"
+    var gridColumns: Int?        // 2, 3, 4
+    var posterAspect: String?    // "poster", "landscape", "square", "wide"
     var heroBannerURL: String?
     var cornerRadius: Double?
 
@@ -119,12 +124,17 @@ struct SourceDesignTheme: Codable, Hashable, Sendable {
         tagline: String? = nil,
         iconSymbol: String? = nil,
         accentHex: String? = nil,
+        secondaryAccentHex: String? = nil,
         backgroundHex: String? = nil,
         surfaceHex: String? = nil,
         inkHex: String? = nil,
         fontStyle: String? = nil,
         cardStyle: String? = nil,
         defaultLayout: String? = nil,
+        headerStyle: String? = nil,
+        colorScheme: String? = nil,
+        gridColumns: Int? = nil,
+        posterAspect: String? = nil,
         heroBannerURL: String? = nil,
         cornerRadius: Double? = nil
     ) {
@@ -132,12 +142,17 @@ struct SourceDesignTheme: Codable, Hashable, Sendable {
         self.tagline = tagline
         self.iconSymbol = iconSymbol
         self.accentHex = accentHex
+        self.secondaryAccentHex = secondaryAccentHex
         self.backgroundHex = backgroundHex
         self.surfaceHex = surfaceHex
         self.inkHex = inkHex
         self.fontStyle = fontStyle
         self.cardStyle = cardStyle
         self.defaultLayout = defaultLayout
+        self.headerStyle = headerStyle
+        self.colorScheme = colorScheme
+        self.gridColumns = gridColumns
+        self.posterAspect = posterAspect
         self.heroBannerURL = heroBannerURL
         self.cornerRadius = cornerRadius
     }
@@ -155,17 +170,17 @@ enum MergedHomeTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .shelf: return "Kệ theo nguồn"
         case .catalog: return "Danh mục nhanh"
-        case .gallery: return "Lưới triển lãm"
-        case .editorial: return "Tạp chí Xyris"
+        case .gallery: return "Lưới bìa"
+        case .editorial: return "Tạp chí"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .shelf: return "Giữ từng hàng riêng cho mỗi nguồn kèm tìm kiếm chung"
-        case .catalog: return "Danh sách mảnh tốc độ cao, gắn nhãn nguồn rõ ràng"
-        case .gallery: return "Lưới bìa trực quan lọc nhanh theo loại media & nguồn"
-        case .editorial: return "Trình bày thẻ nổi 3D và tiêu đề Serif nổi bật"
+        case .shelf: return "Từng hàng theo nguồn"
+        case .catalog: return "Danh sách gọn nhẹ"
+        case .gallery: return "Lưới ảnh trực quan"
+        case .editorial: return "Thẻ nổi & chữ Serif"
         }
     }
 
@@ -234,6 +249,14 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var symbol: String
     var streamURL: String?
     var coverURL: String?
+    var backdropURL: String?
+    var synopsis: String?
+    var year: String?
+    var status: String?
+    var director: String?
+    var author: String?
+    var cast: [String]
+    var genres: [String]
     var rating: Double?
     var badge: String?
     var tags: [String]
@@ -250,8 +273,11 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var artist: String?
     var album: String?
     var seriesID: String?
+    var seriesTitle: String?
+    var season: Int?
     var episode: Int?
     var episodeTotal: Int?
+    var detailURL: String?
 
     init(
         id: String,
@@ -261,6 +287,14 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         symbol: String,
         streamURL: String? = nil,
         coverURL: String? = nil,
+        backdropURL: String? = nil,
+        synopsis: String? = nil,
+        year: String? = nil,
+        status: String? = nil,
+        director: String? = nil,
+        author: String? = nil,
+        cast: [String] = [],
+        genres: [String] = [],
         rating: Double? = nil,
         badge: String? = nil,
         tags: [String] = [],
@@ -277,8 +311,11 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         artist: String? = nil,
         album: String? = nil,
         seriesID: String? = nil,
+        seriesTitle: String? = nil,
+        season: Int? = nil,
         episode: Int? = nil,
-        episodeTotal: Int? = nil
+        episodeTotal: Int? = nil,
+        detailURL: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -287,6 +324,14 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         self.symbol = symbol
         self.streamURL = streamURL
         self.coverURL = coverURL
+        self.backdropURL = backdropURL
+        self.synopsis = synopsis
+        self.year = year
+        self.status = status
+        self.director = director
+        self.author = author
+        self.cast = cast
+        self.genres = genres
         self.rating = rating
         self.badge = badge
         self.tags = tags
@@ -303,15 +348,20 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         self.artist = artist
         self.album = album
         self.seriesID = seriesID
+        self.seriesTitle = seriesTitle
+        self.season = season
         self.episode = episode
         self.episodeTotal = episodeTotal
+        self.detailURL = detailURL
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, name, subtitle, description, kind, type, symbol
-        case streamURL, url, coverURL, poster, image, rating, badge, tags, mirrors
+        case streamURL, url, coverURL, poster, image, backdropURL, backdrop, fanart
+        case synopsis, overview, summary, year, releaseYear, status, director, author
+        case cast, actors, genres, rating, badge, tags, mirrors
         case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, lyricOptions, subtitles, subtitleURL
-        case duration, artist, album, seriesID, episode, episodeTotal
+        case duration, artist, album, seriesID, seriesTitle, season, episode, episodeTotal, detailURL
     }
 
     init(from decoder: Decoder) throws {
@@ -340,6 +390,18 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
             return nil
         }
 
+        func decodeStringList(_ keys: [CodingKeys]) -> [String] {
+            for k in keys {
+                if let arr = try? c.decodeIfPresent([String].self, forKey: k), !arr.isEmpty {
+                    return arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                }
+                if let csv = try? c.decodeIfPresent(String.self, forKey: k), !csv.isEmpty {
+                    return csv.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                }
+            }
+            return []
+        }
+
         let decodedTitle = decodeFlexibleString([.title, .name]) ?? ""
         guard !decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DecodingError.keyNotFound(
@@ -352,6 +414,14 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         subtitle = decodeFlexibleString([.subtitle, .description]) ?? ""
         streamURL = decodeFlexibleString([.streamURL, .url])
         coverURL = decodeFlexibleString([.coverURL, .poster, .image])
+        backdropURL = decodeFlexibleString([.backdropURL, .backdrop, .fanart])
+        synopsis = decodeFlexibleString([.synopsis, .overview, .summary])
+        year = decodeFlexibleString([.year, .releaseYear])
+        status = decodeFlexibleString([.status])
+        director = decodeFlexibleString([.director])
+        author = decodeFlexibleString([.author])
+        cast = decodeStringList([.cast, .actors])
+        genres = decodeStringList([.genres])
         rating = decodeFlexibleDouble(.rating)
         badge = decodeFlexibleString([.badge])
         tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
@@ -368,8 +438,11 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         artist = try? c.decodeIfPresent(String.self, forKey: .artist)
         album = try? c.decodeIfPresent(String.self, forKey: .album)
         seriesID = decodeFlexibleString([.seriesID])
+        seriesTitle = decodeFlexibleString([.seriesTitle])
+        season = decodeFlexibleInt(.season)
         episode = decodeFlexibleInt(.episode)
         episodeTotal = decodeFlexibleInt(.episodeTotal)
+        detailURL = decodeFlexibleString([.detailURL])
 
         if let explicitKind = try? c.decodeIfPresent(MediaKind.self, forKey: .kind) {
             kind = explicitKind
@@ -407,6 +480,14 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         try c.encode(symbol, forKey: .symbol)
         try c.encodeIfPresent(streamURL, forKey: .streamURL)
         try c.encodeIfPresent(coverURL, forKey: .coverURL)
+        try c.encodeIfPresent(backdropURL, forKey: .backdropURL)
+        try c.encodeIfPresent(synopsis, forKey: .synopsis)
+        try c.encodeIfPresent(year, forKey: .year)
+        try c.encodeIfPresent(status, forKey: .status)
+        try c.encodeIfPresent(director, forKey: .director)
+        try c.encodeIfPresent(author, forKey: .author)
+        if !cast.isEmpty { try c.encode(cast, forKey: .cast) }
+        if !genres.isEmpty { try c.encode(genres, forKey: .genres) }
         try c.encodeIfPresent(rating, forKey: .rating)
         try c.encodeIfPresent(badge, forKey: .badge)
         try c.encode(tags, forKey: .tags)
@@ -423,8 +504,11 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         try c.encodeIfPresent(artist, forKey: .artist)
         try c.encodeIfPresent(album, forKey: .album)
         try c.encodeIfPresent(seriesID, forKey: .seriesID)
+        try c.encodeIfPresent(seriesTitle, forKey: .seriesTitle)
+        try c.encodeIfPresent(season, forKey: .season)
         try c.encodeIfPresent(episode, forKey: .episode)
         try c.encodeIfPresent(episodeTotal, forKey: .episodeTotal)
+        try c.encodeIfPresent(detailURL, forKey: .detailURL)
     }
 }
 

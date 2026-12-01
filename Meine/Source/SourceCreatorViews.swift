@@ -158,21 +158,21 @@ enum MeineSourceMarkdownGuide {
     """
 
     static let fullMarkdown: String = """
-    # Hướng dẫn tạo nguồn cho Meine iOS (v3.0)
+    # Hướng dẫn tạo nguồn cho Meine iOS (v4.0)
 
-    Meine hỗ trợ nạp nguồn **độc lập hoàn toàn** (mỗi nguồn giữ giao diện thiết kế riêng) từ **REST API Map Động + Tìm kiếm trực tiếp**, **Web Scraper HTML**, **Google Drive**, **OneDrive / Dropbox / Cloudflare R2 / S3 / WebDAV / NAS**, hoặc **thư mục Local** trên iPhone/iPad.
+    Meine hỗ trợ nạp nguồn **độc lập hoàn toàn** (mỗi chủ nguồn tự quyết định màu nền, chữ, thẻ, bố cục SDUI v2 và gom bộ tác phẩm) từ **REST API Map Động + Tìm kiếm trực tiếp**, **Web Scraper HTML**, **Google Drive**, **OneDrive / Dropbox / Cloudflare R2 / S3 / WebDAV / NAS**, hoặc **thư mục Local** trên iPhone/iPad.
 
     ---
 
-    ## 1. Nguồn API Động (Dynamic JSON Mapping + Tìm kiếm qua API)
+    ## 1. Nguồn API Động (Dynamic JSON Mapping + Gom bộ tác phẩm + Chi tiết `detailURL`)
 
-    Khai báo `kind: "rest"` kèm `listURL`, `searchURL` (hỗ trợ `{query}`, `{q}`, `{keyword}`, `{page}`), `itemsPath` (đường dẫn tới mảng dữ liệu như `data.items` hoặc để trống để tự nhận diện), và `mapping` (hỗ trợ dot-path `a.b.0.c` và chuỗi dự phòng `poster_url|thumb_url|cover`):
+    Khai báo `kind: "rest"` kèm `listURL`, `searchURL` (hỗ trợ `{query}`, `{q}`, `{keyword}`, `{page}`), tùy chọn `detailURL` (hỗ trợ `{id}` để nạp danh sách tập/chương + tóm tắt + diễn viên khi bấm vào 1 bộ), `itemsPath`, và `mapping` (hỗ trợ dot-path `a.b.0.c` và chuỗi dự phòng `poster_url|thumb_url|cover`):
 
     ```json
     {
       "id": "vn.my-film-api",
       "name": "Kho Phim API Động",
-      "version": "1.0",
+      "version": "2.0",
       "upstreams": [
         {
           "id": "film-rest",
@@ -180,6 +180,7 @@ enum MeineSourceMarkdownGuide {
           "config": {
             "listURL": "https://api.example.com/v1/movies?page={page}",
             "searchURL": "https://api.example.com/v1/search?keyword={query}&page={page}",
+            "detailURL": "https://api.example.com/v1/movie/{id}",
             "method": "GET",
             "headers": {
               "Accept": "application/json"
@@ -191,8 +192,17 @@ enum MeineSourceMarkdownGuide {
               "id": "_id|slug",
               "title": "name|title",
               "subtitle": "origin_name|year",
+              "seriesID": "slug|_id",
+              "seriesTitle": "name|title",
               "coverURL": "poster_url|thumb_url",
+              "backdropURL": "backdrop_url|thumb_url",
               "streamURL": "episodes.0.link_m3u8|stream_url",
+              "synopsis": "content|overview|description",
+              "director": "director.0|director",
+              "cast": "actor|cast",
+              "genres": "category|genres",
+              "year": "year",
+              "status": "episode_current|status",
               "badge": "quality|episode_current",
               "rating": "tmdb.vote_average"
             }
@@ -205,32 +215,67 @@ enum MeineSourceMarkdownGuide {
 
     ---
 
-    ## 2. Cấu trúc tệp `source.json` tĩnh (R2 / S3 / WebDAV / GitHub Gist)
+    ## 2. Cấu trúc `source.json` tĩnh + Giao diện Chủ Nguồn 100% Tự Do
 
-    Chỉ cần đặt tệp JSON này lên GitHub Gist, Cloudflare Pages, VPS hoặc bất kỳ đường dẫn HTTPS nào rồi dán link vào mục **Nạp có sẵn → URL**, hoặc dán trực tiếp JSON vào ô JSON (hỗ trợ tự làm sạch dấu ngoặc thông minh, dấu phẩy thừa và khung markdown code fence JSON).
+    Chủ nguồn có thể tùy biến toàn bộ bản sắc trong `"design"`:
+    - **Màu sắc riêng**: `backgroundHex` (màu nền canvas), `surfaceHex` (màu bề mặt thẻ), `inkHex` (màu chữ), `accentHex`, `secondaryAccentHex`, `colorScheme` (`"auto" | "dark" | "light"`).
+    - **Hình ảnh & Header**: `heroBannerURL`, `headerStyle` (`"floating" | "heroBanner" | "magazine" | "compact" | "minimal"`), `fontStyle` (`"editorialSerif" | "cleanSans" | "rounded" | "monoTech"`).
+    - **Thẻ & Lưới**: `cardStyle` (`"glass" | "posterBleed" | "editorial" | "outlined" | "compactList" | "minimal"`), `defaultLayout` (`"auto" | "sdui" | "grid2" | "grid3" | "editorial" | "trackList"`), `gridColumns` (`2..4`), `posterAspect` (`"poster" | "landscape" | "square" | "wide"`), `cornerRadius`.
+    - **Gom tác phẩm (Work-First)**: Phim bộ, truyện tranh hoặc tiểu thuyết dùng chung `seriesID` + `seriesTitle` sẽ tự động gom thành **1 thẻ duy nhất** ngoài trang chủ; khi bấm vào sẽ mở trang chi tiết gồm tóm tắt (`synopsis`), diễn viên (`cast`), đạo diễn/tác giả (`director`/`author`), thể loại (`genres`) và danh sách tập/chương bên trong!
 
     ```json
     {
-      "id": "vn.my-music-hub",
-      "name": "Kho Nhạc Ánh Kim",
-      "version": "1.0.0",
+      "id": "vn.my-cinema-studio",
+      "name": "Rạp Phim Ánh Kim",
+      "version": "2.0.0",
       "updateURL": "https://example.com/meine/source.json",
       "passwordProtected": false,
       "design": {
-        "eyebrow": "LOSSLESS · HI-RES AUDIO",
-        "tagline": "Nhạc chất lượng cao kèm lời từng chữ YRC/TTML",
-        "iconSymbol": "music.note.list",
-        "accentHex": "#5A67D8",
-        "fontStyle": "editorialSerif",
-        "cardStyle": "glass",
-        "defaultLayout": "trackList",
-        "cornerRadius": 22
+        "eyebrow": "CINEMA STUDIO · 4K HDR",
+        "tagline": "Phim tuyển chọn với giao diện chủ nguồn riêng",
+        "iconSymbol": "film.stack.fill",
+        "accentHex": "#E11D48",
+        "secondaryAccentHex": "#FB7185",
+        "backgroundHex": "#09090D",
+        "surfaceHex": "#16161F",
+        "inkHex": "#F8FAFC",
+        "colorScheme": "dark",
+        "headerStyle": "heroBanner",
+        "fontStyle": "cleanSans",
+        "cardStyle": "posterBleed",
+        "defaultLayout": "sdui",
+        "gridColumns": 3,
+        "posterAspect": "poster",
+        "cornerRadius": 18
       },
       "upstreams": [],
       "mirrors": [
-        "https://backup-cdn.example.com/audio/"
+        "https://backup-cdn.example.com/media/"
       ],
       "catalog": [
+        {
+          "id": "ep-01",
+          "title": "Tập 1 — Khởi Hành",
+          "subtitle": "Rạp Ánh Kim · 4K",
+          "kind": "cinema",
+          "symbol": "film",
+          "seriesID": "hanh-trinh-anh-sang",
+          "seriesTitle": "Hành Trình Ánh Sáng",
+          "season": 1,
+          "episode": 1,
+          "year": "2025",
+          "status": "Đang phát hành",
+          "director": "Nguyễn Minh",
+          "cast": ["Linh Đan", "Quốc Huy"],
+          "genres": ["Viễn tưởng", "Phiêu lưu"],
+          "synopsis": "Chuyến du hành vượt dải ngân hà để tìm lại tín hiệu cổ xưa.",
+          "duration": 2640,
+          "badge": "4K",
+          "streamURL": "https://r2.example.com/film/ep01.m3u8",
+          "coverURL": "https://r2.example.com/film/poster.jpg",
+          "backdropURL": "https://r2.example.com/film/backdrop.jpg",
+          "tags": ["Phim", "4K"]
+        },
         {
           "id": "track-001",
           "title": "Đêm Mưa Thành Phố",
@@ -251,19 +296,9 @@ enum MeineSourceMarkdownGuide {
               "formatRaw": "yrc",
               "url": "https://r2.example.com/audio/dem-mua.yrc",
               "isEmbedded": false
-            },
-            {
-              "id": "opt-lrc",
-              "label": "LRC · Theo câu (VI)",
-              "formatRaw": "lrc",
-              "url": "https://r2.example.com/audio/dem-mua.vi.lrc",
-              "isEmbedded": false
             }
           ],
-          "tags": ["Nhạc", "Lossless", "YRC"],
-          "mirrors": [
-            "https://backup-cdn.example.com/audio/dem-mua.flac"
-          ]
+          "tags": ["Nhạc", "Lossless"]
         }
       ]
     }
@@ -273,9 +308,9 @@ enum MeineSourceMarkdownGuide {
 
     ## 3. Nguồn từ Google Drive / OneDrive / WebDAV / Lưu trữ đám mây bất kỳ
 
-    - **Google Drive Công Khai**: Chia sẻ thư mục ở chế độ *"Bất kỳ ai có đường liên kết đều có thể xem"*, rồi dán thẳng link `https://drive.google.com/drive/folders/<FOLDER_ID>` vào tab **Nạp có sẵn**. Meine tự quét, tự ghép lời `.lrc/.elrc/.yrc/.krc/.qrc/.ttml/.ass/.srt` trùng tên bài hát và tự gắn `cover.jpg` làm ảnh bìa!
-    - **Cloudflare R2 / AWS S3 / Backblaze B2 / NAS WebDAV / BunnyCDN**: Trỏ `streamURL`, `coverURL`, `lyricsURL` tới URL HTTPS trực tiếp (hỗ trợ HTTP `Range` để tua mượt không cần tải toàn tệp).
-    - **Dự phòng link chết**: Thêm mảng `"mirrors": ["https://mirror1...", "https://mirror2..."]` vào từng mục để Meine tự động chuyển mirror nếu link chính lỗi `403/404/5xx`.
+    - **Google Drive Công Khai**: Chia sẻ thư mục ở chế độ *"Bất kỳ ai có đường liên kết đều có thể xem"*, rồi dán thẳng link `https://drive.google.com/drive/folders/<FOLDER_ID>` vào tab **Nạp nhanh**. Meine tự quét, tự ghép lời `.lrc/.elrc/.yrc/.krc/.qrc/.ttml/.ass/.srt` trùng tên bài hát và tự gắn `cover.jpg` làm ảnh bìa.
+    - **OneDrive / Cloudflare R2 / AWS S3 / Backblaze B2 / NAS WebDAV / BunnyCDN**: Trỏ `streamURL`, `coverURL`, `lyricsURL` tới URL HTTPS trực tiếp (hỗ trợ HTTP `Range`).
+    - **Dự phòng link chết**: Thêm mảng `"mirrors": ["https://mirror1...", "https://mirror2..."]` vào từng mục để tự chuyển mirror khi link chính lỗi.
 
     ---
 
@@ -308,18 +343,55 @@ enum MeineSourceMarkdownGuide {
 
     ---
 
-    ## 5. Tự do thiết kế giao diện chủ nguồn (SDUI JSON)
+    ## 5. Tự do sáng tạo 100% bố cục chủ nguồn (SDUI v2)
 
-    Chủ nguồn có thể chèn trường `"home"` để tự dựng bố cục riêng (`vStack`, `hStack`, `heroCarousel`, `segmentedPills`, `filterSheetTrigger`, `parallaxBanner`, `glassCard`, `grid`, `mediaCard`, `text`, `divider`):
+    Chủ nguồn có thể dựng trang chủ riêng hoàn toàn bằng `"home"` với các khối SDUI v2 mới:
+    - `spotlightHero`: Banner sân khấu toàn chiều ngang kèm nút phát nhanh (`itemID`, `height`).
+    - `sourceTabs`: Nhiều tab con do chủ nguồn tự đặt tên (`tabs: [{ title, symbol, children }]`).
+    - `bentoShowcase`: Lưới Bento 1 ô lớn + 2 ô nhỏ (`itemIDs`).
+    - `workShelf`: Kệ tác phẩm cuộn ngang tự động gom bộ (`title`, `kind`, `tag`, `limit`).
+    - `workGrid`: Lưới tác phẩm tự động gom bộ (`columns`, `kind`, `tag`, `limit`).
+    - `continueRail`: Dải tiếp tục xem/đọc từ lịch sử của nguồn (`title`).
+    - `customBanner`: Banner quảng bá tùy biến màu/ảnh/chữ (`title`, `subtitle`, `imageURL`, `accentHex`, `actionItemID`).
+    - `genreStrip`: Dải thể loại bấm để lọc tức thì (`genres`).
+    - Cùng toàn bộ khối SDUI v1 (`vStack`, `hStack`, `heroCarousel`, `deckCarousel`, `trackList`, `editorialHeader`, `sectionHeader`, `statBar`, `segmentedPills`, `parallaxBanner`, `glassCard`, `grid`, `mediaCard`, `divider`).
 
     ```json
     {
       "home": {
         "type": "vStack",
+        "spacing": 18,
         "children": [
-          { "type": "segmentedPills", "categories": ["Tất cả", "Nhạc", "Phim", "Truyện chữ"] },
-          { "type": "heroCarousel", "itemIDs": ["track-001"], "aspectRatio": 1.65 },
-          { "type": "grid", "columns": 2, "children": [{ "type": "mediaCard", "itemID": "track-001" }] }
+          { "type": "spotlightHero", "itemID": "ep-01", "height": 290 },
+          { "type": "genreStrip", "genres": ["Tất cả", "Viễn tưởng", "Phiêu lưu", "Nhạc"] },
+          { "type": "continueRail", "title": "Tiếp tục" },
+          {
+            "type": "sourceTabs",
+            "tabs": [
+              {
+                "title": "Nổi bật",
+                "symbol": "sparkles",
+                "children": [
+                  { "type": "bentoShowcase", "itemIDs": ["ep-01", "track-001"] },
+                  { "type": "workShelf", "title": "Phim tuyển chọn", "kind": "cinema", "limit": 10 }
+                ]
+              },
+              {
+                "title": "Danh mục",
+                "symbol": "square.grid.2x2",
+                "children": [
+                  { "type": "workGrid", "columns": 3, "limit": 24 }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "customBanner",
+            "title": "Bộ sưu tập cuối tuần",
+            "subtitle": "Cập nhật mỗi thứ Sáu",
+            "accentHex": "#E11D48",
+            "actionItemID": "ep-01"
+          }
         ]
       }
     }
@@ -327,7 +399,7 @@ enum MeineSourceMarkdownGuide {
 
     ---
 
-    ## 6. Định dạng tệp Local & Cloud hỗ trợ mở rộng (v3.0)
+    ## 6. Định dạng tệp Local & Cloud hỗ trợ
 
     | Loại | Định dạng hỗ trợ |
     |---|---|
@@ -336,8 +408,6 @@ enum MeineSourceMarkdownGuide {
     | **Phụ đề phim** | `.srt, .vtt, .ass, .ssa, .sbv, .smi, .sami, .sub, .ttml, .dfxp` |
     | **Truyện tranh** | `.cbz, .zip, .pdf` + thư mục ảnh `JPG, PNG, WEBP, HEIC, AVIF, GIF, BMP, TIFF` |
     | **Tiểu thuyết / Sách** | `.epub, .txt, .md, .docx, .fb2, .rtf, .html, .xhtml, .pdf` |
-
-    > **Mẹo**: Bạn có thể tạo ngay nguồn **API Động** trực quan tại tab **API Động**, bấm **Chạy thử & Kiểm tra Map** để xem kết quả JSON thực tế trước khi lưu!
     """
 
     static let sampleStarterJSON: String = """

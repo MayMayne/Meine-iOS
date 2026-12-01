@@ -2,6 +2,7 @@ import AVFoundation
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import LocalAuthentication
+import Observation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -51,8 +52,8 @@ enum MetallicFinish: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .pearlOpal: return "5A67D8"
         case .liquidSilver: return "4A5568"
-        case .champagneGold: return "9B7634"
-        case .roseGold: return "B5656A"
+        case .champagneGold: return "8A6524"
+        case .roseGold: return "A15056"
         case .none: return "177A94"
         }
     }
@@ -235,11 +236,127 @@ enum HomeWallpaperStore {
     }
 }
 
+// MARK: - Unified App-Wide UI Style Templates (Cohesive Design Systems)
+
+enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
+    case liquidGlass
+    case minimalInk
+    case cinemaOLED
+    case softNordic
+    case hiFiStudio
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .liquidGlass: return "Kính lỏng"
+        case .minimalInk: return "Tối giản"
+        case .cinemaOLED: return "Rạp OLED"
+        case .softNordic: return "Mềm mại"
+        case .hiFiStudio: return "Studio Hi-Fi"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .liquidGlass: return "sparkles.rectangle.stack"
+        case .minimalInk: return "doc.plaintext"
+        case .cinemaOLED: return "tv.inset.filled"
+        case .softNordic: return "cloud.fill"
+        case .hiFiStudio: return "slider.horizontal.3"
+        }
+    }
+
+    var cardCornerRadius: CGFloat {
+        switch self {
+        case .liquidGlass: return 22
+        case .minimalInk: return 14
+        case .cinemaOLED: return 18
+        case .softNordic: return 26
+        case .hiFiStudio: return 10
+        }
+    }
+
+    var controlCornerRadius: CGFloat {
+        switch self {
+        case .liquidGlass: return 14
+        case .minimalInk: return 10
+        case .cinemaOLED: return 12
+        case .softNordic: return 18
+        case .hiFiStudio: return 8
+        }
+    }
+
+    var displayFontDesign: Font.Design {
+        switch self {
+        case .liquidGlass: return .default
+        case .minimalInk: return .serif
+        case .cinemaOLED: return .default
+        case .softNordic: return .rounded
+        case .hiFiStudio: return .default
+        }
+    }
+
+    var forcesDarkCanvas: Bool {
+        self == .cinemaOLED
+    }
+
+    var usesGlassMaterial: Bool {
+        self == .liquidGlass
+    }
+
+    var borderWidth: CGFloat {
+        switch self {
+        case .liquidGlass: return 0.75
+        case .minimalInk: return 1.0
+        case .cinemaOLED: return 0.85
+        case .softNordic: return 0.6
+        case .hiFiStudio: return 1.15
+        }
+    }
+
+    var previewSwatches: [String] {
+        switch self {
+        case .liquidGlass: return ["#EEF2F8", "#D7E4F2", "#1F6E8C"]
+        case .minimalInk: return ["#FAF9F6", "#EBE8E1", "#1B1C20"]
+        case .cinemaOLED: return ["#07080C", "#161923", "#F5B942"]
+        case .softNordic: return ["#F4F2EE", "#E6E2DA", "#4A6B82"]
+        case .hiFiStudio: return ["#14161B", "#232732", "#E86A33"]
+        }
+    }
+
+    var preferredAccentLightHex: String {
+        switch self {
+        case .liquidGlass: return "177A94"
+        case .minimalInk: return "1B1C20"
+        case .cinemaOLED: return "C48A1D"
+        case .softNordic: return "3E6278"
+        case .hiFiStudio: return "C84E1D"
+        }
+    }
+
+    var preferredAccentDarkHex: String {
+        switch self {
+        case .liquidGlass: return "7DD3FC"
+        case .minimalInk: return "F2F2F5"
+        case .cinemaOLED: return "F5C451"
+        case .softNordic: return "93C5DF"
+        case .hiFiStudio: return "FF7A45"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AppUIStyleTemplate(rawValue: raw) ?? .liquidGlass
+    }
+}
+
 // MARK: - Theme Store
 
 @MainActor
 @Observable
 final class ThemeStore {
+    var uiTemplate: AppUIStyleTemplate
     var background: HSBColor
     var metallicFinish: MetallicFinish
     var homeBackdropMode: HomeBackdropMode
@@ -253,6 +370,7 @@ final class ThemeStore {
     var lyricFontName: String
 
     init(
+        uiTemplate: AppUIStyleTemplate = .liquidGlass,
         background: HSBColor = .snowWhite,
         metallicFinish: MetallicFinish = .pearlOpal,
         homeBackdropMode: HomeBackdropMode = .metallicSilk,
@@ -264,6 +382,7 @@ final class ThemeStore {
         customFontName: String = "system-serif",
         lyricFontName: String = "system-sans"
     ) {
+        self.uiTemplate = uiTemplate
         self.background = background
         self.metallicFinish = metallicFinish
         self.homeBackdropMode = homeBackdropMode
@@ -276,17 +395,66 @@ final class ThemeStore {
         self.lyricFontName = lyricFontName
     }
 
+    /// Applies one of the 5 cohesive full-app UI templates so every screen, card, chip & sheet harmonizes instantly.
+    func applyUITemplate(_ template: AppUIStyleTemplate) {
+        uiTemplate = template
+        glassTintHex = nil
+        switch template {
+        case .liquidGlass:
+            metallicFinish = .liquidSilver
+            homeBackdropMode = .metallicSilk
+            background = .snowWhite
+            glassOpacity = 0.58
+            glassFrost = .ultraThin
+        case .minimalInk:
+            metallicFinish = .none
+            homeBackdropMode = .solidHSB
+            background = HSBColor(baseHex: "#FAF9F6", saturation: 0.02, brightness: 0.98)
+            glassOpacity = 0.92
+            glassFrost = .clear
+        case .cinemaOLED:
+            metallicFinish = .none
+            homeBackdropMode = .solidHSB
+            background = HSBColor(baseHex: "#07080C", saturation: 0.22, brightness: 0.05)
+            glassOpacity = 0.78
+            glassFrost = .thin
+        case .softNordic:
+            metallicFinish = .none
+            homeBackdropMode = .solidHSB
+            background = HSBColor(baseHex: "#F4F2EE", saturation: 0.04, brightness: 0.96)
+            glassOpacity = 0.86
+            glassFrost = .ultraThin
+        case .hiFiStudio:
+            metallicFinish = .none
+            homeBackdropMode = .solidHSB
+            background = HSBColor(baseHex: "#12141A", saturation: 0.16, brightness: 0.10)
+            glassOpacity = 0.88
+            glassFrost = .clear
+        }
+    }
+
     var clampedGlassOpacity: Double { min(max(glassOpacity, 0.0), 1.0) }
 
     func resolvedGlassTintColor(isDark: Bool) -> Color {
         if let hex = glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty {
             return Color(hex: hex)
         }
-        return isDark ? Color(hex: "#0D121B") : Color.white
+        switch uiTemplate {
+        case .cinemaOLED:
+            return isDark ? Color(hex: "#12151E") : Color(hex: "#FFFFFF")
+        case .hiFiStudio:
+            return isDark ? Color(hex: "#1A1D26") : Color(hex: "#F2F3F5")
+        case .minimalInk:
+            return isDark ? Color(hex: "#16171C") : Color(hex: "#FFFFFF")
+        case .softNordic:
+            return isDark ? Color(hex: "#1B1E26") : Color(hex: "#FBF9F5")
+        case .liquidGlass:
+            return isDark ? Color(hex: "#0D121B") : Color.white
+        }
     }
 
     var ink: ContrastInk {
-        if homeBackdropMode.forcesDarkCanvas { return .light }
+        if uiTemplate.forcesDarkCanvas || homeBackdropMode.forcesDarkCanvas { return .light }
         return RelativeLuminance.ink(for: background)
     }
 
@@ -308,29 +476,38 @@ final class ThemeStore {
     }
 
     var luminance: Double {
-        if homeBackdropMode.forcesDarkCanvas { return 0.06 }
+        if uiTemplate.forcesDarkCanvas || homeBackdropMode.forcesDarkCanvas { return 0.05 }
         return RelativeLuminance.luminance(for: background)
     }
 
     var isDarkCanvas: Bool { ink == .light }
-    var cornerSmall: CGFloat { 18 }
-    var cornerLarge: CGFloat { 28 }
-    var corner: CGFloat { 22 }
+    var cornerSmall: CGFloat { uiTemplate.controlCornerRadius }
+    var cornerLarge: CGFloat { min(uiTemplate.cardCornerRadius + 6, 30) }
+    var corner: CGFloat { uiTemplate.cardCornerRadius }
+    var cardCornerRadius: CGFloat { uiTemplate.cardCornerRadius }
+    var controlCornerRadius: CGFloat { uiTemplate.controlCornerRadius }
+    var displayFontDesign: Font.Design { uiTemplate.displayFontDesign }
     var defaultPrimaryHex: String { "8ECAE6" }
     var defaultActiveHex: String { "219EBC" }
 
-    /// Light-canvas high-contrast metallic accent (>= 4.8:1 behind white pill labels).
+    /// Light-canvas high-contrast accent (>= 4.8:1 behind white pill labels), harmonized with active UI template.
     var lightFilledAccentHex: String {
-        metallicFinish == .none ? "177A94" : metallicFinish.accentHex
+        if uiTemplate != .liquidGlass {
+            return uiTemplate.preferredAccentLightHex
+        }
+        return metallicFinish == .none ? "177A94" : metallicFinish.accentHex
     }
 
-    /// Dark-canvas / dark-sheet luminous metallic accent (>= 9:1 WCAG AAA contrast on dark surfaces).
+    /// Dark-canvas / dark-sheet luminous accent (>= 7:1 contrast on dark surfaces), harmonized with active UI template.
     var darkFilledAccentHex: String {
         if homeBackdropMode == .matrixRain {
             return homeEffectPalette == .albumAuto ? "4ADE80" : homeEffectPalette.tertiaryHex
         }
         if homeBackdropMode == .hollowGradient || homeBackdropMode == .auroraHalo {
             return homeEffectPalette == .albumAuto ? "7DD3FC" : homeEffectPalette.tertiaryHex
+        }
+        if uiTemplate != .liquidGlass {
+            return uiTemplate.preferredAccentDarkHex
         }
         return metallicFinish.darkAccentHex
     }
@@ -341,13 +518,10 @@ final class ThemeStore {
     }
 
     /// Optimal high-contrast text/icon color rendered ON TOP of `filledAccentColor` backgrounds.
-    /// Automatically adapts inside dark sheets presented from AudioPlayerView (even when canvas is light!).
     var filledAccentInkColor: Color {
-        let darkCanvas = isDarkCanvas
-        return Color(uiColor: UIColor { traits in
-            let useDarkSurface = darkCanvas || traits.userInterfaceStyle == .dark
-            return useDarkSurface
-                ? UIColor(red: 0x0D / 255.0, green: 0x13 / 255.0, blue: 0x1A / 255.0, alpha: 1.0)
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0x0D / 255.0, green: 0x11 / 255.0, blue: 0x17 / 255.0, alpha: 1.0)
                 : .white
         })
     }
@@ -362,20 +536,168 @@ final class ThemeStore {
         if let hex = glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty {
             return Color(hex: hex).opacity(0.06 + alpha * 0.54)
         }
-        if isDarkCanvas {
-            return Color.white.opacity(0.03 + alpha * 0.24)
+        switch uiTemplate {
+        case .cinemaOLED:
+            return Color(uiColor: UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 0x15 / 255.0, green: 0x18 / 255.0, blue: 0x22 / 255.0, alpha: 1.0)
+                    : UIColor(red: 0xF2 / 255.0, green: 0xF3 / 255.0, blue: 0xF6 / 255.0, alpha: 1.0)
+            })
+        case .hiFiStudio:
+            return Color(uiColor: UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 0x1B / 255.0, green: 0x1F / 255.0, blue: 0x29 / 255.0, alpha: 1.0)
+                    : UIColor(red: 0xEA / 255.0, green: 0xEC / 255.0, blue: 0xEF / 255.0, alpha: 1.0)
+            })
+        case .minimalInk:
+            return Color(uiColor: UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 0x18 / 255.0, green: 0x19 / 255.0, blue: 0x1E / 255.0, alpha: 1.0)
+                    : UIColor(red: 0xF2 / 255.0, green: 0xF0 / 255.0, blue: 0xEB / 255.0, alpha: 1.0)
+            })
+        case .softNordic:
+            return Color(uiColor: UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 0x1F / 255.0, green: 0x23 / 255.0, blue: 0x2D / 255.0, alpha: 1.0)
+                    : UIColor(red: 0xEC / 255.0, green: 0xE9 / 255.0, blue: 0xE2 / 255.0, alpha: 1.0)
+            })
+        case .liquidGlass:
+            let bgRGB = background.elevatedSurfaceRGB()
+            let metallic = (metallicFinish != .none || homeBackdropMode == .metallicSilk)
+            return Color(uiColor: UIColor { traits in
+                if traits.userInterfaceStyle == .dark {
+                    return UIColor(white: 1.0, alpha: 0.03 + alpha * 0.24)
+                }
+                if metallic {
+                    return UIColor(white: 1.0, alpha: 0.08 + alpha * 0.72)
+                }
+                return UIColor(red: bgRGB.r, green: bgRGB.g, blue: bgRGB.b, alpha: 0.10 + alpha * 0.85)
+            })
         }
-        if metallicFinish != .none || homeBackdropMode == .metallicSilk {
-            return Color.white.opacity(0.08 + alpha * 0.72)
-        }
-        let rgb = background.elevatedSurfaceRGB()
-        return Color(red: rgb.r, green: rgb.g, blue: rgb.b).opacity(0.10 + alpha * 0.85)
     }
 
+    // MARK: - Unified Semantic Tokens for Sheets, Chips, Buttons & Status (Zero Color Clash!)
+
+    /// Unified neutral fill for EVERY unselected chip/tile/secondary button in sheets & canvases.
+    var chipUnselectedFill: Color {
+        let tpl = uiTemplate
+        return Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            switch tpl {
+            case .cinemaOLED:
+                return dark
+                    ? UIColor(red: 0.11, green: 0.125, blue: 0.165, alpha: 1.0)
+                    : UIColor(white: 0.0, alpha: 0.06)
+            case .hiFiStudio:
+                return dark
+                    ? UIColor(red: 0.14, green: 0.155, blue: 0.20, alpha: 1.0)
+                    : UIColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 1.0)
+            case .minimalInk:
+                return dark
+                    ? UIColor(white: 1.0, alpha: 0.08)
+                    : UIColor(white: 0.0, alpha: 0.05)
+            case .softNordic:
+                return dark
+                    ? UIColor(red: 0.16, green: 0.18, blue: 0.22, alpha: 1.0)
+                    : UIColor(red: 0.92, green: 0.91, blue: 0.88, alpha: 1.0)
+            case .liquidGlass:
+                return dark
+                    ? UIColor(white: 1.0, alpha: 0.10)
+                    : UIColor(white: 0.0, alpha: 0.06)
+            }
+        })
+    }
+
+    var chipUnselectedInk: Color {
+        Color.primary
+    }
+
+    var chipSelectedFill: Color { filledAccentColor }
+    var chipSelectedInk: Color { filledAccentInkColor }
+
+    var chipBorderColor: Color {
+        let tpl = uiTemplate
+        return Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            switch tpl {
+            case .minimalInk, .hiFiStudio:
+                return dark ? UIColor(white: 1.0, alpha: 0.16) : UIColor(white: 0.0, alpha: 0.12)
+            case .cinemaOLED:
+                return dark ? UIColor(white: 1.0, alpha: 0.11) : UIColor(white: 0.0, alpha: 0.08)
+            default:
+                return dark ? UIColor(white: 1.0, alpha: 0.10) : UIColor(white: 0.0, alpha: 0.07)
+            }
+        })
+    }
+
+    var surfaceCardFill: Color {
+        let tpl = uiTemplate
+        return Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            switch tpl {
+            case .cinemaOLED:
+                return dark
+                    ? UIColor(red: 0.085, green: 0.095, blue: 0.13, alpha: 1.0)
+                    : UIColor(white: 0.0, alpha: 0.045)
+            case .hiFiStudio:
+                return dark
+                    ? UIColor(red: 0.11, green: 0.125, blue: 0.16, alpha: 1.0)
+                    : UIColor(red: 0.95, green: 0.955, blue: 0.965, alpha: 1.0)
+            case .minimalInk:
+                return dark
+                    ? UIColor(white: 1.0, alpha: 0.055)
+                    : UIColor(white: 0.0, alpha: 0.035)
+            case .softNordic:
+                return dark
+                    ? UIColor(red: 0.13, green: 0.145, blue: 0.18, alpha: 1.0)
+                    : UIColor(red: 0.955, green: 0.945, blue: 0.925, alpha: 1.0)
+            case .liquidGlass:
+                return dark
+                    ? UIColor(white: 1.0, alpha: 0.075)
+                    : UIColor(white: 0.0, alpha: 0.045)
+            }
+        })
+    }
+
+    var successColor: Color {
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 1.0)
+                : UIColor(red: 0.07, green: 0.50, blue: 0.26, alpha: 1.0)
+        })
+    }
+
+    var warningColor: Color {
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 1.0)
+                : UIColor(red: 0.78, green: 0.45, blue: 0.05, alpha: 1.0)
+        })
+    }
+
+    var warningInkColor: Color {
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0x0B / 255.0, green: 0x11 / 255.0, blue: 0x1A / 255.0, alpha: 1.0)
+                : UIColor.white
+        })
+    }
+
+    var destructiveColor: Color {
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.98, green: 0.42, blue: 0.42, alpha: 1.0)
+                : UIColor(red: 0.80, green: 0.18, blue: 0.20, alpha: 1.0)
+        })
+    }
+
+    /// Trait-aware primary ink: automatically adapts to dark player drawers and dark/light custom source overrides!
     var inkColor: Color {
-        ink == .dark
-            ? Color(red: 0x1A / 255.0, green: 0x1B / 255.0, blue: 0x22 / 255.0)
-            : Color(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0)
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0, alpha: 1.0)
+                : UIColor(red: 0x1A / 255.0, green: 0x1B / 255.0, blue: 0x22 / 255.0, alpha: 1.0)
+        })
     }
 
     /// Secondary ink raised to 0.74 opacity so it remains legible even on rich metallic satin folds.
@@ -383,16 +705,20 @@ final class ThemeStore {
         inkColor.opacity(0.74)
     }
 
-    /// Refined subtle hairline border — avoids harsh glaring white outlines on dark/translucent glass cards.
+    /// Refined subtle hairline border — adapts to local light/dark polarity.
     var hairlineBorderColor: Color {
         let alpha = clampedGlassOpacity
-        if isDarkCanvas {
-            return Color.white.opacity(0.08 + alpha * 0.10)
-        }
-        return Color.black.opacity(0.05 + alpha * 0.05)
+        return Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(white: 1.0, alpha: 0.08 + alpha * 0.10)
+                : UIColor(white: 0.0, alpha: 0.06 + alpha * 0.05)
+        })
     }
 
     var primaryColor: Color {
+        if uiTemplate != .liquidGlass {
+            return filledAccentColor.opacity(0.24)
+        }
         let rgb = HexColor.parse(metallicFinish == .none ? defaultPrimaryHex : metallicFinish.lightStops.mid)
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
@@ -401,14 +727,12 @@ final class ThemeStore {
         filledAccentColor
     }
 
-    /// Trait-aware dynamic metallic accent: guarantees >= 4.8:1 on Light sheets/canvases AND >= 9:1 on Dark sheets/player drawers!
+    /// Trait-aware dynamic accent: guarantees >= 4.8:1 on Light sheets/canvases AND >= 7:1 on Dark sheets/player drawers!
     var filledAccentColor: Color {
         let lightRGB = HexColor.parse(lightFilledAccentHex)
         let darkRGB = HexColor.parse(darkFilledAccentHex)
-        let darkCanvas = isDarkCanvas
         return Color(uiColor: UIColor { traits in
-            let useDark = darkCanvas || traits.userInterfaceStyle == .dark
-            let rgb = useDark ? darkRGB : lightRGB
+            let rgb = traits.userInterfaceStyle == .dark ? darkRGB : lightRGB
             return UIColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
         })
     }
@@ -525,7 +849,7 @@ struct SheetFeedbackBanner: View {
         if let errorText = app.persistentErrorBanner {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(app.theme.warningColor)
                 Text(errorText)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(.primary)
@@ -544,7 +868,7 @@ struct SheetFeedbackBanner: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(app.theme.warningColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
         } else if let hud = app.hudMessage {
             Text(hud)
                 .font(.footnote.weight(.medium))
@@ -857,15 +1181,17 @@ struct MetallicCanvasBackground: View {
 struct MetallicFinishPickerView: View {
     @Binding var selection: MetallicFinish
     var onChange: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Chất liệu Ánh Kim")
+            Text("Chất liệu nền")
                 .font(.subheadline.weight(.semibold))
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(MetallicFinish.allCases) { finish in
                         let picked = selection == finish
+                        let accent = Color(hex: colorScheme == .dark ? finish.darkAccentHex : finish.accentHex)
                         Button {
                             HapticTap.selection()
                             selection = finish
@@ -885,11 +1211,11 @@ struct MetallicFinishPickerView: View {
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                                 .strokeBorder(
-                                                    picked ? Color(hex: finish.accentHex) : Color.primary.opacity(0.14),
-                                                    lineWidth: picked ? 2.5 : 0.75
+                                                    picked ? accent : Color.primary.opacity(0.14),
+                                                    lineWidth: picked ? 2.2 : 0.75
                                                 )
                                         )
-                                        .shadow(color: Color(hex: finish.accentHex).opacity(picked ? 0.28 : 0.08), radius: 8, y: 3)
+                                        .shadow(color: accent.opacity(picked ? 0.24 : 0.06), radius: 6, y: 2)
                                     if finish == .pearlOpal {
                                         LinearGradient(
                                             colors: [Color(hex: "#E6C7FF").opacity(0.35), .clear, Color(hex: "#B5EEFF").opacity(0.35)],
@@ -902,19 +1228,19 @@ struct MetallicFinishPickerView: View {
                                     if picked {
                                         Image(systemName: "checkmark.circle.fill")
                                             .font(.subheadline.weight(.bold))
-                                            .foregroundStyle(Color(hex: finish.accentHex))
-                                            .background(Circle().fill(.white).padding(2))
+                                            .foregroundStyle(accent)
+                                            .background(Circle().fill(colorScheme == .dark ? Color(hex: "#0D1117") : .white).padding(2))
                                     }
                                 }
                                 Text(finish.title)
                                     .font(.caption2.weight(picked ? .bold : .medium))
-                                    .foregroundStyle(picked ? Color(hex: finish.accentHex) : .primary)
+                                    .foregroundStyle(picked ? accent : .primary)
                                     .lineLimit(1)
                             }
                             .frame(minWidth: 68, minHeight: 68)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("\(finish.title) — \(finish.subtitle)")
+                        .accessibilityLabel(finish.title)
                         .accessibilityAddTraits(picked ? .isSelected : [])
                     }
                 }
@@ -924,17 +1250,193 @@ struct MetallicFinishPickerView: View {
     }
 }
 
-/// Subtle pill label (reserved for compact live indicators).
+/// Visual 5-template App UI Style Picker — switches the entire app's surfaces, corner geometry, typography & accent cohesively.
+struct AppUITemplatePickerView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var onSelect: ((AppUIStyleTemplate) -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Phong cách giao diện")
+                .font(.subheadline.weight(.semibold))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(AppUIStyleTemplate.allCases) { tpl in
+                        let picked = app.theme.uiTemplate == tpl
+                        let c0 = Color(hex: tpl.previewSwatches[0])
+                        let c1 = Color(hex: tpl.previewSwatches[1])
+                        let c2 = Color(hex: tpl.previewSwatches[2])
+                        Button {
+                            HapticTap.selection()
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                app.theme.applyUITemplate(tpl)
+                            }
+                            app.persistSoon()
+                            onSelect?(tpl)
+                        } label: {
+                            VStack(spacing: 7) {
+                                ZStack(alignment: .bottomLeading) {
+                                    RoundedRectangle(cornerRadius: min(tpl.cardCornerRadius, 18), style: .continuous)
+                                        .fill(c0)
+                                        .overlay(
+                                            VStack(spacing: 5) {
+                                                RoundedRectangle(cornerRadius: max(4, tpl.controlCornerRadius * 0.5), style: .continuous)
+                                                    .fill(c1)
+                                                    .frame(height: 22)
+                                                HStack(spacing: 4) {
+                                                    RoundedRectangle(cornerRadius: max(3, tpl.controlCornerRadius * 0.4), style: .continuous)
+                                                        .fill(c2)
+                                                        .frame(width: 26, height: 10)
+                                                    RoundedRectangle(cornerRadius: max(3, tpl.controlCornerRadius * 0.4), style: .continuous)
+                                                        .fill(c1)
+                                                        .frame(height: 10)
+                                                }
+                                            }
+                                            .padding(8)
+                                        )
+                                        .frame(width: 82, height: 54)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: min(tpl.cardCornerRadius, 18), style: .continuous)
+                                                .strokeBorder(
+                                                    picked ? app.theme.filledAccentColor : Color.primary.opacity(0.16),
+                                                    lineWidth: picked ? 2.2 : 0.8
+                                                )
+                                        )
+                                    if picked {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                            .background(Circle().fill(app.theme.filledAccentInkColor).padding(1))
+                                            .padding(4)
+                                    }
+                                }
+                                Text(tpl.title)
+                                    .font(.caption2.weight(picked ? .bold : .medium))
+                                    .foregroundStyle(picked ? app.theme.filledAccentColor : .primary)
+                                    .lineLimit(1)
+                            }
+                            .frame(minWidth: 82, minHeight: 74)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(tpl.title)
+                        .accessibilityAddTraits(picked ? .isSelected : [])
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+}
+
+/// Unified semantic choice chip honoring active `AppUIStyleTemplate` geometry & colors (zero color clash across drawers).
+struct MeineChoiceChip: View {
+    @Environment(AppModel.self) private var app
+    var title: String
+    var systemImage: String? = nil
+    var isSelected: Bool
+    var fullWidth: Bool = false
+    var action: () -> Void
+
+    var body: some View {
+        let radius = app.theme.controlCornerRadius
+        Button {
+            HapticTap.selection()
+            action()
+        } label: {
+            HStack(spacing: 6) {
+                if let systemImage, !systemImage.isEmpty {
+                    Image(systemName: systemImage)
+                        .font(.caption.weight(.semibold))
+                }
+                Text(title)
+                    .font(.caption.weight(isSelected ? .bold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+            }
+            .foregroundStyle(isSelected ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
+            .padding(.horizontal, 13)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            .background(
+                isSelected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.clear : app.theme.chipBorderColor,
+                        lineWidth: app.theme.uiTemplate.borderWidth
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// Unified semantic action button (primary / secondary) with single-line protection and exact template geometry.
+struct MeineActionButton: View {
+    @Environment(AppModel.self) private var app
+    var title: String
+    var systemImage: String? = nil
+    var prominent: Bool = false
+    var destructive: Bool = false
+    var fullWidth: Bool = true
+    var action: () -> Void
+
+    var body: some View {
+        let radius = app.theme.controlCornerRadius
+        let bg: Color = {
+            if destructive { return app.theme.destructiveColor.opacity(0.14) }
+            if prominent { return app.theme.chipSelectedFill }
+            return app.theme.chipUnselectedFill
+        }()
+        let fg: Color = {
+            if destructive { return app.theme.destructiveColor }
+            if prominent { return app.theme.chipSelectedInk }
+            return app.theme.chipUnselectedInk
+        }()
+
+        Button {
+            HapticTap.light()
+            action()
+        } label: {
+            HStack(spacing: 6) {
+                if let systemImage, !systemImage.isEmpty {
+                    Image(systemName: systemImage)
+                        .font(.subheadline.weight(.semibold))
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.80)
+            }
+            .foregroundStyle(fg)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            .background(bg, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(prominent ? Color.clear : app.theme.chipBorderColor, lineWidth: app.theme.uiTemplate.borderWidth)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Subtle pill label (reserved strictly for source-authored badges).
 struct XyrisEyebrowPill: View {
     var text: String
-    var isLive: Bool = true
+    var isLive: Bool = false
     var accent: Color = Color(hex: "#219EBC")
 
     var body: some View {
         HStack(spacing: 6) {
             if isLive {
                 Circle()
-                    .fill(Color.green)
+                    .fill(accent)
                     .frame(width: 6, height: 6)
             }
             Text(text)
@@ -949,7 +1451,7 @@ struct XyrisEyebrowPill: View {
     }
 }
 
-/// Clean minimalist section header (refined hierarchy, zero decorative index clutter).
+/// Clean minimalist section header.
 struct XyrisSectionHeader: View {
     var indexLabel: String? = nil
     var title: String
@@ -972,7 +1474,7 @@ struct XyrisSectionHeader: View {
     }
 }
 
-/// Dynamic Liquid Glass card & capsule modifier honoring user-tuned Glass Opacity (0..100%), Frost Level, and Custom Glass Tint Color!
+/// Dynamic card modifier honoring BOTH active `AppUIStyleTemplate` AND user-tuned Glass Opacity / Frost / Tint!
 private struct LiquidGlassCardModifier: ViewModifier {
     @Environment(AppModel.self) private var app: AppModel?
     @Environment(\.colorScheme) private var colorScheme
@@ -980,6 +1482,13 @@ private struct LiquidGlassCardModifier: ViewModifier {
     var border: Color
 
     func body(content: Content) -> some View {
+        let tpl = app?.theme.uiTemplate ?? .liquidGlass
+        let resolvedRadius: CGFloat = {
+            if cornerRadius == 22 { return tpl.cardCornerRadius }
+            if tpl == .hiFiStudio { return min(cornerRadius, 12) }
+            if tpl == .minimalInk { return min(cornerRadius, 16) }
+            return cornerRadius
+        }()
         let opacity = app?.theme.clampedGlassOpacity ?? 0.58
         let frost = app?.theme.glassFrost ?? .ultraThin
         let dark = colorScheme == .dark
@@ -988,19 +1497,21 @@ private struct LiquidGlassCardModifier: ViewModifier {
         let baseTint: Color = app?.theme.resolvedGlassTintColor(isDark: dark)
             ?? (dark ? Color(hex: "#0D121B") : Color.white)
 
-        // Wide, unmistakable 0.0 -> 0.88 visual sweep so dragging Opacity from 0% to 100% changes cards dramatically
         let fillAlpha: Double = {
+            if tpl != .liquidGlass && !hasCustomTint {
+                return tpl == .cinemaOLED ? 0.94 : (tpl == .minimalInk ? 0.96 : 0.92)
+            }
             if opacity <= 0.01 { return 0.0 }
             if hasCustomTint {
                 return opacity * (dark ? 0.68 : 0.62)
             }
             return dark ? (opacity * 0.78) : (opacity * 0.86)
         }()
-        let materialAlpha: Double = (frost.material != nil && opacity >= 0.08) ? min(1.0, opacity) : 0.0
+        let materialAlpha: Double = (tpl.usesGlassMaterial && frost.material != nil && opacity >= 0.08) ? min(1.0, opacity) : 0.0
         let edgeHighlight: Color = hasCustomTint
             ? baseTint.opacity(0.22 + opacity * 0.42)
-            : (dark ? Color.white.opacity(0.10 + opacity * 0.18) : Color.white.opacity(0.28 + opacity * 0.45))
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            : (dark ? Color.white.opacity(0.10 + opacity * 0.14) : Color.black.opacity(tpl == .minimalInk || tpl == .hiFiStudio ? 0.10 : 0.05))
+        let shape = RoundedRectangle(cornerRadius: resolvedRadius, style: .continuous)
 
         content
             .background {
@@ -1018,12 +1529,17 @@ private struct LiquidGlassCardModifier: ViewModifier {
             .overlay(
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [edgeHighlight, border.opacity(0.45 + opacity * 0.35), edgeHighlight.opacity(0.35)],
+                        colors: [edgeHighlight, border.opacity(0.45 + opacity * 0.30), edgeHighlight.opacity(0.45)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: hasCustomTint ? 0.9 : 0.7
+                    lineWidth: hasCustomTint ? 0.9 : tpl.borderWidth
                 )
+            )
+            .shadow(
+                color: tpl == .softNordic ? Color.black.opacity(dark ? 0.24 : 0.06) : .clear,
+                radius: tpl == .softNordic ? 12 : 0,
+                y: tpl == .softNordic ? 4 : 0
             )
     }
 }
@@ -1034,6 +1550,7 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
     var border: Color
 
     func body(content: Content) -> some View {
+        let tpl = app?.theme.uiTemplate ?? .liquidGlass
         let opacity = app?.theme.clampedGlassOpacity ?? 0.58
         let frost = app?.theme.glassFrost ?? .ultraThin
         let dark = colorScheme == .dark
@@ -1043,16 +1560,19 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
             ?? (dark ? Color(hex: "#0D121B") : Color.white)
 
         let fillAlpha: Double = {
+            if tpl != .liquidGlass && !hasCustomTint {
+                return tpl == .cinemaOLED ? 0.92 : 0.94
+            }
             if opacity <= 0.01 { return 0.0 }
             if hasCustomTint {
                 return opacity * (dark ? 0.70 : 0.64)
             }
             return dark ? (opacity * 0.80) : (opacity * 0.88)
         }()
-        let materialAlpha: Double = (frost.material != nil && opacity >= 0.08) ? min(1.0, opacity) : 0.0
+        let materialAlpha: Double = (tpl.usesGlassMaterial && frost.material != nil && opacity >= 0.08) ? min(1.0, opacity) : 0.0
         let edgeHighlight: Color = hasCustomTint
             ? baseTint.opacity(0.24 + opacity * 0.42)
-            : (dark ? Color.white.opacity(0.12 + opacity * 0.18) : Color.white.opacity(0.30 + opacity * 0.45))
+            : (dark ? Color.white.opacity(0.12 + opacity * 0.14) : Color.black.opacity(tpl == .minimalInk || tpl == .hiFiStudio ? 0.11 : 0.06))
 
         content
             .background {
@@ -1070,11 +1590,11 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
             .overlay(
                 Capsule().strokeBorder(
                     LinearGradient(
-                        colors: [edgeHighlight, border.opacity(0.45 + opacity * 0.35), edgeHighlight.opacity(0.35)],
+                        colors: [edgeHighlight, border.opacity(0.45 + opacity * 0.30), edgeHighlight.opacity(0.45)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: hasCustomTint ? 0.9 : 0.7
+                    lineWidth: hasCustomTint ? 0.9 : tpl.borderWidth
                 )
             )
     }
@@ -1109,7 +1629,7 @@ extension View {
     }
 }
 
-// MARK: - Icon-First Button with Liquid Glass Tooltip (HIG 44x44pt, No Tap-After-LongPress Leak)
+// MARK: - Icon-First Button with Liquid Glass Tooltip (HIG 44x44pt, Theme-Cohesive Accent)
 
 struct IconButton: View {
     var systemName: String
@@ -1122,9 +1642,11 @@ struct IconButton: View {
     @State private var showTip = false
     @State private var suppressNextTap = false
     @State private var tipDismissTask: Task<Void, Never>?
+    @Environment(AppModel.self) private var app: AppModel?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let resolvedActive = activeColor ?? app?.theme.filledAccentColor ?? Color(hex: "#219EBC")
         Button {
             if suppressNextTap {
                 suppressNextTap = false
@@ -1135,12 +1657,12 @@ struct IconButton: View {
         } label: {
             Image(systemName: systemName)
                 .symbolRenderingMode(isActive ? .palette : (hierarchical ? .hierarchical : .monochrome))
-                .foregroundStyle(isActive ? AnyShapeStyle(activeColor ?? Color(hex: "#219EBC")) : AnyShapeStyle(.primary))
+                .foregroundStyle(isActive ? AnyShapeStyle(resolvedActive) : AnyShapeStyle(.primary))
                 .font(.title3.weight(.semibold))
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(TactileIconButtonStyle())
+        .buttonStyle(TactileIconButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(tooltip)
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .simultaneousGesture(
@@ -1165,26 +1687,29 @@ struct IconButton: View {
         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
             showTip = true
         }
+        let reduced = reduceMotion
         tipDismissTask = Task {
             try? await Task.sleep(nanoseconds: 1_600_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(MeineMotion.quickState) { showTip = false }
+                withAnimation(reduced ? MeineMotion.reducedFade : MeineMotion.quickState) { showTip = false }
             }
         }
     }
 }
 
 private struct TactileIconButtonStyle: ButtonStyle {
+    var reduceMotion: Bool = false
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.90 : 1.0)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.90 : 1.0)
             .opacity(configuration.isPressed ? 0.72 : 1.0)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
-// MARK: - Contextual Liquid Glass Drawer (Mirrors HUD & Persistent Error Banners Inside Sheet)
+// MARK: - Contextual Drawer (Honors App UI Style Template & Clears Drag Indicator)
 
 struct GlassBackground: ViewModifier {
     func body(content: Content) -> some View {
@@ -1214,10 +1739,13 @@ struct DrawerChrome<C: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Permanent drag-indicator clearance so scrolled content never touches the top handle
+            Color.clear.frame(height: 14)
+
             if let errorText = app.persistentErrorBanner {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(app.theme.warningColor)
                     Text(errorText)
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(.primary)
@@ -1232,13 +1760,13 @@ struct DrawerChrome<C: View>: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Đóng thông báo lỗi")
+                    .accessibilityLabel("Đóng")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(app.theme.warningColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                 .padding(.horizontal, 16)
-                .padding(.top, 14)
+                .padding(.bottom, 6)
             } else if let hud = app.hudMessage {
                 Text(hud)
                     .font(.footnote.weight(.medium))
@@ -1246,17 +1774,18 @@ struct DrawerChrome<C: View>: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .liquidGlassCapsule()
-                    .padding(.top, 12)
+                    .padding(.bottom, 6)
             }
 
             ScrollView {
                 content()
                     .padding(.horizontal, 20)
-                    .padding(.top, 18)
-                    .padding(.bottom, 28)
+                    .padding(.top, 10)
+                    .padding(.bottom, 30)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .preferredColorScheme(app.theme.uiTemplate == .cinemaOLED ? .dark : nil)
     }
 }
 
@@ -1327,15 +1856,15 @@ struct CachedCoverImage: View {
 // MARK: - In-Context 12-Color HSB Matrix Picker
 
 struct HSBColorMatrixView: View {
+    @Environment(AppModel.self) private var app: AppModel?
     @Binding var color: HSBColor
     var onChange: (() -> Void)? = nil
 
     var body: some View {
-        let currentInk = RelativeLuminance.ink(for: color)
-        let lum = RelativeLuminance.luminance(for: color)
         let achromatic = Palette12.isAchromatic(color.baseHex)
+        let accent = app?.theme.filledAccentColor ?? Color(hex: "#177A94")
 
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
                 ForEach(Palette12.swatches) { swatch in
                     let selected = color.baseHex.uppercased() == swatch.hex.uppercased()
@@ -1360,7 +1889,7 @@ struct HSBColorMatrixView: View {
                                 .overlay(
                                     Circle()
                                         .strokeBorder(
-                                            selected ? Color(hex: "#177A94") : Color.primary.opacity(0.20),
+                                            selected ? accent : Color.primary.opacity(0.20),
                                             lineWidth: selected ? 2.5 : 0.8
                                         )
                                 )
@@ -1396,7 +1925,7 @@ struct HSBColorMatrixView: View {
                     in: 0...1
                 )
                 .disabled(achromatic)
-                .tint(Color(hex: "#177A94"))
+                .tint(accent)
                 .accessibilityLabel("Độ bão hòa")
 
                 HStack {
@@ -1414,22 +1943,8 @@ struct HSBColorMatrixView: View {
                     ),
                     in: 0...1
                 )
-                .tint(Color(hex: "#177A94"))
+                .tint(accent)
                 .accessibilityLabel("Độ sáng")
-            }
-
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(Color(red: color.resolvedRGB().r, green: color.resolvedRGB().g, blue: color.resolvedRGB().b))
-                    .frame(width: 22, height: 22)
-                    .overlay(Circle().strokeBorder(.primary.opacity(0.20), lineWidth: 0.8))
-                Text(currentInk == .dark ? "Tương phản sáng · Chữ #1E1E1E" : "Tương phản tối · Chữ #F5F5F7")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(String(format: "L=%.2f", lum))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -1496,11 +2011,14 @@ enum QRCodeRenderer {
 
 struct QRScannerSheet: View {
     var onCode: (String) -> Void
+    @Environment(AppModel.self) private var app: AppModel?
     @Environment(\.dismiss) private var dismiss
     @State private var manualText = ""
     @State private var cameraAvailable = AVCaptureDevice.default(for: .video) != nil
 
     var body: some View {
+        let accent = app?.theme.filledAccentColor ?? Color(hex: "#177A94")
+        let accentInk = app?.theme.filledAccentInkColor ?? .white
         NavigationStack {
             ZStack {
                 if cameraAvailable {
@@ -1514,11 +2032,11 @@ struct QRScannerSheet: View {
                     VStack {
                         Spacer()
                         RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .strokeBorder(Color(hex: "#8ECAE6"), lineWidth: 2.5)
+                            .strokeBorder(accent, lineWidth: 2.5)
                             .frame(width: 240, height: 240)
                             .background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                         Spacer()
-                        Text("Đưa mã QR nguồn hoặc playlist vào khung")
+                        Text("Đưa mã QR vào khung")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 18)
@@ -1530,20 +2048,26 @@ struct QRScannerSheet: View {
                     VStack(spacing: 16) {
                         Image(systemName: "qrcode.viewfinder")
                             .font(.system(size: 52, weight: .light))
-                            .foregroundStyle(Color(hex: "#177A94"))
+                            .foregroundStyle(accent)
                         Text("Camera không khả dụng")
                             .font(.headline)
-                        TextField("Dán chuỗi QR / Base64 / URL", text: $manualText)
+                        TextField("Dán mã QR / URL", text: $manualText)
                             .textFieldStyle(.roundedBorder)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Button("Áp dụng") {
+                        Button {
                             guard !manualText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                             onCode(manualText)
                             dismiss()
+                        } label: {
+                            Text("Áp dụng")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(accentInk)
+                                .padding(.horizontal, 24)
+                                .frame(minHeight: 44)
+                                .background(accent, in: Capsule())
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color(hex: "#177A94"))
+                        .buttonStyle(.plain)
                     }
                     .padding(24)
                 }

@@ -984,15 +984,15 @@ struct ShortsFeedView: View {
                                             if isCurrent {
                                                 Text("Đang phát")
                                                     .font(.caption2.weight(.bold))
-                                                    .foregroundStyle(Color(hex: "#7DD3FC"))
+                                                    .foregroundStyle(Color(hex: app.theme.darkFilledAccentHex))
                                             } else if completed {
                                                 Text("Đã xem")
                                                     .font(.caption2.weight(.semibold))
-                                                    .foregroundStyle(Color(hex: "#4ADE80"))
+                                                    .foregroundStyle(app.theme.successColor)
                                             } else if inProgress {
-                                                Text("Đang xem dở")
+                                                Text("Đang xem")
                                                     .font(.caption2)
-                                                    .foregroundStyle(Color(hex: "#8ECAE6"))
+                                                    .foregroundStyle(Color(hex: app.theme.darkFilledAccentHex).opacity(0.82))
                                             }
                                         }
                                     }
@@ -1001,10 +1001,10 @@ struct ShortsFeedView: View {
 
                                     if completed {
                                         Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(Color(hex: "#4ADE80"))
+                                            .foregroundStyle(app.theme.successColor)
                                     } else if isCurrent {
                                         Image(systemName: "waveform")
-                                            .foregroundStyle(Color(hex: "#7DD3FC"))
+                                            .foregroundStyle(Color(hex: app.theme.darkFilledAccentHex))
                                     }
                                 }
                                 .padding(.horizontal, 12)
@@ -1012,11 +1012,11 @@ struct ShortsFeedView: View {
                                 .frame(minHeight: 54)
                                 .background(
                                     isCurrent ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .strokeBorder(isCurrent ? Color(hex: "#7DD3FC").opacity(0.55) : Color.clear, lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                        .strokeBorder(isCurrent ? Color(hex: app.theme.darkFilledAccentHex).opacity(0.55) : Color.clear, lineWidth: 1)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -1026,7 +1026,7 @@ struct ShortsFeedView: View {
                     // Existing Saved Shorts Playlists (1-tap add current video)
                     if !existingPlaylists.isEmpty, let active {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Playlist Shorts đã lưu (\(existingPlaylists.count))")
+                            Text("Danh sách Shorts (\(existingPlaylists.count))")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white.opacity(0.88))
 
@@ -1042,13 +1042,13 @@ struct ShortsFeedView: View {
                                     } label: {
                                         HStack(spacing: 10) {
                                             Image(systemName: "rectangle.stack.fill")
-                                                .foregroundStyle(Color(hex: "#7DD3FC"))
+                                                .foregroundStyle(Color(hex: app.theme.darkFilledAccentHex))
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(col.title)
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(.white)
                                                     .lineLimit(1)
-                                                Text("\(col.items.count) video · Chạm để xem trọn bộ")
+                                                Text("\(col.items.count) video")
                                                     .font(.caption2)
                                                     .foregroundStyle(.white.opacity(0.68))
                                             }
@@ -1065,11 +1065,11 @@ struct ShortsFeedView: View {
                                     } label: {
                                         Image(systemName: "plus.circle.fill")
                                             .font(.title3)
-                                            .foregroundStyle(Color(hex: "#7DD3FC"))
+                                            .foregroundStyle(Color(hex: app.theme.darkFilledAccentHex))
                                             .frame(width: 44, height: 44)
                                     }
                                     .buttonStyle(.plain)
-                                    .accessibilityLabel("Thêm video này vào \(col.title)")
+                                    .accessibilityLabel("Thêm vào \(col.title)")
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)

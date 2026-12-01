@@ -676,17 +676,33 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
                 AIVoicePreset(id: "am_adam", name: "Kokoro Adam", subtitle: "Nam · Kokoro"),
                 AIVoicePreset(id: "vi_VN-vais1000-medium", name: "Piper VN", subtitle: "Tiếng Việt · Piper")
             ]
+        case .gemini:
+            return [
+                AIVoicePreset(id: "Kore", name: "Kore", subtitle: "Nữ · Rõ ràng, cân bằng"),
+                AIVoicePreset(id: "Puck", name: "Puck", subtitle: "Nam · Tự nhiên, linh hoạt"),
+                AIVoicePreset(id: "Zephyr", name: "Zephyr", subtitle: "Nữ · Sáng và nhẹ"),
+                AIVoicePreset(id: "Aoede", name: "Aoede", subtitle: "Nữ · Kể chuyện êm"),
+                AIVoicePreset(id: "Charon", name: "Charon", subtitle: "Nam · Trầm ấm"),
+                AIVoicePreset(id: "Fenrir", name: "Fenrir", subtitle: "Nam · Mạnh mẽ")
+            ]
+        case .groq:
+            return [
+                AIVoicePreset(id: "Fritz-PlayAI", name: "Fritz", subtitle: "Nam · PlayAI"),
+                AIVoicePreset(id: "Arista-PlayAI", name: "Arista", subtitle: "Nữ · PlayAI"),
+                AIVoicePreset(id: "Celeste-PlayAI", name: "Celeste", subtitle: "Nữ · Nhẹ nhàng"),
+                AIVoicePreset(id: "Atlas-PlayAI", name: "Atlas", subtitle: "Nam · Kể chuyện")
+            ]
         default:
             // OpenAI / OpenAI-Compatible `/v1/audio/speech` voices
             return [
-                AIVoicePreset(id: "nova", name: "Nova", subtitle: "Nữ · Tự nhiên, giàu cảm xúc"),
-                AIVoicePreset(id: "alloy", name: "Alloy", subtitle: "Trung tính · Rõ ràng"),
-                AIVoicePreset(id: "coral", name: "Coral", subtitle: "Nữ · Ấm áp kể chuyện"),
-                AIVoicePreset(id: "sage", name: "Sage", subtitle: "Điềm tĩnh · Sách nói"),
-                AIVoicePreset(id: "onyx", name: "Onyx", subtitle: "Nam · Trầm ấm, nội lực"),
+                AIVoicePreset(id: "nova", name: "Nova", subtitle: "Nữ · Tự nhiên"),
+                AIVoicePreset(id: "alloy", name: "Alloy", subtitle: "Trung tính"),
+                AIVoicePreset(id: "coral", name: "Coral", subtitle: "Nữ · Ấm áp"),
+                AIVoicePreset(id: "sage", name: "Sage", subtitle: "Điềm tĩnh"),
+                AIVoicePreset(id: "onyx", name: "Onyx", subtitle: "Nam · Trầm ấm"),
                 AIVoicePreset(id: "echo", name: "Echo", subtitle: "Nam · Thanh thoát"),
-                AIVoicePreset(id: "fable", name: "Fable", subtitle: "Biểu cảm · Truyện cổ"),
-                AIVoicePreset(id: "shimmer", name: "Shimmer", subtitle: "Nữ · Sáng và nhẹ")
+                AIVoicePreset(id: "fable", name: "Fable", subtitle: "Biểu cảm"),
+                AIVoicePreset(id: "shimmer", name: "Shimmer", subtitle: "Nữ · Sáng nhẹ")
             ]
         }
     }

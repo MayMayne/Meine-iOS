@@ -109,8 +109,6 @@ struct AudioPlayerView: View {
     @State private var activeModal: AudioPlayerModal?
     @State private var pendingModal: AudioPlayerModal?
     @State private var activeStyleSubSheet: StyleDrawerSubSheet?
-    @State private var showDiagnosticShare = false
-    @State private var diagnosticLogText = ""
 
     // Real-time DSP & Automix state (mirrored to AppModel for background continuity)
     @State private var bands: [Float] = Array(repeating: 0, count: 10)
@@ -189,7 +187,7 @@ struct AudioPlayerView: View {
                                 .padding(.vertical, 7)
                                 .background(.ultraThinMaterial, in: Capsule())
                                 .padding(.bottom, 18)
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
                                 .allowsHitTesting(false)
                         }
                     }
@@ -213,7 +211,7 @@ struct AudioPlayerView: View {
                             if let lyricTranslationError {
                                 HStack(spacing: 8) {
                                     Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(app.theme.warningColor)
                                     Text(lyricTranslationError)
                                         .font(.caption)
                                         .foregroundStyle(stageInk)
@@ -1267,14 +1265,14 @@ struct AudioPlayerView: View {
         if engine.isAutomixing, let nxt = engine.automixNextTitle {
             return "Automix → \(nxt)"
         }
-        if engine.isBuffering { return "Đang đệm luồng…" }
-        if engine.preparingLocalDSP { return "Đang đồng bộ DSP…" }
+        if engine.isBuffering { return "Đang tải…" }
+        if engine.preparingLocalDSP { return "Đang chuẩn bị…" }
         return nil
     }
 
     private var activeDSPBadgeText: String? {
         var parts: [String] = []
-        if app.audioAutomixEnabled { parts.append("AUTOMIX") }
+        if app.audioAutomixEnabled { parts.append("Automix") }
         if spatialMode != .normal { parts.append(spatialMode.shortLabel) }
         if vibeMode != .none { parts.append(vibeMode.shortLabel) }
         if speedPreset != .normal {
@@ -1284,15 +1282,6 @@ struct AudioPlayerView: View {
             parts.append("EQ")
         }
         return parts.isEmpty ? nil : parts.prefix(2).joined(separator: " · ")
-    }
-
-    private var lmpTechBadges: [String] {
-        var list: [String] = []
-        if let b = current.badge, !b.isEmpty { list.append(b.uppercased()) }
-        if engine.isLiveDSPActive { list.append("DSP 64-BIT") }
-        if app.audioAutomixEnabled { list.append("AUTOMIX") }
-        else if !lines.isEmpty { list.append(lyricFormat.badge) }
-        return Array(list.prefix(3))
     }
 
     /// Resolves the concrete kinetic/display effect without letting legacy `.fullScreenFlow` wipe the animation style.
@@ -1747,7 +1736,7 @@ struct AudioPlayerView: View {
             } label: {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(lyricSyncMode == .wordSynced ? Color.green : (lyricSyncMode == .lineSynced ? app.theme.filledAccentColor : stageSecondaryInk))
+                        .fill(lyricSyncMode == .wordSynced ? app.theme.successColor : (lyricSyncMode == .lineSynced ? app.theme.filledAccentColor : stageSecondaryInk))
                         .frame(width: 6, height: 6)
                     Text(availableLyricOptions.count > 1 ? "\(lyricFormat.badge) (\(availableLyricOptions.count)) ▾" : lyricFormat.badge)
                         .font(.system(.caption2, design: .monospaced).weight(.bold))
@@ -1850,7 +1839,7 @@ struct AudioPlayerView: View {
                 Button {
                     HapticTap.light()
                     if !aiTranslatedLines.isEmpty {
-                        withAnimation(MeineMotion.quickState) {
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                             showAITranslation.toggle()
                         }
                     } else {
@@ -1893,7 +1882,7 @@ struct AudioPlayerView: View {
                 } label: {
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                         .font(.headline.weight(.bold))
-                        .contentTransition(.symbolEffect(.replace))
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                         .foregroundStyle(stageInverseInk)
                         .frame(width: 46, height: 46)
                         .background(stageInk, in: Circle())
@@ -2095,7 +2084,7 @@ struct AudioPlayerView: View {
             VStack(spacing: 4) {
                 Image(systemName: symbol)
                     .font(.body.weight(.semibold))
-                    .symbolEffect(.bounce, value: active)
+                    .symbolEffect(.bounce, value: reduceMotion ? false : active)
                 Text(label)
                     .font(.caption2.weight(active ? .bold : .medium))
                     .lineLimit(1)
@@ -2119,7 +2108,7 @@ struct AudioPlayerView: View {
         if showQueue {
             queuePanel
                 .padding(.vertical, 8)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
         } else {
             ZStack {
                 Group {
@@ -2306,7 +2295,6 @@ struct AudioPlayerView: View {
                             title: embeddedTitle ?? current.title,
                             subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
                             statusText: playbackStatusText,
-                            techBadges: lmpTechBadges,
                             currentLyric: lyricsAreSynced ? currentLyricText : unsyncedLyricPreview,
                             artwork: displayedArtwork,
                             fallbackSymbol: current.symbol,
@@ -2335,6 +2323,7 @@ struct AudioPlayerView: View {
                             secondaryInk: stageSecondaryInk,
                             stageInverseInk: stageInverseInk,
                             accent: app.theme.filledAccentColor,
+                            accentInk: app.theme.filledAccentInkColor,
                             reduceMotion: reduceMotion,
                             availableWidth: availableWidth,
                             availableHeight: availableHeight,
@@ -2461,7 +2450,7 @@ struct AudioPlayerView: View {
 
     private var lyricHighlightAccent: Color {
         let isLightBackdrop = (backdropMode == .solidHSB || backdropMode == .metallicSilk) && !app.theme.isDarkHSBCanvas
-        return isLightBackdrop ? Color(hex: app.theme.lightFilledAccentHex) : Color(hex: "#7DD3FC")
+        return isLightBackdrop ? Color(hex: app.theme.lightFilledAccentHex) : Color(hex: app.theme.darkFilledAccentHex)
     }
 
     private func effectiveTranslation(for line: LyricLine) -> String? {
@@ -2716,19 +2705,6 @@ struct AudioPlayerView: View {
                                         }
                                     }
                                 }
-                            } else {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(lyricSyncMode == .wordSynced ? Color.green : (lyricSyncMode == .lineSynced ? app.theme.filledAccentColor : stageSecondaryInk.opacity(0.5)))
-                                        .frame(width: 6, height: 6)
-                                    Text("\(lyricFormat.badge) · \(lyricSyncMode.label)")
-                                        .font(.caption2.weight(.semibold))
-                                }
-                                .foregroundStyle(stageSecondaryInk)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(stageInk.opacity(0.10), in: Capsule())
-                                .frame(maxWidth: .infinity, alignment: effectiveCentered ? .center : .leading)
                             }
                         }
 
@@ -3398,7 +3374,7 @@ struct AudioPlayerView: View {
             currentSeconds: engine.effectiveAudioSeconds,
             duration: max(engine.duration, 1),
             trackID: current.id,
-            tint: playerTemplate == .spotify ? Color.green : app.theme.filledAccentColor,
+            tint: app.theme.filledAccentColor,
             stageInk: stageInk,
             secondaryInk: stageSecondaryInk,
             reduceMotion: reduceMotion,
@@ -3431,7 +3407,7 @@ struct AudioPlayerView: View {
             } label: {
                 Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                     .font(.title2.weight(.bold))
-                    .contentTransition(.symbolEffect(.replace.downUp))
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace.downUp))
                     .foregroundStyle(stageInverseInk)
                     .frame(width: 64, height: 64)
                     .background(stageInk, in: Circle())
@@ -3482,22 +3458,8 @@ struct AudioPlayerView: View {
 
     private var eqDrawer: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text("10-Band Audiophile Equalizer")
-                    .font(.headline)
-                Spacer()
-                if engine.isLiveDSPActive {
-                    HStack(spacing: 5) {
-                        Circle().fill(.green).frame(width: 6, height: 6)
-                        Text("DSP LIVE")
-                            .font(.system(.caption2, design: .monospaced).weight(.bold))
-                    }
-                    .foregroundStyle(.green)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.green.opacity(0.14), in: Capsule())
-                }
-            }
+            Text("Bộ chỉnh âm EQ")
+                .font(.headline)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -3512,12 +3474,14 @@ struct AudioPlayerView: View {
                             applyAllDSPAndUpgradeIfNeeded()
                         } label: {
                             Text(preset.title)
-                                .font(.caption.weight(selected ? .semibold : .regular))
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                .lineLimit(1)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .frame(minHeight: 44)
                                 .background(
-                                    selected ? app.theme.primaryColor.opacity(0.30) : app.theme.elevatedSurfaceColor.opacity(0.55),
+                                    selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                                     in: Capsule()
                                 )
                         }
@@ -3551,7 +3515,7 @@ struct AudioPlayerView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Bass Boost (110Hz Low-Shelf)")
+                    Text("Tăng Bass")
                     Spacer()
                     Text("+\(Int(bassBoost)) dB").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -3570,7 +3534,7 @@ struct AudioPlayerView: View {
                 .tint(app.theme.filledAccentColor)
 
                 HStack {
-                    Text("Crossfade chuyển bài")
+                    Text("Chuyển bài mượt")
                     Spacer()
                     Text("\(Int(crossfade))s").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -3585,13 +3549,13 @@ struct AudioPlayerView: View {
                 .tint(app.theme.filledAccentColor)
             }
 
-            Toggle("Cân bằng âm lượng EBU R128 (ReplayGain)", isOn: Binding(
+            Toggle("Cân bằng âm lượng", isOn: Binding(
                 get: { replayGainEnabled },
                 set: { replayGainEnabled = $0; app.audioReplayGainEnabled = $0 }
             ))
             .tint(app.theme.filledAccentColor)
 
-            Toggle("Phát không khoảng lặng (Gapless)", isOn: Binding(
+            Toggle("Phát liền mạch", isOn: Binding(
                 get: { gaplessEnabled },
                 set: { gaplessEnabled = $0; app.audioGaplessEnabled = $0 }
             ))
@@ -3599,7 +3563,7 @@ struct AudioPlayerView: View {
         }
     }
 
-    // MARK: - Drawer 2: 10 Templates, Custom Cover/Backdrop Photos, Matrix/Hollow Effects, 2-Mode Lyrics & Custom Fonts
+    // MARK: - Drawer 2: 10 Templates, Custom Cover/Backdrop Photos, Dynamic Backdrops, Lyrics & Fonts
 
     private var styleCoverSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -3608,24 +3572,20 @@ struct AudioPlayerView: View {
                     artwork: displayedArtwork,
                     fallbackSymbol: current.symbol,
                     palette: meshColors,
-                    size: 48,
+                    size: 44,
                     cornerRadius: 10
                 )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Ảnh bìa bài hát")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Chỉ đổi bìa đĩa / mini-player, không làm đổi ảnh nền")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Text("Ảnh bìa")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
             }
 
             HStack(spacing: 10) {
                 PhotosPicker(selection: $customCoverItem, matching: .images) {
-                    Label(customCoverImage == nil ? "Đổi ảnh bìa" : "Đổi lại ảnh bìa", systemImage: "square.stack.fill")
+                    Label(customCoverImage == nil ? "Đổi ảnh bìa" : "Đổi lại", systemImage: "square.stack.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(app.theme.filledAccentInkColor)
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
@@ -3648,10 +3608,11 @@ struct AudioPlayerView: View {
                             }
                         }
                         updateNowPlaying()
-                        app.showHUD("Đã khôi phục ảnh bìa gốc")
+                        app.showHUD("Đã khôi phục ảnh bìa")
                     } label: {
-                        Label("Bìa gốc", systemImage: "arrow.uturn.backward")
+                        Label("Mặc định", systemImage: "arrow.uturn.backward")
                             .font(.caption)
+                            .lineLimit(1)
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
@@ -3677,24 +3638,20 @@ struct AudioPlayerView: View {
                         LinearGradient(colors: meshColors.isEmpty ? [.indigo, .black] : meshColors, startPoint: .topLeading, endPoint: .bottomTrailing)
                     }
                 }
-                .frame(width: 48, height: 48)
+                .frame(width: 44, height: 44)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Ảnh nền bài hát")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Đổi riêng hình nền trình phát & lời, giữ nguyên ảnh bìa")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Text("Ảnh nền")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
             }
 
             HStack(spacing: 10) {
                 PhotosPicker(selection: $customBackdropItem, matching: .images) {
-                    Label(customBackdropImage == nil ? "Đổi ảnh nền" : "Đổi lại ảnh nền", systemImage: "photo.on.rectangle.angled")
+                    Label(customBackdropImage == nil ? "Đổi ảnh nền" : "Đổi lại", systemImage: "photo.on.rectangle.angled")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(app.theme.filledAccentInkColor)
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
@@ -3715,17 +3672,18 @@ struct AudioPlayerView: View {
                         } else {
                             meshColors = ArtworkColorExtractor.deterministicPalette(for: current.title + (current.artist ?? ""))
                         }
-                        app.showHUD("Đã khôi phục ảnh nền gốc")
+                        app.showHUD("Đã khôi phục ảnh nền")
                     } label: {
-                        Label("Nền gốc", systemImage: "arrow.uturn.backward")
+                        Label("Mặc định", systemImage: "arrow.uturn.backward")
                             .font(.caption)
+                            .lineLimit(1)
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                 }
             }
 
-            Toggle("Áp dụng ảnh nền này cho tất cả bài hát", isOn: $customBackdropGlobal)
+            Toggle("Dùng cho mọi bài hát", isOn: $customBackdropGlobal)
                 .font(.caption)
                 .tint(app.theme.filledAccentColor)
                 .onChange(of: customBackdropGlobal) { _, newVal in
@@ -3750,11 +3708,11 @@ struct AudioPlayerView: View {
             if customBackdropImage != nil {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("Độ mờ ảnh nền")
+                        Text("Độ mờ nền")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text(customBackdropBlur < 0.5 ? "Sắc nét (0)" : "\(Int(customBackdropBlur.rounded())) pt")
+                        Text(customBackdropBlur < 0.5 ? "Rõ nét" : "\(Int(customBackdropBlur.rounded())) pt")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -3771,7 +3729,7 @@ struct AudioPlayerView: View {
 
     private var styleLandscapeSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Giao diện xoay ngang (\(AudioLandscapeTemplate.allCases.count) mẫu)")
+            Text("Xoay ngang")
                 .font(.subheadline.weight(.semibold))
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -3785,12 +3743,13 @@ struct AudioPlayerView: View {
                             app.persistSoon()
                         } label: {
                             Label(tpl.title, systemImage: tpl.symbol)
-                                .font(.caption.weight(selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                 .padding(.horizontal, 14)
                                 .frame(minHeight: 44)
                                 .background(
-                                    selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
+                                    selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                                     in: Capsule()
                                 )
                         }
@@ -3798,9 +3757,6 @@ struct AudioPlayerView: View {
                     }
                 }
             }
-            Text(landscapeTemplate.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -3808,7 +3764,7 @@ struct AudioPlayerView: View {
         @Bindable var theme = app.theme
         return VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Mẫu phát nhạc (10 kiểu)")
+                Text("Giao diện phát")
                     .font(.headline)
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
@@ -3825,39 +3781,29 @@ struct AudioPlayerView: View {
                             HStack(spacing: 10) {
                                 Image(systemName: tpl.symbol)
                                     .font(.body.weight(.semibold))
-                                    .symbolEffect(.bounce, value: selected)
+                                    .symbolEffect(.bounce, value: reduceMotion ? false : selected)
                                     .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
-                                    .frame(width: 24)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tpl.shortName)
-                                        .font(.subheadline.weight(selected ? .bold : .semibold))
-                                        .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
-                                        .lineLimit(1)
-                                    Text(tpl.title)
-                                        .font(.caption2)
-                                        .foregroundStyle(selected ? app.theme.filledAccentInkColor.opacity(0.82) : .secondary)
-                                        .lineLimit(1)
-                                }
+                                    .frame(width: 22)
+                                Text(tpl.shortName)
+                                    .font(.subheadline.weight(selected ? .bold : .medium))
+                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                    .lineLimit(1)
                                 Spacer(minLength: 0)
                             }
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .frame(minHeight: 54)
+                            .frame(minHeight: 48)
                             .background(
-                                selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.62),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: 1)
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
                             )
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                Text(playerTemplate.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Divider()
@@ -3869,7 +3815,7 @@ struct AudioPlayerView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("Nền động lời bài hát")
+                Text("Nền động")
                     .font(.subheadline.weight(.semibold))
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -3883,12 +3829,13 @@ struct AudioPlayerView: View {
                                 app.persistSoon()
                             } label: {
                                 Label(mode.title, systemImage: mode.symbol)
-                                    .font(.caption.weight(selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                     .padding(.horizontal, 14)
                                     .frame(minHeight: 44)
                                     .background(
-                                        selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
+                                        selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                                         in: Capsule()
                                     )
                             }
@@ -3898,43 +3845,39 @@ struct AudioPlayerView: View {
                 }
 
                 if backdropMode.usesPaletteTint {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Tông màu")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(AudioEffectPalette.allCases) { pal in
-                                    let picked = effectPalette == pal
-                                    Button {
-                                        HapticTap.selection()
-                                        effectPalette = pal
-                                        app.audioEffectPalette = pal
-                                        app.persistSoon()
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Circle()
-                                                .fill(
-                                                    LinearGradient(
-                                                        colors: [Color(hex: pal.primaryHex), Color(hex: pal.secondaryHex)],
-                                                        startPoint: .topLeading,
-                                                        endPoint: .bottomTrailing
-                                                    )
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(AudioEffectPalette.allCases) { pal in
+                                let picked = effectPalette == pal
+                                Button {
+                                    HapticTap.selection()
+                                    effectPalette = pal
+                                    app.audioEffectPalette = pal
+                                    app.persistSoon()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(
+                                                LinearGradient(
+                                                    colors: [Color(hex: pal.primaryHex), Color(hex: pal.secondaryHex)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
                                                 )
-                                                .frame(width: 14, height: 14)
-                                            Text(pal.title)
-                                                .font(.caption.weight(picked ? .semibold : .regular))
-                                                .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .frame(minHeight: 44)
-                                        .background(
-                                            picked ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
-                                            in: Capsule()
-                                        )
+                                            )
+                                            .frame(width: 14, height: 14)
+                                        Text(pal.title)
+                                            .font(.caption.weight(picked ? .semibold : .medium))
+                                            .lineLimit(1)
+                                            .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                     }
-                                    .buttonStyle(.plain)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 44)
+                                    .background(
+                                        picked ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                        in: Capsule()
+                                    )
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -3951,9 +3894,8 @@ struct AudioPlayerView: View {
 
             Divider()
 
-            // 10 Animated Kinetic Lyric Playback Styles + Precision Lyric Offset Sync
             VStack(alignment: .leading, spacing: 10) {
-                Text("Hiệu ứng chạy lời bài hát (\(LyricDisplayStyle.effectStyles.count))")
+                Text("Hiệu ứng lời")
                     .font(.subheadline.weight(.semibold))
 
                 LazyVGrid(
@@ -3974,23 +3916,20 @@ struct AudioPlayerView: View {
                             Label(style.title, systemImage: style.symbol)
                                 .font(.caption.weight(selected ? .semibold : .medium))
                                 .lineLimit(1)
-                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                 .padding(.horizontal, 10)
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(
-                                    selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                                 )
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                Text(activeLyricEffect.detailDescription)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
 
                 HStack {
-                    Text("Cân chỉnh nhịp lời (nếu file .lrc lệch)")
+                    Text("Lệch nhịp lời")
                         .font(.caption.weight(.medium))
                     Spacer()
                     Text(String(format: "%+.1fs", lyricTimeOffset))
@@ -4012,15 +3951,16 @@ struct AudioPlayerView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Nguồn lời bài hát (\(availableLyricOptions.count))")
+                    Text("Lời bài hát")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Button {
                         HapticTap.light()
                         activeStyleSubSheet = .lyricPicker
                     } label: {
-                        Label("Nhập nhiều định dạng", systemImage: "doc.badge.plus")
+                        Label("Nhập lời", systemImage: "doc.badge.plus")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
@@ -4028,7 +3968,7 @@ struct AudioPlayerView: View {
                 }
 
                 if availableLyricOptions.isEmpty {
-                    Text("Hỗ trợ tự nhận file lời cùng thư mục/cùng tên hoặc nhập tay nhiều định dạng (.lrc, .elrc, .yrc, .krc, .qrc, .ttml, .ass, .srt).")
+                    Text("Chưa có lời bài hát")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -4041,12 +3981,13 @@ struct AudioPlayerView: View {
                                     selectLyricOption(opt)
                                 } label: {
                                     Text(opt.label)
-                                        .font(.caption.weight(picked ? .semibold : .regular))
-                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                        .font(.caption.weight(picked ? .semibold : .medium))
+                                        .lineLimit(1)
+                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                         .padding(.horizontal, 14)
                                         .frame(minHeight: 44)
                                         .background(
-                                            picked ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
+                                            picked ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                                             in: Capsule()
                                         )
                                 }
@@ -4061,15 +4002,16 @@ struct AudioPlayerView: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("Font chữ lời bài hát")
+                    Text("Phông chữ")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Button {
                         HapticTap.light()
                         activeStyleSubSheet = .fontPicker
                     } label: {
-                        Label("Thêm .ttf/.otf", systemImage: "plus.circle")
+                        Label("Thêm font", systemImage: "plus.circle")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
@@ -4088,7 +4030,7 @@ struct AudioPlayerView: View {
                 }
 
                 HStack {
-                    Text("Cỡ chữ lời bài hát")
+                    Text("Cỡ chữ")
                         .font(.subheadline)
                     Spacer()
                     Text("\(Int((lyricFontScale * 100).rounded()))%")
@@ -4122,71 +4064,55 @@ struct AudioPlayerView: View {
         } label: {
             HStack(spacing: 5) {
                 Text(title)
-                    .font(.caption.weight(selected ? .semibold : .regular))
+                    .font(.caption.weight(selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                    .lineLimit(1)
                 if !id.hasPrefix("system-") {
                     Image(systemName: vnOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.caption2)
-                        .foregroundStyle(vnOK ? app.theme.filledAccentColor : .orange)
+                        .foregroundStyle(vnOK ? (selected ? app.theme.filledAccentInkColor : app.theme.filledAccentColor) : app.theme.warningColor)
                 }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .frame(minHeight: 44)
             .background(
-                selected ? app.theme.primaryColor.opacity(0.30) : app.theme.elevatedSurfaceColor.opacity(0.55),
+                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                 in: Capsule()
             )
-            .overlay(Capsule().strokeBorder(selected ? app.theme.filledAccentColor : Color.clear, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Drawer 3: Chế độ âm thanh (Real 8D / Hall / Stadium / Lo-Fi / Remix / Drill / Vinahouse / Phonk / Vocal / Dolby / Radio)
+    // MARK: - Drawer 3: Âm thanh & Hiệu ứng
 
     private var audioModeDrawer: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .top, spacing: 12) {
+            HStack(spacing: 12) {
                 Image(systemName: "headphones")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(app.theme.filledAccentColor)
                     .frame(width: 40, height: 40)
-                    .background(app.theme.primaryColor.opacity(0.22), in: Circle())
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Chế độ âm thanh & Phối FX")
-                        .font(.headline)
-                    Text("Bộ xử lý DSP 64-bit có Auto-Headroom + Lookahead Limiter sạch tiếng, hoạt động trực tiếp trên cả nhạc online và cục bộ.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                    .background(app.theme.chipUnselectedFill, in: Circle())
+                Text("Âm thanh")
+                    .font(.headline)
+                Spacer()
             }
 
-            if engine.isLiveDSPActive {
-                HStack(spacing: 8) {
-                    Circle().fill(Color.green).frame(width: 7, height: 7)
-                    Text(engine.isUsingLocalDSPEngine
-                         ? "CoreAudio DSP cục bộ đang chạy trực tiếp (0ms)"
-                         : "Audio Tap DSP đang xử lý trực tiếp trên luồng phát (0ms)")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.green.opacity(0.12), in: Capsule())
-            } else if engine.preparingLocalDSP {
+            if engine.preparingLocalDSP {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Đang đồng bộ bộ đệm cục bộ để kích hoạt đầy đủ DSP…")
+                    Text("Đang chuẩn bị âm thanh…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(app.theme.primaryColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Không gian âm thanh (5 chế độ)")
+                Text("Không gian")
                     .font(.subheadline.weight(.semibold))
                 ForEach(SpatialAudioMode.allCases) { mode in
                     let selected = spatialMode == mode
@@ -4203,7 +4129,7 @@ struct AudioPlayerView: View {
                                 .frame(width: 26)
                             Text(mode.title)
                                 .font(.subheadline.weight(selected ? .semibold : .regular))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(app.theme.inkColor)
                             Spacer()
                             if selected {
                                 Image(systemName: "checkmark.circle.fill")
@@ -4214,12 +4140,12 @@ struct AudioPlayerView: View {
                         .padding(.vertical, 11)
                         .frame(minHeight: 46)
                         .background(
-                            selected ? app.theme.primaryColor.opacity(0.24) : app.theme.elevatedSurfaceColor.opacity(0.65),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            selected ? app.theme.filledAccentColor.opacity(0.14) : app.theme.chipUnselectedFill,
+                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(selected ? app.theme.filledAccentColor.opacity(0.65) : app.theme.hairlineBorderColor, lineWidth: 1)
+                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                .strokeBorder(selected ? app.theme.filledAccentColor.opacity(0.65) : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
                         )
                     }
                     .buttonStyle(.plain)
@@ -4229,7 +4155,7 @@ struct AudioPlayerView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("Chế độ nhạc & Phối FX (10 chế độ)")
+                Text("Hiệu ứng")
                     .font(.subheadline.weight(.semibold))
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 8)], spacing: 8) {
                     ForEach(AudioVibeMode.allCases) { mode in
@@ -4245,27 +4171,24 @@ struct AudioPlayerView: View {
                                     .font(.caption.weight(selected ? .semibold : .medium))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .padding(.horizontal, 8)
                             .background(
-                                selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.70),
+                                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                                 in: Capsule()
                             )
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                Text(vibeMode.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Divider()
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Tốc độ (đổi cả cao độ)")
+                    Text("Tốc độ")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Text(String(format: "%.2gx", engine.effectiveVarispeedRate))
@@ -4285,11 +4208,12 @@ struct AudioPlayerView: View {
                         } label: {
                             Text(preset.title)
                                 .font(.caption.weight(selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                .lineLimit(1)
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .padding(.horizontal, 10)
                                 .background(
-                                    selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.70),
+                                    selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                                     in: Capsule()
                                 )
                         }
@@ -4305,14 +4229,8 @@ struct AudioPlayerView: View {
                     Image(systemName: "infinity")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(app.audioAutomixEnabled ? app.theme.filledAccentColor : .secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("DJ Automix (Tự nối bài không ngắt nhịp)")
-                            .font(.subheadline.weight(.semibold))
-                        Text("Chuyển tiếp bằng thuật toán equal-power crossfade + cắt bass 240Hz để 2 nhịp kick không bị dội nhau.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Text("Automix")
+                        .font(.subheadline.weight(.semibold))
                     Spacer(minLength: 4)
                     Toggle("", isOn: Binding(
                         get: { app.audioAutomixEnabled },
@@ -4328,11 +4246,11 @@ struct AudioPlayerView: View {
 
                 if app.audioAutomixEnabled {
                     HStack {
-                        Text("Thời lượng nối bài")
+                        Text("Thời lượng nối")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(Int(app.audioAutomixDuration.rounded())) giây")
+                        Text("\(Int(app.audioAutomixDuration.rounded()))s")
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
                     }
@@ -4352,11 +4270,11 @@ struct AudioPlayerView: View {
             }
             .padding(14)
             .background(
-                app.audioAutomixEnabled ? app.theme.primaryColor.opacity(0.16) : app.theme.elevatedSurfaceColor.opacity(0.65),
-                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                app.audioAutomixEnabled ? app.theme.filledAccentColor.opacity(0.12) : app.theme.chipUnselectedFill,
+                in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
                     .strokeBorder(app.audioAutomixEnabled ? app.theme.filledAccentColor.opacity(0.45) : app.theme.hairlineBorderColor, lineWidth: 1)
             )
 
@@ -4364,7 +4282,7 @@ struct AudioPlayerView: View {
                 HapticTap.light()
                 transitionModal(to: .eq)
             } label: {
-                Label("Mở 10-Band EQ & Bass Boost (64-bit Clean)", systemImage: "slider.vertical.3")
+                Label("Bộ chỉnh âm EQ", systemImage: "slider.vertical.3")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 46)
             }
@@ -4375,36 +4293,21 @@ struct AudioPlayerView: View {
                 HapticTap.medium()
                 transitionModal(to: .mixStudio)
             } label: {
-                Label("Mở Phòng thu Cắt, Ghép & Tự Mix (DJ)", systemImage: "scissors")
+                Label("Phòng thu Mix", systemImage: "scissors")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(app.theme.filledAccentInkColor)
                     .frame(maxWidth: .infinity, minHeight: 46)
             }
             .buttonStyle(.borderedProminent)
             .tint(app.theme.filledAccentColor)
-
-            Button {
-                HapticTap.light()
-                diagnosticLogText = engine.exportDiagnosticLog(track: current)
-                showDiagnosticShare = true
-            } label: {
-                Label("Gửi nhật ký âm thanh (dò lỗi)", systemImage: "ladybug")
-                    .font(.subheadline.weight(.medium))
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .buttonStyle(.bordered)
-            .tint(app.theme.filledAccentColor)
-        }
-        .sheet(isPresented: $showDiagnosticShare) {
-            ShareSheet(items: [diagnosticLogText])
         }
     }
 
-    // MARK: - Drawer 4: Smart Sleep Timer
+    // MARK: - Drawer 4: Sleep Timer
 
     private var sleepDrawer: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Hẹn giờ tắt thông minh (Fade-out 60s)")
+            Text("Hẹn giờ tắt")
                 .font(.headline)
 
             HStack(spacing: 8) {
@@ -4420,6 +4323,9 @@ struct AudioPlayerView: View {
                         app.showHUD("Hẹn tắt sau \(minutes) phút")
                     }
                     .buttonStyle(.bordered)
+                    .tint(app.theme.filledAccentColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                     .frame(maxWidth: .infinity, minHeight: 44)
                 }
             }
@@ -4480,7 +4386,7 @@ struct AudioPlayerView: View {
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
                                 .background(
-                                    on ? app.theme.filledAccentColor : Color.secondary.opacity(0.14),
+                                    on ? app.theme.filledAccentColor : app.theme.chipUnselectedFill,
                                     in: Capsule()
                                 )
                         }
@@ -4511,7 +4417,7 @@ struct AudioPlayerView: View {
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
                                 .background(
-                                    on ? app.theme.filledAccentColor : Color.secondary.opacity(0.14),
+                                    on ? app.theme.filledAccentColor : app.theme.chipUnselectedFill,
                                     in: Capsule()
                                 )
                         }
@@ -4558,7 +4464,7 @@ struct AudioPlayerView: View {
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
                                 .background(
-                                    picked ? app.theme.filledAccentColor : Color.secondary.opacity(0.14),
+                                    picked ? app.theme.filledAccentColor : app.theme.chipUnselectedFill,
                                     in: Capsule()
                                 )
                             }
@@ -4597,13 +4503,18 @@ struct AudioPlayerView: View {
                     } label: {
                         HStack(spacing: 5) {
                             if translatingLyrics {
-                                ProgressView().controlSize(.small)
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(app.theme.filledAccentInkColor)
                             } else {
                                 Image(systemName: "sparkles")
                             }
                             Text(translatingLyrics ? "Đang dịch…" : "Dịch AI ngay")
                                 .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
+                        .foregroundStyle(app.theme.filledAccentInkColor)
                         .padding(.horizontal, 12)
                         .frame(minHeight: 44)
                     }
@@ -4614,7 +4525,7 @@ struct AudioPlayerView: View {
             }
         }
         .padding(12)
-        .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
     }
 
     private var shareLinesSection: some View {
@@ -4694,7 +4605,7 @@ struct AudioPlayerView: View {
                             .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
                             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.82), value: shareAspect)
 
-                        Text("\(shareAspect.title) · \(shareAspect.subtitle) · \(Int(canvas.width * 3))×\(Int(canvas.height * 3))px")
+                        Text("\(shareAspect.title) · \(shareAspect.subtitle)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -5007,7 +4918,7 @@ struct AudioPlayerView: View {
             engine.cancelAutomix()
             app.showHUD("Đã tắt DJ Automix")
         } else {
-            app.showHUD("Đã bật DJ Automix (\(Int(app.audioAutomixDuration.rounded()))s equal-power + bass-swap)")
+            app.showHUD("Đã bật Automix (\(Int(app.audioAutomixDuration.rounded()))s)")
             scheduleBackgroundCacheAndPrefetch(currentTrack: current)
         }
     }

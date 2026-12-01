@@ -1,5 +1,6 @@
 import AVFoundation
 import MediaPlayer
+import Observation
 import SwiftUI
 import Translation
 import UniformTypeIdentifiers
@@ -7,6 +8,7 @@ import UniformTypeIdentifiers
 struct NovelReaderView: View {
     let sourceID: SourceID
     let item: CatalogItem
+    var initialChapterIndex: Int? = nil
 
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
@@ -81,9 +83,10 @@ struct NovelReaderView: View {
     @State private var showTTSTip = false
     @State private var suppressTTSTap = false
 
-    init(sourceID: SourceID, item: CatalogItem) {
+    init(sourceID: SourceID, item: CatalogItem, initialChapterIndex: Int? = nil) {
         self.sourceID = sourceID
         self.item = item
+        self.initialChapterIndex = initialChapterIndex
     }
 
     var body: some View {
@@ -342,8 +345,8 @@ struct NovelReaderView: View {
                         .padding(.horizontal, isSpeakingNow ? 10 : 0)
                         .padding(.vertical, isSpeakingNow ? 6 : 0)
                         .background(
-                            isSpeakingNow ? app.theme.primaryColor.opacity(0.20) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .id(NovelParagraphID.make(index))
@@ -429,11 +432,11 @@ struct NovelReaderView: View {
             HStack {
                 Text(item.title)
                     .font(.headline)
-                    .foregroundStyle(app.theme.hsbInkColor)
+                    .foregroundStyle(.primary)
                 Spacer()
                 Text("\(chapters.count) chương")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                    .foregroundStyle(.secondary)
             }
 
             ForEach(volumes) { volume in
@@ -459,7 +462,7 @@ struct NovelReaderView: View {
                             HStack(spacing: 10) {
                                 Text(chapter.title)
                                     .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : app.theme.hsbInkColor)
+                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .primary)
                                     .multilineTextAlignment(.leading)
                                 Spacer()
                                 if cached {
@@ -473,8 +476,8 @@ struct NovelReaderView: View {
                             .padding(.vertical, 12)
                             .frame(minHeight: 44)
                             .background(
-                                isCurrent ? app.theme.primaryColor.opacity(0.22) : app.theme.elevatedSurfaceColor.opacity(0.5),
-                                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                isCurrent ? app.theme.filledAccentColor.opacity(0.14) : app.theme.surfaceCardFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                             )
                         }
                         .buttonStyle(.plain)
@@ -522,7 +525,7 @@ struct NovelReaderView: View {
                     ColorPicker("Chọn màu chữ", selection: $customTextColor, supportsOpacity: false)
                 }
                 HStack {
-                    Text("Độ đậm nhạt chữ")
+                    Text("Độ đậm chữ")
                     Spacer()
                     Text("\(Int(textOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -534,15 +537,16 @@ struct NovelReaderView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Font chữ")
+                    Text("Phông chữ")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Button {
                         HapticTap.light()
                         showFontPicker = true
                     } label: {
-                        Label("Tải .ttf/.otf", systemImage: "plus.circle")
+                        Label("Thêm font", systemImage: "plus.circle")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
@@ -564,7 +568,7 @@ struct NovelReaderView: View {
 
             Divider()
 
-            Toggle(pageMode ? "Chế độ lật trang (TextKit 2)" : "Chế độ cuộn dọc", isOn: $pageMode)
+            Toggle(pageMode ? "Chế độ lật trang" : "Chế độ cuộn dọc", isOn: $pageMode)
                 .tint(app.theme.filledAccentColor)
 
             if !pageMode {
@@ -597,19 +601,20 @@ struct NovelReaderView: View {
         } label: {
             HStack(spacing: 5) {
                 Text(title)
-                    .font(.caption.weight(selected ? .semibold : .regular))
+                    .font(.caption.weight(selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
+                    .lineLimit(1)
                 Image(systemName: vnOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.caption2)
-                    .foregroundStyle(vnOK ? app.theme.filledAccentColor : .orange)
+                    .foregroundStyle(vnOK ? (selected ? app.theme.chipSelectedInk : app.theme.filledAccentColor) : app.theme.warningColor)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .frame(minHeight: 44)
             .background(
-                selected ? app.theme.primaryColor.opacity(0.28) : app.theme.elevatedSurfaceColor.opacity(0.6),
+                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                 in: Capsule()
             )
-            .overlay(Capsule().strokeBorder(selected ? app.theme.filledAccentColor : Color.clear, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(title), \(vnOK ? "hỗ trợ tiếng Việt đầy đủ" : "thiếu một số dấu tiếng Việt")")
@@ -659,41 +664,29 @@ struct NovelReaderView: View {
 
             if translateMode == .aiGateway {
                 Divider()
-                let llmProviders = app.aiProviders.filter { !$0.vendor.isTTSOnly && $0.isEnabled }
-                if !llmProviders.isEmpty {
+                let textProviders = app.textCapableAIProviders
+                if !textProviders.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Provider đang dùng (\(app.activeAIProviderLabel))")
+                        Text("AI dịch")
                             .font(.subheadline.weight(.semibold))
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach(llmProviders) { prov in
+                                ForEach(textProviders) { prov in
                                     let on = app.activeAIProviderID == prov.id
-                                    Button {
-                                        HapticTap.selection()
+                                    MeineChoiceChip(
+                                        title: prov.label,
+                                        systemImage: prov.vendor.symbol,
+                                        isSelected: on
+                                    ) {
                                         app.selectActiveAIProvider(prov.id)
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: prov.vendor.symbol)
-                                                .font(.caption2)
-                                            Text(prov.label)
-                                                .font(.caption.weight(on ? .semibold : .medium))
-                                        }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .frame(minHeight: 44)
-                                        .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
-                                        .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(on ? .isSelected : [])
                                 }
                             }
                         }
                     }
                 }
-                // Layer 2: Literary Genre Templates & Pronoun Rules (10 Deep Genre Prompts)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Lớp 2 · Thể loại văn học & Xưng hô (\(app.presets.count) mẫu)")
+                    Text("Thể loại & Xưng hô")
                         .font(.subheadline.weight(.semibold))
 
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -704,34 +697,24 @@ struct NovelReaderView: View {
                                     HapticTap.selection()
                                     applyPreset(preset)
                                 } label: {
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: preset.symbol)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
-                                            Text(preset.name)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
-                                                .lineLimit(1)
-                                        }
-                                        if !preset.summary.isEmpty {
-                                            Text(preset.summary)
-                                                .font(.caption2)
-                                                .foregroundStyle(active ? app.theme.filledAccentInkColor.opacity(0.84) : .secondary)
-                                                .lineLimit(2)
-                                                .multilineTextAlignment(.leading)
-                                        }
+                                    HStack(spacing: 6) {
+                                        Image(systemName: preset.symbol)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                                        Text(preset.name)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.chipUnselectedInk)
+                                            .lineLimit(1)
                                     }
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 10)
-                                    .frame(width: 176, alignment: .leading)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
                                     .background(
-                                        active ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.70),
-                                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .strokeBorder(active ? Color.clear : app.theme.hairlineBorderColor, lineWidth: 0.75)
+                                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                            .strokeBorder(active ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.75)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -741,21 +724,22 @@ struct NovelReaderView: View {
                         .padding(.vertical, 2)
                     }
 
-                    TextField("Quy tắc xưng hô theo thể loại (VD: Tại hạ – Đạo hữu, Trẫm – Ái khanh)…", text: $pronounRulesDraft, axis: .vertical)
+                    TextField("Quy tắc xưng hô…", text: $pronounRulesDraft, axis: .vertical)
                         .lineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: pronounRulesDraft) { _, _ in savePrompts() }
 
-                    TextField("Chỉ thị riêng cho bộ truyện này (Custom Prompt)…", text: $customPromptDraft, axis: .vertical)
+                    TextField("Chỉ thị riêng…", text: $customPromptDraft, axis: .vertical)
                         .lineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: customPromptDraft) { _, _ in savePrompts() }
 
                     HStack(spacing: 8) {
-                        TextField("Lưu cấu hình thành Mẫu mới…", text: $newPresetName)
+                        TextField("Tên mẫu mới…", text: $newPresetName)
                             .textFieldStyle(.roundedBorder)
                         Button("Lưu mẫu") { saveAsGlobalPreset() }
                             .buttonStyle(.bordered)
+                            .tint(app.theme.filledAccentColor)
                             .frame(minHeight: 44)
                             .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
@@ -763,24 +747,19 @@ struct NovelReaderView: View {
 
                 Divider()
 
-                // Layer 3: Story Worldbuilding Synopsis & Automatic Previous-Chapter Continuity
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Lớp 3 · Bối cảnh thế giới & Tóm tắt truyện")
+                    Text("Bối cảnh truyện")
                         .font(.subheadline.weight(.semibold))
-                    TextField("Tóm tắt cốt truyện, hệ thống tu luyện/sức mạnh, quan hệ nhân vật chính…", text: $storySynopsisDraft, axis: .vertical)
-                        .lineLimit(2...5)
+                    TextField("Tóm tắt cốt truyện, quan hệ nhân vật…", text: $storySynopsisDraft, axis: .vertical)
+                        .lineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: storySynopsisDraft) { _, _ in savePrompts() }
-                    Label("Tự động nối 2 đoạn cuối của chương trước để giữ liền mạch mạch truyện và xưng hô.", systemImage: "link.circle")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
 
                 Divider()
 
-                // Layer 1: Character Glossary [Original -> Translated -> Pronoun]
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Lớp 1 · Bảng Xưng Hô (Riêng theo truyện)")
+                    Text("Bảng tên & Xưng hô")
                         .font(.subheadline.weight(.semibold))
 
                     HStack(spacing: 6) {
@@ -829,11 +808,10 @@ struct NovelReaderView: View {
 
                 Divider()
 
-                // Layer 4: Negative Constraints
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Lớp 4 · Bảng Ghi Nhớ Lỗi Cấm Lặp Lại")
+                    Text("Từ cần tránh")
                         .font(.subheadline.weight(.semibold))
-                    TextField("Nhập lỗi ngăn cách bởi dấu phẩy…", text: $negativeDraft, axis: .vertical)
+                    TextField("Ngăn cách bởi dấu phẩy…", text: $negativeDraft, axis: .vertical)
                         .lineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: negativeDraft) { _, _ in savePrompts() }
@@ -857,11 +835,18 @@ struct NovelReaderView: View {
             VStack(spacing: 6) {
                 Image(systemName: symbol)
                     .font(.title3)
+                    .foregroundStyle(app.theme.filledAccentColor)
                 Text(title)
-                    .font(.caption2.weight(.medium))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(app.theme.chipUnselectedInk)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity, minHeight: 58)
-            .background(app.theme.primaryColor.opacity(0.20), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75)
+            )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -872,7 +857,7 @@ struct NovelReaderView: View {
     private var ttsDrawer: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Text("Giọng đọc AI & Âm nền")
+                Text("Giọng đọc & Âm nền")
                     .font(.headline)
                 Spacer()
                 if ttsDriver.isSpeaking {
@@ -921,7 +906,7 @@ struct NovelReaderView: View {
                     }
                 )
                 .popover(isPresented: $showTTSTip, arrowEdge: .bottom) {
-                    Text(ttsDriver.isSpeaking ? "Dừng đọc giọng nói" : "Bắt đầu đọc từ đoạn hiện tại")
+                    Text(ttsDriver.isSpeaking ? "Dừng đọc" : "Đọc từ đoạn hiện tại")
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
@@ -936,11 +921,11 @@ struct NovelReaderView: View {
                 Spacer()
             }
 
-            // Voice source selector: System iOS vs AI Cloud / LAN
+            // Voice source selector: System iOS vs AI Models
             VStack(alignment: .leading, spacing: 10) {
                 Picker("Nguồn giọng đọc", selection: $ttsUseGateway) {
-                    Text("Giọng máy (iOS)").tag(false)
-                    Text("Giọng AI (Cloud / LAN)").tag(true)
+                    Text("Giọng máy").tag(false)
+                    Text("Giọng AI").tag(true)
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: ttsUseGateway) { _, _ in
@@ -949,18 +934,20 @@ struct NovelReaderView: View {
 
                 if !ttsUseGateway {
                     HStack {
-                        Text("Giọng đọc iOS")
+                        Text("Giọng iOS")
                             .font(.subheadline)
                         Spacer()
-                        Picker("Giọng đọc iOS", selection: Binding(
-                            get: { app.novelSystemVoiceID },
+                        Picker("Giọng iOS", selection: Binding(
+                            get: {
+                                cachedSystemVoices.contains(where: { $0.identifier == app.novelSystemVoiceID }) ? app.novelSystemVoiceID : ""
+                            },
                             set: { next in
                                 app.novelSystemVoiceID = next
                                 app.persistSoon()
                                 if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
                             }
                         )) {
-                            Text("Tự động (Tiếng Việt)").tag("")
+                            Text("Tự động").tag("")
                             ForEach(cachedSystemVoices, id: \.identifier) { voice in
                                 Text(Self.systemVoiceDisplayLabel(voice)).tag(voice.identifier)
                             }
@@ -972,24 +959,22 @@ struct NovelReaderView: View {
                 } else {
                     let ttsProviders = app.ttsCapableAIProviders
                     if ttsProviders.isEmpty {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "sparkles")
-                                .foregroundStyle(app.theme.filledAccentColor)
-                                .padding(.top, 2)
-                            Text("Chưa có AI Provider hỗ trợ giọng đọc. Vào Cài đặt → AI & Providers để thêm OpenAI, Azure Speech, ElevenLabs hoặc Local TTS (Kokoro / Piper).")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        Text("Thêm AI có model giọng nói trong Cài đặt → AI & Giọng nói.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(ttsProviders) { prov in
                                     let on = app.activeTTSProviderInstance?.id == prov.id
-                                    Button {
-                                        HapticTap.selection()
+                                    MeineChoiceChip(
+                                        title: prov.label,
+                                        systemImage: prov.vendor.symbol,
+                                        isSelected: on
+                                    ) {
                                         let validIDs = Set(AIVoicePreset.presets(for: prov.vendor).map { $0.id.lowercased() })
                                         let currentOverride = app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
                                         if !currentOverride.isEmpty && !validIDs.contains(currentOverride.lowercased()) {
@@ -997,34 +982,32 @@ struct NovelReaderView: View {
                                         }
                                         app.selectActiveTTSProvider(prov.id)
                                         if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: prov.vendor.symbol)
-                                                .font(.caption)
-                                            Text(prov.label)
-                                                .font(.caption.weight(on ? .semibold : .medium))
-                                        }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .frame(minHeight: 44)
-                                        .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
-                                        .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(on ? .isSelected : [])
                                 }
                             }
                         }
 
                         if let activeProv = app.activeTTSProviderInstance {
+                            if activeProv.speechModels.count > 1 {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(activeProv.speechModels, id: \.self) { modelID in
+                                            let selected = activeProv.effectiveSpeechModel == modelID
+                                            MeineChoiceChip(title: modelID, isSelected: selected) {
+                                                var updated = activeProv
+                                                updated.selectedSpeechModel = modelID
+                                                app.upsertAIProvider(updated, setActiveIfFirst: false)
+                                                if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             let presets = AIVoicePreset.presets(for: activeProv.vendor)
                             let effectiveVoice = app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? activeProv.ttsVoiceID
                                 : app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                            Text("Chọn giọng AI (\(activeProv.vendor.displayName))")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
@@ -1041,13 +1024,17 @@ struct NovelReaderView: View {
                                                     .font(.caption.weight(.semibold))
                                                 Text(preset.subtitle)
                                                     .font(.caption2)
-                                                    .opacity(selected ? 0.9 : 0.72)
+                                                    .opacity(selected ? 0.9 : 0.70)
                                             }
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 8)
                                             .frame(minHeight: 44)
-                                            .background(selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
+                                            .background(selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                                    .strokeBorder(selected ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.75)
+                                            )
+                                            .foregroundStyle(selected ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
                                         }
                                         .buttonStyle(.plain)
                                         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -1056,7 +1043,7 @@ struct NovelReaderView: View {
                             }
 
                             HStack(spacing: 8) {
-                                TextField("Voice ID tùy chỉnh (vd: nova, vi-VN-HoaiMyNeural)", text: Binding(
+                                TextField("Mã giọng tùy chỉnh…", text: Binding(
                                     get: { app.novelAIVoiceOverride },
                                     set: { next in
                                         app.novelAIVoiceOverride = next
@@ -1076,7 +1063,7 @@ struct NovelReaderView: View {
                                             .frame(minWidth: 44, minHeight: 44)
                                     }
                                     .buttonStyle(.plain)
-                                    .accessibilityLabel("Xóa Voice ID tùy chỉnh")
+                                    .accessibilityLabel("Xóa mã giọng")
                                 }
                             }
                         }
@@ -1105,10 +1092,10 @@ struct NovelReaderView: View {
             }
 
             if !ttsUseGateway {
-                Toggle("Đổi cao độ tự nhiên cho câu thoại (“…”)", isOn: $ttsDialogueModulation)
+                Toggle("Đổi giọng tự nhiên cho câu thoại", isOn: $ttsDialogueModulation)
                     .tint(app.theme.filledAccentColor)
             }
-            Toggle("Hòa âm thư giãn (hạ nhạc ngoài còn 20%)", isOn: $ttsMixMusic)
+            Toggle("Hòa cùng nhạc nền", isOn: $ttsMixMusic)
                 .tint(app.theme.filledAccentColor)
 
             Divider()
@@ -1118,10 +1105,10 @@ struct NovelReaderView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("Bảng Sửa Phát Âm (Phonetic Middleware)")
+                Text("Sửa phát âm")
                     .font(.subheadline.weight(.semibold))
                 HStack(spacing: 8) {
-                    TextField("Từ gốc (vd: Hán-Việt)", text: $phoneticSource)
+                    TextField("Từ gốc", text: $phoneticSource)
                         .textFieldStyle(.roundedBorder)
                     TextField("Đọc là…", text: $phoneticTarget)
                         .textFieldStyle(.roundedBorder)
@@ -1165,7 +1152,7 @@ struct NovelReaderView: View {
     private var ambientDrawer: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Text("Âm thanh trắng đọc truyện")
+                Text("Âm thanh nền")
                     .font(.headline)
                 Spacer()
                 if ambientEngine.isRunning {
@@ -1176,10 +1163,6 @@ struct NovelReaderView: View {
             }
 
             ambientSoundControls
-
-            Text("Tạo âm thanh trực tiếp bằng DSP ngoại tuyến — bật đọc im lặng hoặc hòa âm mượt mà bên dưới giọng đọc AI.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -1197,7 +1180,7 @@ struct NovelReaderView: View {
                     }
                 }
             )) {
-                Label("Âm thanh trắng & Nền thư giãn", systemImage: ambientEngine.isRunning ? app.novelAmbientSound.symbol : "cloud.rain")
+                Label("Âm thanh trắng", systemImage: ambientEngine.isRunning ? app.novelAmbientSound.symbol : "cloud.rain")
                     .font(.subheadline.weight(.semibold))
             }
             .tint(app.theme.filledAccentColor)
@@ -1215,12 +1198,13 @@ struct NovelReaderView: View {
                                     .font(.caption)
                                 Text(sound.title)
                                     .font(.caption.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
                             }
                             .padding(.horizontal, 13)
                             .padding(.vertical, 10)
                             .frame(minHeight: 44)
-                            .background(selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
-                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
+                            .background(selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
+                            .foregroundStyle(selected ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -1381,7 +1365,10 @@ struct NovelReaderView: View {
         }
 
         let ref = app.mediaRef(sourceID: sourceID, item: item)
-        if let snap = app.progress(for: ref), case .novel(let chapterID, let savedParagraph, _) = snap.payload {
+        if let requested = initialChapterIndex, loaded.indices.contains(requested) {
+            chapterIndex = requested
+            paragraphIndex = 0
+        } else if let snap = app.progress(for: ref), case .novel(let chapterID, let savedParagraph, _) = snap.payload {
             if let found = loaded.firstIndex(where: { $0.id == chapterID }) {
                 chapterIndex = found
                 paragraphIndex = savedParagraph
@@ -1759,7 +1746,7 @@ private enum NovelTranslateEngine: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var shortTitle: String {
         switch self {
-        case .aiGateway: return "AI 4 Lớp"
+        case .aiGateway: return "AI"
         case .googleWeb: return "Google"
         case .deepLFree: return "DeepL"
         case .appleOffline: return "Apple"

@@ -178,7 +178,7 @@ struct MangaReaderView: View {
                             HStack(spacing: 6) {
                                 if seriesChapters.count > 1 {
                                     Text("Ch.\(activeChapterIndex + 1)")
-                                        .foregroundStyle(Color(hex: "#7DD3FC"))
+                                        .foregroundStyle(Color(hex: app.theme.darkFilledAccentHex))
                                     Text("·")
                                         .foregroundStyle(.white.opacity(0.45))
                                 }
@@ -388,7 +388,7 @@ struct MangaReaderView: View {
             VStack(spacing: 4) {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(Color(hex: "#4ADE80"))
+                        .foregroundStyle(app.theme.successColor)
                     Text("Đã đọc xong")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(app.theme.hsbSecondaryInkColor)
@@ -667,7 +667,7 @@ struct MangaReaderView: View {
     }
 
     private func chrome(safeInsets: EdgeInsets) -> some View {
-        let activeCyan = Color(hex: "#7DD3FC")
+        let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
         let hudSurface = Color(hex: "#0D1018").opacity(0.88)
         let hudStroke = Color.white.opacity(0.24)
         let shownPage = pageScrubPreview ?? min(pageIndex, max(pageCount - 1, 0))

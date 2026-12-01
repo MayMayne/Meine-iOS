@@ -19,7 +19,7 @@ struct SettingsRootView: View {
 
                     settingsRow(
                         symbol: "sparkles",
-                        title: "AI & Providers",
+                        title: "AI & Giọng nói",
                         detail: app.activeAIProviderLabel
                     ) { ManageProvidersView() }
 
@@ -32,7 +32,7 @@ struct SettingsRootView: View {
                     settingsRow(
                         symbol: "archivebox",
                         title: "Sao lưu",
-                        detail: ".meinebackup"
+                        detail: "Xuất & Khôi phục"
                     ) { BackupRestoreView() }
                 }
             }
@@ -60,7 +60,7 @@ struct SettingsRootView: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(app.theme.filledAccentColor)
                     .frame(width: 38, height: 38)
-                    .background(app.theme.primaryColor.opacity(0.24), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
 
                 Text(title)
                     .font(.body.weight(.medium))
@@ -99,70 +99,63 @@ struct SourceManagerView: View {
 
     var body: some View {
         List {
-            Section("Tạo & Nạp nguồn") {
+            Section("Thêm nguồn") {
                 Button {
                     activeSheet = .creator
                 } label: {
-                    Label("Tạo nguồn Local (Template) · Hướng dẫn .md · URL/Drive", systemImage: "sparkles.rectangle.stack.badge.plus")
+                    Label("Tạo hoặc nạp nguồn", systemImage: "sparkles.rectangle.stack.badge.plus")
                 }
                 Button {
                     activeSheet = .qr
                 } label: {
-                    Label("Quét mã QR nguồn", systemImage: "qrcode.viewfinder")
+                    Label("Quét mã QR", systemImage: "qrcode.viewfinder")
                 }
                 Button {
                     activeSheet = .folder
                 } label: {
-                    Label("Quét nhanh thư mục máy (Security-Scoped Bookmark)", systemImage: "folder.badge.plus")
+                    Label("Thêm thư mục từ máy", systemImage: "folder.badge.plus")
                 }
                 Button {
                     Task { await app.refreshSourceETags(force: true) }
                 } label: {
-                    Label("Kiểm tra cập nhật ETag ngay", systemImage: "arrow.triangle.2.circlepath")
+                    Label("Cập nhật tất cả nguồn", systemImage: "arrow.triangle.2.circlepath")
                 }
             }
 
-            Section("Danh mục nguồn (\(app.sources.count))") {
+            Section("Nguồn của bạn (\(app.sources.count))") {
                 ForEach(app.sources, id: \.id) { source in
                     let isUnlocked = app.unlocked.contains(source.id.rawValue)
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(source.name).font(.headline)
-                                Text("\(source.id.rawValue) · \(source.catalog.count) mục · v\(source.version)")
+                                Text(source.name)
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                Text("\(source.catalog.count) mục")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
                             if source.passwordProtected {
                                 Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
-                                    .foregroundStyle(isUnlocked ? app.theme.filledAccentColor : .orange)
+                                    .foregroundStyle(isUnlocked ? app.theme.filledAccentColor : app.theme.warningColor)
                                     .accessibilityLabel(isUnlocked ? "Đã mở khóa" : "Đang khóa")
                             }
                         }
 
                         HStack(spacing: 10) {
-                            Button {
-                                passwordTarget = source.id
-                                passwordModeUnlock = false
-                                passwordDraft = ""
-                            } label: {
-                                Text("Mật khẩu")
-                                    .font(.footnote.weight(.medium))
-                                    .frame(minHeight: 36)
-                            }
-                            .buttonStyle(.bordered)
-
                             if source.passwordProtected {
                                 if isUnlocked {
                                     Button {
                                         app.lock(source.id)
                                     } label: {
-                                        Text("Khóa lại")
+                                        Label("Khóa lại", systemImage: "lock.fill")
                                             .font(.footnote.weight(.medium))
-                                            .frame(minHeight: 36)
+                                            .lineLimit(1)
+                                            .frame(minHeight: 44)
                                     }
                                     .buttonStyle(.bordered)
+                                    .tint(app.theme.filledAccentColor)
                                 } else {
                                     Button {
                                         passwordTarget = source.id
@@ -170,8 +163,9 @@ struct SourceManagerView: View {
                                         passwordDraft = ""
                                     } label: {
                                         Text("Mở khóa")
-                                            .font(.footnote.weight(.medium))
+                                            .font(.footnote.weight(.semibold))
                                             .foregroundStyle(app.theme.filledAccentInkColor)
+                                            .lineLimit(1)
                                             .frame(minHeight: 44)
                                     }
                                     .buttonStyle(.borderedProminent)
@@ -182,22 +176,51 @@ struct SourceManagerView: View {
                                             Task { _ = await app.unlockWithBiometrics(sourceID: source.id) }
                                         } label: {
                                             Image(systemName: BiometricAuth.symbolName)
-                                                .frame(minWidth: 44, minHeight: 36)
+                                                .frame(minWidth: 44, minHeight: 44)
                                         }
                                         .buttonStyle(.bordered)
-                                        .accessibilityLabel("Mở bằng Face ID / Touch ID")
+                                        .tint(app.theme.filledAccentColor)
+                                        .accessibilityLabel("Mở bằng Face ID")
                                     }
                                 }
+                            } else {
+                                Button {
+                                    passwordTarget = source.id
+                                    passwordModeUnlock = false
+                                    passwordDraft = ""
+                                } label: {
+                                    Label("Đặt mật khẩu", systemImage: "key")
+                                        .font(.footnote.weight(.medium))
+                                        .lineLimit(1)
+                                        .frame(minHeight: 44)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(app.theme.filledAccentColor)
                             }
+
                             Spacer()
-                            Button(role: .destructive) {
-                                app.removeSource(source.id)
+
+                            Menu {
+                                Button {
+                                    passwordTarget = source.id
+                                    passwordModeUnlock = false
+                                    passwordDraft = ""
+                                } label: {
+                                    Label(source.passwordProtected ? "Đổi mật khẩu" : "Đặt mật khẩu", systemImage: "key")
+                                }
+                                Button(role: .destructive) {
+                                    app.removeSource(source.id)
+                                } label: {
+                                    Label("Xóa nguồn", systemImage: "trash")
+                                }
                             } label: {
-                                Image(systemName: "trash")
-                                    .frame(minWidth: 44, minHeight: 36)
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.bordered)
-                            .accessibilityLabel("Xóa nguồn \(source.name)")
+                            .accessibilityLabel("Tùy chọn nguồn \(source.name)")
                         }
                     }
                     .padding(.vertical, 6)
@@ -208,13 +231,12 @@ struct SourceManagerView: View {
             }
 
             if !app.localBookmarks.isEmpty {
-                Section("Thư mục cục bộ đã cấp quyền vĩnh viễn") {
+                Section("Thư mục cục bộ") {
                     ForEach(app.localBookmarks) { bm in
                         HStack {
                             Image(systemName: "folder.fill").foregroundStyle(app.theme.filledAccentColor)
                             Text(bm.name).font(.subheadline)
                             Spacer()
-                            Text("Bookmark Keychain").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -225,7 +247,7 @@ struct SourceManagerView: View {
         .navigationTitle("Nguồn")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                IconButton(systemName: "plus", tooltip: "Tạo / Nạp nguồn") { activeSheet = .creator }
+                IconButton(systemName: "plus", tooltip: "Thêm nguồn") { activeSheet = .creator }
             }
         }
         .sheet(item: $activeSheet) { sheet in
@@ -243,13 +265,13 @@ struct SourceManagerView: View {
             }
         }
         .alert(
-            passwordModeUnlock ? "Mở khóa nguồn riêng" : "Đặt mật khẩu nguồn",
+            passwordModeUnlock ? "Mở khóa nguồn" : "Đặt mật khẩu",
             isPresented: Binding(
                 get: { passwordTarget != nil },
                 set: { if !$0 { passwordTarget = nil } }
             )
         ) {
-            SecureField("Mật khẩu hoặc mã PIN", text: $passwordDraft)
+            SecureField("Mật khẩu hoặc PIN", text: $passwordDraft)
             Button(passwordModeUnlock ? "Mở khóa" : "Lưu") {
                 guard let id = passwordTarget else { return }
                 let text = passwordDraft
@@ -261,7 +283,7 @@ struct SourceManagerView: View {
                     else { app.showError("Sai mật khẩu nguồn.") }
                 } else if !text.isEmpty {
                     app.setPassword(text, sourceID: id)
-                    app.showHUD("Đã khóa nguồn bằng PBKDF2-SHA256")
+                    app.showHUD("Đã khóa nguồn")
                 }
             }
             Button("Hủy", role: .cancel) {
@@ -288,14 +310,12 @@ struct SourceManagerView: View {
         if let manifest = try? SourceImporter.importQRPayload(trimmed) {
             app.importManifest(manifest)
         } else {
-            app.showError("Mã QR không phải định dạng nguồn Meine.")
+            app.showError("Mã QR không đúng định dạng nguồn Meine.")
         }
     }
 }
 
-// Legacy SourceImportSheet moved and upgraded to 2-pillar SourceCreatorViews.swift (Local Templates + .md Guide + Quick Import).
-
-// MARK: - 2. LRU Storage Quota & Background Batch Translate Switch
+// MARK: - 2. Storage Quota & Background Translate
 
 struct CacheQuotaView: View {
     @Environment(AppModel.self) private var app
@@ -304,9 +324,9 @@ struct CacheQuotaView: View {
     var body: some View {
         @Bindable var app = app
         Form {
-            Section("Hạn mức bộ nhớ đệm đĩa (LRU Storage Quota)") {
+            Section("Bộ nhớ đệm") {
                 Stepper(value: $app.cacheQuotaGB, in: 0.5...32, step: 0.5) {
-                    Text("Hạn mức: \(app.cacheQuotaGB, specifier: "%.1f") GB")
+                    Text("Giới hạn: \(app.cacheQuotaGB, specifier: "%.1f") GB")
                 }
                 .onChange(of: app.cacheQuotaGB) { _, val in
                     app.persistSoon()
@@ -314,38 +334,37 @@ struct CacheQuotaView: View {
                 }
 
                 HStack {
-                    Text("Đang sử dụng")
+                    Text("Đang dùng")
                     Spacer()
                     Text(ByteCountFormatter.string(fromByteCount: Int64(usedBytes), countStyle: .file))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
 
-                Button("Dọn sạch bộ nhớ đệm", role: .destructive) {
+                Button("Dọn bộ nhớ đệm", role: .destructive) {
                     Task {
                         await LRUDiskCache.shared.clearAll()
                         await AudioStreamCache.shared.clearAll()
                         await AudioMetadataHarvester.shared.clearAll()
                         app.clearHarvestedArtworkReferences()
                         usedBytes = await totalCacheUsageBytes()
-                        app.showHUD("Đã giải phóng bộ nhớ đệm")
+                        app.showHUD("Đã dọn bộ nhớ đệm")
                     }
                 }
             }
 
-            Section("Dịch hàng loạt chạy ngầm (BGProcessingTaskRequest)") {
-                Toggle("Cho phép dịch hàng loạt chạy ngầm", isOn: $app.allowBackgroundTranslate)
+            Section("Dịch chạy ngầm") {
+                Toggle("Tiếp tục dịch khi tắt màn hình", isOn: $app.allowBackgroundTranslate)
                     .tint(app.theme.filledAccentColor)
                     .onChange(of: app.allowBackgroundTranslate) { _, on in
                         app.persistSoon()
                         BackgroundTranslateScheduler.syncPolicy(enabled: on)
-                        app.showHUD(on ? "Đã bật dịch hàng loạt chạy ngầm" : "Đã tắt dịch chạy ngầm")
+                        app.showHUD(on ? "Đã bật dịch chạy ngầm" : "Đã tắt dịch chạy ngầm")
                     }
-                Text("Khi BẬT: đăng ký BGProcessingTaskRequest để hàng đợi dịch tiếp tục chạy khi khóa màn hình hoặc có Wi-Fi. Khi TẮT: chỉ dịch ở tiền cảnh và tự tạm dừng khi thoát app.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(MetallicCanvasBackground())
         .navigationTitle("Bộ nhớ đệm")
         .task {
             usedBytes = await totalCacheUsageBytes()
@@ -360,7 +379,7 @@ struct CacheQuotaView: View {
     }
 }
 
-// MARK: - 4. Encrypted .meinebackup Export & Restore (Native SwiftUI Dialog)
+// MARK: - 4. Encrypted .meinebackup Export & Restore
 
 private enum BackupSheet: Identifiable {
     case share(URL)
@@ -383,9 +402,9 @@ struct BackupRestoreView: View {
 
     var body: some View {
         Form {
-            Section("Mã hóa AES-GCM-256 (.meinebackup)") {
-                SecureField("PIN sao lưu (tối thiểu 4 ký tự)", text: $pin)
-                Toggle("Kèm khóa API trong bản sao lưu", isOn: Bindable(app).includeSecretsInBackup)
+            Section("Bảo vệ bản sao lưu") {
+                SecureField("Mã PIN (tối thiểu 4 ký tự)", text: $pin)
+                Toggle("Kèm khóa API", isOn: Bindable(app).includeSecretsInBackup)
                     .tint(app.theme.filledAccentColor)
             }
 
@@ -393,20 +412,14 @@ struct BackupRestoreView: View {
                 Button {
                     exportNow()
                 } label: {
-                    Label("Xuất hồ sơ .meinebackup", systemImage: "square.and.arrow.up")
+                    Label("Xuất bản sao lưu", systemImage: "square.and.arrow.up")
                 }
 
                 Button {
                     activeSheet = .importFile
                 } label: {
-                    Label("Khôi phục từ tệp .meinebackup", systemImage: "square.and.arrow.down")
+                    Label("Khôi phục từ tệp", systemImage: "square.and.arrow.down")
                 }
-            }
-
-            Section {
-                Text("Gói .meinebackup lưu toàn bộ Nguồn, Tiến trình đọc/xem, Thư viện riêng, Danh sách/Album, Bảng xưng hô AI, Bảng phát âm và Giao diện HSB.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
         }
         .scrollContentBackground(.hidden)

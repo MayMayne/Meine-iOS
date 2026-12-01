@@ -248,6 +248,33 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+struct SDUITabPage: Codable, Sendable, Equatable, Identifiable {
+    var id: String
+    var title: String
+    var symbol: String?
+    var children: [SDUINode]
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, symbol, children
+    }
+
+    init(id: String? = nil, title: String, symbol: String? = nil, children: [SDUINode]) {
+        self.id = id ?? title.lowercased().replacingOccurrences(of: " ", with: "-")
+        self.title = title
+        self.symbol = symbol
+        self.children = children
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedTitle = try c.decodeIfPresent(String.self, forKey: .title) ?? "Tab"
+        self.title = decodedTitle
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? decodedTitle
+        self.symbol = try c.decodeIfPresent(String.self, forKey: .symbol)
+        self.children = try c.decodeIfPresent([SDUINode].self, forKey: .children) ?? []
+    }
+}
+
 indirect enum SDUINode: Codable, Sendable, Equatable {
     case vStack(children: [SDUINode], spacing: Double?)
     case hStack(children: [SDUINode], spacing: Double?)
@@ -269,6 +296,15 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
     case segmentedPills(categories: [String])
     case filterSheetTrigger(label: String, tags: [String])
     case grid(columns: Int, children: [SDUINode])
+    // SDUI v2 creative source-owner blocks
+    case workShelf(title: String?, kind: String?, tag: String?, limit: Int?)
+    case workGrid(columns: Int, kind: String?, tag: String?, limit: Int?)
+    case bentoShowcase(itemIDs: [String])
+    case spotlightHero(itemID: String?, height: Double?)
+    case sourceTabs(tabs: [SDUITabPage])
+    case continueRail(title: String?)
+    case customBanner(title: String, subtitle: String?, imageURL: String?, accentHex: String?, actionItemID: String?)
+    case genreStrip(genres: [String])
     case divider
     case spacer
     case unknown(type: String)
@@ -277,6 +313,7 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
         case type, children, child, spacing, axis, cornerRadius, value, name
         case itemID, itemIDs, aspectRatio, height, categories, label, tags, columns
         case eyebrow, title, subtitle, align, indexLabel, showArtwork, items, style, colorHex, imageURL, badge
+        case kind, tag, limit, tabs, accentHex, actionItemID, genres
     }
 
     init(from decoder: Decoder) throws {
@@ -373,6 +410,42 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
                 columns: min(6, max(1, cols)),
                 children: try box.decodeIfPresent([SDUINode].self, forKey: .children) ?? []
             )
+        case "workShelf", "WorkShelf":
+            self = .workShelf(
+                title: try box.decodeIfPresent(String.self, forKey: .title),
+                kind: try box.decodeIfPresent(String.self, forKey: .kind),
+                tag: try box.decodeIfPresent(String.self, forKey: .tag),
+                limit: try box.decodeIfPresent(Int.self, forKey: .limit)
+            )
+        case "workGrid", "WorkGrid":
+            let cols = try box.decodeIfPresent(Int.self, forKey: .columns) ?? 2
+            self = .workGrid(
+                columns: min(4, max(1, cols)),
+                kind: try box.decodeIfPresent(String.self, forKey: .kind),
+                tag: try box.decodeIfPresent(String.self, forKey: .tag),
+                limit: try box.decodeIfPresent(Int.self, forKey: .limit)
+            )
+        case "bentoShowcase", "BentoShowcase":
+            self = .bentoShowcase(itemIDs: try box.decodeIfPresent([String].self, forKey: .itemIDs) ?? [])
+        case "spotlightHero", "SpotlightHero":
+            self = .spotlightHero(
+                itemID: try box.decodeIfPresent(String.self, forKey: .itemID),
+                height: try box.decodeIfPresent(Double.self, forKey: .height)
+            )
+        case "sourceTabs", "SourceTabs":
+            self = .sourceTabs(tabs: try box.decodeIfPresent([SDUITabPage].self, forKey: .tabs) ?? [])
+        case "continueRail", "ContinueRail":
+            self = .continueRail(title: try box.decodeIfPresent(String.self, forKey: .title))
+        case "customBanner", "CustomBanner":
+            self = .customBanner(
+                title: try box.decodeIfPresent(String.self, forKey: .title) ?? "",
+                subtitle: try box.decodeIfPresent(String.self, forKey: .subtitle),
+                imageURL: try box.decodeIfPresent(String.self, forKey: .imageURL),
+                accentHex: try box.decodeIfPresent(String.self, forKey: .accentHex),
+                actionItemID: try box.decodeIfPresent(String.self, forKey: .actionItemID) ?? box.decodeIfPresent(String.self, forKey: .itemID)
+            )
+        case "genreStrip", "GenreStrip":
+            self = .genreStrip(genres: try box.decodeIfPresent([String].self, forKey: .genres) ?? box.decodeIfPresent([String].self, forKey: .categories) ?? [])
         case "divider", "Divider":
             self = .divider
         case "spacer":
@@ -465,6 +538,41 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
             try box.encode("grid", forKey: .type)
             try box.encode(columns, forKey: .columns)
             try box.encode(children, forKey: .children)
+        case .workShelf(let title, let kind, let tag, let limit):
+            try box.encode("workShelf", forKey: .type)
+            try box.encodeIfPresent(title, forKey: .title)
+            try box.encodeIfPresent(kind, forKey: .kind)
+            try box.encodeIfPresent(tag, forKey: .tag)
+            try box.encodeIfPresent(limit, forKey: .limit)
+        case .workGrid(let columns, let kind, let tag, let limit):
+            try box.encode("workGrid", forKey: .type)
+            try box.encode(columns, forKey: .columns)
+            try box.encodeIfPresent(kind, forKey: .kind)
+            try box.encodeIfPresent(tag, forKey: .tag)
+            try box.encodeIfPresent(limit, forKey: .limit)
+        case .bentoShowcase(let itemIDs):
+            try box.encode("bentoShowcase", forKey: .type)
+            try box.encode(itemIDs, forKey: .itemIDs)
+        case .spotlightHero(let itemID, let height):
+            try box.encode("spotlightHero", forKey: .type)
+            try box.encodeIfPresent(itemID, forKey: .itemID)
+            try box.encodeIfPresent(height, forKey: .height)
+        case .sourceTabs(let tabs):
+            try box.encode("sourceTabs", forKey: .type)
+            try box.encode(tabs, forKey: .tabs)
+        case .continueRail(let title):
+            try box.encode("continueRail", forKey: .type)
+            try box.encodeIfPresent(title, forKey: .title)
+        case .customBanner(let title, let subtitle, let imageURL, let accentHex, let actionItemID):
+            try box.encode("customBanner", forKey: .type)
+            try box.encode(title, forKey: .title)
+            try box.encodeIfPresent(subtitle, forKey: .subtitle)
+            try box.encodeIfPresent(imageURL, forKey: .imageURL)
+            try box.encodeIfPresent(accentHex, forKey: .accentHex)
+            try box.encodeIfPresent(actionItemID, forKey: .actionItemID)
+        case .genreStrip(let genres):
+            try box.encode("genreStrip", forKey: .type)
+            try box.encode(genres, forKey: .genres)
         case .divider:
             try box.encode("divider", forKey: .type)
         case .spacer:
@@ -472,6 +580,203 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
         case .unknown(let type):
             try box.encode(type, forKey: .type)
         }
+    }
+}
+
+// MARK: - Work-First Grouping (Collapse Multi-Episode Series / Manga / Novels into 1 Clean Work Card)
+
+struct CatalogWork: Identifiable, Hashable, Sendable {
+    var id: String
+    var sourceID: SourceID
+    var title: String
+    var subtitle: String
+    var kind: MediaKind
+    var coverURL: String?
+    var backdropURL: String?
+    var synopsis: String?
+    var year: String?
+    var status: String?
+    var rating: Double?
+    var director: String?
+    var author: String?
+    var cast: [String]
+    var genres: [String]
+    var tags: [String]
+    var episodes: [CatalogItem]
+    var detailURL: String?
+
+    var primaryItem: CatalogItem { episodes[0] }
+    var isEpisodicSeries: Bool { episodes.count > 1 }
+
+    var chapterCount: Int {
+        if kind == .novel {
+            return max(episodes.first?.chapters.count ?? 0, episodes.count)
+        }
+        return episodes.count
+    }
+
+    var countBadge: String? {
+        switch kind {
+        case .cinema, .shortFilm:
+            return episodes.count > 1 ? "\(episodes.count) tập" : primaryItem.badge
+        case .manga:
+            return episodes.count > 1 ? "\(episodes.count) chương" : primaryItem.badge
+        case .novel:
+            let ch = chapterCount
+            return ch > 1 ? "\(ch) chương" : primaryItem.badge
+        case .music, .shorts:
+            return primaryItem.badge
+        }
+    }
+
+    /// Cinema, short films, manga, and novels open the rich `WorkDetailView` first; music & vertical shorts play immediately.
+    var shouldOpenDetailView: Bool {
+        switch kind {
+        case .cinema, .shortFilm, .manga, .novel:
+            return true
+        case .music, .shorts:
+            return false
+        }
+    }
+}
+
+enum CatalogWorkGrouper {
+    /// Strips episode / chapter suffixes (`· Tập 1`, `- Tập 02`, `Episode 1`, `Chương 3`, `S01E02`) to reveal the clean work title.
+    static func normalizeSeriesTitle(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return raw }
+        let pattern = #"(?i)\s*(?:[·•\-–—|:]\s*)?(?:tập|tap|chương|chuong|hồi|hoi|episode|ep\.?|chapter|ch\.?|part|phần|phan)\s*\d+.*$|\s+S\d{1,2}E\d{1,3}.*$"#
+        if let range = trimmed.range(of: pattern, options: .regularExpression) {
+            let prefix = String(trimmed[..<range.lowerBound])
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·•-–—|:")))
+            if !prefix.isEmpty {
+                return prefix
+            }
+        }
+        return trimmed
+    }
+
+    static func group(items: [CatalogItem], sourceID: SourceID) -> [CatalogWork] {
+        guard !items.isEmpty else { return [] }
+        var order: [String] = []
+        var buckets: [String: [CatalogItem]] = [:]
+
+        for item in items {
+            let key: String
+            switch item.kind {
+            case .cinema, .shortFilm, .manga, .novel:
+                if let sid = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                    key = "series::\(item.kind.rawValue)::\(sid)"
+                } else {
+                    key = "item::\(item.id)"
+                }
+            case .music, .shorts:
+                key = "item::\(item.id)"
+            }
+            if buckets[key] == nil {
+                order.append(key)
+                buckets[key] = [item]
+            } else {
+                buckets[key]?.append(item)
+            }
+        }
+
+        return order.compactMap { key -> CatalogWork? in
+            guard let rawGroup = buckets[key], !rawGroup.isEmpty else { return nil }
+            return buildWork(from: rawGroup, sourceID: sourceID)
+        }
+    }
+
+    static func work(forWorkID workID: String, in items: [CatalogItem], sourceID: SourceID) -> CatalogWork? {
+        let grouped = group(items: items, sourceID: sourceID)
+        if let exact = grouped.first(where: { $0.id == workID }) {
+            return exact
+        }
+        if let containing = grouped.first(where: { $0.episodes.contains(where: { $0.id == workID }) }) {
+            return containing
+        }
+        if let bySeries = grouped.first(where: { $0.primaryItem.seriesID == workID }) {
+            return bySeries
+        }
+        return nil
+    }
+
+    static func buildWork(from rawGroup: [CatalogItem], sourceID: SourceID) -> CatalogWork {
+        let sorted = rawGroup.sorted { lhs, rhs in
+            let ls = lhs.season ?? 1
+            let rs = rhs.season ?? 1
+            if ls != rs { return ls < rs }
+            let le = lhs.episode ?? Int.max
+            let re = rhs.episode ?? Int.max
+            if le != re { return le < re }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+        let first = sorted[0]
+        let isSeries = sorted.count > 1 || (first.seriesID?.isEmpty == false && first.kind != .music && first.kind != .shorts)
+        let workID: String = {
+            if isSeries, let sid = first.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                return sid
+            }
+            return first.id
+        }()
+
+        let explicitSeriesTitle = sorted.compactMap { $0.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines) }.first(where: { !$0.isEmpty })
+        let title = explicitSeriesTitle ?? (sorted.count > 1 ? normalizeSeriesTitle(first.title) : first.title)
+
+        let coverURL = sorted.compactMap(\.coverURL).first(where: { !$0.isEmpty })
+        let backdropURL = sorted.compactMap(\.backdropURL).first(where: { !$0.isEmpty }) ?? coverURL
+        let synopsis = sorted.compactMap(\.synopsis).first(where: { !$0.isEmpty })
+        let year = sorted.compactMap(\.year).first(where: { !$0.isEmpty })
+        let status = sorted.compactMap(\.status).first(where: { !$0.isEmpty })
+        let director = sorted.compactMap(\.director).first(where: { !$0.isEmpty })
+        let author = sorted.compactMap(\.author).first(where: { !$0.isEmpty })
+        let detailURL = sorted.compactMap(\.detailURL).first(where: { !$0.isEmpty })
+
+        let ratings = sorted.compactMap(\.rating)
+        let avgRating = ratings.isEmpty ? nil : (ratings.reduce(0, +) / Double(ratings.count))
+
+        var castSet = Set<String>()
+        var cast: [String] = []
+        var genreSet = Set<String>()
+        var genres: [String] = []
+        var tagSet = Set<String>()
+        var tags: [String] = []
+        for ep in sorted {
+            for person in ep.cast where castSet.insert(person).inserted { cast.append(person) }
+            for g in ep.genres where genreSet.insert(g).inserted { genres.append(g) }
+            for t in ep.tags where tagSet.insert(t).inserted { tags.append(t) }
+        }
+        if genres.isEmpty {
+            genres = tags.filter { $0 != first.kind.accessibilityName }
+        }
+
+        let subtitle: String = {
+            if let author, !author.isEmpty { return author }
+            if let director, !director.isEmpty { return director }
+            if !genres.isEmpty { return genres.prefix(2).joined(separator: " · ") }
+            return first.subtitle
+        }()
+
+        return CatalogWork(
+            id: workID,
+            sourceID: sourceID,
+            title: title,
+            subtitle: subtitle,
+            kind: first.kind,
+            coverURL: coverURL,
+            backdropURL: backdropURL,
+            synopsis: synopsis,
+            year: year,
+            status: status,
+            rating: avgRating,
+            director: director,
+            author: author,
+            cast: cast,
+            genres: genres,
+            tags: tags,
+            episodes: sorted,
+            detailURL: detailURL
+        )
     }
 }
 
@@ -1987,9 +2292,20 @@ enum DynamicAPIMapper {
         let lyricsPath = m["lyricsURL"] ?? "lyricsURL|lyrics_url|lrc"
         let subtitleURLPath = m["subtitleURL"] ?? "subtitleURL|subtitle_url|sub"
         let seriesPath = m["seriesID"] ?? "seriesID|series_id|collectionId|slug"
+        let seriesTitlePath = m["seriesTitle"] ?? "seriesTitle|series_title|series_name"
+        let seasonPath = m["season"] ?? "season|seasonNumber"
         let episodePath = m["episode"] ?? "episode|trackNumber"
         let episodeTotalPath = m["episodeTotal"] ?? "episodeTotal|episode_total|trackCount"
         let pageURLsPath = m["pageURLs"] ?? "pageURLs|pages|images"
+        let backdropPath = m["backdropURL"] ?? "backdropURL|backdrop_url|backdrop|fanart|thumb_url"
+        let synopsisPath = m["synopsis"] ?? "synopsis|content|overview|summary|description"
+        let yearPath = m["year"] ?? "year|releaseYear|release_date"
+        let statusPath = m["status"] ?? "status|episode_current"
+        let directorPath = m["director"] ?? "director"
+        let authorPath = m["author"] ?? "author|writer"
+        let castPath = m["cast"] ?? "cast|actor|actors|stars"
+        let genresPath = m["genres"] ?? "genres|category"
+        let detailURLPath = m["detailURL"] ?? "detailURL|detail_url"
 
         var results: [CatalogItem] = []
         results.reserveCapacity(rawItems.count)
@@ -2016,6 +2332,7 @@ enum DynamicAPIMapper {
                 rawCover = c.replacingOccurrences(of: "100x100bb", with: "600x600bb")
             }
             let coverURL = resolveAssetURL(rawCover, baseURL: dynamicCoverBase, fallbackOrigin: originURL)
+            let backdropURL = resolveAssetURL(JSONPathResolver.extractString(from: row, path: backdropPath), baseURL: dynamicCoverBase, fallbackOrigin: originURL)
 
             let artist = JSONPathResolver.extractString(from: row, path: artistPath)
             let album = JSONPathResolver.extractString(from: row, path: albumPath)
@@ -2027,11 +2344,31 @@ enum DynamicAPIMapper {
                 duration = d / 1000.0
             }
             let tags = JSONPathResolver.extractStringArray(from: row, path: tagsPath)
+            let genres = JSONPathResolver.extractStringArray(from: row, path: genresPath)
+            let cast = JSONPathResolver.extractStringArray(from: row, path: castPath)
+            let synopsis = JSONPathResolver.extractString(from: row, path: synopsisPath)
+            let year = JSONPathResolver.extractString(from: row, path: yearPath)
+            let status = JSONPathResolver.extractString(from: row, path: statusPath)
+            let director = JSONPathResolver.extractString(from: row, path: directorPath)
+            let author = JSONPathResolver.extractString(from: row, path: authorPath)
             let lyricsURL = resolveAssetURL(JSONPathResolver.extractString(from: row, path: lyricsPath), baseURL: config.streamBaseURL, fallbackOrigin: originURL)
             let subtitleURL = resolveAssetURL(JSONPathResolver.extractString(from: row, path: subtitleURLPath), baseURL: config.streamBaseURL, fallbackOrigin: originURL)
             let seriesID = JSONPathResolver.extractString(from: row, path: seriesPath)
+            let seriesTitle = JSONPathResolver.extractString(from: row, path: seriesTitlePath)
+            let season = JSONPathResolver.extractInt(from: row, path: seasonPath)
             let episode = JSONPathResolver.extractInt(from: row, path: episodePath)
             let episodeTotal = JSONPathResolver.extractInt(from: row, path: episodeTotalPath)
+            let explicitDetail = JSONPathResolver.extractString(from: row, path: detailURLPath)
+            let resolvedDetail: String? = {
+                if let explicitDetail, !explicitDetail.isEmpty {
+                    return resolveAssetURL(explicitDetail, baseURL: nil, fallbackOrigin: originURL)
+                }
+                if let tpl = config.detailURL, !tpl.isEmpty,
+                   let expanded = expandURLTemplate(tpl, id: rawID)?.absoluteString {
+                    return expanded
+                }
+                return nil
+            }()
             let pages = JSONPathResolver.extractStringArray(from: row, path: pageURLsPath)
                 .compactMap { resolveAssetURL($0, baseURL: dynamicCoverBase, fallbackOrigin: originURL) }
 
@@ -2043,6 +2380,14 @@ enum DynamicAPIMapper {
                 symbol: kind.symbol,
                 streamURL: streamURL,
                 coverURL: coverURL,
+                backdropURL: backdropURL,
+                synopsis: synopsis,
+                year: year,
+                status: status,
+                director: director,
+                author: author,
+                cast: cast,
+                genres: genres,
                 rating: rating,
                 badge: badge,
                 tags: tags,
@@ -2053,8 +2398,11 @@ enum DynamicAPIMapper {
                 artist: artist,
                 album: album,
                 seriesID: seriesID,
+                seriesTitle: seriesTitle,
+                season: season,
                 episode: episode,
-                episodeTotal: episodeTotal
+                episodeTotal: episodeTotal,
+                detailURL: resolvedDetail
             ))
         }
         return results
@@ -2338,5 +2686,124 @@ enum UpstreamRunner {
         } catch {
             return DynamicAPITestResult(statusCode: 0, items: [], detectedTopKeys: [], detectedItemKeys: [], errorMessage: "Lỗi kết nối API: \(error.localizedDescription)")
         }
+    }
+
+    /// Resolves rich work metadata (synopsis, cast, director, episodes/chapters) from a dynamic REST `detailURL`.
+    static func fetchWorkDetail(source: SourceManifest, work: CatalogWork) async -> CatalogWork? {
+        var targetURL: URL?
+        var activeConfig: DynamicAPIConfig?
+
+        if let direct = work.detailURL, let parsed = URL(string: direct) {
+            targetURL = parsed
+            activeConfig = source.upstreams
+                .filter { $0.kind == .rest || $0.kind == .graphql }
+                .map { DynamicAPIConfig.parse(from: $0.config) }
+                .first
+        } else {
+            for up in source.upstreams where up.kind == .rest || up.kind == .graphql {
+                let cfg = DynamicAPIConfig.parse(from: up.config)
+                if let tpl = cfg.detailURL, !tpl.isEmpty {
+                    let slug = work.primaryItem.seriesID ?? work.id
+                    if let expanded = DynamicAPIMapper.expandURLTemplate(tpl, id: slug) {
+                        targetURL = expanded
+                        activeConfig = cfg
+                        break
+                    }
+                }
+            }
+        }
+
+        guard let url = targetURL else { return nil }
+        let cfg = activeConfig ?? DynamicAPIConfig(
+            listURL: nil, searchURL: nil, detailURL: url.absoluteString,
+            method: "GET", headers: [:], bodyTemplate: nil,
+            itemsPath: "", searchItemsPath: nil, defaultKind: work.kind,
+            coverBaseURL: nil, streamBaseURL: nil, mapping: [:]
+        )
+
+        let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, page: 1)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
+              let root = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+            return nil
+        }
+
+        let metaNode = root["movie"] ?? root["data"]?["item"] ?? root["data"] ?? root
+        let cdnBase = cfg.coverBaseURL
+            ?? JSONPathResolver.extractString(from: root, path: "data.APP_DOMAIN_CDN_IMAGE|APP_DOMAIN_CDN_IMAGE|pathImage")
+
+        var updated = work
+        if let syn = JSONPathResolver.extractString(from: metaNode, path: "synopsis|content|overview|summary|description"), !syn.isEmpty {
+            updated.synopsis = syn.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let yr = JSONPathResolver.extractString(from: metaNode, path: "year|releaseYear|release_date"), !yr.isEmpty {
+            updated.year = yr
+        }
+        if let st = JSONPathResolver.extractString(from: metaNode, path: "status|episode_current"), !st.isEmpty {
+            updated.status = st
+        }
+        if let dir = JSONPathResolver.extractString(from: metaNode, path: "director"), !dir.isEmpty {
+            updated.director = dir
+        }
+        if let auth = JSONPathResolver.extractString(from: metaNode, path: "author|writer"), !auth.isEmpty {
+            updated.author = auth
+        }
+        if let backdrop = DynamicAPIMapper.resolveAssetURL(
+            JSONPathResolver.extractString(from: metaNode, path: "backdropURL|backdrop_url|thumb_url|poster_url"),
+            baseURL: cdnBase,
+            fallbackOrigin: url
+        ) {
+            updated.backdropURL = backdrop
+        }
+        let castList = JSONPathResolver.extractStringArray(from: metaNode, path: "cast|actor|actors|stars")
+        if !castList.isEmpty { updated.cast = castList }
+        let genreList = JSONPathResolver.extractStringArray(from: metaNode, path: "genres|category")
+        if !genreList.isEmpty { updated.genres = genreList }
+
+        // Resolve nested OPhim/KKPhim `episodes[0].server_data[]` or flat `episodes[]`/`chapters[]`
+        var resolvedEpisodes: [CatalogItem] = []
+        if let serverBlocks = (root["episodes"] ?? root["data"]?["item"]?["episodes"])?.array {
+            for block in serverBlocks {
+                let serverRows = block["server_data"]?.array ?? [block]
+                for (idx, row) in serverRows.enumerated() {
+                    let link = JSONPathResolver.extractString(from: row, path: "link_m3u8|streamURL|stream_url|m3u8|url|link_embed")
+                    let epTitle = JSONPathResolver.extractString(from: row, path: "name|title|filename") ?? "Tập \(idx + 1)"
+                    let pages = JSONPathResolver.extractStringArray(from: row, path: "pageURLs|pages|images")
+                        .compactMap { DynamicAPIMapper.resolveAssetURL($0, baseURL: cdnBase, fallbackOrigin: url) }
+                    guard (link?.isEmpty == false) || !pages.isEmpty else { continue }
+                    let epNum = JSONPathResolver.extractInt(from: row, path: "episode") ?? (idx + 1)
+                    resolvedEpisodes.append(CatalogItem(
+                        id: "\(work.id)-ep-\(epNum)-\(idx)",
+                        title: "\(updated.title) · \(epTitle)",
+                        subtitle: epTitle,
+                        kind: work.kind,
+                        symbol: work.kind.symbol,
+                        streamURL: DynamicAPIMapper.resolveAssetURL(link, baseURL: cfg.streamBaseURL, fallbackOrigin: url),
+                        coverURL: updated.coverURL,
+                        backdropURL: updated.backdropURL,
+                        synopsis: updated.synopsis,
+                        year: updated.year,
+                        status: updated.status,
+                        director: updated.director,
+                        author: updated.author,
+                        cast: updated.cast,
+                        genres: updated.genres,
+                        rating: updated.rating,
+                        tags: updated.tags,
+                        pageURLs: pages,
+                        seriesID: work.id,
+                        seriesTitle: updated.title,
+                        episode: epNum,
+                        episodeTotal: serverRows.count
+                    ))
+                }
+                if !resolvedEpisodes.isEmpty { break }
+            }
+        }
+        if !resolvedEpisodes.isEmpty {
+            updated.episodes = resolvedEpisodes
+        }
+        return updated
     }
 }

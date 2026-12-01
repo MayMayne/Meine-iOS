@@ -122,6 +122,8 @@ struct AppleMusicStageView: View {
                 HapticTap.selection()
                 onTapArtwork()
             }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("Mở lời bài hát")
 
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -240,7 +242,7 @@ struct SpotifyStageView: View {
                 } label: {
                     Image(systemName: isBookmarked ? "heart.fill" : "heart")
                         .font(.title3.weight(.semibold))
-                        .foregroundStyle(isBookmarked ? Color.green : stageInk.opacity(0.85))
+                        .foregroundStyle(isBookmarked ? accent : stageInk.opacity(0.85))
                         .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
@@ -364,6 +366,8 @@ struct VinylTurntableStageView: View {
                     HapticTap.selection()
                     onTapDisc()
                 }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("Hiện hoặc ẩn lời bài hát")
 
                 // Sleek animated metallic tonearm pivoting onto the record
                 tonearmView
@@ -482,7 +486,6 @@ struct LMPMinimalStageView: View {
     var title: String
     var subtitle: String
     var statusText: String?
-    var techBadges: [String]
     var currentLyric: String?
     var artwork: UIImage?
     var fallbackSymbol: String
@@ -496,8 +499,8 @@ struct LMPMinimalStageView: View {
 
     var body: some View {
         let hasLyricLine = (currentLyric?.isEmpty == false)
-        let heightBudget = hasLyricLine ? (availableHeight - 224) : (availableHeight - 156)
-        let artSize = min(max(min(availableWidth - 44, heightBudget), 140), 252)
+        let heightBudget = hasLyricLine ? (availableHeight - 196) : (availableHeight - 128)
+        let artSize = min(max(min(availableWidth - 44, heightBudget), 148), 268)
 
         VStack(spacing: 14) {
             Spacer(minLength: 4)
@@ -510,21 +513,6 @@ struct LMPMinimalStageView: View {
                 cornerRadius: 24
             )
             .shadow(color: (palette.first ?? accent).opacity(0.32), radius: 30, y: 12)
-
-            // Crisp Audiophile Tech Strip (e.g. FLAC · DSP TRỰC TIẾP · YRC)
-            if !techBadges.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(techBadges, id: \.self) { badge in
-                        Text(badge)
-                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(stageInk.opacity(0.88))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(stageInk.opacity(0.10), in: Capsule())
-                            .overlay(Capsule().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.6))
-                    }
-                }
-            }
 
             VStack(spacing: 5) {
                 Text(title)
@@ -582,6 +570,7 @@ struct EverPlayStudioStageView: View {
     var secondaryInk: Color
     var stageInverseInk: Color = Color(hex: "#0B111A")
     var accent: Color
+    var accentInk: Color = .white
     var reduceMotion: Bool
     var availableWidth: CGFloat
     var availableHeight: CGFloat = 520
@@ -630,7 +619,7 @@ struct EverPlayStudioStageView: View {
                                 )
                             )
                             .frame(maxWidth: .infinity, minHeight: 6, maxHeight: h)
-                            .animation(.easeOut(duration: 0.08), value: level)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: level)
                     }
                 }
                 .frame(height: 46)
@@ -679,10 +668,10 @@ struct EverPlayStudioStageView: View {
                     } label: {
                         Label("Cắt & Mix", systemImage: "scissors")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(accentInk)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
-                            .background(Color.orange.opacity(0.85), in: Capsule())
+                            .background(accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -854,12 +843,12 @@ struct AnimatedTemplateIconStrip: View {
                             HStack(spacing: 5) {
                                 Image(systemName: tpl.symbol)
                                     .font(.caption.weight(.semibold))
-                                    .symbolEffect(.bounce, value: isSelected)
+                                    .symbolEffect(.bounce, value: reduceMotion ? false : isSelected)
                                 if isSelected {
                                     Text(tpl.shortName)
                                         .font(.caption2.weight(.bold))
                                         .lineLimit(1)
-                                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.85)))
                                 }
                             }
                             .foregroundStyle(isSelected ? stageInverseInk : stageInk.opacity(0.76))
@@ -946,6 +935,8 @@ struct CDCrystalStageView: View {
                     HapticTap.selection()
                     onTapDisc()
                 }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("Mở lời bài hát")
             }
 
             VStack(spacing: 4) {
@@ -1098,7 +1089,7 @@ struct AirPodsSpatialStageView: View {
                             .frame(width: baseSize, height: baseSize)
                             .scaleEffect(pulse)
                             .opacity(isPlaying ? (0.85 - Double(ringIdx) * 0.22) : 0.22)
-                            .animation(.easeOut(duration: 0.12), value: energy)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: energy)
                     }
 
                     // Sculpted AirPods Pro Case + Floating Earpieces
@@ -1183,6 +1174,8 @@ struct AirPodsSpatialStageView: View {
                 HapticTap.selection()
                 onTapStage()
             }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("Mở lời bài hát")
 
             // Compact Now Playing Glass Medallion
             HStack(spacing: 12) {
@@ -1350,7 +1343,7 @@ struct MusicPlayerDAPStageView: View {
                         onOpenCustomize()
                     } label: {
                         Text("MENU")
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .font(.system(.caption2, design: .rounded).weight(.bold))
                             .foregroundStyle(Color(hex: "#475569"))
                             .frame(width: 56, height: 44)
                             .contentShape(Rectangle())
@@ -1582,6 +1575,8 @@ struct CassetteDeckStageView: View {
                 HapticTap.selection()
                 onTapTape()
             }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("Mở lời bài hát")
 
             VStack(spacing: 4) {
                 Text(title)
@@ -1726,7 +1721,7 @@ struct HiFiSpeakerStageView: View {
                                 .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
                         }
                         .scaleEffect(coneScale)
-                        .animation(.easeOut(duration: 0.07), value: coneScale)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: coneScale)
                     }
                 }
                 .padding(.vertical, 18)
@@ -1749,6 +1744,8 @@ struct HiFiSpeakerStageView: View {
                 HapticTap.selection()
                 onTapSpeaker()
             }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("Mở lời bài hát")
 
             HStack(spacing: 12) {
                 PlayerCoverArtView(

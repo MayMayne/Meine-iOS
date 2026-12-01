@@ -824,12 +824,12 @@ final class MovieSubtitleTranslator {
             lastError = "Chưa có phụ đề để dịch. Hãy nạp file .srt / .ass / .vtt trước."
             return
         }
-        if config.provider.isTTSOnly {
-            lastError = "Nhà cung cấp hiện tại chỉ hỗ trợ đọc giọng nói (TTS). Vào Cài đặt → AI & Providers để chọn AI dịch văn bản."
+        if AIModelCapability.classify(modelID: config.model, providerKind: config.provider) == .speech {
+            lastError = "Model hiện tại là model giọng nói (TTS). Vui lòng chọn một model văn bản trong AI & Providers để dịch phụ đề."
             return
         }
         if !config.provider.isLocal && config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lastError = "Chưa cấu hình API Key AI. Vào Cài đặt → AI & Providers để nhập key."
+            lastError = "Chưa có khóa xác thực AI. Vào Cài đặt → AI & Providers để đăng nhập."
             return
         }
         if isTranslating { return }

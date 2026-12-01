@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import CoreImage
 import MediaPlayer
+import Observation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -112,7 +113,7 @@ struct CinemaPlayerView: View {
     @State private var suppressPlayTap = false
 
     private let hudObsidian = Color(hex: "#0D1018")
-    private let hudCyan = Color(hex: "#7DD3FC")
+    private var hudCyan: Color { Color(hex: app.theme.darkFilledAccentHex) }
 
     init(sourceID: SourceID, item: CatalogItem) {
         self.sourceID = sourceID
@@ -261,7 +262,7 @@ struct CinemaPlayerView: View {
                 Text(activeItem.title)
                     .font(.headline)
                     .multilineTextAlignment(.center)
-                Text("Chưa gắn luồng phát video. Nạp nguồn JSON hoặc thư mục cục bộ để xem.")
+                Text("Chưa có nguồn phát video.")
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.62))
                     .multilineTextAlignment(.center)
@@ -469,7 +470,7 @@ struct CinemaPlayerView: View {
                 if let undo = skipUndoContext {
                     HStack(spacing: 10) {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Color(hex: "#4ADE80"))
+                            .foregroundStyle(app.theme.successColor)
                         Text(undo.label)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
@@ -683,25 +684,17 @@ struct CinemaPlayerView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if host.usingVLC {
-                        Text("FFmpeg")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(app.theme.filledAccentColor, in: Capsule())
-                    }
                     if hlsAdBlockedStats.segments > 0 {
                         Image(systemName: "shield.checkmark.fill")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(Color(hex: "#4ADE80"))
+                            .foregroundStyle(app.theme.successColor)
                             .padding(.leading, 4)
-                            .accessibilityLabel("Đã chặn \(hlsAdBlockedStats.segments) đoạn quảng cáo")
+                            .accessibilityLabel("Đã chặn \(hlsAdBlockedStats.segments) quảng cáo")
                     }
                     Spacer(minLength: 6)
                     IconButton(
                         systemName: "sparkles",
-                        tooltip: "AI Dịch phụ đề phim",
+                        tooltip: "AI Dịch phụ đề",
                         isActive: subtitleTranslator.isTranslating || subtitleTranslator.translatedCount > 0,
                         hierarchical: false,
                         activeColor: hudCyan
@@ -711,31 +704,31 @@ struct CinemaPlayerView: View {
                     }
                     IconButton(
                         systemName: "camera.filters",
-                        tooltip: "Preset màu phim",
+                        tooltip: "Bộ lọc màu",
                         isActive: !effectiveColorPreset.isNeutral,
                         hierarchical: false,
                         activeColor: hudCyan
                     ) {
                         openColorStudio()
                     }
-                    IconButton(systemName: "captions.bubble", tooltip: "Phụ đề & Đạn mạc", hierarchical: false, activeColor: hudCyan) {
+                    IconButton(systemName: "captions.bubble", tooltip: "Phụ đề", hierarchical: false, activeColor: hudCyan) {
                         presentModal(.captions)
                     }
                     IconButton(systemName: aspectMode.symbol, tooltip: aspectMode.title, hierarchical: false, activeColor: hudCyan) {
                         cycleAspectMode()
                     }
                     if wideChrome {
-                        IconButton(systemName: "rotate.right", tooltip: landscapeLocked ? "Mở khóa hướng xoay" : "Khóa xoay ngang", isActive: landscapeLocked, hierarchical: false, activeColor: hudCyan) {
+                        IconButton(systemName: "rotate.right", tooltip: landscapeLocked ? "Mở xoay" : "Khóa ngang", isActive: landscapeLocked, hierarchical: false, activeColor: hudCyan) {
                             toggleLandscapeLock()
                         }
-                        CinemaAirPlayButton()
+                        CinemaAirPlayButton(activeTint: UIColor(hudCyan))
                             .frame(width: 44, height: 44)
-                            .accessibilityLabel("AirPlay xuất TV")
-                        IconButton(systemName: pipWanted ? "pip.exit" : "pip.enter", tooltip: "Hình trong hình (PiP)", isActive: pipWanted, hierarchical: false, activeColor: hudCyan) {
+                            .accessibilityLabel("AirPlay")
+                        IconButton(systemName: pipWanted ? "pip.exit" : "pip.enter", tooltip: "Hình trong hình", isActive: pipWanted, hierarchical: false, activeColor: hudCyan) {
                             togglePiP()
                         }
                     }
-                    IconButton(systemName: "ellipsis.circle", tooltip: "Âm thanh, Cắt Intro/Outro, Chặn QC & Giải mã", hierarchical: false, activeColor: hudCyan) {
+                    IconButton(systemName: "ellipsis.circle", tooltip: "Tùy chọn", hierarchical: false, activeColor: hudCyan) {
                         presentModal(.options)
                     }
                 }
@@ -892,11 +885,11 @@ struct CinemaPlayerView: View {
         .shadow(color: .black.opacity(0.50), radius: 16, y: 6)
     }
 
-    // MARK: - In-Context Drawer 1: Subtitles, Box Styling, OpenSubtitles & Danmaku
+    // MARK: - In-Context Drawer 1: Subtitles, Box Styling, OpenSubtitles & Floating Comments
 
     private var captionDrawer: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Phụ đề mềm & Đạn mạc")
+            Text("Phụ đề")
                 .font(.headline)
 
             // AI Movie Subtitle Translation Card
@@ -905,14 +898,14 @@ struct CinemaPlayerView: View {
                     Image(systemName: "sparkles")
                         .foregroundStyle(app.theme.filledAccentColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("AI Dịch phụ đề phim dài")
+                        Text("AI Dịch phụ đề")
                             .font(.subheadline.weight(.semibold))
                         Text(
                             activeCues.isEmpty
-                            ? "Nạp tệp .srt / .ass / .vtt để AI dịch giữ trọn bối cảnh phim"
+                            ? "Chưa có phụ đề"
                             : (subtitleTranslator.translatedCount > 0
-                               ? "Đã dịch \(subtitleTranslator.translatedCount)/\(activeCues.count) câu (\(subtitleTranslator.targetLanguage.title))"
-                               : "Sẵn sàng dịch \(activeCues.count) câu — tự chia lô & lưu tiến độ")
+                               ? "Đã dịch \(subtitleTranslator.translatedCount)/\(activeCues.count) câu"
+                               : "\(activeCues.count) câu sẵn sàng")
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -921,7 +914,7 @@ struct CinemaPlayerView: View {
                 }
 
                 if !activeCues.isEmpty {
-                    Picker("Hiển thị phụ đề", selection: $subtitleDisplayMode) {
+                    Picker("Hiển thị", selection: $subtitleDisplayMode) {
                         ForEach(SubtitleDisplayMode.allCases) { m in
                             Text(m.title).tag(m)
                         }
@@ -936,39 +929,40 @@ struct CinemaPlayerView: View {
                 } label: {
                     Label(
                         subtitleTranslator.isTranslating
-                        ? "Xem tiến độ dịch (\(subtitleTranslator.translatedCount)/\(activeCues.count))"
+                        ? "Tiến độ (\(subtitleTranslator.translatedCount)/\(activeCues.count))"
                         : (subtitleTranslator.translatedCount > 0 && !subtitleTranslator.isComplete
-                           ? "Tiếp tục dịch AI & Chỉnh bối cảnh"
-                           : "Mở AI Dịch phụ đề & Bối cảnh phim"),
+                           ? "Tiếp tục dịch AI"
+                           : "Dịch phụ đề AI"),
                         systemImage: "sparkles"
                     )
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(app.theme.filledAccentInkColor)
+                    .lineLimit(1)
                     .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(app.theme.filledAccentColor)
             }
             .padding(14)
-            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Cỡ chữ phụ đề")
+                    Text("Cỡ chữ")
                     Spacer()
                     Text("\(Int(cueFontSize)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Slider(value: $cueFontSize, in: 12...36, step: 1).tint(app.theme.filledAccentColor)
 
                 HStack {
-                    Text("Độ đậm nhạt chữ phụ đề")
+                    Text("Độ đậm chữ")
                     Spacer()
                     Text("\(Int(cueInkOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Slider(value: $cueInkOpacity, in: 0.3...1.0).tint(app.theme.filledAccentColor)
 
                 HStack {
-                    Text("Độ mờ hộp nền phụ đề (Box Opacity)")
+                    Text("Nền phụ đề")
                     Spacer()
                     Text("\(Int(cueBoxOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -977,7 +971,7 @@ struct CinemaPlayerView: View {
 
             HStack(spacing: 16) {
                 ColorPicker("Màu chữ", selection: $cueInk, supportsOpacity: false)
-                ColorPicker("Màu hộp nền", selection: $cueBox, supportsOpacity: false)
+                ColorPicker("Màu nền", selection: $cueBox, supportsOpacity: false)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -996,8 +990,11 @@ struct CinemaPlayerView: View {
                     openSubQuery = activeItem.title
                     presentModal(.openSubtitles)
                 } label: {
-                    Label("Tìm OpenSubtitles", systemImage: "text.magnifyingglass")
+                    Label("OpenSubtitles", systemImage: "text.magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.filledAccentInkColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
@@ -1006,19 +1003,22 @@ struct CinemaPlayerView: View {
                 Button {
                     presentModal(.subtitleFilePicker)
                 } label: {
-                    Label("Nạp .srt/.ass", systemImage: "doc")
+                    Label("Nạp tệp", systemImage: "doc")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                         .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
+                .tint(app.theme.filledAccentColor)
             }
 
             Divider()
 
-            Toggle("Bình luận bay (Đạn mạc / Danmaku)", isOn: $danmakuOn)
+            Toggle("Bình luận bay", isOn: $danmakuOn)
                 .tint(app.theme.filledAccentColor)
             if danmakuOn {
                 HStack(spacing: 8) {
-                    TextField("Gửi bình luận bay…", text: $danmakuDraft)
+                    TextField("Viết bình luận…", text: $danmakuDraft)
                         .textFieldStyle(.roundedBorder)
                     Button {
                         let clean = danmakuDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1036,13 +1036,13 @@ struct CinemaPlayerView: View {
                     .frame(minHeight: 44)
                 }
                 HStack {
-                    Text("Tốc độ bay")
+                    Text("Tốc độ")
                     Spacer()
                     Text(String(format: "%.1fx", danmakuSpeed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Slider(value: $danmakuSpeed, in: 0.4...2.4).tint(app.theme.filledAccentColor)
                 HStack {
-                    Text("Độ mờ đạn mạc")
+                    Text("Độ mờ")
                     Spacer()
                     Text("\(Int(danmakuOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -1058,50 +1058,57 @@ struct CinemaPlayerView: View {
             cueFontChoice = id
         } label: {
             Text(title)
-                .font(.caption.weight(selected ? .semibold : .regular))
+                .font(.caption.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                .lineLimit(1)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .frame(minHeight: 44)
-                .background(selected ? app.theme.primaryColor.opacity(0.30) : Color.secondary.opacity(0.18), in: Capsule())
+                .background(selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - In-Context Drawer 2: Cinema Audio Modes, Intro/Outro Cut, In-Stream Ad Blocker, Decoder & Timer
+    // MARK: - In-Context Drawer 2: Audio, Intro/Outro, Ad Filter, Playback & Sleep Timer
 
     private var optionsDrawer: some View {
         let dlStatus = app.downloads.status(sourceID: sourceID, itemID: activeItem.id)
         let markers = activeSkipMarkers
-        let isSeries = !(activeItem.seriesID ?? "").isEmpty
 
         return VStack(alignment: .leading, spacing: 18) {
-            Text("Âm thanh, Intro/Outro & Tùy chọn phát")
+            Text("Tùy chọn")
                 .font(.headline)
 
-            // 1. Quick display, cast & offline download actions (accessible on both portrait & landscape)
+            // 1. Quick display, cast & offline download actions
             HStack(spacing: 10) {
                 Button {
                     toggleLandscapeLock()
                 } label: {
                     Label(landscapeLocked ? "Mở xoay" : "Khóa ngang", systemImage: "rotate.right")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
+                .tint(app.theme.filledAccentColor)
 
                 Button {
                     togglePiP()
                 } label: {
                     Label(pipWanted ? "Tắt PiP" : "PiP", systemImage: pipWanted ? "pip.exit" : "pip.enter")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
+                .tint(app.theme.filledAccentColor)
 
-                CinemaAirPlayButton(tint: UIColor.label)
+                CinemaAirPlayButton(tint: UIColor.label, activeTint: UIColor(app.theme.filledAccentColor))
                     .frame(width: 44, height: 44)
-                    .background(Color.secondary.opacity(0.14), in: Circle())
-                    .accessibilityLabel("AirPlay xuất TV")
+                    .background(app.theme.chipUnselectedFill, in: Circle())
+                    .accessibilityLabel("AirPlay")
             }
 
             if activeItem.streamURL != nil {
@@ -1109,10 +1116,10 @@ struct CinemaPlayerView: View {
                     HapticTap.light()
                     switch dlStatus {
                     case .completed:
-                        app.showHUD("Đã lưu offline trong Thư viện")
+                        app.showHUD("Đã lưu offline")
                     case .downloading:
                         app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: activeItem.id))
-                        app.showHUD("Đã huỷ tải")
+                        app.showHUD("Đã hủy tải")
                     case .idle, .failed:
                         app.downloads.download(sourceID: sourceID, item: activeItem) { app.showHUD($0) }
                     }
@@ -1121,38 +1128,30 @@ struct CinemaPlayerView: View {
                         switch dlStatus {
                         case .downloading(let p):
                             DownloadProgressRing(progress: p, tint: app.theme.filledAccentColor, size: 18, lineWidth: 2.2)
-                            Text("Đang tải offline (\(Int((p * 100).rounded()))%) — Chạm để huỷ")
+                            Text("Đang tải (\(Int((p * 100).rounded()))%)")
                         case .completed:
-                            Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color(hex: "#4ADE80"))
-                            Text("Đã tải xem offline")
+                            Image(systemName: "arrow.down.circle.fill").foregroundStyle(app.theme.successColor)
+                            Text("Đã tải offline")
                         case .idle, .failed:
                             Image(systemName: "arrow.down.circle")
-                            Text("Tải phim xem offline")
+                            Text("Tải xem offline")
                         }
                     }
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
-                .tint(dlStatus == .completed ? Color(hex: "#4ADE80") : app.theme.filledAccentColor)
+                .tint(dlStatus == .completed ? app.theme.successColor : app.theme.filledAccentColor)
             }
 
             Divider()
 
-            // 2. Cinema Audio Modes (Real-Time 8ch Spatial/Dolby DSP + Night DRC + VLCKit 10-Band EQ + 200% Safe Boost)
+            // 2. Cinema Audio Modes
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label("Âm thanh Không gian & Dolby", systemImage: "dot.radiowaves.left.and.right")
+                    Label("Âm thanh", systemImage: "dot.radiowaves.left.and.right")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    if let badge = app.cinemaAudioMode.badge {
-                        Text(badge)
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(app.theme.filledAccentColor, in: Capsule())
-                    }
                     Text(app.cinemaAudioMode.title)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(app.theme.filledAccentColor)
@@ -1167,35 +1166,26 @@ struct CinemaPlayerView: View {
                                 app.cinemaAudioMode = mode
                                 app.persistSoon()
                                 host.configureAudioDSP(mode: mode, volumeBoost: app.cinemaVolumeBoost)
-                                app.showHUD("Âm thanh phim: \(mode.title)")
+                                app.showHUD("Âm thanh: \(mode.title)")
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: mode.symbol)
                                         .font(.caption.weight(.semibold))
                                     Text(mode.title)
                                         .font(.caption.weight(selected ? .bold : .medium))
+                                        .lineLimit(1)
                                 }
-                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                 .padding(.horizontal, 13)
                                 .frame(minHeight: 44)
                                 .background(
-                                    selected ? app.theme.filledAccentColor : Color.secondary.opacity(0.16),
+                                    selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                                     in: Capsule()
                                 )
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                }
-
-                Text(app.cinemaAudioMode.detail)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
-                if !host.usingVLC && !host.hasLiveAudioTap && (app.cinemaAudioMode != .standard || app.cinemaVolumeBoost > 1.02) {
-                    Text("Luồng HLS trên VideoToolbox đang bật âm thanh đa kênh AVAudioSession; chuyển sang VLC / FFmpeg bên dưới để dùng đầy đủ EQ 10 băng + khuếch đại 200% cho HLS.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
 
                 // Quick Color Grading Studio Entry
@@ -1206,28 +1196,26 @@ struct CinemaPlayerView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "camera.filters")
                             .foregroundStyle(app.theme.filledAccentColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Preset màu phim & Tự sáng tạo LUT")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text("Đang dùng: \(effectiveColorPreset.name)\(app.hasAttachedColorPreset(forSeriesKey: activeSeriesKey) ? " (gắn riêng phim này)" : "")")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("Bộ lọc màu")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(app.theme.inkColor)
                         Spacer()
+                        Text(effectiveColorPreset.name)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .frame(minHeight: 48)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .frame(minHeight: 46)
+                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                 }
                 .buttonStyle(.plain)
 
                 HStack {
-                    Text("Tăng âm lượng phim (Limiter chống rè)")
+                    Text("Khuếch đại âm lượng")
                         .font(.caption.weight(.medium))
                     Spacer()
                     Text("\(Int((app.cinemaVolumeBoost * 100).rounded()))%")
@@ -1253,16 +1241,16 @@ struct CinemaPlayerView: View {
 
             Divider()
 
-            // 3. Per-Series Custom Intro / Outro Cut Markers (Applies Automatically to All Future Episodes!)
+            // 3. Per-Series Custom Intro / Outro Markers
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label(isSeries ? "Cắt Intro / Outro cho cả bộ phim" : "Đánh dấu Intro / Outro", systemImage: "scissors")
+                    Label("Intro & Outro", systemImage: "scissors")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     if markers != nil {
                         Text("Đã lưu")
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color(hex: "#4ADE80"))
+                            .foregroundStyle(app.theme.successColor)
                     }
                 }
 
@@ -1270,24 +1258,20 @@ struct CinemaPlayerView: View {
                     HStack(spacing: 10) {
                         if let end = m.introEnd {
                             let start = m.introStart ?? 0
-                            Label("Intro: \(TimeCodes.format(start)) → \(TimeCodes.format(end))", systemImage: "forward.fill")
+                            Label("Intro \(TimeCodes.format(start))–\(TimeCodes.format(end))", systemImage: "forward.fill")
                                 .font(.caption2.monospacedDigit().weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color.secondary.opacity(0.16), in: Capsule())
+                                .background(app.theme.chipUnselectedFill, in: Capsule())
                         }
                         if let outro = m.outroOffsetFromEnd {
-                            Label("Outro: \(TimeCodes.format(outro)) cuối", systemImage: "forward.end.fill")
+                            Label("Outro -\(TimeCodes.format(outro))", systemImage: "forward.end.fill")
                                 .font(.caption2.monospacedDigit().weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color.secondary.opacity(0.16), in: Capsule())
+                                .background(app.theme.chipUnselectedFill, in: Capsule())
                         }
                     }
-                } else {
-                    Text("Tua đến đúng giây bắt đầu/kết thúc Intro hoặc Outro rồi chạm để tự áp dụng cho mọi tập tiếp theo.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
 
                 HStack(spacing: 8) {
@@ -1296,19 +1280,20 @@ struct CinemaPlayerView: View {
                         captureIntroStart()
                     } label: {
                         VStack(spacing: 2) {
-                            Text("Đầu Intro").font(.caption2.weight(.semibold))
+                            Text("Đầu Intro").font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.82)
                             Text(TimeCodes.format(seconds)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
+                    .tint(app.theme.filledAccentColor)
 
                     Button {
                         HapticTap.medium()
                         captureIntroEnd()
                     } label: {
                         VStack(spacing: 2) {
-                            Text("Hết Intro").font(.caption2.weight(.bold))
+                            Text("Hết Intro").font(.caption2.weight(.bold)).lineLimit(1).minimumScaleFactor(0.82)
                             Text(TimeCodes.format(seconds)).font(.caption2.monospacedDigit()).opacity(0.85)
                         }
                         .foregroundStyle(app.theme.filledAccentInkColor)
@@ -1322,7 +1307,7 @@ struct CinemaPlayerView: View {
                         captureOutroStart()
                     } label: {
                         VStack(spacing: 2) {
-                            Text("Đầu Outro").font(.caption2.weight(.semibold))
+                            Text("Đầu Outro").font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.82)
                             Text(length > seconds ? "-\(TimeCodes.format(max(0, length - seconds)))" : TimeCodes.format(seconds))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
@@ -1330,9 +1315,10 @@ struct CinemaPlayerView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
+                    .tint(app.theme.filledAccentColor)
                 }
 
-                Toggle("Tự bỏ qua Intro mượt mà (đếm ngược 3s)", isOn: Binding(
+                Toggle("Tự bỏ qua Intro", isOn: Binding(
                     get: { activeSkipMarkers?.autoSkipIntro ?? true },
                     set: { enabled in
                         var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
@@ -1342,7 +1328,7 @@ struct CinemaPlayerView: View {
                 ))
                 .tint(app.theme.filledAccentColor)
 
-                Toggle("Tự chuyển tập khi vào Outro (5s)", isOn: Binding(
+                Toggle("Tự chuyển tập khi hết phim", isOn: Binding(
                     get: { activeSkipMarkers?.autoNextOnOutro ?? true },
                     set: { enabled in
                         var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
@@ -1358,9 +1344,9 @@ struct CinemaPlayerView: View {
                         app.clearSkipMarkers(for: seriesSkipKey)
                         introCountdownRemaining = nil
                         outroCountdownRemaining = nil
-                        app.showHUD("Đã xóa mốc cắt Intro / Outro")
+                        app.showHUD("Đã xóa mốc Intro / Outro")
                     } label: {
-                        Label("Xóa mốc Intro / Outro của bộ này", systemImage: "trash")
+                        Label("Xóa mốc", systemImage: "trash")
                             .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
@@ -1370,20 +1356,20 @@ struct CinemaPlayerView: View {
 
             Divider()
 
-            // 4. Optimized 2-Tier In-Stream Ad Blocker + Banner Edge Matte Mask
+            // 4. In-Stream Ad Blocker & Banner Mask
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label("Chặn quảng cáo In-Stream & Banner", systemImage: "shield.lefthalf.filled")
+                    Label("Chặn quảng cáo", systemImage: "shield.lefthalf.filled")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     if hlsAdBlockedStats.segments > 0 {
-                        Text("-\(hlsAdBlockedStats.segments) đoạn (~\(Int(hlsAdBlockedStats.seconds))s)")
+                        Text("-\(hlsAdBlockedStats.segments) đoạn")
                             .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(Color(hex: "#4ADE80"))
+                            .foregroundStyle(app.theme.successColor)
                     }
                 }
 
-                Toggle("Tầng 1: Lọc QC luồng HLS (.m3u8 Proxy)", isOn: Binding(
+                Toggle("Lọc quảng cáo luồng phát", isOn: Binding(
                     get: { app.cinemaHLSAdBlockEnabled },
                     set: { val in
                         app.cinemaHLSAdBlockEnabled = val
@@ -1395,7 +1381,7 @@ struct CinemaPlayerView: View {
                 ))
                 .tint(app.theme.filledAccentColor)
 
-                Toggle("Tầng 2: Quét QC chèn cứng (OCR Lookahead an toàn)", isOn: Binding(
+                Toggle("Quét quảng cáo trong video", isOn: Binding(
                     get: { app.cinemaBurnInAdDetectEnabled },
                     set: { val in
                         app.cinemaBurnInAdDetectEnabled = val
@@ -1404,12 +1390,8 @@ struct CinemaPlayerView: View {
                 ))
                 .tint(app.theme.filledAccentColor)
 
-                Text("Chỉ quét vùng giữa khung hình (bỏ qua 18% viền banner trên/dưới & lúc có phụ đề) và kiểm tra trước +15s/+30s/+45s để tuyệt đối không tua lặp khi dính banner chữ cố định.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
                 if app.cinemaBurnInAdDetectEnabled {
-                    Toggle("Tự tua mượt khi xác nhận QC chèn cứng", isOn: Binding(
+                    Toggle("Tự bỏ qua quảng cáo", isOn: Binding(
                         get: { app.cinemaBurnInAutoSkip },
                         set: { val in
                             app.cinemaBurnInAutoSkip = val
@@ -1419,7 +1401,7 @@ struct CinemaPlayerView: View {
                     .tint(app.theme.filledAccentColor)
 
                     HStack(spacing: 8) {
-                        TextField("Thêm từ khóa QC (VD: abc88.vip)…", text: $customAdKeywordDraft)
+                        TextField("Thêm từ khóa chặn…", text: $customAdKeywordDraft)
                             .textFieldStyle(.roundedBorder)
                         Button {
                             let clean = customAdKeywordDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1427,7 +1409,7 @@ struct CinemaPlayerView: View {
                                 app.cinemaCustomAdKeywords.append(clean)
                                 app.persistSoon()
                                 customAdKeywordDraft = ""
-                                app.showHUD("Đã thêm từ khóa lọc QC: \(clean)")
+                                app.showHUD("Đã thêm: \(clean)")
                             }
                         } label: {
                             Image(systemName: "plus.circle.fill")
@@ -1454,7 +1436,7 @@ struct CinemaPlayerView: View {
                                         }
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 8)
-                                        .background(Color.secondary.opacity(0.18), in: Capsule())
+                                        .background(app.theme.chipUnselectedFill, in: Capsule())
                                         .frame(minHeight: 44)
                                         .contentShape(Rectangle())
                                     }
@@ -1467,7 +1449,7 @@ struct CinemaPlayerView: View {
                 }
 
                 HStack {
-                    Text("Che viền banner quảng cáo (Matte Mask)")
+                    Text("Che viền quảng cáo")
                         .font(.caption.weight(.medium))
                     Spacer()
                     Text(app.cinemaBannerMaskFraction <= 0.005 ? "Tắt" : "\(Int((app.cinemaBannerMaskFraction * 100).rounded()))%")
@@ -1490,11 +1472,11 @@ struct CinemaPlayerView: View {
 
             Divider()
 
-            // 5. Decoder Engine & Playback Speed
+            // 5. Decoder & Playback Speed
             VStack(alignment: .leading, spacing: 8) {
-                Text("Bộ giải mã VideoToolbox / FFmpeg (VLCKit 4)")
+                Text("Trình phát")
                     .font(.subheadline.weight(.semibold))
-                Picker("Động cơ", selection: $engineMode) {
+                Picker("Trình phát", selection: $engineMode) {
                     ForEach(CinemaEngineMode.allCases) { m in
                         Text(m.title).tag(m)
                     }
@@ -1510,25 +1492,30 @@ struct CinemaPlayerView: View {
                     .font(.subheadline.weight(.semibold))
                 HStack(spacing: 8) {
                     ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
-                        Button(String(format: "%.2gx", rate)) {
+                        let active = playbackRate == rate
+                        Button {
                             HapticTap.selection()
                             playbackRate = rate
                             host.setRate(rate)
+                        } label: {
+                            Text(String(format: "%.2gx", rate))
+                                .font(.caption.weight(active ? .bold : .medium))
+                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                         }
-                        .buttonStyle(.bordered)
-                        .tint(playbackRate == rate ? app.theme.filledAccentColor : .secondary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .buttonStyle(.plain)
                     }
                 }
             }
 
-            Toggle("Bật gợi ý bỏ qua Intro / chuyển tập Outro", isOn: $smartSkipEnabled)
+            Toggle("Gợi ý bỏ qua Intro / Outro", isOn: $smartSkipEnabled)
                 .tint(app.theme.filledAccentColor)
 
             Divider()
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("Hẹn giờ tắt phim (Smart Sleep Timer)")
+                Text("Hẹn giờ tắt")
                     .font(.subheadline.weight(.semibold))
                 HStack(spacing: 8) {
                     ForEach([15, 30, 45, 60], id: \.self) { mins in
@@ -1539,13 +1526,14 @@ struct CinemaPlayerView: View {
                                 fadeStarted: nil
                             )
                             activeModal = nil
-                            app.showHUD("Hẹn tắt sau \(mins) phút (fade-out 60s)")
+                            app.showHUD("Hẹn tắt sau \(mins) phút")
                         }
                         .buttonStyle(.bordered)
+                        .tint(app.theme.filledAccentColor)
                         .frame(maxWidth: .infinity, minHeight: 44)
                     }
                 }
-                Toggle("Tự dừng khi hết tập phim này", isOn: $sleepEndOfEpisode)
+                Toggle("Dừng khi hết tập", isOn: $sleepEndOfEpisode)
                     .tint(app.theme.filledAccentColor)
             }
         }
@@ -1600,7 +1588,7 @@ struct CinemaPlayerView: View {
                 Button {
                     pasteSubtitles()
                 } label: {
-                    Label("Dán phụ đề từ Clipboard", systemImage: "doc.on.clipboard")
+                    Label("Dán phụ đề từ bộ nhớ tạm", systemImage: "doc.on.clipboard")
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
@@ -1633,23 +1621,26 @@ struct CinemaPlayerView: View {
                     // 1. Progress & Resume Controls Card
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Label("Tiến độ dịch phim", systemImage: "sparkles")
+                            Label("Tiến độ dịch", systemImage: "sparkles")
                                 .font(.headline)
                             Spacer()
-                            Text("\(subtitleTranslator.translatedCount) / \(cuesList.count) câu")
+                            Text("\(subtitleTranslator.translatedCount) / \(cuesList.count)")
                                 .font(.caption.monospacedDigit().weight(.bold))
                                 .foregroundStyle(app.theme.filledAccentColor)
                         }
 
                         if cuesList.isEmpty {
-                            Text("Chưa có phụ đề nào được nạp cho phim này. Hãy nạp tệp .srt / .ass / .vtt hoặc tải từ OpenSubtitles trước.")
+                            Text("Chưa có phụ đề.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 10) {
                                 Button {
                                     presentModal(.subtitleFilePicker)
                                 } label: {
-                                    Label("Nạp .srt/.ass", systemImage: "doc.badge.plus")
+                                    Label("Nạp tệp", systemImage: "doc.badge.plus")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentInkColor)
+                                        .lineLimit(1)
                                         .frame(maxWidth: .infinity, minHeight: 44)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1660,9 +1651,13 @@ struct CinemaPlayerView: View {
                                     presentModal(.openSubtitles)
                                 } label: {
                                     Label("OpenSubtitles", systemImage: "text.magnifyingglass")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
                                         .frame(maxWidth: .infinity, minHeight: 44)
                                 }
                                 .buttonStyle(.bordered)
+                                .tint(app.theme.filledAccentColor)
                             }
                         } else {
                             ProgressView(value: subtitleTranslator.progressFraction)
@@ -1677,14 +1672,14 @@ struct CinemaPlayerView: View {
                             if let err = subtitleTranslator.lastError, !err.isEmpty {
                                 HStack(alignment: .top, spacing: 8) {
                                     Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(app.theme.warningColor)
                                     Text(err)
                                         .font(.caption)
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(app.theme.inkColor)
                                 }
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .background(app.theme.warningColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                             }
 
                             HStack(spacing: 10) {
@@ -1693,12 +1688,13 @@ struct CinemaPlayerView: View {
                                         HapticTap.light()
                                         subtitleTranslator.pause()
                                     } label: {
-                                        Label("Tạm dừng (đã lưu)", systemImage: "pause.fill")
+                                        Label("Tạm dừng", systemImage: "pause.fill")
                                             .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(app.theme.warningInkColor)
                                             .frame(maxWidth: .infinity, minHeight: 46)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .tint(.orange)
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(app.theme.warningColor)
                                 } else {
                                     Button {
                                         HapticTap.medium()
@@ -1713,12 +1709,13 @@ struct CinemaPlayerView: View {
                                             subtitleTranslator.isComplete
                                             ? "Đã dịch đủ \(cuesList.count) câu"
                                             : (subtitleTranslator.translatedCount > 0
-                                               ? "Tiếp tục dịch (còn \(subtitleTranslator.remainingCount) câu)"
-                                               : "Bắt đầu dịch toàn bộ phim"),
+                                               ? "Tiếp tục (\(subtitleTranslator.remainingCount) câu)"
+                                               : "Bắt đầu dịch"),
                                             systemImage: subtitleTranslator.translatedCount > 0 ? "play.fill" : "sparkles"
                                         )
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(app.theme.filledAccentInkColor)
+                                        .lineLimit(1)
                                         .frame(maxWidth: .infinity, minHeight: 46)
                                     }
                                     .buttonStyle(.borderedProminent)
@@ -1727,7 +1724,7 @@ struct CinemaPlayerView: View {
                                 }
                             }
 
-                            Picker("Chế độ hiển thị", selection: $subtitleDisplayMode) {
+                            Picker("Hiển thị", selection: $subtitleDisplayMode) {
                                 ForEach(SubtitleDisplayMode.allCases) { mode in
                                     Text(mode.title).tag(mode)
                                 }
@@ -1736,11 +1733,11 @@ struct CinemaPlayerView: View {
                         }
                     }
                     .padding(16)
-                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
 
-                    // 2. Target Language & Film Genre Presets
+                    // 2. Target Language & Concise 1-Line Film Genre Chips
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Ngôn ngữ đích")
+                        Text("Ngôn ngữ")
                             .font(.subheadline.weight(.semibold))
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -1752,11 +1749,12 @@ struct CinemaPlayerView: View {
                                     } label: {
                                         Text(lang.title)
                                             .font(.caption.weight(active ? .bold : .medium))
-                                            .foregroundStyle(active ? app.theme.filledAccentInkColor : .primary)
+                                            .lineLimit(1)
+                                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                             .padding(.horizontal, 14)
                                             .frame(minHeight: 44)
                                             .background(
-                                                active ? app.theme.filledAccentColor : Color.secondary.opacity(0.16),
+                                                active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                                                 in: Capsule()
                                             )
                                     }
@@ -1765,38 +1763,32 @@ struct CinemaPlayerView: View {
                             }
                         }
 
-                        Text("Thể loại phim (Khóa văn phong & xưng hô)")
+                        Text("Thể loại")
                             .font(.subheadline.weight(.semibold))
                             .padding(.top, 4)
 
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 10) {
+                            HStack(spacing: 8) {
                                 ForEach(FilmGenreLibrary.all) { genre in
                                     let selected = subtitleTranslator.selectedGenreID == genre.id
                                     Button {
                                         HapticTap.selection()
                                         subtitleTranslator.selectGenre(genre.id)
                                     } label: {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            HStack(spacing: 6) {
-                                                Image(systemName: genre.symbol)
-                                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
-                                                Text(genre.name)
-                                                    .font(.caption.weight(.bold))
-                                                    .lineLimit(1)
-                                            }
-                                            Text(genre.summary)
-                                                .font(.caption2)
-                                                .opacity(selected ? 0.90 : 0.72)
-                                                .lineLimit(2)
-                                                .multilineTextAlignment(.leading)
+                                        HStack(spacing: 6) {
+                                            Image(systemName: genre.symbol)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                                            Text(genre.name)
+                                                .font(.caption.weight(selected ? .bold : .medium))
+                                                .lineLimit(1)
                                         }
-                                        .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
-                                        .padding(12)
-                                        .frame(width: 196, alignment: .leading)
+                                        .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 44)
                                         .background(
-                                            selected ? app.theme.filledAccentColor : Color.secondary.opacity(0.14),
-                                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                            in: Capsule()
                                         )
                                     }
                                     .buttonStyle(.plain)
@@ -1805,15 +1797,15 @@ struct CinemaPlayerView: View {
                         }
                     }
 
-                    // 2B. Live Translation Error Log (Bảng lỗi phiên dịch & 1 chạm dịch lại)
+                    // 2B. Live Translation Error Log
                     if !subtitleTranslator.errorLog.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Label("Bảng lỗi phiên dịch (\(subtitleTranslator.errorLog.count))", systemImage: "exclamationmark.triangle.fill")
+                                Label("Lỗi dịch (\(subtitleTranslator.errorLog.count))", systemImage: "exclamationmark.triangle.fill")
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(app.theme.warningColor)
                                 Spacer()
-                                Button("Xóa nhật ký") {
+                                Button("Xóa") {
                                     HapticTap.light()
                                     subtitleTranslator.clearErrorLog()
                                 }
@@ -1826,7 +1818,7 @@ struct CinemaPlayerView: View {
                             ForEach(subtitleTranslator.errorLog.prefix(6)) { err in
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
-                                        Text("Lô #\(err.batchIndex) · \(err.timeRange)")
+                                        Text("#\(err.batchIndex) · \(err.timeRange)")
                                             .font(.caption.monospacedDigit().weight(.bold))
                                         Spacer()
                                         Text("\(err.cueCount) câu")
@@ -1835,11 +1827,11 @@ struct CinemaPlayerView: View {
                                     }
                                     Text(err.reason)
                                         .font(.caption2)
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(app.theme.warningColor)
                                 }
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .background(app.theme.warningColor.opacity(0.10), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                             }
 
                             if !subtitleTranslator.isTranslating && subtitleTranslator.remainingCount > 0 {
@@ -1847,7 +1839,7 @@ struct CinemaPlayerView: View {
                                     HapticTap.medium()
                                     subtitleTranslator.startOrResume(cues: cuesList, config: app.aiConfig)
                                 } label: {
-                                    Label("Dịch lại \(subtitleTranslator.remainingCount) câu lỗi / còn thiếu", systemImage: "arrow.clockwise.circle.fill")
+                                    Label("Dịch lại (\(subtitleTranslator.remainingCount) câu)", systemImage: "arrow.clockwise.circle.fill")
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(app.theme.filledAccentInkColor)
                                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -1857,13 +1849,13 @@ struct CinemaPlayerView: View {
                             }
                         }
                         .padding(14)
-                        .background(Color.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .background(app.theme.warningColor.opacity(0.06), in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
                     }
 
-                    // 3. Layer 1 — Character Name & Pronoun Glossary (Bảng Tên Nhân Vật — lưu chung cả bộ phim!)
+                    // 3. Character Name & Pronoun Glossary
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("Lớp 1 · Bảng Tên & Xưng Hô (Chung cả bộ)")
+                            Text("Bảng tên nhân vật")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             Button {
@@ -1872,7 +1864,7 @@ struct CinemaPlayerView: View {
                                     showBulkGlossaryInput.toggle()
                                 }
                             } label: {
-                                Label(showBulkGlossaryInput ? "Ẩn dán nhanh" : "Dán hàng loạt", systemImage: "text.badge.plus")
+                                Label(showBulkGlossaryInput ? "Ẩn" : "Dán nhanh", systemImage: "text.badge.plus")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(app.theme.filledAccentColor)
                                     .frame(minHeight: 44)
@@ -1906,29 +1898,29 @@ struct CinemaPlayerView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(newGlossaryOrig.trimmingCharacters(in: .whitespaces).isEmpty || newGlossaryTrans.trimmingCharacters(in: .whitespaces).isEmpty)
-                            .accessibilityLabel("Thêm nhân vật vào bảng tên")
+                            .accessibilityLabel("Thêm nhân vật")
                         }
 
                         if showBulkGlossaryInput {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("Mỗi dòng 1 nhân vật: `Tên gốc = Tên dịch | Xưng hô`")
+                                Text("Mỗi dòng: Tên gốc = Tên dịch | Xưng hô")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                 TextEditor(text: $bulkGlossaryDraft)
                                     .font(.caption)
                                     .frame(minHeight: 76)
                                     .padding(6)
-                                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 Button {
                                     let count = subtitleTranslator.importGlossaryBulk(bulkGlossaryDraft)
                                     if count > 0 {
                                         HapticTap.success()
                                         bulkGlossaryDraft = ""
                                         showBulkGlossaryInput = false
-                                        app.showHUD("Đã thêm \(count) tên vào Bảng tên phim")
+                                        app.showHUD("Đã thêm \(count) tên")
                                     }
                                 } label: {
-                                    Label("Nạp danh sách vào Bảng tên", systemImage: "checkmark.circle.fill")
+                                    Label("Nạp bảng tên", systemImage: "checkmark.circle.fill")
                                         .font(.caption.weight(.bold))
                                         .frame(maxWidth: .infinity, minHeight: 44)
                                 }
@@ -1963,18 +1955,18 @@ struct CinemaPlayerView: View {
                                     }
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 4)
-                                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
                             }
                         }
                     }
 
-                    // 4. Layer 2 & 3 — Pronoun Rules, Synopsis & Style Prompt
+                    // 4. Pronoun Rules & Film Synopsis
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Lớp 2 · Quy tắc xưng hô & Văn phong")
+                        Text("Xưng hô & Văn phong")
                             .font(.subheadline.weight(.semibold))
                         TextField(
-                            "VD: Nam chính gọi nữ chính là em/cô, cấp dưới gọi sếp là Ngài…",
+                            "Quy tắc xưng hô…",
                             text: Binding(
                                 get: { subtitleTranslator.pronounRules },
                                 set: { subtitleTranslator.pronounRules = $0 }
@@ -1985,11 +1977,11 @@ struct CinemaPlayerView: View {
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { subtitleTranslator.saveContextMetadata() }
 
-                        Text("Lớp 3 · Bối cảnh phim & Tóm tắt cốt truyện")
+                        Text("Bối cảnh phim")
                             .font(.subheadline.weight(.semibold))
                             .padding(.top, 2)
                         TextField(
-                            "VD: Phim hành động năm 2049, nhân vật chính K là cảnh sát đi tìm sự thật…",
+                            "Tóm tắt bối cảnh…",
                             text: Binding(
                                 get: { subtitleTranslator.synopsis },
                                 set: { subtitleTranslator.synopsis = $0 }
@@ -2001,13 +1993,13 @@ struct CinemaPlayerView: View {
                         .onSubmit { subtitleTranslator.saveContextMetadata() }
                     }
 
-                    // 5. Layer 4 — Negative Rules Table (Bảng Ghi Nhớ Lỗi Cấm Lặp Lại như bên Truyện!)
+                    // 5. Negative Rules Table
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("Lớp 4 · Bảng Ghi Nhớ Lỗi Cấm Lặp Lại")
+                            Text("Lỗi cần tránh")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Button("Mặc định thể loại") {
+                            Button("Mặc định") {
                                 HapticTap.light()
                                 subtitleTranslator.resetNegativeRulesToGenre()
                             }
@@ -2018,7 +2010,7 @@ struct CinemaPlayerView: View {
                         }
 
                         HStack(spacing: 6) {
-                            TextField("Thêm lỗi cấm (VD: dịch cứng, sai vai vế, Hán Việt thừa…)", text: $newNegativeRuleDraft)
+                            TextField("Thêm quy tắc cần tránh…", text: $newNegativeRuleDraft)
                                 .textFieldStyle(.roundedBorder)
                                 .onSubmit {
                                     subtitleTranslator.addNegativeRule(newNegativeRuleDraft)
@@ -2036,7 +2028,7 @@ struct CinemaPlayerView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(newNegativeRuleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            .accessibilityLabel("Thêm lỗi cấm lặp lại")
+                            .accessibilityLabel("Thêm quy tắc")
                         }
 
                         if !subtitleTranslator.negativeRules.isEmpty {
@@ -2045,7 +2037,7 @@ struct CinemaPlayerView: View {
                                     HStack(spacing: 8) {
                                         Image(systemName: "nosign")
                                             .font(.caption2)
-                                            .foregroundStyle(.red.opacity(0.85))
+                                            .foregroundStyle(app.theme.destructiveColor)
                                         Text(rule)
                                             .font(.caption.weight(.medium))
                                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2060,18 +2052,14 @@ struct CinemaPlayerView: View {
                                                 .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
-                                        .accessibilityLabel("Xóa quy tắc cấm \(rule)")
+                                        .accessibilityLabel("Xóa \(rule)")
                                     }
                                     .padding(.leading, 12)
                                     .padding(.trailing, 2)
-                                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .background(app.theme.destructiveColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
                             }
                         }
-
-                        Text("Bảng tên & Bảng lỗi được tự động chia sẻ xuyên suốt các tập trong cùng bộ phim, kết hợp nối 6 câu thoại liền kề để giữ mạch phim dài không bị trôi xưng hô.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                     }
 
                     // 6. Live Preview & SRT Export
@@ -2090,7 +2078,7 @@ struct CinemaPlayerView: View {
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(10)
-                                .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                             }
                         }
 
@@ -2107,7 +2095,7 @@ struct CinemaPlayerView: View {
                                     exportSRTItem = ExportedSubtitleFile(url: url)
                                 }
                             } label: {
-                                Label("Xuất tệp .srt", systemImage: "square.and.arrow.up")
+                                Label("Xuất .srt", systemImage: "square.and.arrow.up")
                                     .font(.subheadline.weight(.semibold))
                                     .frame(maxWidth: .infinity, minHeight: 44)
                             }
@@ -2117,7 +2105,7 @@ struct CinemaPlayerView: View {
                                 HapticTap.light()
                                 subtitleTranslator.clearSavedTranslations(cues: cuesList)
                             } label: {
-                                Label("Xóa bản dịch", systemImage: "trash")
+                                Label("Xóa", systemImage: "trash")
                                     .font(.subheadline.weight(.semibold))
                                     .frame(minHeight: 44)
                             }
@@ -2127,7 +2115,7 @@ struct CinemaPlayerView: View {
                 }
                 .padding(20)
             }
-            .navigationTitle("AI Dịch Phụ Đề Phim")
+            .navigationTitle("AI Dịch phụ đề")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -2171,11 +2159,11 @@ struct CinemaPlayerView: View {
 
         return VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("Preset Màu Phim", systemImage: "camera.filters")
+                Label("Bộ lọc màu", systemImage: "camera.filters")
                     .font(.headline)
                 Spacer()
                 if !current.isNeutral {
-                    Button("Về gốc") {
+                    Button("Mặc định") {
                         HapticTap.light()
                         let orig = CinemaColorPreset.builtInPresets[0]
                         syncLiveColorPreset(orig)
@@ -2184,13 +2172,15 @@ struct CinemaPlayerView: View {
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(app.theme.filledAccentColor)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
             }
 
             // Attachment Scope (Attach to this Movie/Series vs Apply Globally)
             Picker("Phạm vi áp dụng", selection: $colorAttachPerMovie) {
-                Text("Gắn riêng phim này").tag(true)
-                Text("Mặc định mọi phim").tag(false)
+                Text("Phim này").tag(true)
+                Text("Mọi phim").tag(false)
             }
             .pickerStyle(.segmented)
             .onChange(of: colorAttachPerMovie) { _, perMovie in
@@ -2213,7 +2203,7 @@ struct CinemaPlayerView: View {
                         } label: {
                             VStack(spacing: 6) {
                                 ZStack {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                                         .fill(
                                             LinearGradient(
                                                 colors: preset.previewHexes.map { Color(hex: $0) },
@@ -2223,7 +2213,7 @@ struct CinemaPlayerView: View {
                                         )
                                         .frame(width: 66, height: 42)
                                         .overlay(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                                                 .strokeBorder(selected ? app.theme.filledAccentColor : Color.white.opacity(0.22), lineWidth: selected ? 2.5 : 0.8)
                                         )
                                     Image(systemName: preset.symbol)
@@ -2233,7 +2223,7 @@ struct CinemaPlayerView: View {
                                 }
                                 Text(preset.name)
                                     .font(.caption2.weight(selected ? .bold : .medium))
-                                    .foregroundStyle(selected ? app.theme.filledAccentColor : .primary)
+                                    .foregroundStyle(selected ? app.theme.filledAccentColor : app.theme.inkColor)
                                     .lineLimit(1)
                                     .frame(width: 74)
                             }
@@ -2253,7 +2243,7 @@ struct CinemaPlayerView: View {
                         colorEditorExpanded = true
                     } label: {
                         VStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                                 .strokeBorder(style: StrokeStyle(lineWidth: 1.4, dash: [4]))
                                 .foregroundStyle(app.theme.filledAccentColor)
                                 .frame(width: 66, height: 42)
@@ -2281,7 +2271,7 @@ struct CinemaPlayerView: View {
                         colorEditorExpanded.toggle()
                     }
                 } label: {
-                    Label(colorEditorExpanded ? "Thu gọn bộ chỉnh màu" : "Tự chỉnh & Sáng tạo Preset", systemImage: "slider.horizontal.3")
+                    Label(colorEditorExpanded ? "Thu gọn" : "Tùy chỉnh màu", systemImage: "slider.horizontal.3")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
@@ -2294,20 +2284,20 @@ struct CinemaPlayerView: View {
                         app.deleteCinemaColorPreset(id: current.id)
                         let fallback = app.effectiveCinemaColorPreset(forSeriesKey: activeSeriesKey)
                         syncLiveColorPreset(fallback)
-                        app.showHUD("Đã xóa preset màu")
+                        app.showHUD("Đã xóa bộ lọc màu")
                     } label: {
                         Image(systemName: "trash")
                             .frame(width: 44, height: 44)
                     }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel("Xóa preset màu tùy chỉnh")
+                    .accessibilityLabel("Xóa bộ lọc màu")
                 }
             }
 
             if colorEditorExpanded {
                 VStack(alignment: .leading, spacing: 12) {
                     TextField(
-                        "Tên Preset màu (VD: Anime Đêm, Phim Hồng Kông 90s)",
+                        "Tên bộ lọc màu",
                         text: Binding(
                             get: { current.name },
                             set: { newName in
@@ -2347,7 +2337,7 @@ struct CinemaPlayerView: View {
                     )
 
                     colorSliderRow(
-                        title: "Độ bão hòa màu",
+                        title: "Bão hòa",
                         valueText: "\(Int((current.saturation * 100).rounded()))%",
                         value: Binding(
                             get: { current.saturation },
@@ -2358,7 +2348,7 @@ struct CinemaPlayerView: View {
                     )
 
                     colorSliderRow(
-                        title: "Nhiệt độ màu (Lạnh ↔ Ấm)",
+                        title: "Nhiệt độ màu",
                         valueText: String(format: "%+.0f", current.warmth * 100),
                         value: Binding(
                             get: { current.warmth },
@@ -2369,7 +2359,7 @@ struct CinemaPlayerView: View {
                     )
 
                     colorSliderRow(
-                        title: "Sắc độ (Hue)",
+                        title: "Sắc độ",
                         valueText: String(format: "%+.0f°", current.hueShift),
                         value: Binding(
                             get: { current.hueShift },
@@ -2380,7 +2370,7 @@ struct CinemaPlayerView: View {
                     )
 
                     colorSliderRow(
-                        title: "Viền tối điện ảnh (Vignette)",
+                        title: "Viền tối",
                         valueText: "\(Int((current.vignette * 100).rounded()))%",
                         value: Binding(
                             get: { current.vignette },
@@ -2391,7 +2381,7 @@ struct CinemaPlayerView: View {
                     )
 
                     HStack {
-                        Toggle("Ánh màu phủ nghệ thuật", isOn: $colorTintEnabled)
+                        Toggle("Ánh màu", isOn: $colorTintEnabled)
                             .font(.caption.weight(.medium))
                             .tint(app.theme.filledAccentColor)
                             .onChange(of: colorTintEnabled) { _, on in
@@ -2432,14 +2422,14 @@ struct CinemaPlayerView: View {
                             toSave.id = "custom.\(UUID().uuidString)"
                             toSave.isBuiltIn = false
                             toSave.symbol = "wand.and.stars"
-                            if toSave.name == "Gốc" { toSave.name = "Preset màu #\(app.cinemaCustomColorPresets.count + 1)" }
+                            if toSave.name == "Gốc" { toSave.name = "Màu #\(app.cinemaCustomColorPresets.count + 1)" }
                         }
                         app.upsertCinemaColorPreset(toSave)
                         app.assignCinemaColorPreset(presetID: toSave.id, forSeriesKey: activeSeriesKey, applyGlobally: !colorAttachPerMovie)
                         syncLiveColorPreset(toSave)
-                        app.showHUD("Đã lưu & gắn Preset màu: \(toSave.name)")
+                        app.showHUD("Đã lưu: \(toSave.name)")
                     } label: {
-                        Label("Lưu Preset & Gắn vào phim", systemImage: "checkmark.circle.fill")
+                        Label("Lưu bộ lọc", systemImage: "checkmark.circle.fill")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(app.theme.filledAccentInkColor)
                             .frame(maxWidth: .infinity, minHeight: 48)
@@ -2448,14 +2438,8 @@ struct CinemaPlayerView: View {
                     .tint(app.theme.filledAccentColor)
                 }
                 .padding(14)
-                .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
             }
-
-            Text(host.hasLiveVideoComposition
-                 ? "Đang áp dụng bộ lọc màu GPU CoreImage trực tiếp lên từng khung hình."
-                 : "Đang áp dụng lớp chỉnh màu thời gian thực tương thích mọi luồng HLS & FFmpeg/VLCKit.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
         }
         .onDisappear {
             liveDraftColorPreset = nil
@@ -2894,7 +2878,7 @@ struct CinemaPlayerView: View {
                 host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                 host.seek(to: seconds)
                 host.play()
-                app.showHUD("Chuyển sang giải mã FFmpeg/VLCKit")
+                app.showHUD("Đã chuyển trình phát tương thích")
             }
 
             // Smart Sleep Timer fade-out
@@ -3053,7 +3037,7 @@ struct CinemaPlayerView: View {
 
     private func togglePiP() {
         guard !host.usingVLC else {
-            app.showHUD("Chuyển sang VideoToolbox để dùng PiP")
+            app.showHUD("Chuyển sang trình phát mặc định để dùng PiP")
             return
         }
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
@@ -3661,17 +3645,19 @@ struct CinemaVLCSurface: UIViewRepresentable {
 
 struct CinemaAirPlayButton: UIViewRepresentable {
     var tint: UIColor = .white
+    var activeTint: UIColor = .systemBlue
 
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = true
         picker.tintColor = tint
-        picker.activeTintColor = UIColor(Color(hex: "#8ECAE6"))
+        picker.activeTintColor = activeTint
         return picker
     }
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
         uiView.tintColor = tint
+        uiView.activeTintColor = activeTint
     }
 }
 
