@@ -568,15 +568,25 @@ actor AIGatewayClient {
             if !cfg.apiKey.isEmpty {
                 request.setValue(cfg.apiKey, forHTTPHeaderField: "Ocp-Apim-Subscription-Key")
             }
-            let voice = cfg.model.isEmpty ? "vi-VN-HoaiMyNeural" : cfg.model
+            let voice: String
+            let customVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if customVoice.contains("-") {
+                voice = customVoice
+            } else if !cfg.model.isEmpty {
+                voice = cfg.model
+            } else {
+                voice = "vi-VN-HoaiMyNeural"
+            }
             let ratePct = Int((speed - 1.0) * 100)
             let pitchPct = Int((pitch - 1.0) * 50)
             let escaped = text
                 .replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
+            let voiceParts = voice.split(separator: "-")
+            let xmlLang = voiceParts.count >= 2 ? "\(voiceParts[0])-\(voiceParts[1])" : "vi-VN"
             let ssml = """
-            <speak version='1.0' xml:lang='vi-VN'><voice name='\(voice)'><prosody rate='\(ratePct >= 0 ? "+\(ratePct)" : "\(ratePct)")%' pitch='\(pitchPct >= 0 ? "+\(pitchPct)" : "\(pitchPct)")%'>\(escaped)</prosody></voice></speak>
+            <speak version='1.0' xml:lang='\(xmlLang)'><voice name='\(voice)'><prosody rate='\(ratePct >= 0 ? "+\(ratePct)" : "\(ratePct)")%' pitch='\(pitchPct >= 0 ? "+\(pitchPct)" : "\(pitchPct)")%'>\(escaped)</prosody></voice></speak>
             """
             request.httpBody = Data(ssml.utf8)
 
@@ -595,8 +605,9 @@ actor AIGatewayClient {
             if !cfg.apiKey.isEmpty {
                 request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
             }
+            let speechModel = Self.resolvedOpenAISpeechModel(for: cfg)
             let body: [String: JSONValue] = [
-                "model": .string(cfg.model.isEmpty ? "tts-1" : cfg.model),
+                "model": .string(speechModel),
                 "voice": .string(cfg.ttsVoiceID.isEmpty ? "alloy" : cfg.ttsVoiceID),
                 "input": .string(text),
                 "speed": .number(min(max(speed, 0.25), 4.0))
@@ -606,6 +617,15 @@ actor AIGatewayClient {
 
         let (_, data) = try await perform(request: request, url: url, config: cfg)
         return data
+    }
+
+    static func resolvedOpenAISpeechModel(for cfg: AIGatewayConfig) -> String {
+        let m = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = m.lowercased()
+        if lower.contains("tts") || lower.contains("speech") || lower.contains("kokoro") || lower.contains("piper") || lower.contains("xtts") {
+            return m
+        }
+        return "tts-1"
     }
 
     func testConnection(using overrideConfig: AIGatewayConfig? = nil) async throws -> String {

@@ -1,5 +1,7 @@
+import AVFoundation
 import CryptoKit
 import Foundation
+import Observation
 import UIKit
 
 // MARK: - Heuristic Regex Chapter & Volume Splitter (Section 5.1 Tier 2)
@@ -644,3 +646,495 @@ private enum NovelHTMLText {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
+// MARK: - AI TTS Voice Presets & Procedural White-Noise / Ambient Reading Soundscapes
+
+struct AIVoicePreset: Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var subtitle: String
+
+    static func presets(for vendor: AIProviderVendor) -> [AIVoicePreset] {
+        switch vendor {
+        case .azureSpeech:
+            return [
+                AIVoicePreset(id: "vi-VN-HoaiMyNeural", name: "Hoài My", subtitle: "Nữ · Tiếng Việt tự nhiên"),
+                AIVoicePreset(id: "vi-VN-NamMinhNeural", name: "Nam Minh", subtitle: "Nam · Tiếng Việt trầm ấm"),
+                AIVoicePreset(id: "en-US-AvaMultilingualNeural", name: "Ava Multi", subtitle: "Nữ · Đa ngôn ngữ"),
+                AIVoicePreset(id: "en-US-AndrewMultilingualNeural", name: "Andrew Multi", subtitle: "Nam · Đa ngôn ngữ")
+            ]
+        case .elevenLabs:
+            return [
+                AIVoicePreset(id: "21m00Tcm4TlvDq8ikWAM", name: "Rachel", subtitle: "Nữ · Kể chuyện êm dịu"),
+                AIVoicePreset(id: "9BWtsMINqrJLrRacOk9x", name: "Aria", subtitle: "Nữ · Truyền cảm"),
+                AIVoicePreset(id: "pNInz6obpgDQGcFmaJgB", name: "Adam", subtitle: "Nam · Giọng đọc sâu"),
+                AIVoicePreset(id: "EXAVITQu4vr4xnSDxMaL", name: "Sarah", subtitle: "Nữ · Nhẹ nhàng")
+            ]
+        case .localTTS:
+            return [
+                AIVoicePreset(id: "af_heart", name: "Kokoro Heart", subtitle: "Nữ · Kokoro"),
+                AIVoicePreset(id: "am_adam", name: "Kokoro Adam", subtitle: "Nam · Kokoro"),
+                AIVoicePreset(id: "vi_VN-vais1000-medium", name: "Piper VN", subtitle: "Tiếng Việt · Piper")
+            ]
+        default:
+            // OpenAI / OpenAI-Compatible `/v1/audio/speech` voices
+            return [
+                AIVoicePreset(id: "nova", name: "Nova", subtitle: "Nữ · Tự nhiên, giàu cảm xúc"),
+                AIVoicePreset(id: "alloy", name: "Alloy", subtitle: "Trung tính · Rõ ràng"),
+                AIVoicePreset(id: "coral", name: "Coral", subtitle: "Nữ · Ấm áp kể chuyện"),
+                AIVoicePreset(id: "sage", name: "Sage", subtitle: "Điềm tĩnh · Sách nói"),
+                AIVoicePreset(id: "onyx", name: "Onyx", subtitle: "Nam · Trầm ấm, nội lực"),
+                AIVoicePreset(id: "echo", name: "Echo", subtitle: "Nam · Thanh thoát"),
+                AIVoicePreset(id: "fable", name: "Fable", subtitle: "Biểu cảm · Truyện cổ"),
+                AIVoicePreset(id: "shimmer", name: "Shimmer", subtitle: "Nữ · Sáng và nhẹ")
+            ]
+        }
+    }
+}
+
+enum NovelAmbientSound: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case whiteNoise
+    case pinkNoise
+    case brownNoise
+    case rainWindow
+    case fireplace
+    case forestWind
+    case oceanWaves
+    case cafeWarm
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "Tắt"
+        case .whiteNoise: return "Nhiễu trắng"
+        case .pinkNoise: return "Nhiễu hồng"
+        case .brownNoise: return "Nhiễu nâu"
+        case .rainWindow: return "Mưa rơi"
+        case .fireplace: return "Lửa trại"
+        case .forestWind: return "Gió rừng"
+        case .oceanWaves: return "Sóng biển"
+        case .cafeWarm: return "Quán khuya"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .off: return "speaker.slash"
+        case .whiteNoise: return "waveform.path"
+        case .pinkNoise: return "waveform"
+        case .brownNoise: return "water.waves"
+        case .rainWindow: return "cloud.rain.fill"
+        case .fireplace: return "flame.fill"
+        case .forestWind: return "wind"
+        case .oceanWaves: return "beach.umbrella.fill"
+        case .cafeWarm: return "cup.and.saucer.fill"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .off: return "Tắt âm thanh nền khi đọc truyện"
+        case .whiteNoise: return "Nhiễu trắng dịu nhẹ giúp lọc tạp âm xung quanh"
+        case .pinkNoise: return "Nhiễu hồng cân bằng tự nhiên, êm tai khi đọc lâu"
+        case .brownNoise: return "Âm trầm ấm sâu (1/f²) tập trung đọc ban đêm"
+        case .rainWindow: return "Tiếng mưa rơi tí tách bên khung cửa sổ"
+        case .fireplace: return "Tiếng củi cháy lách tách & hơi ấm lò sưởi"
+        case .forestWind: return "Gió thổi rì rào qua tán lá rừng yên tĩnh"
+        case .oceanWaves: return "Nhịp sóng biển xô bờ êm đềm theo hơi thở"
+        case .cafeWarm: return "Không gian quán cà phê đêm ấm áp dịu nhẹ"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = NovelAmbientSound(rawValue: raw) ?? .off
+    }
+}
+
+/// Zero-allocation procedural stereo synthesizer for soothing reading white noise & ambient soundscapes.
+struct NovelAmbientSynth: Sendable {
+    private var rngL: UInt64 = 0x9E37_79B9_7F4A_7C15
+    private var rngR: UInt64 = 0xBF58_476D_1CE4_E5B9
+
+    // Paul Kellet pink-noise 7-pole state (L/R)
+    private var pL0: Float = 0; private var pL1: Float = 0; private var pL2: Float = 0
+    private var pL3: Float = 0; private var pL4: Float = 0; private var pL5: Float = 0; private var pL6: Float = 0
+    private var pR0: Float = 0; private var pR1: Float = 0; private var pR2: Float = 0
+    private var pR3: Float = 0; private var pR4: Float = 0; private var pR5: Float = 0; private var pR6: Float = 0
+
+    // Lowpass / brown / raindrop / crackle / LFO states
+    private var lpL: Float = 0
+    private var lpR: Float = 0
+    private var lp2L: Float = 0
+    private var lp2R: Float = 0
+    private var brownL: Float = 0
+    private var brownR: Float = 0
+    private var dropEnvL: Float = 0
+    private var dropEnvR: Float = 0
+    private var crackleEnvL: Float = 0
+    private var crackleEnvR: Float = 0
+    private var lfoPhaseA: Double = 0
+    private var lfoPhaseB: Double = 1.2
+    private var smoothGain: Float = 0
+
+    @inline(__always)
+    private static func nextWhite(_ state: inout UInt64) -> Float {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        z = z ^ (z >> 31)
+        let u = Float(z >> 40) * (1.0 / 16_777_216.0)
+        return u * 2.0 - 1.0
+    }
+
+    @inline(__always)
+    private mutating func nextPinkL(_ w: Float) -> Float {
+        pL0 = 0.99886 * pL0 + w * 0.0555179
+        pL1 = 0.99332 * pL1 + w * 0.0750759
+        pL2 = 0.96900 * pL2 + w * 0.1538520
+        pL3 = 0.86650 * pL3 + w * 0.3104856
+        pL4 = 0.55000 * pL4 + w * 0.5329522
+        pL5 = -0.7616 * pL5 - w * 0.0168980
+        let out = (pL0 + pL1 + pL2 + pL3 + pL4 + pL5 + pL6 + w * 0.5362) * 0.11
+        pL6 = w * 0.115926
+        return out
+    }
+
+    @inline(__always)
+    private mutating func nextPinkR(_ w: Float) -> Float {
+        pR0 = 0.99886 * pR0 + w * 0.0555179
+        pR1 = 0.99332 * pR1 + w * 0.0750759
+        pR2 = 0.96900 * pR2 + w * 0.1538520
+        pR3 = 0.86650 * pR3 + w * 0.3104856
+        pR4 = 0.55000 * pR4 + w * 0.5329522
+        pR5 = -0.7616 * pR5 - w * 0.0168980
+        let out = (pR0 + pR1 + pR2 + pR3 + pR4 + pR5 + pR6 + w * 0.5362) * 0.11
+        pR6 = w * 0.115926
+        return out
+    }
+
+    /// Synthesizes `frameCount` stereo samples in real time (zero heap allocations, soft-limited).
+    mutating func renderStereo(
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        frameCount: Int,
+        sampleRate: Double,
+        mode: NovelAmbientSound,
+        targetGain: Float
+    ) {
+        let sr = max(sampleRate, 8000.0)
+        let effTarget = (mode == .off) ? Float(0.0) : min(max(targetGain, 0.0), 1.0)
+        if mode == .off && smoothGain < 1e-5 {
+            for i in 0..<frameCount {
+                left[i] = 0
+                right[i] = 0
+            }
+            return
+        }
+
+        let gainCoeff: Float = Float(1.0 - exp(-1.0 / (0.04 * sr)))
+        let twoPiOverSR = (2.0 * Double.pi) / sr
+
+        for i in 0..<frameCount {
+            smoothGain += (effTarget - smoothGain) * gainCoeff
+            if smoothGain < 1e-6 && effTarget == 0 {
+                left[i] = 0
+                right[i] = 0
+                continue
+            }
+
+            let wL = Self.nextWhite(&rngL)
+            let wR = Self.nextWhite(&rngR)
+            var outL: Float = 0
+            var outR: Float = 0
+
+            switch mode {
+            case .off:
+                outL = 0
+                outR = 0
+
+            case .whiteNoise:
+                // Softly band-limited (~5.5 kHz) white noise so ears never fatigue
+                let a: Float = 0.42
+                lpL += a * (wL - lpL)
+                lpR += a * (wR - lpR)
+                outL = lpL * 0.24
+                outR = lpR * 0.24
+
+            case .pinkNoise:
+                outL = nextPinkL(wL) * 0.42
+                outR = nextPinkR(wR) * 0.42
+
+            case .brownNoise:
+                brownL = (brownL + 0.024 * wL) * 0.996
+                brownR = (brownR + 0.024 * wR) * 0.996
+                outL = brownL * 1.15
+                outR = brownR * 1.15
+
+            case .rainWindow:
+                let pkL = nextPinkL(wL)
+                let pkR = nextPinkR(wR)
+                // Gentle rain sheet + stochastic crisp droplet pops
+                lpL += 0.28 * (pkL - lpL)
+                lpR += 0.28 * (pkR - lpR)
+                if wL > 0.9965 { dropEnvL = min(1.0, dropEnvL + 0.65) }
+                if wR > 0.9965 { dropEnvR = min(1.0, dropEnvR + 0.65) }
+                dropEnvL *= 0.986
+                dropEnvR *= 0.986
+                outL = (pkL - lpL * 0.45) * 0.45 + wL * dropEnvL * 0.16
+                outR = (pkR - lpR * 0.45) * 0.45 + wR * dropEnvR * 0.16
+
+            case .fireplace:
+                brownL = (brownL + 0.020 * wL) * 0.995
+                brownR = (brownR + 0.020 * wR) * 0.995
+                lpL += 0.03 * (brownL - lpL)
+                lpR += 0.03 * (brownR - lpR)
+                if wL > 0.9982 { crackleEnvL = min(1.0, crackleEnvL + 0.9) }
+                if wR > 0.9982 { crackleEnvR = min(1.0, crackleEnvR + 0.9) }
+                crackleEnvL *= 0.972
+                crackleEnvR *= 0.972
+                let crackL = (wL - lp2L) * crackleEnvL * 0.24
+                let crackR = (wR - lp2R) * crackleEnvR * 0.24
+                lp2L += 0.35 * (wL - lp2L)
+                lp2R += 0.35 * (wR - lp2R)
+                outL = lpL * 1.35 + crackL
+                outR = lpR * 1.35 + crackR
+
+            case .forestWind:
+                lfoPhaseA += 0.13 * twoPiOverSR
+                lfoPhaseB += 0.19 * twoPiOverSR
+                if lfoPhaseA > 2.0 * Double.pi { lfoPhaseA -= 2.0 * Double.pi }
+                if lfoPhaseB > 2.0 * Double.pi { lfoPhaseB -= 2.0 * Double.pi }
+                let modL = Float(0.045 + 0.075 * (0.5 + 0.5 * sin(lfoPhaseA)))
+                let modR = Float(0.045 + 0.075 * (0.5 + 0.5 * sin(lfoPhaseB)))
+                let pkL = nextPinkL(wL)
+                let pkR = nextPinkR(wR)
+                lpL += modL * (pkL - lpL)
+                lpR += modR * (pkR - lpR)
+                lp2L += 0.008 * (lpL - lp2L)
+                lp2R += 0.008 * (lpR - lp2R)
+                let gustL = Float(0.65 + 0.35 * sin(lfoPhaseA * 0.5))
+                let gustR = Float(0.65 + 0.35 * sin(lfoPhaseB * 0.5))
+                outL = (lpL - lp2L) * 0.85 * gustL
+                outR = (lpR - lp2R) * 0.85 * gustR
+
+            case .oceanWaves:
+                lfoPhaseA += 0.105 * twoPiOverSR
+                lfoPhaseB += 0.112 * twoPiOverSR
+                if lfoPhaseA > 2.0 * Double.pi { lfoPhaseA -= 2.0 * Double.pi }
+                if lfoPhaseB > 2.0 * Double.pi { lfoPhaseB -= 2.0 * Double.pi }
+                let sL = sin(lfoPhaseA)
+                let sR = sin(lfoPhaseB)
+                let waveL = Float(0.22 + 0.78 * sL * sL)
+                let waveR = Float(0.22 + 0.78 * sR * sR)
+                let pkL = nextPinkL(wL)
+                let pkR = nextPinkR(wR)
+                let cutL = Float(0.03 + 0.20 * waveL)
+                let cutR = Float(0.03 + 0.20 * waveR)
+                lpL += cutL * (pkL - lpL)
+                lpR += cutR * (pkR - lpR)
+                outL = lpL * 0.75 * waveL
+                outR = lpR * 0.75 * waveR
+
+            case .cafeWarm:
+                lfoPhaseA += 0.23 * twoPiOverSR
+                lfoPhaseB += 0.17 * twoPiOverSR
+                if lfoPhaseA > 2.0 * Double.pi { lfoPhaseA -= 2.0 * Double.pi }
+                if lfoPhaseB > 2.0 * Double.pi { lfoPhaseB -= 2.0 * Double.pi }
+                let pkL = nextPinkL(wL)
+                let pkR = nextPinkR(wR)
+                lpL += 0.14 * (pkL - lpL)
+                lpR += 0.14 * (pkR - lpR)
+                brownL = (brownL + 0.015 * wL) * 0.994
+                brownR = (brownR + 0.015 * wR) * 0.994
+                let driftL = Float(0.85 + 0.15 * sin(lfoPhaseA))
+                let driftR = Float(0.85 + 0.15 * cos(lfoPhaseB))
+                outL = (lpL * 0.42 + brownL * 0.55) * driftL
+                outR = (lpR * 0.42 + brownR * 0.55) * driftR
+            }
+
+            left[i] = tanh(outL * smoothGain)
+            right[i] = tanh(outR * smoothGain)
+        }
+    }
+}
+
+private final class NovelAmbientRTBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var desiredSound: NovelAmbientSound = .off
+    private var desiredGain: Float = 0.35
+    private var cachedSound: NovelAmbientSound = .off
+    private var cachedGain: Float = 0.35
+    private var synth = NovelAmbientSynth()
+
+    func update(sound: NovelAmbientSound, gain: Float) {
+        lock.lock()
+        desiredSound = sound
+        desiredGain = min(max(gain, 0.0), 1.0)
+        lock.unlock()
+    }
+
+    func render(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frameCount: Int, sampleRate: Double) {
+        if lock.try() {
+            cachedSound = desiredSound
+            cachedGain = desiredGain
+            lock.unlock()
+        }
+        synth.renderStereo(
+            left: left,
+            right: right,
+            frameCount: frameCount,
+            sampleRate: sampleRate,
+            mode: cachedSound,
+            targetGain: cachedGain
+        )
+    }
+}
+
+@MainActor
+@Observable
+final class NovelAmbientSoundEngine {
+    var activeSound: NovelAmbientSound = .off
+    var volume: Double = 0.35
+    var isRunning = false
+
+    private let rtBox = NovelAmbientRTBox()
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+    deinit {
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    func configure(sound: NovelAmbientSound, volume: Double) {
+        self.activeSound = sound
+        self.volume = min(max(volume, 0.0), 1.0)
+        rtBox.update(sound: sound, gain: Float(self.volume))
+        if sound == .off {
+            stop()
+        } else {
+            startIfNeeded()
+        }
+    }
+
+    func updateVolume(_ newVolume: Double) {
+        self.volume = min(max(newVolume, 0.0), 1.0)
+        rtBox.update(sound: activeSound, gain: Float(self.volume))
+    }
+
+    func stop() {
+        removeObservers()
+        rtBox.update(sound: .off, gain: 0)
+        if let eng = engine {
+            eng.stop()
+            if let node = sourceNode {
+                eng.detach(node)
+            }
+        }
+        sourceNode = nil
+        engine = nil
+        isRunning = false
+        activeSound = .off
+    }
+
+    func resumeIfNeeded() {
+        guard activeSound != .off else { return }
+        if let eng = engine, !eng.isRunning {
+            do {
+                try eng.start()
+                isRunning = true
+            } catch {
+                stop()
+            }
+        } else if !isRunning {
+            startIfNeeded()
+        }
+    }
+
+    private func installObservers(for eng: AVAudioEngine) {
+        removeObservers()
+        let nc = NotificationCenter.default
+        let cfgToken = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: eng, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSound != .off else { return }
+                let desiredSound = self.activeSound
+                let desiredVol = self.volume
+                self.stop()
+                self.configure(sound: desiredSound, volume: desiredVol)
+            }
+        }
+        let intToken = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSound != .off else { return }
+                if let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) {
+                    if type == .ended {
+                        let opts = AVAudioSession.InterruptionOptions(rawValue: optRaw ?? 0)
+                        if opts.contains(.shouldResume) || !self.isRunning {
+                            self.resumeIfNeeded()
+                        }
+                    }
+                }
+            }
+        }
+        observers = [cfgToken, intToken]
+    }
+
+    private func removeObservers() {
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        observers.removeAll()
+    }
+
+    private func startIfNeeded() {
+        guard !isRunning else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true)
+
+        let eng = AVAudioEngine()
+        let outFormat = eng.outputNode.outputFormat(forBus: 0)
+        let sr = outFormat.sampleRate > 8000 ? outFormat.sampleRate : 44_100
+        guard let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2) else { return }
+
+        let box = rtBox
+        let node = AVAudioSourceNode(format: stereoFormat) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let count = Int(frameCount)
+            if abl.count >= 2,
+               let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+               let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) {
+                box.render(left: lPtr, right: rPtr, frameCount: count, sampleRate: sr)
+            } else if abl.count == 1,
+                      let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self) {
+                box.render(left: lPtr, right: lPtr, frameCount: count, sampleRate: sr)
+            }
+            return noErr
+        }
+
+        eng.attach(node)
+        eng.connect(node, to: eng.mainMixerNode, format: stereoFormat)
+        eng.prepare()
+        do {
+            try eng.start()
+            self.engine = eng
+            self.sourceNode = node
+            self.isRunning = true
+            self.installObservers(for: eng)
+        } catch {
+            eng.stop()
+            self.engine = nil
+            self.sourceNode = nil
+            self.isRunning = false
+        }
+    }
+}
+

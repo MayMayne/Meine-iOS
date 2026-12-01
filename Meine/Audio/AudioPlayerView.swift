@@ -78,8 +78,10 @@ struct AudioPlayerView: View {
     @State private var sleepLeftText: String?
     @State private var lastSleepTick = Date.distantPast
 
-    // Player Template, 2-Mode Lyrics & Custom Backdrop display
+    // Player Template, Landscape Template, 2-Mode Lyrics & Decoupled Cover / Backdrop
     @State private var playerTemplate: AudioPlayerTemplate = .appleMusic
+    @State private var landscapeTemplate: AudioLandscapeTemplate = .splitStudio
+    @State private var landscapeChromeVisible = true
     @State private var lyricsFull = false
     @State private var isImmersiveFullScreen = false
     @State private var lyricViewStyle: LyricDisplayStyle = .standard
@@ -92,6 +94,10 @@ struct AudioPlayerView: View {
     @State private var effectPalette: AudioEffectPalette = .albumAuto
     @State private var customCoverItem: PhotosPickerItem?
     @State private var customCoverImage: UIImage?
+    @State private var customBackdropItem: PhotosPickerItem?
+    @State private var customBackdropImage: UIImage?
+    @State private var customBackdropBlur: Double = 4.0
+    @State private var customBackdropGlobal: Bool = false
     @State private var artworkImage: UIImage?
     @State private var meshColors: [Color] = ArtworkColorExtractor.deterministicPalette(for: "meine")
     @State private var showQueue = false
@@ -119,11 +125,19 @@ struct AudioPlayerView: View {
     @State private var ambientLayer: AmbientBeatLayer = .none
     @State private var ambientLevel: Float = 0.35
 
-    // Lyric Share Card state
+    // Lyric Share Card Studio state (4 exact ratios, 6 templates, custom backdrop, bilingual)
     @State private var sharePicks: Set<Int> = []
     @State private var shareAspect: LyricCardAspect = .story9x16
-    @State private var shareImage: UIImage?
-    @State private var showSystemShare = false
+    @State private var shareTemplate: LyricShareTemplate = .glassLyrics
+    @State private var shareBackdropSource: LyricShareBackdropSource = .songCover
+    @State private var shareColorPreset: LyricShareColorPreset = .obsidianNight
+    @State private var shareUseCustomColor = false
+    @State private var shareCustomColor: Color = Color(hex: "#1B2845")
+    @State private var shareCustomPhotoItem: PhotosPickerItem?
+    @State private var shareCustomPhoto: UIImage?
+    @State private var sharePhotoBlur = true
+    @State private var shareIncludeTranslation = true
+    @State private var shareExportItem: ShareImageItem?
 
     @State private var restored = false
     @State private var lastSaved = Date.distantPast
@@ -131,7 +145,10 @@ struct AudioPlayerView: View {
 
     private var engine: AudioPlaybackEngine { app.audioEngine }
     private var lyricsAreSynced: Bool { lyricSyncMode != .unsynced }
+    /// Song album cover artwork (completely decoupled from song backdrop photo).
     private var displayedArtwork: UIImage? { customCoverImage ?? artworkImage }
+    /// Song background artwork (uses dedicated custom backdrop first, never overwritten when changing only cover art if original art exists).
+    private var displayedBackdropImage: UIImage? { customBackdropImage ?? artworkImage ?? customCoverImage }
     private var queue: [CatalogItem] { queueEntries.map(\.item) }
     private var currentSourceID: SourceID {
         guard queueEntries.indices.contains(queueIndex) else { return sourceID }
@@ -234,60 +251,24 @@ struct AudioPlayerView: View {
 
                             lyricsPinnedBottomBar
                                 .padding(.top, 8)
+                        } else if isLandscape {
+                            landscapeStageContainer(size: geo.size)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             topChrome
 
-                            if isLandscape {
-                                let leftW = max((geo.size.width - 72) * 0.48, 220)
-                                let leftH = max(geo.size.height - 196, 170)
-                                let compactLandscape = geo.size.height < 520
-                                let inlineStyle = activeLyricEffect
-                                HStack(spacing: 20) {
-                                    VStack(spacing: compactLandscape ? 6 : 10) {
-                                        if compactLandscape {
-                                            compactLandscapeStage(height: max(geo.size.height - 230, 82))
-                                        } else {
-                                            stageView(availableWidth: leftW, availableHeight: leftH)
-                                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                        }
-                                        timeline
-                                        transport
-                                    }
-                                    .frame(maxWidth: .infinity)
-
-                                    Group {
-                                        if showQueue {
-                                            queuePanel
-                                        } else if inlineStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
-                                            centerSpotlightLyricsStage(fullScreen: false)
-                                        } else {
-                                            dynamicLyricsList(
-                                                centered: inlineStyle.isCenteredStyle,
-                                                fullScreenFlow: false,
-                                                displayStyle: inlineStyle
-                                            )
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                }
+                            stageView(availableWidth: contentWidth, availableHeight: stageHeight)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .padding(.vertical, 2)
-                            } else {
-                                stageView(availableWidth: contentWidth, availableHeight: stageHeight)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            }
 
                             VStack(spacing: 10) {
-                                if !isLandscape {
-                                    timeline
-                                    transport
-                                }
+                                timeline
+                                transport
                                 bottomChrome
                             }
                         }
                     }
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, isLandscape ? 18 : 22)
+                    .padding(.vertical, isLandscape ? 6 : 10)
                     .transition(.opacity)
                 }
             }
@@ -332,9 +313,52 @@ struct AudioPlayerView: View {
                 guard let img = processed, current.id == trackID else { return }
                 customCoverImage = img
                 app.activeAudioArtwork = img
-                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                if customBackdropImage == nil {
+                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                }
                 updateNowPlaying()
                 app.showHUD("Đã đổi ảnh bìa bài hát")
+            }
+        }
+        .onChange(of: customBackdropItem) { _, picked in
+            guard let picked else { return }
+            customBackdropItem = nil
+            let trackID = current.id
+            let applyGlobal = customBackdropGlobal
+            let fallbackSeed = current.title
+            Task {
+                guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
+                let processed = await Task.detached(priority: .userInitiated) {
+                    guard let res = Self.downsampleImageData(data, maxPixelSize: 1600, quality: 0.88) else {
+                        return nil as UIImage?
+                    }
+                    if applyGlobal {
+                        PlayerCustomArtStore.saveBackdropData(res.jpegData)
+                    } else {
+                        PlayerCustomArtStore.saveTrackBackdropData(res.jpegData, for: trackID)
+                    }
+                    return res.image
+                }.value
+                guard let img = processed, current.id == trackID else { return }
+                customBackdropImage = img
+                backdropMode = .blurredArtwork
+                app.audioBackdropMode = .blurredArtwork
+                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                app.persistSoon()
+                app.showHUD(applyGlobal ? "Đã đổi ảnh nền chung cho trình phát" : "Đã đổi ảnh nền riêng cho bài hát")
+            }
+        }
+        .onChange(of: shareCustomPhotoItem) { _, picked in
+            guard let picked else { return }
+            shareCustomPhotoItem = nil
+            Task {
+                guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
+                let processed = await Task.detached(priority: .userInitiated) {
+                    Self.downsampleImageData(data, maxPixelSize: 1440, quality: 0.90)?.image
+                }.value
+                guard let img = processed else { return }
+                shareCustomPhoto = img
+                shareBackdropSource = .customPhoto
             }
         }
         .onDisappear {
@@ -529,38 +553,714 @@ struct AudioPlayerView: View {
         return Color(hex: "#0D131A")
     }
 
-    /// Sleek compact horizontal stage for iPhone Landscape (< 520pt tall) so artwork, metadata, and transport never clip.
-    private func compactLandscapeStage(height: CGFloat) -> some View {
-        let artSide = min(max(height - 6, 72), 116)
-        return HStack(spacing: 14) {
+    // MARK: - 6 Authored Landscape Music & Lyrics-Video Templates
+
+    private var activeLyricLineModel: LyricLine? {
+        guard !lines.isEmpty else { return nil }
+        let idx = min(max(activeLine, 0), lines.count - 1)
+        return lines[idx]
+    }
+
+    private var nextLyricLineModel: LyricLine? {
+        guard !lines.isEmpty else { return nil }
+        let idx = min(max(activeLine, 0), lines.count - 1) + 1
+        return lines.indices.contains(idx) ? lines[idx] : nil
+    }
+
+    private func translationText(for line: LyricLine?) -> String? {
+        guard showAITranslation, let line else { return nil }
+        if let ai = aiTranslatedLines[line.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !ai.isEmpty { return ai }
+        if let embedded = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines), !embedded.isEmpty { return embedded }
+        let parts = line.text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return parts.count >= 2 ? parts.dropFirst().joined(separator: " ") : nil
+    }
+
+    private func primaryLyricText(for line: LyricLine) -> String {
+        line.text.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? line.text
+    }
+
+    @ViewBuilder
+    private func landscapeStageContainer(size: CGSize) -> some View {
+        let immersiveAutoHide = (landscapeTemplate == .lyricVideoCinema || landscapeTemplate == .minimalFocus)
+        let showBars = !immersiveAutoHide || landscapeChromeVisible
+
+        VStack(spacing: 6) {
+            if showBars {
+                landscapeTopBar
+                    .transition(.opacity)
+            }
+
+            GeometryReader { stageGeo in
+                let stageSize = stageGeo.size
+                Group {
+                    switch landscapeTemplate {
+                    case .splitStudio:
+                        landscapeSplitStudio(size: stageSize)
+                    case .lyricVideoCinema:
+                        landscapeLyricVideoCinema(size: stageSize)
+                    case .standByVinyl:
+                        landscapeStandByVinyl(size: stageSize)
+                    case .cassetteDeckHiFi:
+                        landscapeCassetteDeckHiFi(size: stageSize)
+                    case .magazinePoster:
+                        landscapeMagazinePoster(size: stageSize)
+                    case .minimalFocus:
+                        landscapeMinimalFocus(size: stageSize)
+                    }
+                }
+                .frame(width: stageSize.width, height: stageSize.height)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard immersiveAutoHide else { return }
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                        landscapeChromeVisible.toggle()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showBars {
+                landscapeSlimBottomBar
+                    .transition(.opacity)
+            } else {
+                // Ultra-thin glowing progress ribbon when immersive landscape chrome is tucked away
+                GeometryReader { g in
+                    let dur = max(engine.duration, 1)
+                    let frac = min(max((scrubPreview ?? engine.effectiveAudioSeconds) / dur, 0), 1)
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(stageInk.opacity(0.16)).frame(height: 3)
+                        Capsule().fill(lyricHighlightAccent).frame(width: g.size.width * CGFloat(frac), height: 3)
+                    }
+                }
+                .frame(height: 4)
+                .padding(.horizontal, 12)
+            }
+        }
+    }
+
+    private var landscapeTopBar: some View {
+        HStack(spacing: 8) {
+            IconButton(systemName: "chevron.down", tooltip: "Thu gọn trình phát") {
+                persist()
+                dismiss()
+            }
+
+            // Sleek 6-Template Landscape Switcher Strip
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(AudioLandscapeTemplate.allCases) { tpl in
+                        let selected = landscapeTemplate == tpl
+                        Button {
+                            HapticTap.selection()
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.30, dampingFraction: 0.80)) {
+                                landscapeTemplate = tpl
+                                landscapeChromeVisible = true
+                            }
+                            app.audioLandscapeTemplate = tpl
+                            app.persistSoon()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: tpl.symbol)
+                                    .font(.caption.weight(.semibold))
+                                if selected {
+                                    Text(tpl.title)
+                                        .font(.caption.weight(.bold))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .foregroundStyle(selected ? stageInverseInk : stageInk.opacity(0.84))
+                            .padding(.horizontal, selected ? 12 : 10)
+                            .frame(minWidth: 44, minHeight: 36)
+                            .background(selected ? stageInk : Color.clear, in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(tpl.title)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .background(.ultraThinMaterial, in: Capsule())
+            }
+
+            Button {
+                HapticTap.light()
+                sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
+                activeModal = .share
+            } label: {
+                Image(systemName: "text.quote")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(stageInk)
+                    .frame(width: 44, height: 44)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Chia sẻ thiệp lời bài hát")
+
+            Button {
+                HapticTap.light()
+                activeModal = .style
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(stageInk)
+                    .frame(width: 44, height: 44)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Tuỳ chỉnh bìa, nền và mẫu phát")
+        }
+    }
+
+    private var landscapeCompactTransportRow: some View {
+        HStack(spacing: 14) {
+            Button {
+                HapticTap.light()
+                skip(-1)
+            } label: {
+                Image(systemName: "backward.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(stageInk)
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Bài trước")
+
+            Button {
+                HapticTap.medium()
+                engine.toggle()
+                updateNowPlaying()
+            } label: {
+                Image(systemName: engine.playing ? "pause.fill" : "play.fill")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(stageInverseInk)
+                    .frame(width: 50, height: 50)
+                    .background(stageInk, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
+
+            Button {
+                HapticTap.light()
+                skip(1)
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(stageInk)
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Bài tiếp")
+        }
+    }
+
+    private var landscapeSlimBottomBar: some View {
+        HStack(spacing: 10) {
+            landscapeDockChip(symbol: "quote.bubble.fill", label: "Lời", active: !lines.isEmpty) {
+                openLyrics(style: app.audioLyricDisplayStyle)
+            }
+            landscapeDockChip(symbol: "waveform.circle.fill", label: activeDSPBadgeText ?? "Chế độ", active: spatialMode != .normal || vibeMode != .none || app.audioAutomixEnabled) {
+                activeModal = .audioMode
+            }
+            landscapeDockChip(symbol: "sparkles", label: "Dịch AI", active: !aiTranslatedLines.isEmpty && showAITranslation) {
+                if !aiTranslatedLines.isEmpty {
+                    showAITranslation.toggle()
+                } else {
+                    translateCurrentLyricsWithAI(force: false)
+                }
+            }
+            landscapeDockChip(symbol: "list.bullet", label: "Hàng đợi", active: showQueue) {
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                    showQueue.toggle()
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func landscapeDockChip(symbol: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            HapticTap.light()
+            action()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                Text(label)
+                    .font(.caption.weight(active ? .bold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? app.theme.filledAccentInkColor : stageInk.opacity(0.92))
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(
+                active ? AnyShapeStyle(app.theme.filledAccentColor) : AnyShapeStyle(.ultraThinMaterial),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// Landscape Template 1: Refined 2-Column Studio (Cover/Info/Controls Left · Live Lyrics Right)
+    private func landscapeSplitStudio(size: CGSize) -> some View {
+        let compact = size.height < 480
+        let artSide = min(max(size.height * (compact ? 0.30 : 0.38), 76), 150)
+        let inlineStyle = activeLyricEffect
+
+        return HStack(spacing: 20) {
+            VStack(spacing: compact ? 8 : 12) {
+                HStack(spacing: 14) {
+                    PlayerCoverArtView(
+                        artwork: displayedArtwork,
+                        fallbackSymbol: current.symbol,
+                        palette: meshColors,
+                        size: artSide,
+                        cornerRadius: (playerTemplate == .vinyl || playerTemplate == .cdCrystal) ? artSide / 2 : 16
+                    )
+                    .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(embeddedTitle ?? current.title)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(stageInk)
+                            .lineLimit(2)
+                        Text(embeddedArtist ?? current.artist ?? current.subtitle)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(stageSecondaryInk)
+                            .lineLimit(1)
+                        if let status = playbackStatusText {
+                            Text(status)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(lyricHighlightAccent)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                timeline
+                landscapeCompactTransportRow
+            }
+            .frame(maxWidth: .infinity)
+
+            Group {
+                if showQueue {
+                    queuePanel
+                } else if inlineStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
+                    centerSpotlightLyricsStage(fullScreen: false)
+                } else {
+                    dynamicLyricsList(
+                        centered: inlineStyle.isCenteredStyle,
+                        fullScreenFlow: false,
+                        displayStyle: inlineStyle
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    /// Landscape Template 2: Official Lyrics Video MV (Full-bleed widescreen kinetic lyrics + subtle cinema album pill)
+    private func landscapeLyricVideoCinema(size: CGSize) -> some View {
+        let inlineStyle = activeLyricEffect
+        return ZStack {
+            VStack(spacing: 10) {
+                // Floating subtle album badge top-left
+                HStack(spacing: 10) {
+                    PlayerCoverArtView(
+                        artwork: displayedArtwork,
+                        fallbackSymbol: current.symbol,
+                        palette: meshColors,
+                        size: 36,
+                        cornerRadius: 8
+                    )
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(embeddedTitle ?? current.title)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(stageInk)
+                            .lineLimit(1)
+                        Text(embeddedArtist ?? current.artist ?? current.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(stageSecondaryInk)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if landscapeChromeVisible {
+                        landscapeCompactTransportRow
+                    }
+                }
+                .padding(.horizontal, 8)
+
+                if showQueue {
+                    queuePanel
+                } else if lines.isEmpty {
+                    VStack(spacing: 8) {
+                        Text(embeddedTitle ?? current.title)
+                            .font(.system(size: min(36, size.height * 0.11), weight: .heavy, design: .rounded))
+                            .foregroundStyle(stageInk)
+                            .multilineTextAlignment(.center)
+                        Text(embeddedArtist ?? current.artist ?? current.subtitle)
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(stageSecondaryInk)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if inlineStyle == .centerSpotlight && lyricsAreSynced {
+                    centerSpotlightLyricsStage(fullScreen: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    dynamicLyricsList(
+                        centered: true,
+                        fullScreenFlow: true,
+                        displayStyle: inlineStyle
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+    }
+
+    /// Landscape Template 3: StandBy Turntable Vinyl (Giant spinning record on left + bold title & active lyric focus on right)
+    private func landscapeStandByVinyl(size: CGSize) -> some View {
+        let compact = size.height < 280
+        let discSize = min(size.height * 0.88, size.width * 0.31, 240)
+        return HStack(spacing: compact ? 16 : 24) {
+            TimelineView(.animation(paused: !engine.playing || reduceMotion)) { ctx in
+                let angle = reduceMotion ? 0 : vinylClock.angle(at: ctx.date, playing: engine.playing)
+                ZStack {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [Color(hex: "#2B2D36"), Color(hex: "#101218"), Color(hex: "#07080C")],
+                                center: .center,
+                                startRadius: discSize * 0.14,
+                                endRadius: discSize * 0.50
+                            )
+                        )
+                        .overlay {
+                            ForEach([0.46, 0.39, 0.32, 0.25], id: \.self) { frac in
+                                Circle()
+                                    .stroke(Color.white.opacity(0.08), lineWidth: 0.8)
+                                    .frame(width: discSize * frac * 2, height: discSize * frac * 2)
+                            }
+                        }
+                        .shadow(color: .black.opacity(0.42), radius: 14, y: 6)
+
+                    PlayerCoverArtView(
+                        artwork: displayedArtwork,
+                        fallbackSymbol: current.symbol,
+                        palette: meshColors,
+                        size: discSize * 0.44,
+                        cornerRadius: discSize * 0.22
+                    )
+                    .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1.5))
+
+                    Circle()
+                        .fill(Color.black.opacity(0.85))
+                        .frame(width: discSize * 0.08, height: discSize * 0.08)
+                }
+                .frame(width: discSize, height: discSize)
+                .rotationEffect(.degrees(angle))
+            }
+
+            VStack(alignment: .leading, spacing: compact ? 5 : 9) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(embeddedTitle ?? current.title)
+                        .font(compact ? .headline.weight(.bold) : .title3.weight(.bold))
+                        .foregroundStyle(stageInk)
+                        .lineLimit(1)
+                    Text(embeddedArtist ?? current.artist ?? current.subtitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(stageSecondaryInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+
+                if showQueue {
+                    queuePanel
+                        .frame(maxHeight: .infinity)
+                } else if let active = activeLyricLineModel {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(primaryLyricText(for: active))
+                            .font(.system(size: min(21, max(15, size.height * 0.078)), weight: .bold, design: .rounded))
+                            .foregroundStyle(stageInk)
+                            .lineLimit(compact ? 1 : 2)
+                            .minimumScaleFactor(0.82)
+                        if let trans = translationText(for: active) {
+                            Text(trans)
+                                .font(.caption.italic())
+                                .foregroundStyle(lyricHighlightAccent)
+                                .lineLimit(1)
+                        }
+                        if !compact, let nxt = nextLyricLineModel {
+                            Text(primaryLyricText(for: nxt))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(stageSecondaryInk.opacity(0.75))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(compact ? 8 : 11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+                Spacer(minLength: 0)
+                timeline
+                landscapeCompactTransportRow
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    /// Landscape Template 4: Retro Hi-Fi Cassette Deck (Wide tape window, twin spinning spools, live VU bars & bottom lyric ticker)
+    private func landscapeCassetteDeckHiFi(size: CGSize) -> some View {
+        let compact = size.height < 280
+        let deckH = min(max(size.height * (compact ? 0.48 : 0.54), 94), 160)
+        let spoolSize = deckH * 0.33
+
+        return Group {
+            if showQueue {
+                HStack(spacing: 14) {
+                    cassetteDeckUnit(deckH: min(deckH, 130), spoolSize: min(spoolSize, 38), maxWidth: min(size.width * 0.48, 360))
+                    queuePanel
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                VStack(spacing: compact ? 6 : 9) {
+                    cassetteDeckUnit(deckH: deckH, spoolSize: spoolSize, maxWidth: min(size.width - 24, 540))
+
+                    if let active = activeLyricLineModel {
+                        VStack(spacing: 1) {
+                            Text(primaryLyricText(for: active))
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(stageInk)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.84)
+                            if let trans = translationText(for: active) {
+                                Text(trans)
+                                    .font(.caption2.italic())
+                                    .foregroundStyle(lyricHighlightAccent)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                    }
+
+                    Spacer(minLength: 0)
+                    HStack(spacing: 12) {
+                        timeline
+                        landscapeCompactTransportRow
+                    }
+                    .padding(.horizontal, 4)
+                }
+            }
+        }
+    }
+
+    private func cassetteDeckUnit(deckH: CGFloat, spoolSize: CGFloat, maxWidth: CGFloat) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color(hex: "#242834"), Color(hex: "#151821")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1.2)
+                )
+                .shadow(color: .black.opacity(0.36), radius: 12, y: 5)
+
+            HStack(spacing: 14) {
+                PlayerCoverArtView(
+                    artwork: displayedArtwork,
+                    fallbackSymbol: current.symbol,
+                    palette: meshColors,
+                    size: deckH * 0.64,
+                    cornerRadius: 10
+                )
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(.white.opacity(0.22), lineWidth: 1))
+
+                VStack(spacing: 6) {
+                    HStack {
+                        Text("SIDE A · HI-FI")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(lyricHighlightAccent)
+                        Spacer()
+                        Text(embeddedTitle ?? current.title)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+
+                    TimelineView(.animation(paused: !engine.playing || reduceMotion)) { ctx in
+                        let t = ctx.date.timeIntervalSince(startTime)
+                        let deg = reduceMotion ? 0 : (engine.playing ? (t * 95).truncatingRemainder(dividingBy: 360) : 0)
+                        HStack(spacing: 12) {
+                            cassetteSpoolIcon(size: spoolSize, angle: deg)
+                            HStack(alignment: .bottom, spacing: 3) {
+                                ForEach(0..<12, id: \.self) { idx in
+                                    let wave = engine.playing && !reduceMotion
+                                        ? abs(sin(t * 4.2 + Double(idx) * 0.65))
+                                        : 0.22
+                                    Capsule()
+                                        .fill(idx > 8 ? lyricHighlightAccent : Color.white.opacity(0.82))
+                                        .frame(width: 3.5, height: CGFloat(6 + wave * Double(spoolSize * 0.60)))
+                                }
+                            }
+                            .frame(height: spoolSize * 0.80, alignment: .bottom)
+                            cassetteSpoolIcon(size: spoolSize, angle: deg)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+
+                    Text(embeddedArtist ?? current.artist ?? current.subtitle)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+        .frame(maxWidth: maxWidth, maxHeight: deckH)
+    }
+
+    private func cassetteSpoolIcon(size: CGFloat, angle: Double) -> some View {
+        ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.75), lineWidth: 2)
+            ForEach(0..<3, id: \.self) { spoke in
+                Rectangle()
+                    .fill(Color.white.opacity(0.8))
+                    .frame(width: 2, height: size * 0.72)
+                    .rotationEffect(.degrees(Double(spoke) * 60))
+            }
+            Circle()
+                .fill(Color(hex: "#151821"))
+                .frame(width: size * 0.34, height: size * 0.34)
+        }
+        .frame(width: size, height: size)
+        .rotationEffect(.degrees(angle))
+    }
+
+    /// Landscape Template 5: Editorial Magazine Poster (Full-height gallery album art left + serif typography & bilingual lyric right)
+    private func landscapeMagazinePoster(size: CGSize) -> some View {
+        let compact = size.height < 280
+        let posterSide = min(max(size.height * 0.86, 126), 232)
+        return HStack(spacing: compact ? 16 : 22) {
             PlayerCoverArtView(
                 artwork: displayedArtwork,
                 fallbackSymbol: current.symbol,
                 palette: meshColors,
-                size: artSide,
-                cornerRadius: (playerTemplate == .vinyl || playerTemplate == .cdCrystal) ? artSide / 2 : 16
+                size: posterSide,
+                cornerRadius: 20
             )
-            .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(stageInk.opacity(0.18), lineWidth: 1))
+            .shadow(color: .black.opacity(0.36), radius: 14, y: 6)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: compact ? 5 : 8) {
                 Text(embeddedTitle ?? current.title)
-                    .font(.headline.weight(.bold))
+                    .font(.system(size: min(24, max(17, size.height * 0.082)), weight: .bold, design: .serif))
                     .foregroundStyle(stageInk)
-                    .lineLimit(2)
+                    .lineLimit(compact ? 1 : 2)
+                    .minimumScaleFactor(0.82)
+
                 Text(embeddedArtist ?? current.artist ?? current.subtitle)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(stageSecondaryInk)
                     .lineLimit(1)
-                if let status = playbackStatusText {
-                    Text(status)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(app.theme.filledAccentColor)
-                        .lineLimit(1)
+
+                if showQueue {
+                    queuePanel
+                        .frame(maxHeight: .infinity)
+                } else if let active = activeLyricLineModel {
+                    HStack(alignment: .top, spacing: 10) {
+                        Capsule()
+                            .fill(lyricHighlightAccent)
+                            .frame(width: 3)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(primaryLyricText(for: active))
+                                .font(compact ? .subheadline.weight(.bold) : .headline.weight(.bold))
+                                .foregroundStyle(stageInk)
+                                .lineLimit(compact ? 1 : 2)
+                                .minimumScaleFactor(0.82)
+                            if let trans = translationText(for: active) {
+                                Text(trans)
+                                    .font(.caption.italic())
+                                    .foregroundStyle(stageSecondaryInk)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 2)
                 }
+
+                Spacer(minLength: 0)
+                timeline
+                landscapeCompactTransportRow
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+
+    /// Landscape Template 6: Zen Minimal Focus (Ultra-clean centered single lyric + translation + calm ambient line)
+    private func landscapeMinimalFocus(size: CGSize) -> some View {
+        let compact = size.height < 280
+        return Group {
+            if showQueue {
+                queuePanel
+                    .frame(maxWidth: min(size.width - 24, 560), maxHeight: .infinity)
+            } else {
+                VStack(spacing: compact ? 7 : 12) {
+                    Spacer(minLength: 2)
+                    if let active = activeLyricLineModel {
+                        Text(primaryLyricText(for: active))
+                            .font(.system(size: min(30, max(19, size.height * 0.105)), weight: .bold, design: .rounded))
+                            .foregroundStyle(stageInk)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(compact ? 2 : 3)
+                            .minimumScaleFactor(0.75)
+                            .padding(.horizontal, 20)
+                            .shadow(color: .black.opacity(0.28), radius: 10, y: 2)
+
+                        if let trans = translationText(for: active) {
+                            Text(trans)
+                                .font((compact ? Font.subheadline : Font.title3).weight(.medium).italic())
+                                .foregroundStyle(lyricHighlightAccent)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(compact ? 1 : 2)
+                                .minimumScaleFactor(0.8)
+                                .padding(.horizontal, 24)
+                        }
+                    } else {
+                        Text(embeddedTitle ?? current.title)
+                            .font(.system(size: min(30, max(19, size.height * 0.105)), weight: .bold, design: .rounded))
+                            .foregroundStyle(stageInk)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.78)
+                    }
+
+                    Capsule()
+                        .fill(lyricHighlightAccent.opacity(0.65))
+                        .frame(width: 44, height: 3)
+
+                    Text("\(embeddedTitle ?? current.title) — \(embeddedArtist ?? current.artist ?? current.subtitle)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(stageSecondaryInk)
+                        .lineLimit(1)
+
+                    if landscapeChromeVisible {
+                        landscapeCompactTransportRow
+                    }
+                    Spacer(minLength: 2)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
     }
 
     private var playbackStatusText: String? {
@@ -693,18 +1393,20 @@ struct AudioPlayerView: View {
             let c0 = meshColors.indices.contains(0) ? meshColors[0] : Color(hex: "#16324F")
             let c1 = meshColors.indices.contains(1) ? meshColors[1] : Color(hex: "#219EBC")
             let c2 = meshColors.indices.contains(2) ? meshColors[2] : Color(hex: "#0D1B2A")
+            let hasCustomBG = customBackdropImage != nil
+            let effectiveBlur = hasCustomBG ? CGFloat(customBackdropBlur) : CGFloat(lyricsFull ? 18 : 26)
             ZStack {
                 LinearGradient(colors: [c0, c1.opacity(0.65), c2], startPoint: .topLeading, endPoint: .bottomTrailing)
 
-                if let art = displayedArtwork {
+                if let bgArt = displayedBackdropImage {
                     Color.clear
                         .overlay {
-                            Image(uiImage: art)
+                            Image(uiImage: bgArt)
                                 .resizable()
                                 .scaledToFill()
-                                .scaleEffect(1.14)
-                                .blur(radius: lyricsFull ? 18 : 26, opaque: false)
-                                .saturation(1.16)
+                                .scaleEffect(effectiveBlur > 1 ? 1.10 : 1.0)
+                                .blur(radius: effectiveBlur, opaque: false)
+                                .saturation(hasCustomBG ? 1.06 : 1.16)
                                 .animation(.easeInOut(duration: 0.45), value: current.id)
                         }
                         .clipped()
@@ -712,9 +1414,9 @@ struct AudioPlayerView: View {
 
                 LinearGradient(
                     colors: [
-                        Color.black.opacity(lyricsFull ? 0.46 : 0.32),
-                        Color.black.opacity(lyricsFull ? 0.56 : 0.42),
-                        Color.black.opacity(lyricsFull ? 0.68 : 0.60)
+                        Color.black.opacity(lyricsFull ? 0.46 : (hasCustomBG ? 0.26 : 0.32)),
+                        Color.black.opacity(lyricsFull ? 0.56 : (hasCustomBG ? 0.34 : 0.42)),
+                        Color.black.opacity(lyricsFull ? 0.68 : (hasCustomBG ? 0.52 : 0.60))
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -1362,7 +2064,7 @@ struct AudioPlayerView: View {
             bottomDockButton(
                 symbol: "sparkles",
                 label: "Tuỳ chỉnh",
-                active: backdropMode.usesPaletteTint || customCoverImage != nil
+                active: backdropMode.usesPaletteTint || customCoverImage != nil || customBackdropImage != nil
             ) {
                 activeModal = .style
             }
@@ -2899,6 +3601,209 @@ struct AudioPlayerView: View {
 
     // MARK: - Drawer 2: 10 Templates, Custom Cover/Backdrop Photos, Matrix/Hollow Effects, 2-Mode Lyrics & Custom Fonts
 
+    private var styleCoverSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                PlayerCoverArtView(
+                    artwork: displayedArtwork,
+                    fallbackSymbol: current.symbol,
+                    palette: meshColors,
+                    size: 48,
+                    cornerRadius: 10
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Ảnh bìa bài hát")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Chỉ đổi bìa đĩa / mini-player, không làm đổi ảnh nền")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 10) {
+                PhotosPicker(selection: $customCoverItem, matching: .images) {
+                    Label(customCoverImage == nil ? "Đổi ảnh bìa" : "Đổi lại ảnh bìa", systemImage: "square.stack.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentInkColor)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(app.theme.filledAccentColor)
+
+                if customCoverImage != nil {
+                    Button(role: .destructive) {
+                        let trackID = current.id
+                        customCoverImage = nil
+                        customCoverItem = nil
+                        app.activeAudioArtwork = artworkImage
+                        Task.detached(priority: .utility) {
+                            PlayerCustomArtStore.clearCover(for: trackID)
+                        }
+                        if customBackdropImage == nil {
+                            if let art = artworkImage {
+                                meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: current.title)
+                            } else {
+                                meshColors = ArtworkColorExtractor.deterministicPalette(for: current.title + (current.artist ?? ""))
+                            }
+                        }
+                        updateNowPlaying()
+                        app.showHUD("Đã khôi phục ảnh bìa gốc")
+                    } label: {
+                        Label("Bìa gốc", systemImage: "arrow.uturn.backward")
+                            .font(.caption)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+
+    private var styleBackdropSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Group {
+                    if let bg = customBackdropImage {
+                        Image(uiImage: bg)
+                            .resizable()
+                            .scaledToFill()
+                    } else if let bg = displayedBackdropImage {
+                        Image(uiImage: bg)
+                            .resizable()
+                            .scaledToFill()
+                            .blur(radius: 4)
+                    } else {
+                        LinearGradient(colors: meshColors.isEmpty ? [.indigo, .black] : meshColors, startPoint: .topLeading, endPoint: .bottomTrailing)
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Ảnh nền bài hát")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Đổi riêng hình nền trình phát & lời, giữ nguyên ảnh bìa")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 10) {
+                PhotosPicker(selection: $customBackdropItem, matching: .images) {
+                    Label(customBackdropImage == nil ? "Đổi ảnh nền" : "Đổi lại ảnh nền", systemImage: "photo.on.rectangle.angled")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentInkColor)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(app.theme.filledAccentColor)
+
+                if customBackdropImage != nil {
+                    Button(role: .destructive) {
+                        let trackID = current.id
+                        let wasGlobal = customBackdropGlobal
+                        customBackdropImage = nil
+                        customBackdropItem = nil
+                        Task.detached(priority: .utility) {
+                            PlayerCustomArtStore.clearTrackBackdrop(for: trackID)
+                            if wasGlobal { PlayerCustomArtStore.clearBackdrop() }
+                        }
+                        if let art = displayedArtwork {
+                            meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: current.title)
+                        } else {
+                            meshColors = ArtworkColorExtractor.deterministicPalette(for: current.title + (current.artist ?? ""))
+                        }
+                        app.showHUD("Đã khôi phục ảnh nền gốc")
+                    } label: {
+                        Label("Nền gốc", systemImage: "arrow.uturn.backward")
+                            .font(.caption)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Toggle("Áp dụng ảnh nền này cho tất cả bài hát", isOn: $customBackdropGlobal)
+                .font(.caption)
+                .tint(app.theme.filledAccentColor)
+                .onChange(of: customBackdropGlobal) { _, newVal in
+                    app.audioCustomBackdropGlobal = newVal
+                    app.persistSoon()
+                    let trackID = current.id
+                    let activeBg = customBackdropImage
+                    Task.detached(priority: .utility) {
+                        if newVal {
+                            if let activeBg, let jpg = activeBg.jpegData(compressionQuality: 0.88) {
+                                PlayerCustomArtStore.saveBackdropData(jpg)
+                            }
+                        } else {
+                            if let activeBg, let jpg = activeBg.jpegData(compressionQuality: 0.88) {
+                                PlayerCustomArtStore.saveTrackBackdropData(jpg, for: trackID)
+                            }
+                            PlayerCustomArtStore.clearBackdrop()
+                        }
+                    }
+                }
+
+            if customBackdropImage != nil {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Độ mờ ảnh nền")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(customBackdropBlur < 0.5 ? "Sắc nét (0)" : "\(Int(customBackdropBlur.rounded())) pt")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $customBackdropBlur, in: 0...28, step: 1)
+                        .tint(app.theme.filledAccentColor)
+                        .onChange(of: customBackdropBlur) { _, newVal in
+                            app.audioCustomBackdropBlur = newVal
+                            app.persistSoon()
+                        }
+                }
+            }
+        }
+    }
+
+    private var styleLandscapeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Giao diện xoay ngang (\(AudioLandscapeTemplate.allCases.count) mẫu)")
+                .font(.subheadline.weight(.semibold))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(AudioLandscapeTemplate.allCases) { tpl in
+                        let selected = landscapeTemplate == tpl
+                        Button {
+                            HapticTap.selection()
+                            landscapeTemplate = tpl
+                            app.audioLandscapeTemplate = tpl
+                            app.persistSoon()
+                        } label: {
+                            Label(tpl.title, systemImage: tpl.symbol)
+                                .font(.caption.weight(selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .background(
+                                    selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65),
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            Text(landscapeTemplate.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var styleDrawer: some View {
         @Bindable var theme = app.theme
         return VStack(alignment: .leading, spacing: 18) {
@@ -2956,48 +3861,11 @@ struct AudioPlayerView: View {
             }
 
             Divider()
-
-            // Per-Track Custom Album Cover Picker
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Ảnh bìa bài hát")
-                    .font(.subheadline.weight(.semibold))
-
-                HStack(spacing: 10) {
-                    PhotosPicker(selection: $customCoverItem, matching: .images) {
-                        Label(customCoverImage == nil ? "Đổi ảnh bìa" : "Đổi lại ảnh bìa", systemImage: "photo.badge.plus")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(app.theme.filledAccentColor)
-
-                    if customCoverImage != nil {
-                        Button(role: .destructive) {
-                            let trackID = current.id
-                            customCoverImage = nil
-                            customCoverItem = nil
-                            app.activeAudioArtwork = artworkImage
-                            Task.detached(priority: .utility) {
-                                PlayerCustomArtStore.clearCover(for: trackID)
-                            }
-                            if let art = artworkImage {
-                                meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: current.title)
-                            } else {
-                                meshColors = ArtworkColorExtractor.deterministicPalette(for: current.title + (current.artist ?? ""))
-                            }
-                            updateNowPlaying()
-                            app.showHUD("Đã khôi phục ảnh bìa gốc")
-                        } label: {
-                            Label("Khôi phục", systemImage: "arrow.uturn.backward")
-                                .font(.caption)
-                                .frame(minHeight: 44)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-            }
-
+            styleCoverSection
+            Divider()
+            styleBackdropSection
+            Divider()
+            styleLandscapeSection
             Divider()
 
             VStack(alignment: .leading, spacing: 12) {
@@ -3587,60 +4455,281 @@ struct AudioPlayerView: View {
 
     // MARK: - Lyric Share Card Sheet
 
-    private var shareCardSheet: some View {
-        NavigationStack {
-            VStack(spacing: 14) {
-                SheetFeedbackBanner()
-                Picker("Tỉ lệ thiệp", selection: $shareAspect) {
-                    ForEach(LyricCardAspect.allCases) { ratio in
-                        Text(ratio.title).tag(ratio)
+    private var hasBilingualLyricsAvailable: Bool {
+        !aiTranslatedLines.isEmpty
+            || lines.contains { !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.text.contains("\n") }
+    }
+
+    private var shareTemplateSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Mẫu thiệp (\(LyricShareTemplate.allCases.count))")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricShareTemplate.allCases) { tpl in
+                        let on = shareTemplate == tpl
+                        Button {
+                            HapticTap.selection()
+                            shareTemplate = tpl
+                        } label: {
+                            Label(tpl.title, systemImage: tpl.symbol)
+                                .font(.caption.weight(on ? .bold : .medium))
+                                .foregroundStyle(on ? app.theme.filledAccentInkColor : .primary)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(
+                                    on ? app.theme.filledAccentColor : Color.secondary.opacity(0.14),
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
+            }
+        }
+    }
 
-                cardPreview
-                    .frame(
-                        width: shareAspect == .story9x16 ? 168 : 220,
-                        height: shareAspect == .story9x16 ? 298 : 220
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+    private var shareBackdropSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Ảnh nền thiệp")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
 
-                ScrollView {
-                    VStack(spacing: 8) {
-                        if lines.isEmpty {
-                            Text("Bài hát chưa có dòng lời để chọn.")
-                                .foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricShareBackdropSource.allCases) { src in
+                        let on = shareBackdropSource == src
+                        Button {
+                            HapticTap.selection()
+                            shareBackdropSource = src
+                        } label: {
+                            Label(src.title, systemImage: src.symbol)
+                                .font(.caption.weight(on ? .bold : .medium))
+                                .foregroundStyle(on ? app.theme.filledAccentInkColor : .primary)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(
+                                    on ? app.theme.filledAccentColor : Color.secondary.opacity(0.14),
+                                    in: Capsule()
+                                )
                         }
-                        ForEach(lines) { line in
-                            let chosen = sharePicks.contains(line.id)
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if shareBackdropSource == .customPhoto {
+                PhotosPicker(selection: $shareCustomPhotoItem, matching: .images) {
+                    Label(shareCustomPhoto == nil ? "Chọn ảnh từ Thư viện" : "Đổi ảnh nền thiệp khác", systemImage: "photo.badge.plus")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(app.theme.filledAccentColor)
+            }
+
+            if shareBackdropSource == .solidColor {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(LyricShareColorPreset.allCases) { preset in
+                            let picked = !shareUseCustomColor && shareColorPreset == preset
                             Button {
                                 HapticTap.selection()
-                                togglePick(line.id)
+                                shareUseCustomColor = false
+                                shareColorPreset = preset
                             } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(chosen ? app.theme.filledAccentColor : .secondary)
-                                    Text(line.text)
-                                        .font(.subheadline)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                    Spacer()
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(
+                                            LinearGradient(
+                                                colors: preset.gradientHexes.map { Color(hex: $0) },
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        .frame(width: 18, height: 18)
+                                        .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 0.8))
+                                    Text(preset.title)
+                                        .font(.caption2.weight(picked ? .bold : .medium))
                                 }
-                                .padding(.vertical, 6)
+                                .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
+                                .background(
+                                    picked ? app.theme.filledAccentColor : Color.secondary.opacity(0.14),
+                                    in: Capsule()
+                                )
                             }
                             .buttonStyle(.plain)
                         }
                     }
                 }
+                ColorPicker("Hoặc chọn màu nền tự do", selection: $shareCustomColor, supportsOpacity: false)
+                    .font(.caption.weight(.medium))
+                    .onChange(of: shareCustomColor) { _, _ in
+                        shareUseCustomColor = true
+                    }
+            } else {
+                Toggle("Làm mờ nhẹ ảnh nền thiệp", isOn: $sharePhotoBlur)
+                    .font(.caption)
+                    .tint(app.theme.filledAccentColor)
+            }
+        }
+    }
 
+    private var shareBilingualSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Chia sẻ song ngữ (Lời gốc + Bản dịch)", isOn: $shareIncludeTranslation)
+                .font(.subheadline.weight(.semibold))
+                .tint(app.theme.filledAccentColor)
+
+            if shareIncludeTranslation && !hasBilingualLyricsAvailable {
+                HStack(spacing: 10) {
+                    Text("Chưa có bản dịch cho bài này.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        HapticTap.medium()
+                        translateCurrentLyricsWithAI(force: false)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if translatingLyrics {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "sparkles")
+                            }
+                            Text(translatingLyrics ? "Đang dịch…" : "Dịch AI ngay")
+                                .font(.caption.weight(.bold))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(app.theme.filledAccentColor)
+                    .disabled(translatingLyrics || lines.isEmpty)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var shareLinesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Chọn dòng lời (\(sharePicks.count)/5)")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !sharePicks.isEmpty {
+                    Button("Bỏ chọn") {
+                        HapticTap.light()
+                        sharePicks.removeAll()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 44)
+                }
+            }
+
+            if lines.isEmpty {
+                Text("Bài hát chưa có dòng lời để chọn.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(lines) { line in
+                let chosen = sharePicks.contains(line.id)
+                let pair = LyricShareLine.make(
+                    from: line,
+                    aiTranslation: aiTranslatedLines[line.id],
+                    includeTranslation: shareIncludeTranslation
+                )
+                Button {
+                    HapticTap.selection()
+                    togglePick(line.id)
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(chosen ? app.theme.filledAccentColor : .secondary)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(pair.original)
+                                .font(.subheadline.weight(chosen ? .semibold : .regular))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            if let trans = pair.translation, !trans.isEmpty {
+                                Text(trans)
+                                    .font(.caption.italic())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var shareCardSheet: some View {
+        let canvas = shareAspect.renderSize
+        let previewScale = shareAspect.previewScale(fitting: 300, maxHeight: 248)
+
+        return NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    SheetFeedbackBanner()
+
+                    VStack(spacing: 6) {
+                        cardPreview
+                            .frame(width: canvas.width, height: canvas.height)
+                            .scaleEffect(previewScale)
+                            .frame(width: canvas.width * previewScale, height: canvas.height * previewScale)
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
+                            .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.82), value: shareAspect)
+
+                        Text("\(shareAspect.title) · \(shareAspect.subtitle) · \(Int(canvas.width * 3))×\(Int(canvas.height * 3))px")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+
+                    Picker("Tỉ lệ thiệp", selection: $shareAspect) {
+                        ForEach(LyricCardAspect.allCases) { ratio in
+                            Text(ratio.title).tag(ratio)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    shareTemplateSection
+                    shareBackdropSection
+                    shareBilingualSection
+                    shareLinesSection
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+            }
+            .safeAreaInset(edge: .bottom) {
                 HStack(spacing: 12) {
                     Button {
-                        renderCard()
-                        if let shareImage {
-                            UIImageWriteToSavedPhotosAlbum(shareImage, nil, nil, nil)
-                            app.showHUD("Đã lưu thiệp vào Ảnh")
+                        guard let img = renderCardImage() else {
+                            app.showError("Không thể kết xuất ảnh thiệp lời.")
+                            return
+                        }
+                        let ratioTitle = shareAspect.title
+                        PhotoAlbumSaveBridge.save(img) { error in
+                            if let error {
+                                app.showError("Không lưu được vào Ảnh: \(error.localizedDescription)")
+                            } else {
+                                app.showHUD("Đã lưu thiệp \(ratioTitle) vào Ảnh")
+                            }
                         }
                     } label: {
                         Label("Lưu Ảnh", systemImage: "square.and.arrow.down")
@@ -3651,8 +4740,11 @@ struct AudioPlayerView: View {
                     .tint(app.theme.filledAccentColor)
 
                     Button {
-                        renderCard()
-                        showSystemShare = shareImage != nil
+                        if let img = renderCardImage() {
+                            shareExportItem = ShareImageItem(image: img)
+                        } else {
+                            app.showError("Không thể kết xuất ảnh thiệp lời.")
+                        }
                     } label: {
                         Label("Chia sẻ", systemImage: "square.and.arrow.up")
                             .font(.subheadline.weight(.semibold))
@@ -3662,8 +4754,10 @@ struct AudioPlayerView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(app.theme.filledAccentColor)
                 }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial)
             }
-            .padding(20)
             .navigationTitle("Thiệp trích dẫn lời nhạc")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -3672,30 +4766,59 @@ struct AudioPlayerView: View {
                         .tint(app.theme.filledAccentColor)
                 }
             }
-            .sheet(isPresented: $showSystemShare) {
-                if let shareImage { ShareSheet(items: [shareImage]) }
+            .sheet(item: $shareExportItem) { item in
+                ShareSheet(items: [item.image])
             }
         }
         .tint(app.theme.filledAccentColor)
         .presentationDetents([.large])
-        .onAppear { renderCard() }
-        .onChange(of: sharePicks) { _, _ in renderCard() }
-        .onChange(of: shareAspect) { _, _ in renderCard() }
+    }
+
+    private var resolvedShareBackdropImage: UIImage? {
+        switch shareBackdropSource {
+        case .songCover:
+            return displayedArtwork
+        case .songBackdrop:
+            return displayedBackdropImage
+        case .customPhoto:
+            return shareCustomPhoto ?? displayedBackdropImage
+        case .solidColor:
+            return nil
+        }
     }
 
     private var cardPreview: some View {
         AudioShareCard(
             title: embeddedTitle ?? current.title,
             artist: embeddedArtist ?? current.artist ?? current.subtitle,
-            lines: pickedLines,
-            artwork: displayedArtwork,
+            lines: pickedShareLines,
+            coverArtwork: displayedArtwork,
+            backdropImage: resolvedShareBackdropImage,
+            backdropSource: shareBackdropSource,
+            colorPreset: shareColorPreset,
+            customColor: shareUseCustomColor ? shareCustomColor : nil,
+            blurBackdropPhoto: sharePhotoBlur,
+            template: shareTemplate,
+            aspect: shareAspect,
             palette: meshColors
         )
     }
 
-    private var pickedLines: [String] {
-        let chosen = lines.filter { sharePicks.contains($0.id) }.prefix(5).map(\.text)
-        return chosen.isEmpty ? [current.title] : chosen
+    private var pickedShareLines: [LyricShareLine] {
+        let chosen = lines
+            .filter { sharePicks.contains($0.id) }
+            .prefix(5)
+            .map { line in
+                LyricShareLine.make(
+                    from: line,
+                    aiTranslation: aiTranslatedLines[line.id],
+                    includeTranslation: shareIncludeTranslation
+                )
+            }
+        if chosen.isEmpty {
+            return [LyricShareLine(id: -1, original: embeddedTitle ?? current.title, translation: nil)]
+        }
+        return Array(chosen)
     }
 
     private func togglePick(_ id: Int) {
@@ -3708,11 +4831,14 @@ struct AudioPlayerView: View {
         }
     }
 
-    private func renderCard() {
+    private func renderCardImage() -> UIImage? {
         let size = shareAspect.renderSize
-        let renderer = ImageRenderer(content: cardPreview.frame(width: size.width, height: size.height))
+        let renderer = ImageRenderer(
+            content: cardPreview.frame(width: size.width, height: size.height)
+        )
+        renderer.proposedSize = ProposedViewSize(size)
         renderer.scale = 3
-        shareImage = renderer.uiImage
+        return renderer.uiImage
     }
 
     // MARK: - Playback Coordination, Real-Time DSP & Multi-Format Lyrics Loading
@@ -3732,7 +4858,10 @@ struct AudioPlayerView: View {
         ambientLayer = app.audioAmbientLayer
         ambientLevel = app.audioAmbientLevel
         playerTemplate = app.audioPlayerTemplate
+        landscapeTemplate = app.audioLandscapeTemplate
         backdropMode = app.audioBackdropMode
+        customBackdropBlur = app.audioCustomBackdropBlur
+        customBackdropGlobal = app.audioCustomBackdropGlobal
         lyricViewStyle = app.audioLyricDisplayStyle
         effectPalette = app.audioEffectPalette
         lyricTimeOffset = app.audioLyricOffset
@@ -4249,6 +5378,7 @@ struct AudioPlayerView: View {
     private func loadArtworkAndColors(for track: CatalogItem) {
         artworkTask?.cancel()
         customCoverImage = nil
+        customBackdropImage = nil
         artworkImage = nil
         app.activeAudioArtwork = nil
         meshColors = ArtworkColorExtractor.deterministicPalette(for: track.title + (track.artist ?? ""))
@@ -4257,15 +5387,27 @@ struct AudioPlayerView: View {
         let fallbackSeed = track.title
         let offlineCoverURL = app.downloads.localCoverURL(sourceID: sid, itemID: trackID)?.absoluteString
         let rawCover = offlineCoverURL ?? track.coverURL
+        let allowGlobalBackdrop = app.audioCustomBackdropGlobal
         artworkTask = Task {
-            let savedCoverData = await Task.detached(priority: .userInitiated) {
-                PlayerCustomArtStore.loadCoverData(for: trackID)
+            let savedAssets = await Task.detached(priority: .userInitiated) { () -> (cover: Data?, backdrop: Data?) in
+                let cover = PlayerCustomArtStore.loadCoverData(for: trackID)
+                let backdrop = PlayerCustomArtStore.loadTrackBackdropData(for: trackID)
+                    ?? (allowGlobalBackdrop ? PlayerCustomArtStore.loadBackdropData() : nil)
+                return (cover, backdrop)
             }.value
-            if !Task.isCancelled, current.id == trackID, let savedCoverData, let customImg = UIImage(data: savedCoverData) {
-                customCoverImage = customImg
-                app.activeAudioArtwork = customImg
-                meshColors = ArtworkColorExtractor.palette(from: customImg, fallbackSeed: fallbackSeed)
-                updateNowPlaying()
+            if !Task.isCancelled, current.id == trackID {
+                if let bgData = savedAssets.backdrop, let bgImg = UIImage(data: bgData) {
+                    customBackdropImage = bgImg
+                    meshColors = ArtworkColorExtractor.palette(from: bgImg, fallbackSeed: fallbackSeed)
+                }
+                if let savedCoverData = savedAssets.cover, let customImg = UIImage(data: savedCoverData) {
+                    customCoverImage = customImg
+                    app.activeAudioArtwork = customImg
+                    if customBackdropImage == nil {
+                        meshColors = ArtworkColorExtractor.palette(from: customImg, fallbackSeed: fallbackSeed)
+                    }
+                    updateNowPlaying()
+                }
             }
 
             guard let rawCover, let url = MediaLocator.url(for: rawCover) else {
@@ -4286,7 +5428,9 @@ struct AudioPlayerView: View {
                 artworkImage = img
                 if customCoverImage == nil {
                     app.activeAudioArtwork = img
-                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                    if customBackdropImage == nil {
+                        meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                    }
                 }
                 updateNowPlaying()
                 return
@@ -4297,7 +5441,9 @@ struct AudioPlayerView: View {
                 artworkImage = img
                 if customCoverImage == nil {
                     app.activeAudioArtwork = img
-                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                    if customBackdropImage == nil {
+                        meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                    }
                 }
                 updateNowPlaying()
                 return
@@ -4309,7 +5455,9 @@ struct AudioPlayerView: View {
                 artworkImage = img
                 if customCoverImage == nil {
                     app.activeAudioArtwork = img
-                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                    if customBackdropImage == nil {
+                        meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                    }
                 }
                 updateNowPlaying()
             }
@@ -4534,7 +5682,9 @@ struct AudioPlayerView: View {
                 artworkImage = art
                 if customCoverImage == nil {
                     app.activeAudioArtwork = art
-                    meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: track.title)
+                    if customBackdropImage == nil {
+                        meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: track.title)
+                    }
                 }
             }
             if let artist = extracted.artist, !artist.isEmpty, track.artist == nil {
@@ -4986,98 +6136,519 @@ private struct VerticalEQBar: View {
     }
 }
 
-// MARK: - Lyric Share Card (9:16 & 1:1)
+// MARK: - Lyric Share Card Studio (4 Exact Ratios · 6 Templates · Custom Backdrop · Bilingual)
 
 private struct AudioShareCard: View {
     var title: String
     var artist: String
-    var lines: [String]
-    var artwork: UIImage?
+    var lines: [LyricShareLine]
+    var coverArtwork: UIImage?
+    var backdropImage: UIImage?
+    var backdropSource: LyricShareBackdropSource
+    var colorPreset: LyricShareColorPreset
+    var customColor: Color?
+    var blurBackdropPhoto: Bool
+    var template: LyricShareTemplate
+    var aspect: LyricCardAspect
     var palette: [Color]
 
+    private var isWide: Bool { aspect == .wide16x9 }
+    private var hasAnyTranslation: Bool {
+        lines.contains { !($0.translation ?? "").isEmpty }
+    }
+    private var isDenseCanvas: Bool {
+        (aspect == .feed1x1 || aspect == .wide16x9) && (lines.count >= 4 || (lines.count >= 3 && hasAnyTranslation))
+    }
+    private var isLightBackdrop: Bool {
+        guard backdropSource == .solidColor else { return false }
+        if let customColor {
+            let ui = UIColor(customColor)
+            var r: CGFloat = 0; var g: CGFloat = 0; var b: CGFloat = 0; var a: CGFloat = 1
+            if ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                let cr = min(max(Double(r), 0), 1)
+                let cg = min(max(Double(g), 0), 1)
+                let cb = min(max(Double(b), 0), 1)
+                return RelativeLuminance.value(r: cr, g: cg, b: cb) > 0.52
+            }
+            var w: CGFloat = 0
+            if ui.getWhite(&w, alpha: &a) {
+                let cw = min(max(Double(w), 0), 1)
+                return RelativeLuminance.value(r: cw, g: cw, b: cw) > 0.52
+            }
+            return false
+        }
+        return colorPreset.isLightSurface
+    }
+    private var primaryInk: Color { isLightBackdrop ? Color(hex: "#14161D") : .white }
+    private var secondaryInk: Color { isLightBackdrop ? Color(hex: "#14161D").opacity(0.68) : Color.white.opacity(0.76) }
+    private var accentColor: Color {
+        if let c1 = palette.indices.contains(1) ? palette[1] : nil {
+            return isLightBackdrop ? Color(hex: "#5A67D8") : c1
+        }
+        return Color(hex: "#64D2FF")
+    }
+    private var lyricFontSize: CGFloat {
+        let count = max(1, lines.count)
+        let base: CGFloat = isWide ? 20 : (aspect == .story9x16 ? 22 : 20)
+        let compactPenalty: CGFloat = isDenseCanvas ? 2.5 : 0
+        let penalty: CGFloat = CGFloat(max(0, count - 2)) * (hasAnyTranslation ? 2.5 : 1.8) + compactPenalty
+        return max(12.5, base - penalty)
+    }
+
     var body: some View {
+        ZStack {
+            cardBackgroundLayer
+            Group {
+                switch template {
+                case .glassLyrics:
+                    glassLyricsLayout
+                case .vinylSleeve:
+                    vinylSleeveLayout
+                case .polaroidFilm:
+                    polaroidFilmLayout
+                case .editorialPoster:
+                    editorialPosterLayout
+                case .neonLyricsVideo:
+                    neonLyricsVideoLayout
+                case .minimalistCard:
+                    minimalistCardLayout
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(width: aspect.renderSize.width, height: aspect.renderSize.height)
+        .clipped()
+    }
+
+    @ViewBuilder
+    private var cardBackgroundLayer: some View {
         let c0 = palette.indices.contains(0) ? palette[0] : Color(hex: "#16324F")
         let c1 = palette.indices.contains(1) ? palette[1] : Color(hex: "#219EBC")
         let c2 = palette.indices.contains(2) ? palette[2] : Color(hex: "#0D1B2A")
 
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                if let artwork {
-                    Color.clear
-                        .overlay {
-                            Image(uiImage: artwork)
-                                .resizable()
-                                .scaledToFill()
-                        }
-                        .frame(width: 42, height: 42)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        ZStack {
+            if backdropSource == .solidColor {
+                if let customColor {
+                    LinearGradient(
+                        colors: [customColor, customColor.opacity(0.82)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
                 } else {
-                    Image("MeineLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 42, height: 42)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    LinearGradient(
+                        colors: colorPreset.gradientHexes.map { Color(hex: $0) },
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
                 }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.subheadline.weight(.bold)).foregroundStyle(.white).lineLimit(1)
-                    Text(artist).font(.caption).foregroundStyle(.white.opacity(0.78)).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-
-            Spacer(minLength: 8)
-
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(lines, id: \.self) { line in
-                    Text(line)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Spacer(minLength: 8)
-
-            HStack(alignment: .center, spacing: 4) {
-                ForEach(0..<18, id: \.self) { i in
-                    let barH = CGFloat(6 + ((i * 7) % 14))
-                    Capsule()
-                        .fill(.white.opacity(0.65))
-                        .frame(width: 2.5, height: barH)
-                }
-                Spacer()
-                Text("Meine")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.75))
-            }
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background {
-            ZStack {
-                LinearGradient(colors: [c0, c1.opacity(0.85), c2], startPoint: .topLeading, endPoint: .bottomTrailing)
-                if let artwork {
+            } else {
+                LinearGradient(colors: [c0, c1.opacity(0.80), c2], startPoint: .topLeading, endPoint: .bottomTrailing)
+                if let bg = backdropImage {
                     Color.clear
                         .overlay {
-                            Image(uiImage: artwork)
+                            Image(uiImage: bg)
                                 .resizable()
                                 .scaledToFill()
-                                .scaleEffect(1.12)
-                                .blur(radius: 24)
-                                .opacity(0.45)
+                                .scaleEffect(blurBackdropPhoto ? 1.12 : 1.0)
+                                .blur(radius: blurBackdropPhoto ? 22 : 0)
+                                .opacity(blurBackdropPhoto ? 0.62 : 0.92)
                         }
                         .clipped()
                 }
                 LinearGradient(
-                    colors: [Color.black.opacity(0.22), Color.black.opacity(0.42)],
+                    colors: [
+                        Color.black.opacity(blurBackdropPhoto ? 0.28 : 0.34),
+                        Color.black.opacity(blurBackdropPhoto ? 0.52 : 0.58)
+                    ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
             }
         }
+        .frame(width: aspect.renderSize.width, height: aspect.renderSize.height)
         .clipped()
+    }
+
+    @ViewBuilder
+    private func coverThumb(size: CGFloat, cornerRadius: CGFloat) -> some View {
+        if let art = coverArtwork {
+            Color.clear
+                .overlay {
+                    Image(uiImage: art)
+                        .resizable()
+                        .scaledToFill()
+                }
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            Image("MeineLogo")
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private func bilingualLinesBlock(
+        alignment: HorizontalAlignment = .leading,
+        textAlignment: TextAlignment = .leading,
+        design: Font.Design = .default,
+        primaryColor: Color? = nil,
+        translationColor: Color? = nil
+    ) -> some View {
+        let pColor = primaryColor ?? primaryInk
+        let tColor = translationColor ?? secondaryInk
+        let size = lyricFontSize
+        let rowSpacing: CGFloat = isDenseCanvas ? 5 : (isWide ? 7 : 9)
+
+        VStack(alignment: alignment, spacing: rowSpacing) {
+            ForEach(lines) { pair in
+                VStack(alignment: alignment, spacing: isDenseCanvas ? 1.5 : 3) {
+                    Text(pair.original)
+                        .font(.system(size: size, weight: .bold, design: design))
+                        .foregroundStyle(pColor)
+                        .multilineTextAlignment(textAlignment)
+                        .lineLimit(isDenseCanvas ? 2 : 4)
+                        .minimumScaleFactor(0.74)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let trans = pair.translation, !trans.isEmpty {
+                        Text(trans)
+                            .font(.system(size: max(10.5, size * 0.72), weight: .medium, design: design).italic())
+                            .foregroundStyle(tColor)
+                            .multilineTextAlignment(textAlignment)
+                            .lineLimit(isDenseCanvas ? 1 : 3)
+                            .minimumScaleFactor(0.76)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func waveformFooter(ink: Color) -> some View {
+        HStack(alignment: .center, spacing: 4) {
+            ForEach(0..<16, id: \.self) { i in
+                let barH = CGFloat(6 + ((i * 7) % 13))
+                Capsule()
+                    .fill(ink.opacity(0.62))
+                    .frame(width: 2.5, height: barH)
+            }
+            Spacer()
+            Text("Meine")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(ink.opacity(0.76))
+        }
+    }
+
+    // Template 1: Modern Frosted Glass Card
+    private var glassLyricsLayout: some View {
+        VStack(alignment: .leading, spacing: isDenseCanvas ? 10 : 14) {
+            HStack(spacing: 10) {
+                coverThumb(size: isDenseCanvas ? 38 : 46, cornerRadius: 10)
+                    .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.bold)).foregroundStyle(primaryInk).lineLimit(1)
+                    Text(artist).font(.caption).foregroundStyle(secondaryInk).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Spacer(minLength: 4)
+            bilingualLinesBlock()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(isDenseCanvas ? 14 : 18)
+                .background(
+                    (isLightBackdrop ? Color.white.opacity(0.55) : Color.white.opacity(0.12)),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .stroke(primaryInk.opacity(0.18), lineWidth: 1)
+                )
+            Spacer(minLength: 4)
+
+            waveformFooter(ink: primaryInk)
+        }
+        .padding(isDenseCanvas ? 20 : (isWide ? 22 : 26))
+    }
+
+    // Template 2: Vintage Vinyl Record Sleeve
+    private var vinylSleeveLayout: some View {
+        let sleeveSize: CGFloat = isDenseCanvas ? 74 : (isWide ? 102 : (aspect == .story9x16 ? 124 : 96))
+        return VStack(alignment: .leading, spacing: isDenseCanvas ? 8 : 12) {
+            HStack(spacing: 14) {
+                ZStack(alignment: .leading) {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [Color(hex: "#2D303A"), Color(hex: "#101218")],
+                                center: .center,
+                                startRadius: sleeveSize * 0.14,
+                                endRadius: sleeveSize * 0.48
+                            )
+                        )
+                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                        .overlay(Circle().fill(accentColor.opacity(0.85)).frame(width: sleeveSize * 0.28, height: sleeveSize * 0.28))
+                        .overlay(Circle().fill(.black).frame(width: sleeveSize * 0.08, height: sleeveSize * 0.08))
+                        .frame(width: sleeveSize * 0.92, height: sleeveSize * 0.92)
+                        .offset(x: sleeveSize * 0.40)
+
+                    coverThumb(size: sleeveSize, cornerRadius: 10)
+                        .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                }
+                .frame(width: sleeveSize * 1.34, height: sleeveSize, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.system(size: isDenseCanvas ? 14 : 16, weight: .bold, design: .serif))
+                        .foregroundStyle(primaryInk)
+                        .lineLimit(2)
+                    Text(artist)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(secondaryInk)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Spacer(minLength: 2)
+            bilingualLinesBlock(design: .serif)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 2)
+
+            HStack {
+                Text("VINYL SESSION · 33 RPM")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(secondaryInk)
+                Spacer()
+                Text("Meine")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(primaryInk.opacity(0.75))
+            }
+        }
+        .padding(isDenseCanvas ? 18 : (isWide ? 22 : 26))
+    }
+
+    // Template 3: Gallery Polaroid Film Frame
+    private var polaroidFilmLayout: some View {
+        let darkInk = Color(hex: "#181A22")
+        let mutedInk = Color(hex: "#181A22").opacity(0.62)
+        let photoSide: CGFloat = isWide
+            ? (isDenseCanvas ? 124 : 148)
+            : (aspect == .story9x16 ? (hasAnyTranslation && lines.count >= 4 ? 148 : 190) : (isDenseCanvas ? 92 : 132))
+
+        return Group {
+            if isWide {
+                HStack(spacing: 16) {
+                    coverThumb(size: photoSide, cornerRadius: 8)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Spacer(minLength: 0)
+                        bilingualLinesBlock(design: .serif, primaryColor: darkInk, translationColor: mutedInk)
+                        Spacer(minLength: 0)
+                        HStack {
+                            Text("\(title) · \(artist)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(mutedInk)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("Meine")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(darkInk.opacity(0.75))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(isDenseCanvas ? 14 : 18)
+                .background(Color(hex: "#FAF6EE"), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+                .padding(isDenseCanvas ? 16 : 20)
+            } else {
+                VStack(spacing: isDenseCanvas ? 8 : 12) {
+                    coverThumb(size: photoSide, cornerRadius: 8)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 2)
+
+                    bilingualLinesBlock(alignment: .center, textAlignment: .center, design: .serif, primaryColor: darkInk, translationColor: mutedInk)
+                        .frame(maxWidth: .infinity)
+
+                    Spacer(minLength: 0)
+
+                    HStack {
+                        Text("\(title) — \(artist)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(mutedInk)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("Meine")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(darkInk.opacity(0.72))
+                    }
+                }
+                .padding(isDenseCanvas ? 14 : 18)
+                .background(Color(hex: "#FAF6EE"), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+                .padding(isDenseCanvas ? 16 : 22)
+            }
+        }
+    }
+
+    // Template 4: Editorial Typography Poster
+    private var editorialPosterLayout: some View {
+        VStack(alignment: .leading, spacing: isDenseCanvas ? 8 : 12) {
+            HStack {
+                Text("“")
+                    .font(.system(size: isWide ? 40 : 52, weight: .black, design: .serif))
+                    .foregroundStyle(accentColor)
+                    .frame(height: isWide ? 26 : 34)
+                Spacer()
+                coverThumb(size: 36, cornerRadius: 8)
+            }
+
+            Spacer(minLength: 4)
+            HStack(alignment: .top, spacing: 12) {
+                Capsule()
+                    .fill(accentColor)
+                    .frame(width: 3)
+                bilingualLinesBlock(design: .serif)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 4)
+
+            Rectangle()
+                .fill(primaryInk.opacity(0.22))
+                .frame(height: 0.8)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.caption.weight(.bold)).foregroundStyle(primaryInk).lineLimit(1)
+                    Text(artist).font(.caption2).foregroundStyle(secondaryInk).lineLimit(1)
+                }
+                Spacer()
+                Text("MEINE EDITORIAL")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(secondaryInk)
+            }
+        }
+        .padding(isDenseCanvas ? 20 : (isWide ? 22 : 28))
+    }
+
+    // Template 5: MV Neon Lyrics Video Frame
+    private var neonLyricsVideoLayout: some View {
+        let barHeight: CGFloat = isWide ? 24 : 36
+        let neonAccent: Color = (isLightBackdrop ? Color(hex: "#7DD3FC") : accentColor)
+        return ZStack {
+            // Cinema contrast scrim guarantees crisp neon legibility even over light solid color presets
+            Color.black.opacity(isLightBackdrop ? 0.68 : 0.24)
+
+            VStack(spacing: 0) {
+                // Top cinema letterbox bar
+                HStack {
+                    HStack(spacing: 6) {
+                        Circle().fill(neonAccent).frame(width: 6, height: 6)
+                        Text(title.uppercased())
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Text(artist)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 18)
+                .frame(height: barHeight)
+                .background(Color.black.opacity(0.86))
+
+                Spacer(minLength: 6)
+
+                bilingualLinesBlock(
+                    alignment: .center,
+                    textAlignment: .center,
+                    design: .rounded,
+                    primaryColor: .white,
+                    translationColor: neonAccent
+                )
+                .shadow(color: neonAccent.opacity(0.55), radius: 12, y: 0)
+                .padding(.horizontal, 22)
+
+                Spacer(minLength: 6)
+
+                // Bottom cinema letterbox bar
+                HStack {
+                    coverThumb(size: 20, cornerRadius: 5)
+                    Text("OFFICIAL LYRICS")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.74))
+                    Spacer()
+                    Text("Meine")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(neonAccent)
+                }
+                .padding(.horizontal, 18)
+                .frame(height: barHeight)
+                .background(Color.black.opacity(0.86))
+            }
+        }
+    }
+
+    // Template 6: Minimalist Apple Music Style Card
+    private var minimalistCardLayout: some View {
+        VStack(alignment: .leading, spacing: isDenseCanvas ? 10 : 14) {
+            Spacer(minLength: 4)
+            bilingualLinesBlock(design: .rounded)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 4)
+
+            HStack(spacing: 12) {
+                coverThumb(size: isDenseCanvas ? 38 : 44, cornerRadius: 10)
+                    .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.bold)).foregroundStyle(primaryInk).lineLimit(1)
+                    Text(artist).font(.caption).foregroundStyle(secondaryInk).lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "music.note")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(secondaryInk)
+            }
+        }
+        .padding(isDenseCanvas ? 20 : (isWide ? 24 : 30))
+    }
+}
+
+private struct ShareImageItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+@MainActor
+private final class PhotoAlbumSaveBridge: NSObject {
+    private static var inFlight: Set<PhotoAlbumSaveBridge> = []
+    private let completion: (Error?) -> Void
+
+    private init(completion: @escaping (Error?) -> Void) {
+        self.completion = completion
+        super.init()
+    }
+
+    static func save(_ image: UIImage, completion: @escaping (Error?) -> Void) {
+        let bridge = PhotoAlbumSaveBridge(completion: completion)
+        inFlight.insert(bridge)
+        UIImageWriteToSavedPhotosAlbum(
+            image,
+            bridge,
+            #selector(PhotoAlbumSaveBridge.didFinishSaving(_:didFinishSavingWithError:contextInfo:)),
+            nil
+        )
+    }
+
+    @objc private func didFinishSaving(_ image: UIImage, didFinishSavingWithError error: NSError?, contextInfo: UnsafeMutableRawPointer?) {
+        let cb = completion
+        Self.inFlight.remove(self)
+        cb(error)
     }
 }
 

@@ -1,6 +1,7 @@
 import AuthenticationServices
 import CryptoKit
 import Foundation
+import SafariServices
 import Security
 import SwiftUI
 import UIKit
@@ -275,6 +276,55 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
             )
         }
     }
+
+    /// Direct web portal URL so users can jump straight into account login / API key creation inside in-app Safari.
+    var webLoginPortalURL: URL? {
+        let raw: String?
+        switch self {
+        case .openAI: raw = "https://platform.openai.com/api-keys"
+        case .anthropic: raw = "https://console.anthropic.com/settings/keys"
+        case .gemini: raw = "https://aistudio.google.com/apikey"
+        case .openRouter: raw = "https://openrouter.ai/keys"
+        case .xyris: raw = "https://xyris.space"
+        case .deepSeek: raw = "https://platform.deepseek.com/api_keys"
+        case .groq: raw = "https://console.groq.com/keys"
+        case .xAI: raw = "https://console.x.ai"
+        case .kimiCode: raw = "https://platform.moonshot.cn/console/api-keys"
+        case .githubCopilot: raw = "https://github.com/login/device"
+        case .elevenLabs: raw = "https://elevenlabs.io/app/settings/api-keys"
+        case .azureSpeech: raw = "https://portal.azure.com"
+        case .ollamaLocal, .customOpenAI, .localTTS: raw = nil
+        }
+        return raw.flatMap(URL.init(string:))
+    }
+
+    var webLoginButtonTitle: String {
+        switch self {
+        case .gemini: return "Mở Google AI Studio (Đăng nhập lấy Key miễn phí)"
+        case .openRouter: return "Mở trang web OpenRouter"
+        case .openAI: return "Mở OpenAI Platform đăng nhập lấy Key"
+        case .anthropic: return "Mở Anthropic Console đăng nhập lấy Key"
+        default: return "Mở trang web \(displayName) đăng nhập"
+        }
+    }
+
+    /// Transparent explanation of real-world OAuth support for each vendor (no misleading claims).
+    var oauthHonestNote: String? {
+        switch self {
+        case .openRouter:
+            return "Hỗ trợ đăng nhập Web OAuth 1 chạm chính thức — không cần Client ID, dùng được ngay Gemini 2.5, Claude, GPT & DeepSeek."
+        case .gemini:
+            return "Google Gemini API có hỗ trợ OAuth 2.0 Bearer (scope generative-language), NHƯNG Google bắt buộc bạn tự tạo iOS OAuth Client ID (*.apps.googleusercontent.com) trên Google Cloud Console (tài khoản gemini.google.com thường không cấp OAuth cho app ngoài). Meine tự đổi Redirect URI sang chuẩn com.googleusercontent.apps.<ID>:/oauth2redirect. Muốn nhanh & miễn phí trong 10 giây, hãy chọn chế độ API Key và bấm mở Google AI Studio."
+        case .githubCopilot:
+            return "Sẽ tự chép mã thiết bị và tự động mở trang đăng nhập GitHub trên trình duyệt ngay khi nhấn."
+        case .kimiCode:
+            return "Sẽ tự chép mã thiết bị và tự động mở trang xác thực Kimi trên trình duyệt ngay khi nhấn."
+        case .openAI, .anthropic, .xAI:
+            return "\(displayName) không cung cấp Web OAuth công khai cho tài khoản gói web (ChatGPT Plus / Claude Pro) trên ứng dụng bên thứ 3. Chỉ dùng OAuth nếu bạn có OAuth Client riêng hoặc proxy nội bộ; cách chuẩn là dùng API Key."
+        default:
+            return nil
+        }
+    }
 }
 
 struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
@@ -354,6 +404,18 @@ struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
             if seen.insert(m).inserted { out.append(m) }
         }
         return out
+    }
+
+    var canAutoLaunchWebOAuth: Bool {
+        let client = oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch authMode {
+        case .oauthPKCE:
+            return vendor == .openRouter || (!oauthAuthorizeURL.isEmpty && !client.isEmpty)
+        case .oauthDeviceCode:
+            return !oauthDeviceURL.isEmpty && !client.isEmpty
+        default:
+            return false
+        }
     }
 }
 
@@ -555,8 +617,8 @@ enum AIDeviceFlowClient {
 @MainActor
 final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationContextProviding {
     static let shared = AIProviderOAuthSession()
-    static let callbackScheme = "meine"
-    static let callbackURL = "meine://oauth/callback"
+    nonisolated static let callbackScheme = "meine"
+    nonisolated static let callbackURL = "meine://oauth/callback"
 
     private var activeSession: ASWebAuthenticationSession?
 
@@ -574,17 +636,53 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         return ASPresentationAnchor()
     }
 
+    struct ResolvedOAuthRedirect: Equatable, Sendable {
+        var callbackScheme: String
+        var redirectURI: String
+        var isGoogle: Bool
+    }
+
+    /// Computes the exact OAuth callback scheme & redirect URI.
+    /// Google OAuth for iOS strictly rejects custom `meine://` redirects and requires reversed client IDs
+    /// (`com.googleusercontent.apps.<CLIENT_ID_PREFIX>:/oauth2redirect`).
+    nonisolated static func resolvedRedirect(authURL: String, clientID: String) -> ResolvedOAuthRedirect {
+        let cleanAuth = authURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanClient = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let googleSuffix = ".apps.googleusercontent.com"
+        if cleanAuth.contains("accounts.google.com"), cleanClient.lowercased().hasSuffix(googleSuffix) {
+            let prefix = String(cleanClient.dropLast(googleSuffix.count))
+            if !prefix.isEmpty {
+                let reversedScheme = "com.googleusercontent.apps.\(prefix)"
+                return ResolvedOAuthRedirect(
+                    callbackScheme: reversedScheme,
+                    redirectURI: "\(reversedScheme):/oauth2redirect",
+                    isGoogle: true
+                )
+            }
+        }
+        return ResolvedOAuthRedirect(
+            callbackScheme: callbackScheme,
+            redirectURI: callbackURL,
+            isGoogle: cleanAuth.contains("accounts.google.com")
+        )
+    }
+
     func signInPKCE(for instance: AIProviderInstance) async throws -> (secret: AIProviderSecret, expiresAt: Date?) {
         let isOpenRouter = instance.vendor == .openRouter || instance.oauthAuthorizeURL.contains("openrouter.ai")
         let authBase = instance.oauthAuthorizeURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokenBase = instance.oauthTokenURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanClientID = instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var comps = URLComponents(string: authBase), !authBase.isEmpty, !tokenBase.isEmpty else {
             throw AIGatewayError.transport("Thiếu Authorize URL hoặc Token URL cho OAuth PKCE.")
         }
-        if !isOpenRouter && instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !isOpenRouter && cleanClientID.isEmpty {
+            if instance.vendor == .gemini {
+                throw AIGatewayError.transport("Google OAuth yêu cầu iOS Client ID (*.apps.googleusercontent.com) từ Google Cloud Console. Hoặc chuyển sang API Key → Mở Google AI Studio để lấy Key miễn phí trong 10 giây.")
+            }
             throw AIGatewayError.transport("Vui lòng nhập OAuth Client ID trước khi đăng nhập.")
         }
 
+        let redirect = Self.resolvedRedirect(authURL: authBase, clientID: cleanClientID)
         let (verifier, challenge) = PKCEHelper.generatePair()
         let expectedState = String(PKCEHelper.generatePair().verifier.prefix(24))
 
@@ -595,22 +693,28 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
                 URLQueryItem(name: "code_challenge_method", value: "S256")
             ]
         } else {
-            comps.queryItems = [
+            var items = [
                 URLQueryItem(name: "response_type", value: "code"),
-                URLQueryItem(name: "client_id", value: instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)),
-                URLQueryItem(name: "redirect_uri", value: Self.callbackURL),
+                URLQueryItem(name: "client_id", value: cleanClientID),
+                URLQueryItem(name: "redirect_uri", value: redirect.redirectURI),
                 URLQueryItem(name: "scope", value: instance.oauthScope),
                 URLQueryItem(name: "state", value: expectedState),
                 URLQueryItem(name: "code_challenge", value: challenge),
                 URLQueryItem(name: "code_challenge_method", value: "S256")
             ]
+            if redirect.isGoogle {
+                items.append(URLQueryItem(name: "access_type", value: "offline"))
+                items.append(URLQueryItem(name: "prompt", value: "consent"))
+            }
+            comps.queryItems = items
         }
         guard let authURL = comps.url else {
             throw AIGatewayError.transport("Không tạo được đường dẫn xác thực OAuth.")
         }
 
+        let activeScheme = isOpenRouter ? Self.callbackScheme : redirect.callbackScheme
         let callback: URL = try await withCheckedThrowingContinuation { cont in
-            let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: Self.callbackScheme) { url, error in
+            let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: activeScheme) { url, error in
                 Task { @MainActor in self.activeSession = nil }
                 if let error {
                     cont.resume(throwing: error)
@@ -666,8 +770,8 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
             form.queryItems = [
                 URLQueryItem(name: "grant_type", value: "authorization_code"),
                 URLQueryItem(name: "code", value: code),
-                URLQueryItem(name: "redirect_uri", value: Self.callbackURL),
-                URLQueryItem(name: "client_id", value: instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)),
+                URLQueryItem(name: "redirect_uri", value: redirect.redirectURI),
+                URLQueryItem(name: "client_id", value: cleanClientID),
                 URLQueryItem(name: "code_verifier", value: verifier)
             ]
             req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
@@ -777,6 +881,8 @@ struct ManageProvidersView: View {
     @Environment(AppModel.self) private var app
     @State private var showAddProvider = false
     @State private var deepLKeyDraft = ""
+    @State private var pendingNewProvider: AIProviderInstance?
+    @State private var newlyAddedProvider: AIProviderInstance?
 
     var body: some View {
         List {
@@ -894,8 +1000,18 @@ struct ManageProvidersView: View {
         .onAppear {
             deepLKeyDraft = app.aiConfig.deepLApiKey
         }
-        .sheet(isPresented: $showAddProvider) {
-            AddAIProviderSheet()
+        .sheet(isPresented: $showAddProvider, onDismiss: {
+            if let added = pendingNewProvider {
+                pendingNewProvider = nil
+                newlyAddedProvider = added
+            }
+        }) {
+            AddAIProviderSheet { created in
+                pendingNewProvider = created
+            }
+        }
+        .navigationDestination(item: $newlyAddedProvider) { inst in
+            AIProviderDetailView(instanceID: inst.id, autoStartOAuth: inst.canAutoLaunchWebOAuth)
         }
     }
 
@@ -963,6 +1079,7 @@ private struct ProviderInstanceRow: View {
 struct AddAIProviderSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    var onAdded: ((AIProviderInstance) -> Void)? = nil
 
     var body: some View {
         NavigationStack {
@@ -994,6 +1111,7 @@ struct AddAIProviderSheet: View {
             HapticTap.light()
             let instance = AIProviderInstance(vendor: vendor)
             app.upsertAIProvider(instance, setActiveIfFirst: true)
+            onAdded?(instance)
             dismiss()
         } label: {
             HStack(spacing: 12) {
@@ -1031,7 +1149,20 @@ struct AddAIProviderSheet: View {
 }
 
 struct AIProviderDetailView: View {
+    private enum ProviderEditorSheet: Identifiable {
+        case deviceLogin
+        case safariPortal(SafariURLItem)
+
+        var id: String {
+            switch self {
+            case .deviceLogin: return "device-login"
+            case .safariPortal(let item): return "safari:\(item.id)"
+            }
+        }
+    }
+
     let instanceID: String
+    var autoStartOAuth: Bool = false
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
 
@@ -1040,7 +1171,8 @@ struct AIProviderDetailView: View {
     @State private var bearerDraft = ""
     @State private var customModelDraft = ""
     @State private var oauthBusy = false
-    @State private var showDeviceSheet = false
+    @State private var activeSheet: ProviderEditorSheet?
+    @State private var didTriggerAutoOAuth = false
     @State private var discovering = false
     @State private var testing = false
     @State private var statusBanner: String?
@@ -1048,6 +1180,14 @@ struct AIProviderDetailView: View {
 
     private var loaded: AIProviderInstance? {
         app.aiProviders.first { $0.id == instanceID }
+    }
+
+    private var supportsTTSVoice: Bool {
+        if draft.vendor.isTTSOnly { return true }
+        switch draft.vendor {
+        case .openAI, .customOpenAI, .xyris: return true
+        default: return false
+        }
     }
 
     var body: some View {
@@ -1067,15 +1207,16 @@ struct AIProviderDetailView: View {
                             systemImage: app.activeAIProviderID == draft.id ? "checkmark.seal.fill" : "checkmark.seal"
                         )
                     }
-                } else {
+                }
+                if supportsTTSVoice {
                     Button {
                         saveChanges()
                         app.selectActiveTTSProvider(draft.id)
-                        app.showHUD("Đã đặt \(draft.label) làm TTS mặc định")
+                        app.showHUD("Đã đặt \(draft.label) làm giọng đọc AI mặc định")
                     } label: {
                         Label(
-                            app.activeTTSProviderID == draft.id ? "Đang là Provider TTS mặc định" : "Đặt làm Provider TTS mặc định",
-                            systemImage: "waveform"
+                            app.activeTTSProviderID == draft.id ? "Đang là Giọng đọc AI (TTS) mặc định" : "Đặt làm Giọng đọc AI (TTS) mặc định",
+                            systemImage: app.activeTTSProviderID == draft.id ? "waveform.circle.fill" : "waveform"
                         )
                     }
                 }
@@ -1089,12 +1230,49 @@ struct AIProviderDetailView: View {
                 }
                 .pickerStyle(.menu)
 
+                if let note = draft.vendor.oauthHonestNote,
+                   (draft.authMode == .oauthPKCE || draft.authMode == .oauthDeviceCode || draft.vendor == .gemini) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .padding(.top, 2)
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+
                 switch draft.authMode {
                 case .apiKey:
                     SecureField("Nhập API Key (lưu iOS Keychain)", text: $apiKeyDraft)
                         .textContentType(.oneTimeCode)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    if let portalURL = draft.vendor.webLoginPortalURL,
+                       let safeItem = SafariURLItem(validatedURL: portalURL) {
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .safariPortal(safeItem)
+                        } label: {
+                            Label(draft.vendor.webLoginButtonTitle, systemImage: "safari.fill")
+                        }
+                        .tint(app.theme.filledAccentColor)
+                    }
+                    Button {
+                        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
+                            apiKeyDraft = clip
+                            saveChanges()
+                            HapticTap.light()
+                            statusError = false
+                            statusBanner = "Đã dán API Key và lưu vào Keychain."
+                        } else {
+                            statusError = true
+                            statusBanner = "Bộ nhớ tạm đang trống — hãy sao chép API Key trên trang web trước."
+                        }
+                    } label: {
+                        Label("Dán Key vừa chép từ trình duyệt", systemImage: "doc.on.clipboard")
+                    }
                 case .manualBearer:
                     SecureField("Dán OAuth / Bearer Token", text: $bearerDraft)
                         .font(.system(.body, design: .monospaced))
@@ -1115,6 +1293,15 @@ struct AIProviderDetailView: View {
                         TextField("Scopes", text: $draft.oauthScope)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                        if draft.vendor == .gemini {
+                            let resolved = AIProviderOAuthSession.resolvedRedirect(
+                                authURL: draft.oauthAuthorizeURL,
+                                clientID: draft.oauthClientID
+                            )
+                            Text("Redirect URI tự động: \(resolved.redirectURI)")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     let secret = AIProviderSecretVault.load(instanceID: draft.id)
                     if !secret.effectiveCredential(for: draft.authMode).isEmpty {
@@ -1133,12 +1320,36 @@ struct AIProviderDetailView: View {
                         HStack {
                             if oauthBusy { ProgressView().controlSize(.small) }
                             Label(
-                                draft.vendor == .openRouter ? "Đăng nhập OpenRouter bằng OAuth (1 chạm)" : "Đăng nhập OAuth 2.0 (PKCE)",
+                                draft.vendor == .openRouter
+                                    ? "Mở web đăng nhập OpenRouter OAuth (1 chạm)"
+                                    : "Mở web đăng nhập OAuth 2.0 (PKCE)",
                                 systemImage: "person.badge.key.fill"
                             )
                         }
                     }
                     .disabled(oauthBusy)
+                    if draft.vendor == .gemini,
+                       let portalURL = draft.vendor.webLoginPortalURL,
+                       let safeItem = SafariURLItem(validatedURL: portalURL) {
+                        Button {
+                            HapticTap.light()
+                            draft.authMode = .apiKey
+                            saveChanges()
+                            activeSheet = .safariPortal(safeItem)
+                        } label: {
+                            Label("Dùng API Key & Mở Google AI Studio (Nhanh nhất)", systemImage: "sparkles")
+                        }
+                        .tint(app.theme.filledAccentColor)
+                    } else if draft.vendor != .openRouter,
+                              let portalURL = draft.vendor.webLoginPortalURL,
+                              let safeItem = SafariURLItem(validatedURL: portalURL) {
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .safariPortal(safeItem)
+                        } label: {
+                            Label(draft.vendor.webLoginButtonTitle, systemImage: "safari")
+                        }
+                    }
                 case .oauthDeviceCode:
                     TextField("Device Auth URL", text: $draft.oauthDeviceURL)
                         .textInputAutocapitalization(.never)
@@ -1162,9 +1373,9 @@ struct AIProviderDetailView: View {
                     }
                     Button {
                         saveChanges()
-                        showDeviceSheet = true
+                        activeSheet = .deviceLogin
                     } label: {
-                        Label("Đăng nhập qua mã thiết bị (RFC 8628)", systemImage: "qrcode")
+                        Label("Đăng nhập web qua mã thiết bị (Tự mở trình duyệt)", systemImage: "safari.fill")
                     }
                 case .keyless:
                     Text("Endpoint cục bộ / không yêu cầu khóa xác thực.")
@@ -1189,8 +1400,8 @@ struct AIProviderDetailView: View {
                 ))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                if draft.vendor.isTTSOnly {
-                    TextField("Voice ID", text: $draft.ttsVoiceID)
+                if supportsTTSVoice {
+                    TextField("Voice ID mặc định cho TTS (vd: nova, vi-VN-HoaiMyNeural)", text: $draft.ttsVoiceID)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
@@ -1265,17 +1476,31 @@ struct AIProviderDetailView: View {
                 let secret = AIProviderSecretVault.load(instanceID: existing.id)
                 apiKeyDraft = secret.apiKey
                 bearerDraft = secret.accessToken
+                if autoStartOAuth && !didTriggerAutoOAuth && secret.effectiveCredential(for: existing.authMode).isEmpty {
+                    didTriggerAutoOAuth = true
+                    if existing.authMode == .oauthPKCE && existing.canAutoLaunchWebOAuth {
+                        Task { await runPKCELogin() }
+                    } else if existing.authMode == .oauthDeviceCode && existing.canAutoLaunchWebOAuth {
+                        activeSheet = .deviceLogin
+                    }
+                }
             }
         }
-        .sheet(isPresented: $showDeviceSheet) {
-            DeviceCodeLoginSheet(instance: draft) { secret, expiresAt in
-                AIProviderSecretVault.save(secret, instanceID: draft.id)
-                bearerDraft = secret.accessToken
-                draft.tokenExpiresAt = expiresAt
-                saveChanges()
-                statusError = false
-                statusBanner = "Đăng nhập Device OAuth thành công! Đang quét danh sách model…"
-                Task { await discoverModels() }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .deviceLogin:
+                DeviceCodeLoginSheet(instance: draft) { secret, expiresAt in
+                    AIProviderSecretVault.save(secret, instanceID: draft.id)
+                    bearerDraft = secret.accessToken
+                    draft.tokenExpiresAt = expiresAt
+                    saveChanges()
+                    statusError = false
+                    statusBanner = "Đăng nhập Device OAuth thành công! Đang quét danh sách model…"
+                    Task { await discoverModels() }
+                }
+            case .safariPortal(let item):
+                InAppSafariView(url: item.url)
+                    .ignoresSafeArea()
             }
         }
     }
@@ -1370,14 +1595,17 @@ private struct DeviceCodeLoginSheet: View {
     @State private var statusText = "Đang khởi tạo mã xác thực thiết bị…"
     @State private var errorText: String?
     @State private var pollTask: Task<Void, Never>?
+    @State private var safariItem: SafariURLItem?
+    @State private var didAutoOpenBrowser = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 20) {
                 if let auth {
-                    Text("NHẬP MÃ NÀY TRÊN TRÌNH DUYỆT")
-                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    Text("MÃ ĐÃ TỰ ĐỘNG SAO CHÉP — CHỈ CẦN DÁN TRÊN WEB")
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
 
                     Text(auth.userCode)
                         .font(.system(.largeTitle, design: .monospaced).weight(.bold))
@@ -1392,16 +1620,21 @@ private struct DeviceCodeLoginSheet: View {
                         Button {
                             UIPasteboard.general.string = auth.userCode
                             HapticTap.light()
-                            statusText = "Đã sao chép mã \(auth.userCode)."
+                            statusText = "Đã sao chép lại mã \(auth.userCode)."
                         } label: {
                             Label("Chép mã", systemImage: "doc.on.doc")
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.bordered)
 
-                        if let url = URL(string: auth.openURL) {
-                            Link(destination: url) {
-                                Label("Mở trang xác thực", systemImage: "safari")
+                        if let url = URL(string: auth.openURL),
+                           let safeItem = SafariURLItem(validatedURL: url) {
+                            Button {
+                                UIPasteboard.general.string = auth.userCode
+                                HapticTap.light()
+                                safariItem = safeItem
+                            } label: {
+                                Label("Mở web đăng nhập", systemImage: "safari.fill")
                                     .frame(maxWidth: .infinity, minHeight: 44)
                             }
                             .buttonStyle(.borderedProminent)
@@ -1439,6 +1672,10 @@ private struct DeviceCodeLoginSheet: View {
             }
             .task { await startDeviceFlow() }
             .onDisappear { pollTask?.cancel() }
+            .sheet(item: $safariItem) { item in
+                InAppSafariView(url: item.url)
+                    .ignoresSafeArea()
+            }
         }
         .presentationDetents([.medium])
     }
@@ -1451,7 +1688,15 @@ private struct DeviceCodeLoginSheet: View {
                 scope: instance.oauthScope
             )
             auth = res
-            statusText = "Đang chờ bạn xác nhận trên trình duyệt…"
+            UIPasteboard.general.string = res.userCode
+            HapticTap.light()
+            statusText = "Đã tự chép mã \(res.userCode) — đang mở trình duyệt đăng nhập…"
+            if !didAutoOpenBrowser,
+               let url = URL(string: res.openURL),
+               let safeItem = SafariURLItem(validatedURL: url) {
+                didAutoOpenBrowser = true
+                safariItem = safeItem
+            }
             pollTask = Task {
                 var interval = res.interval
                 let deadline = Date().addingTimeInterval(res.expiresIn)
@@ -1476,17 +1721,20 @@ private struct DeviceCodeLoginSheet: View {
                         case .slowDown:
                             interval += 5
                         case .denied(let msg), .expired(let msg), .fatal(let msg):
+                            safariItem = nil
                             errorText = msg
                             auth = nil
                             return
                         }
                     } catch {
+                        safariItem = nil
                         errorText = error.localizedDescription
                         auth = nil
                         return
                     }
                 }
                 if !Task.isCancelled {
+                    safariItem = nil
                     errorText = "Mã xác thực thiết bị đã hết hạn. Vui lòng thử lại."
                     auth = nil
                 }
@@ -1498,3 +1746,37 @@ private struct DeviceCodeLoginSheet: View {
         }
     }
 }
+
+struct SafariURLItem: Identifiable, Hashable, Sendable {
+    let url: URL
+    var id: String { url.absoluteString }
+
+    init?(validatedURL url: URL) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        self.url = url
+    }
+}
+
+struct InAppSafariView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let safeURL: URL
+        if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            safeURL = url
+        } else {
+            safeURL = URL(string: "https://openrouter.ai")!
+        }
+        let config = SFSafariViewController.Configuration()
+        config.entersReaderIfAvailable = false
+        config.barCollapsingEnabled = true
+        let vc = SFSafariViewController(url: safeURL, configuration: config)
+        vc.dismissButtonStyle = .done
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
+}
+

@@ -606,22 +606,223 @@ enum LyricTranslationLanguage: String, Codable, CaseIterable, Identifiable, Send
     }
 }
 
-enum LyricCardAspect: String, CaseIterable, Identifiable {
+enum LyricCardAspect: String, CaseIterable, Identifiable, Sendable {
     case story9x16
+    case post4x5
     case feed1x1
+    case wide16x9
 
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .story9x16: return "9:16 Story"
-        case .feed1x1: return "1:1 Feed"
+        case .story9x16: return "9:16"
+        case .post4x5: return "4:5"
+        case .feed1x1: return "1:1"
+        case .wide16x9: return "16:9"
         }
     }
+    var subtitle: String {
+        switch self {
+        case .story9x16: return "Story / Reels"
+        case .post4x5: return "Ảnh dọc IG"
+        case .feed1x1: return "Vuông Feed"
+        case .wide16x9: return "Ngang MV"
+        }
+    }
+    /// Exact canonical design canvas (rendered @3x → 1080×1920, 1200×1500, 1260×1260, 1920×1080).
     var renderSize: CGSize {
         switch self {
         case .story9x16: return CGSize(width: 360, height: 640)
-        case .feed1x1: return CGSize(width: 480, height: 480)
+        case .post4x5: return CGSize(width: 400, height: 500)
+        case .feed1x1: return CGSize(width: 420, height: 420)
+        case .wide16x9: return CGSize(width: 640, height: 360)
         }
+    }
+    var aspectRatio: CGFloat {
+        renderSize.width / max(renderSize.height, 1)
+    }
+    /// Returns the exact proportional scale factor to fit `renderSize` inside a preview box with zero aspect distortion.
+    func previewScale(fitting maxWidth: CGFloat, maxHeight: CGFloat) -> CGFloat {
+        guard maxWidth > 0, maxHeight > 0 else { return 0.5 }
+        let sx = maxWidth / renderSize.width
+        let sy = maxHeight / renderSize.height
+        return min(sx, sy, 1.0)
+    }
+}
+
+enum LyricShareTemplate: String, CaseIterable, Identifiable, Sendable {
+    case glassLyrics
+    case vinylSleeve
+    case polaroidFilm
+    case editorialPoster
+    case neonLyricsVideo
+    case minimalistCard
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .glassLyrics: return "Kính mờ"
+        case .vinylSleeve: return "Đĩa than"
+        case .polaroidFilm: return "Polaroid"
+        case .editorialPoster: return "Tạp chí"
+        case .neonLyricsVideo: return "MV Neon"
+        case .minimalistCard: return "Tối giản"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .glassLyrics: return "rectangle.on.rectangle"
+        case .vinylSleeve: return "opticaldisc.fill"
+        case .polaroidFilm: return "photo.artframe"
+        case .editorialPoster: return "text.quote"
+        case .neonLyricsVideo: return "sparkles.tv"
+        case .minimalistCard: return "square.text.square"
+        }
+    }
+}
+
+enum LyricShareBackdropSource: String, CaseIterable, Identifiable, Sendable {
+    case songCover
+    case songBackdrop
+    case customPhoto
+    case solidColor
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .songCover: return "Ảnh bìa"
+        case .songBackdrop: return "Ảnh nền bài"
+        case .customPhoto: return "Ảnh tự chọn"
+        case .solidColor: return "Nền màu"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .songCover: return "square.stack.fill"
+        case .songBackdrop: return "photo.on.rectangle"
+        case .customPhoto: return "photo.badge.plus"
+        case .solidColor: return "paintpalette.fill"
+        }
+    }
+}
+
+enum LyricShareColorPreset: String, CaseIterable, Identifiable, Sendable {
+    case obsidianNight
+    case pearlOpal
+    case sunsetAmber
+    case midnightBlue
+    case emeraldMist
+    case roseVelvet
+    case warmPaper
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .obsidianNight: return "Obsidian"
+        case .pearlOpal: return "Ánh Kim"
+        case .sunsetAmber: return "Hoàng Hôn"
+        case .midnightBlue: return "Đêm Lam"
+        case .emeraldMist: return "Rừng Ngọc"
+        case .roseVelvet: return "Hồng Nhung"
+        case .warmPaper: return "Giấy Kem"
+        }
+    }
+
+    var gradientHexes: [String] {
+        switch self {
+        case .obsidianNight: return ["#141722", "#0B0D14", "#1C2133"]
+        case .pearlOpal: return ["#EDE8FA", "#D7CEF2", "#F7F3FF"]
+        case .sunsetAmber: return ["#3D1429", "#A83B4A", "#E68A50"]
+        case .midnightBlue: return ["#0A192F", "#1B3B6F", "#0D1B2A"]
+        case .emeraldMist: return ["#09201E", "#134E4A", "#071716"]
+        case .roseVelvet: return ["#2D1224", "#7C2D57", "#1F0D19"]
+        case .warmPaper: return ["#F7F1E5", "#EFE5D1", "#E7D9BE"]
+        }
+    }
+
+    var isLightSurface: Bool {
+        self == .pearlOpal || self == .warmPaper
+    }
+}
+
+struct LyricShareLine: Hashable, Identifiable, Sendable {
+    var id: Int
+    var original: String
+    var translation: String?
+
+    /// Builds a clean bilingual share entry from a `LyricLine`, honoring AI translation first, parsed `line.translation` (dual-timestamp LRC/TTML) second, and embedded newline bilingual LRC third.
+    static func make(from line: LyricLine, aiTranslation: String?, includeTranslation: Bool) -> LyricShareLine {
+        let primary = line.text.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? line.text
+        if includeTranslation {
+            if let ai = aiTranslation?.trimmingCharacters(in: .whitespacesAndNewlines), !ai.isEmpty {
+                return LyricShareLine(id: line.id, original: primary, translation: ai)
+            }
+            if let embedded = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines), !embedded.isEmpty {
+                return LyricShareLine(id: line.id, original: primary, translation: embedded)
+            }
+            let parts = line.text
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if parts.count >= 2 {
+                return LyricShareLine(id: line.id, original: parts[0], translation: parts.dropFirst().joined(separator: " "))
+            }
+        }
+        return LyricShareLine(id: line.id, original: primary, translation: nil)
+    }
+}
+
+enum AudioLandscapeTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
+    case splitStudio
+    case lyricVideoCinema
+    case standByVinyl
+    case cassetteDeckHiFi
+    case magazinePoster
+    case minimalFocus
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .splitStudio: return "Studio 2 Cột"
+        case .lyricVideoCinema: return "Lyrics Video"
+        case .standByVinyl: return "Đĩa StandBy"
+        case .cassetteDeckHiFi: return "Băng Hi-Fi"
+        case .magazinePoster: return "Poster Tạp Chí"
+        case .minimalFocus: return "Tối Giản Zen"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .splitStudio: return "rectangle.split.2x1"
+        case .lyricVideoCinema: return "sparkles.tv"
+        case .standByVinyl: return "opticaldisc.fill"
+        case .cassetteDeckHiFi: return "recordingtape"
+        case .magazinePoster: return "photo.artframe"
+        case .minimalFocus: return "text.aligncenter"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .splitStudio: return "Bìa nhạc & trình điều khiển bên trái, lời chạy mượt bên phải"
+        case .lyricVideoCinema: return "Phong cách MV Lyrics toàn màn hình ngang, hiệu ứng chữ nổi bật"
+        case .standByVinyl: return "Đĩa than lớn xoay cạnh trái kiểu iOS StandBy kèm lời trực tiếp"
+        case .cassetteDeckHiFi: return "Máy băng Cassette ngang cổ điển với hai cuộn băng quay & sóng âm"
+        case .magazinePoster: return "Bìa album toàn chiều cao bên trái, thẻ lời song ngữ kiểu tạp chí"
+        case .minimalFocus: return "Không gian tĩnh lặng tập trung tối đa vào câu hát & bản dịch"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AudioLandscapeTemplate(rawValue: raw) ?? .splitStudio
     }
 }
 
@@ -2200,6 +2401,10 @@ enum PlayerCustomArtStore {
         folderURL().appendingPathComponent("player_backdrop.jpg")
     }
 
+    static func trackBackdropURL(for trackID: String) -> URL {
+        folderURL().appendingPathComponent("backdrop_\(safeKey(trackID)).jpg")
+    }
+
     static func coverURL(for trackID: String) -> URL {
         folderURL().appendingPathComponent("cover_\(safeKey(trackID)).jpg")
     }
@@ -2214,6 +2419,18 @@ enum PlayerCustomArtStore {
 
     static func clearBackdrop() {
         try? FileManager.default.removeItem(at: backdropURL())
+    }
+
+    static func saveTrackBackdropData(_ data: Data, for trackID: String) {
+        try? data.write(to: trackBackdropURL(for: trackID), options: .atomic)
+    }
+
+    static func loadTrackBackdropData(for trackID: String) -> Data? {
+        try? Data(contentsOf: trackBackdropURL(for: trackID))
+    }
+
+    static func clearTrackBackdrop(for trackID: String) {
+        try? FileManager.default.removeItem(at: trackBackdropURL(for: trackID))
     }
 
     static func saveCoverData(_ data: Data, for trackID: String) {

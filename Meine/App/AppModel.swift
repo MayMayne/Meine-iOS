@@ -169,13 +169,20 @@ final class AppModel {
     var audioAmbientLayer: AmbientBeatLayer = .none
     var audioAmbientLevel: Float = 0.35
     var audioPlayerTemplate: AudioPlayerTemplate = .appleMusic
+    var audioLandscapeTemplate: AudioLandscapeTemplate = .splitStudio
     var audioBackdropMode: AudioBackdropMode = .blurredArtwork
+    var audioCustomBackdropBlur: Double = 4.0
+    var audioCustomBackdropGlobal: Bool = false
     var audioLyricDisplayStyle: LyricDisplayStyle = .standard
     var audioEffectPalette: AudioEffectPalette = .albumAuto
     var audioLyricOffset: Double = 0
     var audioAutomixEnabled: Bool = false
     var audioAutomixDuration: Double = 7.0
     var lyricTranslationLanguage: LyricTranslationLanguage = .vi
+    var novelAmbientSound: NovelAmbientSound = .off
+    var novelAmbientVolume: Double = 0.35
+    var novelSystemVoiceID: String = ""
+    var novelAIVoiceOverride: String = ""
     var pendingPlaylistEntries: [AudioQueueEntry]? = nil
     var forceResumeOnPlayerOpen: Bool = false
     var activeAutomixNextIndex: Int? = nil
@@ -1608,12 +1615,40 @@ final class AppModel {
         )
     }
 
-    func activeTTSGatewayConfig() -> AIGatewayConfig {
-        if let ttsID = activeTTSProviderID,
-           let inst = aiProviders.first(where: { $0.id == ttsID && $0.isEnabled }) {
-            return gatewayConfig(for: inst)
+    /// All enabled AI providers capable of speech synthesis (dedicated TTS engines + OpenAI-compatible `/v1/audio/speech` providers).
+    var ttsCapableAIProviders: [AIProviderInstance] {
+        aiProviders.filter { inst in
+            guard inst.isEnabled else { return false }
+            if inst.vendor.isTTSOnly { return true }
+            switch inst.vendor {
+            case .openAI, .customOpenAI, .xyris:
+                return true
+            default:
+                return false
+            }
         }
-        return aiConfig
+    }
+
+    var activeTTSProviderInstance: AIProviderInstance? {
+        if let ttsID = activeTTSProviderID,
+           let inst = ttsCapableAIProviders.first(where: { $0.id == ttsID }) {
+            return inst
+        }
+        return ttsCapableAIProviders.first
+    }
+
+    func activeTTSGatewayConfig() -> AIGatewayConfig {
+        var cfg: AIGatewayConfig
+        if let inst = activeTTSProviderInstance {
+            cfg = gatewayConfig(for: inst)
+        } else {
+            cfg = aiConfig
+        }
+        let voiceOverride = novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !voiceOverride.isEmpty {
+            cfg.ttsVoiceID = voiceOverride
+        }
+        return cfg
     }
 
     func syncActiveAIProviderToGateway() {
@@ -1708,8 +1743,15 @@ final class AppModel {
             if let speed = blob.audioSpeedPreset { audioSpeedPreset = speed }
             if let vibe = blob.audioVibeMode { audioVibeMode = vibe }
             if let tpl = blob.audioPlayerTemplate { audioPlayerTemplate = tpl }
+            if let lTpl = blob.audioLandscapeTemplate { audioLandscapeTemplate = lTpl }
             if let bg = blob.audioBackdropMode { audioBackdropMode = bg }
+            if let cBlur = blob.audioCustomBackdropBlur { audioCustomBackdropBlur = min(max(cBlur, 0.0), 30.0) }
+            if let cGlob = blob.audioCustomBackdropGlobal { audioCustomBackdropGlobal = cGlob }
             if let lds = blob.audioLyricDisplayStyle { audioLyricDisplayStyle = lds }
+            if let nAmb = blob.novelAmbientSound { novelAmbientSound = nAmb }
+            if let nVol = blob.novelAmbientVolume { novelAmbientVolume = min(max(nVol, 0.0), 1.0) }
+            if let nSys = blob.novelSystemVoiceID { novelSystemVoiceID = nSys }
+            if let nVoice = blob.novelAIVoiceOverride { novelAIVoiceOverride = nVoice }
             if let ep = blob.audioEffectPalette { audioEffectPalette = ep }
             if let lo = blob.audioLyricOffset { audioLyricOffset = min(max(lo, -5.0), 5.0) }
             if let savedBands = blob.audioBands, savedBands.count == 10 { audioBands = savedBands }
@@ -1875,7 +1917,14 @@ final class AppModel {
             cinemaBannerMaskFraction: cinemaBannerMaskFraction,
             cinemaCustomColorPresets: cinemaCustomColorPresets,
             cinemaGlobalColorPresetID: cinemaGlobalColorPresetID,
-            cinemaSeriesColorPresetMap: cinemaSeriesColorPresetMap
+            cinemaSeriesColorPresetMap: cinemaSeriesColorPresetMap,
+            audioLandscapeTemplate: audioLandscapeTemplate,
+            audioCustomBackdropBlur: audioCustomBackdropBlur,
+            audioCustomBackdropGlobal: audioCustomBackdropGlobal,
+            novelAmbientSound: novelAmbientSound,
+            novelAmbientVolume: novelAmbientVolume,
+            novelSystemVoiceID: novelSystemVoiceID,
+            novelAIVoiceOverride: novelAIVoiceOverride
         )
         let dir = supportDir()
         if let data = try? JSONEncoder().encode(blob) {
@@ -2016,6 +2065,13 @@ struct LibraryBlob: Codable {
     var cinemaCustomColorPresets: [CinemaColorPreset]?
     var cinemaGlobalColorPresetID: String?
     var cinemaSeriesColorPresetMap: [String: String]?
+    var audioLandscapeTemplate: AudioLandscapeTemplate?
+    var audioCustomBackdropBlur: Double?
+    var audioCustomBackdropGlobal: Bool?
+    var novelAmbientSound: NovelAmbientSound?
+    var novelAmbientVolume: Double?
+    var novelSystemVoiceID: String?
+    var novelAIVoiceOverride: String?
 }
 
 @MainActor

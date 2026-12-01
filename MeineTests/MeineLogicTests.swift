@@ -2866,6 +2866,228 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(scannedNovel?.chapters.isEmpty ?? true)
         XCTAssertTrue(scannedNovel?.chapters.first?.body.contains("lanterns") == true)
     }
+
+    // MARK: - Meine v3.1 Unit Tests
+
+    func testV31DecoupledCoverAndBackdropPersistence() {
+        let trackID = "v31-decouple-\(UUID().uuidString)"
+        let coverBytes = Data("COVER_IMAGE_PAYLOAD_V31".utf8)
+        let trackBackdropBytes = Data("TRACK_BACKDROP_PAYLOAD_V31".utf8)
+        let globalBackdropBytes = Data("GLOBAL_BACKDROP_PAYLOAD_V31".utf8)
+        let prevGlobal = PlayerCustomArtStore.loadBackdropData()
+
+        defer {
+            PlayerCustomArtStore.clearCover(for: trackID)
+            PlayerCustomArtStore.clearTrackBackdrop(for: trackID)
+            if let prevGlobal {
+                PlayerCustomArtStore.saveBackdropData(prevGlobal)
+            } else {
+                PlayerCustomArtStore.clearBackdrop()
+            }
+        }
+
+        // 1) Saving cover must NOT overwrite per-track backdrop or global backdrop
+        PlayerCustomArtStore.saveCoverData(coverBytes, for: trackID)
+        PlayerCustomArtStore.saveTrackBackdropData(trackBackdropBytes, for: trackID)
+        PlayerCustomArtStore.saveBackdropData(globalBackdropBytes)
+
+        XCTAssertEqual(PlayerCustomArtStore.loadCoverData(for: trackID), coverBytes)
+        XCTAssertEqual(PlayerCustomArtStore.loadTrackBackdropData(for: trackID), trackBackdropBytes)
+        XCTAssertEqual(PlayerCustomArtStore.loadBackdropData(), globalBackdropBytes)
+
+        // 2) Clearing cover must leave both backdrops untouched
+        PlayerCustomArtStore.clearCover(for: trackID)
+        XCTAssertNil(PlayerCustomArtStore.loadCoverData(for: trackID))
+        XCTAssertEqual(PlayerCustomArtStore.loadTrackBackdropData(for: trackID), trackBackdropBytes)
+        XCTAssertEqual(PlayerCustomArtStore.loadBackdropData(), globalBackdropBytes)
+
+        // 3) Clearing per-track backdrop must leave global backdrop untouched
+        PlayerCustomArtStore.clearTrackBackdrop(for: trackID)
+        XCTAssertNil(PlayerCustomArtStore.loadTrackBackdropData(for: trackID))
+        XCTAssertEqual(PlayerCustomArtStore.loadBackdropData(), globalBackdropBytes)
+    }
+
+    func testV31LyricShareExactAspectsTemplatesAndBilingualLines() throws {
+        // 1) All 4 LyricCardAspect ratios are mathematically exact and preserve proportion under previewScale
+        XCTAssertEqual(LyricCardAspect.allCases.count, 4)
+        let expectedRatios: [(LyricCardAspect, CGFloat)] = [
+            (.story9x16, 9.0 / 16.0),
+            (.post4x5, 4.0 / 5.0),
+            (.feed1x1, 1.0),
+            (.wide16x9, 16.0 / 9.0)
+        ]
+        for (aspect, expected) in expectedRatios {
+            XCTAssertEqual(aspect.aspectRatio, expected, accuracy: 0.0001)
+            let scale = aspect.previewScale(fitting: 290, maxHeight: 270)
+            XCTAssertGreaterThan(scale, 0)
+            XCTAssertLessThanOrEqual(scale, 1.0)
+            let scaledW = aspect.renderSize.width * scale
+            let scaledH = aspect.renderSize.height * scale
+            XCTAssertLessThanOrEqual(scaledW, 290.01)
+            XCTAssertLessThanOrEqual(scaledH, 270.01)
+            XCTAssertEqual(scaledW / scaledH, expected, accuracy: 0.0001)
+        }
+
+        // 2) Templates, backdrop sources, color presets, and 6 landscape templates
+        XCTAssertEqual(LyricShareTemplate.allCases.count, 6)
+        XCTAssertEqual(LyricShareBackdropSource.allCases.count, 4)
+        XCTAssertEqual(LyricShareColorPreset.allCases.count, 7)
+        for preset in LyricShareColorPreset.allCases {
+            XCTAssertEqual(preset.gradientHexes.count, 3)
+        }
+        XCTAssertTrue(LyricShareColorPreset.pearlOpal.isLightSurface)
+        XCTAssertTrue(LyricShareColorPreset.warmPaper.isLightSurface)
+        XCTAssertFalse(LyricShareColorPreset.obsidianNight.isLightSurface)
+
+        XCTAssertEqual(AudioLandscapeTemplate.allCases.count, 6)
+        let fallbackLandscape = try JSONDecoder().decode(AudioLandscapeTemplate.self, from: Data(#""futureTemplate""#.utf8))
+        XCTAssertEqual(fallbackLandscape, .splitStudio)
+
+        // 3) Bilingual LyricShareLine extraction (AI translation, parsed LyricLine.translation, embedded newline LRC, and mono mode)
+        let embeddedLine = LyricLine(id: 0, time: 10.0, endTime: 14.0, text: "Fly me to the moon\nĐưa anh tới cung trăng", words: [])
+        let aiPair = LyricShareLine.make(from: embeddedLine, aiTranslation: "Hãy đưa em bay lên ánh trăng", includeTranslation: true)
+        XCTAssertEqual(aiPair.original, "Fly me to the moon")
+        XCTAssertEqual(aiPair.translation, "Hãy đưa em bay lên ánh trăng")
+
+        let ttmlLine = LyricLine(id: 1, time: 14.0, endTime: 18.0, text: "Let me play among the stars", words: [], translation: "Cho anh đùa vui giữa muôn vì sao")
+        let ttmlPair = LyricShareLine.make(from: ttmlLine, aiTranslation: nil, includeTranslation: true)
+        XCTAssertEqual(ttmlPair.original, "Let me play among the stars")
+        XCTAssertEqual(ttmlPair.translation, "Cho anh đùa vui giữa muôn vì sao")
+
+        let lrcPair = LyricShareLine.make(from: embeddedLine, aiTranslation: nil, includeTranslation: true)
+        XCTAssertEqual(lrcPair.original, "Fly me to the moon")
+        XCTAssertEqual(lrcPair.translation, "Đưa anh tới cung trăng")
+
+        let monoLine = LyricShareLine.make(from: ttmlLine, aiTranslation: "Bản dịch bị ẩn", includeTranslation: false)
+        XCTAssertEqual(monoLine.original, "Let me play among the stars")
+        XCTAssertNil(monoLine.translation)
+    }
+
+    func testV31OAuthGoogleReversedRedirectSafariGuardAndTTSModelNormalization() {
+        // 1) Google OAuth PKCE auto-derives iOS reversed Client ID redirect URI
+        let googleRedirect = AIProviderOAuthSession.resolvedRedirect(
+            authURL: "https://accounts.google.com/o/oauth2/v2/auth",
+            clientID: "987654321-abcdefg.apps.googleusercontent.com"
+        )
+        XCTAssertTrue(googleRedirect.isGoogle)
+        XCTAssertEqual(googleRedirect.callbackScheme, "com.googleusercontent.apps.987654321-abcdefg")
+        XCTAssertEqual(googleRedirect.redirectURI, "com.googleusercontent.apps.987654321-abcdefg:/oauth2redirect")
+
+        // Non-Google or empty client ID falls back to meine://oauth/callback
+        let openRouterRedirect = AIProviderOAuthSession.resolvedRedirect(
+            authURL: "https://openrouter.ai/auth",
+            clientID: ""
+        )
+        XCTAssertFalse(openRouterRedirect.isGoogle)
+        XCTAssertEqual(openRouterRedirect.callbackScheme, "meine")
+        XCTAssertEqual(openRouterRedirect.redirectURI, "meine://oauth/callback")
+
+        // 2) Honest Gemini OAuth guidance & auto-launch readiness
+        XCTAssertEqual(AIProviderVendor.gemini.webLoginPortalURL?.host, "aistudio.google.com")
+        XCTAssertNotNil(AIProviderVendor.gemini.oauthHonestNote)
+        XCTAssertTrue(AIProviderInstance(vendor: .openRouter).canAutoLaunchWebOAuth)
+        XCTAssertTrue(AIProviderInstance(vendor: .githubCopilot).canAutoLaunchWebOAuth)
+        XCTAssertFalse(AIProviderInstance(vendor: .gemini, authMode: .oauthPKCE).canAutoLaunchWebOAuth)
+
+        // 3) SafariURLItem strictly blocks non-http(s) schemes to prevent SFSafariViewController crashes
+        XCTAssertNotNil(SafariURLItem(validatedURL: URL(string: "https://aistudio.google.com/apikey")!))
+        XCTAssertNotNil(SafariURLItem(validatedURL: URL(string: "http://192.168.1.10:8880")!))
+        XCTAssertNil(SafariURLItem(validatedURL: URL(string: "javascript:alert(1)")!))
+        XCTAssertNil(SafariURLItem(validatedURL: URL(string: "file:///etc/passwd")!))
+        XCTAssertNil(SafariURLItem(validatedURL: URL(string: "meine://oauth/callback")!))
+
+        // 4) OpenAI-compatible /v1/audio/speech model normalization
+        var chatCfg = AIGatewayConfig.empty
+        chatCfg.model = "gpt-4o-mini"
+        XCTAssertEqual(AIGatewayClient.resolvedOpenAISpeechModel(for: chatCfg), "tts-1")
+
+        chatCfg.model = "tts-1-hd"
+        XCTAssertEqual(AIGatewayClient.resolvedOpenAISpeechModel(for: chatCfg), "tts-1-hd")
+
+        chatCfg.model = "gpt-4o-mini-tts"
+        XCTAssertEqual(AIGatewayClient.resolvedOpenAISpeechModel(for: chatCfg), "gpt-4o-mini-tts")
+
+        chatCfg.model = "kokoro-v1"
+        XCTAssertEqual(AIGatewayClient.resolvedOpenAISpeechModel(for: chatCfg), "kokoro-v1")
+    }
+
+    @MainActor
+    func testV31NovelAmbientWhiteNoiseSynthAndAIVoiceCatalog() throws {
+        // 1) All 9 ambient reading soundscapes + safe Codable decoding
+        XCTAssertEqual(NovelAmbientSound.allCases.count, 9)
+        let fallbackAmbient = try JSONDecoder().decode(NovelAmbientSound.self, from: Data(#""unknownSound""#.utf8))
+        XCTAssertEqual(fallbackAmbient, .off)
+
+        // 2) Zero-allocation stereo synthesizer produces silence for .off and bounded, finite, non-silent stereo for all 8 active modes
+        let frameCount = 2048
+        var left = [Float](repeating: 0, count: frameCount)
+        var right = [Float](repeating: 0, count: frameCount)
+
+        var offSynth = NovelAmbientSynth()
+        left.withUnsafeMutableBufferPointer { lBuf in
+            right.withUnsafeMutableBufferPointer { rBuf in
+                offSynth.renderStereo(
+                    left: lBuf.baseAddress!,
+                    right: rBuf.baseAddress!,
+                    frameCount: frameCount,
+                    sampleRate: 44_100,
+                    mode: .off,
+                    targetGain: 0.5
+                )
+            }
+        }
+        XCTAssertTrue(left.allSatisfy { $0 == 0 } && right.allSatisfy { $0 == 0 })
+
+        for mode in NovelAmbientSound.allCases where mode != .off {
+            var synth = NovelAmbientSynth()
+            left.withUnsafeMutableBufferPointer { lBuf in
+                right.withUnsafeMutableBufferPointer { rBuf in
+                    synth.renderStereo(
+                        left: lBuf.baseAddress!,
+                        right: rBuf.baseAddress!,
+                        frameCount: frameCount,
+                        sampleRate: 44_100,
+                        mode: mode,
+                        targetGain: 0.65
+                    )
+                }
+            }
+            var maxAbs: Float = 0
+            var energy: Float = 0
+            var diffEnergy: Float = 0
+            for i in 0..<frameCount {
+                let l = left[i]
+                let r = right[i]
+                XCTAssertTrue(l.isFinite && r.isFinite, "Non-finite sample in ambient mode \(mode.rawValue)")
+                maxAbs = max(maxAbs, abs(l), abs(r))
+                energy += l * l + r * r
+                diffEnergy += abs(l - r)
+            }
+            XCTAssertLessThanOrEqual(maxAbs, 1.0, "Ambient mode \(mode.rawValue) must be soft-limited <= 1.0")
+            XCTAssertGreaterThan(energy, 0.0001, "Ambient mode \(mode.rawValue) must produce audible output")
+            XCTAssertGreaterThan(diffEnergy, 0.0001, "Ambient mode \(mode.rawValue) must produce stereo decorrelated channels")
+        }
+
+        // 3) AI Voice presets & AppModel TTS-capable provider filtering (including OpenAI)
+        XCTAssertGreaterThanOrEqual(AIVoicePreset.presets(for: .openAI).count, 6)
+        XCTAssertTrue(AIVoicePreset.presets(for: .azureSpeech).contains(where: { $0.id == "vi-VN-HoaiMyNeural" }))
+        XCTAssertFalse(AIVoicePreset.presets(for: .elevenLabs).isEmpty)
+        XCTAssertFalse(AIVoicePreset.presets(for: .localTTS).isEmpty)
+
+        let model = AppModel()
+        let openAI = AIProviderInstance(vendor: .openAI)
+        let gemini = AIProviderInstance(vendor: .gemini)
+        let azure = AIProviderInstance(vendor: .azureSpeech)
+        model.aiProviders = [openAI, gemini, azure]
+        model.activeTTSProviderID = openAI.id
+        model.novelAIVoiceOverride = "coral"
+
+        let capableIDs = Set(model.ttsCapableAIProviders.map(\.id))
+        XCTAssertTrue(capableIDs.contains(openAI.id))
+        XCTAssertTrue(capableIDs.contains(azure.id))
+        XCTAssertFalse(capableIDs.contains(gemini.id))
+        XCTAssertEqual(model.activeTTSGatewayConfig().ttsVoiceID, "coral")
+    }
 }
 
 

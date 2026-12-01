@@ -30,11 +30,13 @@ struct NovelReaderView: View {
     @State private var autoScroll = false
     @State private var autoScrollSpeed: Double = 36
 
-    // In-context drawers
-    @State private var showChapters = false
-    @State private var showDisplay = false
-    @State private var showTranslate = false
-    @State private var showTTS = false
+    // In-context unified drawer (single sheet to prevent sibling .sheet collisions)
+    private enum NovelDrawer: String, Identifiable {
+        case chapters, display, translate, tts, ambient
+        var id: String { rawValue }
+    }
+
+    @State private var activeDrawer: NovelDrawer?
     @State private var showFontPicker = false
 
     // Translation state
@@ -57,8 +59,11 @@ struct NovelReaderView: View {
     @State private var negativeDraft = ""
     @State private var newPresetName = ""
 
-    // TTS state
+    // TTS & Procedural Ambient White Noise state
     @State private var ttsDriver = NovelTTSDriver()
+    @State private var ambientEngine = NovelAmbientSoundEngine()
+    @State private var lastSelectedAmbient: NovelAmbientSound = .rainWindow
+    @State private var cachedSystemVoices: [AVSpeechSynthesisVoice] = []
     @State private var ttsSpeed: Double = 1.0
     @State private var ttsPitch: Double = 1.0
     @State private var ttsDialogueModulation = true
@@ -125,10 +130,21 @@ struct NovelReaderView: View {
         .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
         .statusBarHidden(!chromeVisible)
-        .contextualDrawer(isPresented: $showChapters) { chapterDrawer }
-        .contextualDrawer(isPresented: $showDisplay) { displayDrawer }
-        .contextualDrawer(isPresented: $showTranslate) { translateDrawer }
-        .contextualDrawer(isPresented: $showTTS) { ttsDrawer }
+        .sheet(item: $activeDrawer) { drawer in
+            DrawerChrome {
+                switch drawer {
+                case .chapters: chapterDrawer
+                case .display: displayDrawer
+                case .translate: translateDrawer
+                case .tts: ttsDrawer
+                case .ambient: ambientDrawer
+                }
+            }
+            .presentationDetents(drawer == .ambient ? [.medium] : [.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .presentationBackground(.ultraThinMaterial)
+        }
         .translationPresentation(isPresented: $showAppleSheet, text: appleText)
         .onAppear(perform: restore)
         .task { await periodicAutosave() }
@@ -175,12 +191,14 @@ struct NovelReaderView: View {
                 batchTask = nil
             }
             ttsDriver.stop()
+            ambientEngine.stop()
             persist()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("meine.audio.policy"))) { note in
             let raw = note.object as? String ?? note.userInfo?["policy"] as? String
             if raw == "videoExclusive" {
                 ttsDriver.stop()
+                ambientEngine.stop()
             }
         }
     }
@@ -195,16 +213,20 @@ struct NovelReaderView: View {
             }
             Spacer(minLength: 4)
             IconButton(systemName: "list.bullet.indent", tooltip: "Mục lục") {
-                showChapters = true
+                activeDrawer = .chapters
             }
             IconButton(systemName: "textformat.size", tooltip: "Hiển thị & Màu HSB") {
-                showDisplay = true
+                activeDrawer = .display
             }
             IconButton(systemName: "character.book.closed", tooltip: "Dịch tại chỗ", isActive: isTranslating) {
-                showTranslate = true
+                activeDrawer = .translate
             }
-            IconButton(systemName: ttsDriver.isSpeaking ? "waveform" : "speaker.wave.2", tooltip: "Đọc giọng nói (TTS)", isActive: ttsDriver.isSpeaking) {
-                showTTS = true
+            IconButton(
+                systemName: ttsDriver.isSpeaking ? "waveform" : (ambientEngine.isRunning ? app.novelAmbientSound.symbol : "speaker.wave.2"),
+                tooltip: "Giọng đọc AI & Âm nền",
+                isActive: ttsDriver.isSpeaking || ambientEngine.isRunning
+            ) {
+                activeDrawer = .tts
             }
             IconButton(
                 systemName: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
@@ -223,7 +245,7 @@ struct NovelReaderView: View {
     }
 
     private var bottomBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             IconButton(systemName: "chevron.left", tooltip: "Chương trước") {
                 if chapterIndex > 0 {
                     chapterIndex -= 1
@@ -242,6 +264,15 @@ struct NovelReaderView: View {
                     .tint(app.theme.filledAccentColor)
             }
             .frame(maxWidth: .infinity)
+
+            IconButton(
+                systemName: ambientEngine.isRunning ? app.novelAmbientSound.symbol : "cloud.rain",
+                tooltip: "Âm thanh trắng đọc truyện",
+                isActive: ambientEngine.isRunning
+            ) {
+                HapticTap.light()
+                activeDrawer = .ambient
+            }
 
             IconButton(systemName: "chevron.right", tooltip: "Chương sau") {
                 if chapterIndex + 1 < chapters.count {
@@ -422,7 +453,7 @@ struct NovelReaderView: View {
                             chapterIndex = idx
                             paragraphIndex = 0
                             pageIndex = 0
-                            showChapters = false
+                            activeDrawer = nil
                             persist()
                         } label: {
                             HStack(spacing: 10) {
@@ -836,12 +867,12 @@ struct NovelReaderView: View {
         .accessibilityLabel(title)
     }
 
-    // MARK: - Drawer 4: TTS, Phonetic Table, Dialogue SSML & Audio Mixing
+    // MARK: - Drawer 4: AI & iOS Voice TTS, Procedural White Noise & Phonetic Middleware
 
     private var ttsDrawer: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Text("Đọc giọng nói (TTS)")
+                Text("Giọng đọc AI & Âm nền")
                     .font(.headline)
                 Spacer()
                 if ttsDriver.isSpeaking {
@@ -905,6 +936,154 @@ struct NovelReaderView: View {
                 Spacer()
             }
 
+            // Voice source selector: System iOS vs AI Cloud / LAN
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Nguồn giọng đọc", selection: $ttsUseGateway) {
+                    Text("Giọng máy (iOS)").tag(false)
+                    Text("Giọng AI (Cloud / LAN)").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: ttsUseGateway) { _, _ in
+                    if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
+                }
+
+                if !ttsUseGateway {
+                    HStack {
+                        Text("Giọng đọc iOS")
+                            .font(.subheadline)
+                        Spacer()
+                        Picker("Giọng đọc iOS", selection: Binding(
+                            get: { app.novelSystemVoiceID },
+                            set: { next in
+                                app.novelSystemVoiceID = next
+                                app.persistSoon()
+                                if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
+                            }
+                        )) {
+                            Text("Tự động (Tiếng Việt)").tag("")
+                            ForEach(cachedSystemVoices, id: \.identifier) { voice in
+                                Text(Self.systemVoiceDisplayLabel(voice)).tag(voice.identifier)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(app.theme.filledAccentColor)
+                    }
+                    .frame(minHeight: 44)
+                } else {
+                    let ttsProviders = app.ttsCapableAIProviders
+                    if ttsProviders.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .padding(.top, 2)
+                            Text("Chưa có AI Provider hỗ trợ giọng đọc. Vào Cài đặt → AI & Providers để thêm OpenAI, Azure Speech, ElevenLabs hoặc Local TTS (Kokoro / Piper).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(ttsProviders) { prov in
+                                    let on = app.activeTTSProviderInstance?.id == prov.id
+                                    Button {
+                                        HapticTap.selection()
+                                        let validIDs = Set(AIVoicePreset.presets(for: prov.vendor).map { $0.id.lowercased() })
+                                        let currentOverride = app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        if !currentOverride.isEmpty && !validIDs.contains(currentOverride.lowercased()) {
+                                            app.novelAIVoiceOverride = ""
+                                        }
+                                        app.selectActiveTTSProvider(prov.id)
+                                        if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: prov.vendor.symbol)
+                                                .font(.caption)
+                                            Text(prov.label)
+                                                .font(.caption.weight(on ? .semibold : .medium))
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .frame(minHeight: 44)
+                                        .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
+                                        .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityAddTraits(on ? .isSelected : [])
+                                }
+                            }
+                        }
+
+                        if let activeProv = app.activeTTSProviderInstance {
+                            let presets = AIVoicePreset.presets(for: activeProv.vendor)
+                            let effectiveVoice = app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? activeProv.ttsVoiceID
+                                : app.novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                            Text("Chọn giọng AI (\(activeProv.vendor.displayName))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(presets) { preset in
+                                        let selected = effectiveVoice.caseInsensitiveCompare(preset.id) == .orderedSame
+                                        Button {
+                                            HapticTap.selection()
+                                            app.novelAIVoiceOverride = preset.id
+                                            app.persistSoon()
+                                            if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(preset.name)
+                                                    .font(.caption.weight(.semibold))
+                                                Text(preset.subtitle)
+                                                    .font(.caption2)
+                                                    .opacity(selected ? 0.9 : 0.72)
+                                            }
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .frame(minHeight: 44)
+                                            .background(selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityAddTraits(selected ? .isSelected : [])
+                                    }
+                                }
+                            }
+
+                            HStack(spacing: 8) {
+                                TextField("Voice ID tùy chỉnh (vd: nova, vi-VN-HoaiMyNeural)", text: Binding(
+                                    get: { app.novelAIVoiceOverride },
+                                    set: { next in
+                                        app.novelAIVoiceOverride = next
+                                        app.persistSoon()
+                                    }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                if !app.novelAIVoiceOverride.isEmpty {
+                                    Button {
+                                        app.novelAIVoiceOverride = ""
+                                        app.persistSoon()
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                            .frame(minWidth: 44, minHeight: 44)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Xóa Voice ID tùy chỉnh")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Tốc độ đọc")
@@ -914,52 +1093,27 @@ struct NovelReaderView: View {
                 Slider(value: $ttsSpeed, in: 0.6...1.6, step: 0.05)
                     .tint(app.theme.filledAccentColor)
 
-                HStack {
-                    Text("Cao độ giọng")
-                    Spacer()
-                    Text(String(format: "%.2f", ttsPitch)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                if !ttsUseGateway {
+                    HStack {
+                        Text("Cao độ giọng")
+                        Spacer()
+                        Text(String(format: "%.2f", ttsPitch)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Slider(value: $ttsPitch, in: 0.75...1.35, step: 0.05)
+                        .tint(app.theme.filledAccentColor)
                 }
-                Slider(value: $ttsPitch, in: 0.75...1.35, step: 0.05)
+            }
+
+            if !ttsUseGateway {
+                Toggle("Đổi cao độ tự nhiên cho câu thoại (“…”)", isOn: $ttsDialogueModulation)
                     .tint(app.theme.filledAccentColor)
             }
-
-            Toggle("Đổi cao độ tự nhiên cho câu thoại (“…”)", isOn: $ttsDialogueModulation)
-                .tint(app.theme.filledAccentColor)
-            Toggle("Hòa âm thư giãn (hạ nhạc nền còn 20%)", isOn: $ttsMixMusic)
-                .tint(app.theme.filledAccentColor)
-            Toggle("Dùng Localhost / Cloud TTS từ AI & Providers", isOn: $ttsUseGateway)
+            Toggle("Hòa âm thư giãn (hạ nhạc ngoài còn 20%)", isOn: $ttsMixMusic)
                 .tint(app.theme.filledAccentColor)
 
-            if ttsUseGateway {
-                let ttsProviders = app.aiProviders.filter { $0.vendor.isTTSOnly && $0.isEnabled }
-                if !ttsProviders.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(ttsProviders) { prov in
-                                let on = app.activeTTSProviderID == prov.id
-                                Button {
-                                    HapticTap.selection()
-                                    app.selectActiveTTSProvider(prov.id)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "waveform")
-                                            .font(.caption2)
-                                        Text(prov.label)
-                                            .font(.caption.weight(on ? .semibold : .medium))
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .frame(minHeight: 44)
-                                    .background(on ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
-                                    .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(on ? .isSelected : [])
-                            }
-                        }
-                    }
-                }
-            }
+            Divider()
+
+            ambientSoundControls
 
             Divider()
 
@@ -1004,6 +1158,121 @@ struct NovelReaderView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Drawer 5: Procedural White Noise & Ambient Reading Soundscapes
+
+    private var ambientDrawer: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text("Âm thanh trắng đọc truyện")
+                    .font(.headline)
+                Spacer()
+                if ambientEngine.isRunning {
+                    Text(app.novelAmbientSound.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                }
+            }
+
+            ambientSoundControls
+
+            Text("Tạo âm thanh trực tiếp bằng DSP ngoại tuyến — bật đọc im lặng hoặc hòa âm mượt mà bên dưới giọng đọc AI.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var ambientSoundControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle(isOn: Binding(
+                get: { app.novelAmbientSound != .off && ambientEngine.isRunning },
+                set: { enabled in
+                    HapticTap.light()
+                    if enabled {
+                        let target = (app.novelAmbientSound == .off) ? lastSelectedAmbient : app.novelAmbientSound
+                        applyAmbientSound(target)
+                    } else {
+                        applyAmbientSound(.off)
+                    }
+                }
+            )) {
+                Label("Âm thanh trắng & Nền thư giãn", systemImage: ambientEngine.isRunning ? app.novelAmbientSound.symbol : "cloud.rain")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .tint(app.theme.filledAccentColor)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(NovelAmbientSound.allCases) { sound in
+                        let selected = app.novelAmbientSound == sound
+                        Button {
+                            HapticTap.selection()
+                            applyAmbientSound(sound)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: sound.symbol)
+                                    .font(.caption)
+                                Text(sound.title)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
+                            .background(selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor, in: Capsule())
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+
+            if app.novelAmbientSound != .off {
+                Text(app.novelAmbientSound.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Âm lượng âm nền")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Text("\(Int((app.novelAmbientVolume * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: Binding(
+                        get: { app.novelAmbientVolume },
+                        set: { next in
+                            app.novelAmbientVolume = next
+                            ambientEngine.updateVolume(next)
+                            app.persistSoon()
+                        }
+                    ), in: 0.05...1.0, step: 0.05)
+                    .tint(app.theme.filledAccentColor)
+                }
+            }
+        }
+    }
+
+    private func applyAmbientSound(_ sound: NovelAmbientSound) {
+        if sound != .off {
+            lastSelectedAmbient = sound
+        }
+        app.novelAmbientSound = sound
+        app.persistSoon()
+        ambientEngine.configure(sound: sound, volume: app.novelAmbientVolume)
+    }
+
+    private static func systemVoiceDisplayLabel(_ voice: AVSpeechSynthesisVoice) -> String {
+        let qualityTag: String
+        switch voice.quality {
+        case .premium: qualityTag = " · Cao cấp"
+        case .enhanced: qualityTag = " · Nâng cao"
+        default: qualityTag = ""
+        }
+        return "\(voice.name) (\(voice.language)\(qualityTag))"
     }
 
     // MARK: - Core Logic
@@ -1070,6 +1339,21 @@ struct NovelReaderView: View {
     }
 
     private func restore() {
+        if cachedSystemVoices.isEmpty {
+            cachedSystemVoices = AVSpeechSynthesisVoice.speechVoices().sorted { lhs, rhs in
+                let lVi = lhs.language.hasPrefix("vi")
+                let rVi = rhs.language.hasPrefix("vi")
+                if lVi != rVi { return lVi }
+                if lhs.quality.rawValue != rhs.quality.rawValue {
+                    return lhs.quality.rawValue > rhs.quality.rawValue
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+        }
+        if app.novelAmbientSound != .off {
+            lastSelectedAmbient = app.novelAmbientSound
+            ambientEngine.configure(sound: app.novelAmbientSound, volume: app.novelAmbientVolume)
+        }
         guard !didRestore else { return }
         if let path = item.localArchivePath, path.lowercased().hasSuffix(".epub") {
             epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: path))
@@ -1433,6 +1717,7 @@ struct NovelReaderView: View {
     private func startTTS(from startIndex: Int) {
         let policy: AudioSessionPolicy = ttsMixMusic ? .ttsDuckedMusic : .ttsSolo
         Task { await AudioSessionCoordinator.shared.request(policy) }
+        let keepAmbient = ambientEngine.isRunning || app.novelAmbientSound != .off
         ttsDriver.start(
             title: item.title,
             paragraphs: paragraphs,
@@ -1442,7 +1727,9 @@ struct NovelReaderView: View {
             dialogueModulation: ttsDialogueModulation,
             useGateway: ttsUseGateway,
             gatewayConfig: app.activeTTSGatewayConfig(),
+            systemVoiceID: app.novelSystemVoiceID,
             duckBackground: ttsMixMusic,
+            keepAmbientMixed: keepAmbient,
             phoneticRules: app.phoneticRules,
             onParagraphChanged: { idx in
                 paragraphIndex = idx
@@ -1455,6 +1742,9 @@ struct NovelReaderView: View {
                 app.showError(msg)
             }
         )
+        if keepAmbient {
+            ambientEngine.resumeIfNeeded()
+        }
     }
 }
 
@@ -1504,6 +1794,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     private var dialogueModulation = true
     private var useGateway = false
     private var gatewayConfig: AIGatewayConfig = .empty
+    private var systemVoiceID: String = ""
     private var phoneticRules: [PhoneticRule] = []
     private var onParagraphChanged: ((Int) -> Void)?
     private var onError: ((String) -> Void)?
@@ -1524,7 +1815,9 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         dialogueModulation: Bool,
         useGateway: Bool,
         gatewayConfig: AIGatewayConfig = .empty,
+        systemVoiceID: String = "",
         duckBackground: Bool,
+        keepAmbientMixed: Bool = false,
         phoneticRules: [PhoneticRule],
         onParagraphChanged: @escaping (Int) -> Void,
         onError: @escaping (String) -> Void
@@ -1538,12 +1831,21 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         self.dialogueModulation = dialogueModulation
         self.useGateway = useGateway
         self.gatewayConfig = gatewayConfig
+        self.systemVoiceID = systemVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.phoneticRules = phoneticRules
         self.onParagraphChanged = onParagraphChanged
         self.onError = onError
 
-        let options: AVAudioSession.CategoryOptions = duckBackground ? [.duckOthers, .mixWithOthers] : []
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: options)
+        let options: AVAudioSession.CategoryOptions
+        if duckBackground {
+            options = [.duckOthers, .mixWithOthers]
+        } else if keepAmbientMixed {
+            options = [.mixWithOthers]
+        } else {
+            options = []
+        }
+        let mode: AVAudioSession.Mode = keepAmbientMixed ? .default : .spokenAudio
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: mode, options: options)
         try? AVAudioSession.sharedInstance().setActive(true)
 
         configureLockScreen(title: title)
@@ -1609,7 +1911,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         }
         let seg = activeSegmentQueue.removeFirst()
         let utterance = AVSpeechUtterance(string: seg.text)
-        if let voice = AVSpeechSynthesisVoice.speechVoices().first(where: { $0.language.hasPrefix("vi") }) {
+        if !systemVoiceID.isEmpty, let chosen = AVSpeechSynthesisVoice(identifier: systemVoiceID) {
+            utterance.voice = chosen
+        } else if let voice = AVSpeechSynthesisVoice.speechVoices()
+            .filter({ $0.language.hasPrefix("vi") })
+            .sorted(by: { $0.quality.rawValue > $1.quality.rawValue })
+            .first {
             utterance.voice = voice
         }
         let baseRate = AVSpeechUtteranceDefaultSpeechRate * Float(speed) * seg.rateMultiplier
