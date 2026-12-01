@@ -924,7 +924,7 @@ struct AudioPlayerView: View {
         let discSize = min(size.height * 0.88, size.width * 0.31, 240)
         return HStack(spacing: compact ? 16 : 24) {
             TimelineView(.animation(paused: !engine.playing || reduceMotion)) { ctx in
-                let angle = reduceMotion ? 0 : vinylClock.angle(at: ctx.date, playing: engine.playing)
+                let angle = reduceMotion ? 0 : vinylClock.degrees(at: ctx.date, isPlaying: engine.playing, speedRate: engine.effectiveVarispeedRate)
                 ZStack {
                     Circle()
                         .fill(
