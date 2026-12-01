@@ -90,7 +90,8 @@ enum HLSAdCleaner {
                 continue
             }
             if trimmed.hasPrefix("#EXT-X-MEDIA") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF") {
-                out.append(resolveEmbeddedURIs(in: trimmed, baseURL: baseURL, proxySubPlaylists: false, proxyURLBuilder: proxyURLBuilder))
+                let isDemuxedAudio = trimmed.hasPrefix("#EXT-X-MEDIA") && trimmed.uppercased().contains("TYPE=AUDIO")
+                out.append(resolveEmbeddedURIs(in: trimmed, baseURL: baseURL, proxySubPlaylists: isDemuxedAudio, proxyURLBuilder: proxyURLBuilder))
                 continue
             }
             if expectVariantURL && !trimmed.isEmpty && !trimmed.hasPrefix("#") {
@@ -147,7 +148,9 @@ enum HLSAdCleaner {
 
             if line.hasPrefix("#EXT-X-CUE-OUT") || line.hasPrefix("#EXT-OATCLS-SCTE35") {
                 inCueOut = true
-                currentBlock.hasExplicitAdMarker = true
+                if currentBlock.segments.isEmpty {
+                    currentBlock.hasExplicitAdMarker = true
+                }
                 continue
             }
             if line.hasPrefix("#EXT-X-CUE-IN") {
@@ -156,7 +159,7 @@ enum HLSAdCleaner {
             }
             if line.hasPrefix("#EXT-X-DATERANGE") {
                 let upper = line.uppercased()
-                if upper.contains("SCTE35-OUT") || upper.contains("CLASS=\"AD\"") || upper.contains("AD-") {
+                if (upper.contains("SCTE35-OUT") || upper.contains("CLASS=\"AD\"") || upper.contains("AD-")) && currentBlock.segments.isEmpty {
                     currentBlock.hasExplicitAdMarker = true
                 }
                 continue
@@ -171,8 +174,11 @@ enum HLSAdCleaner {
                 let resolvedTag = resolveEmbeddedURIs(in: line, baseURL: baseURL, proxySubPlaylists: false) { $0 }
                 if !hasSeenFirstSegmentOrDiscontinuity && currentBlock.segments.isEmpty {
                     topHeaders.append(resolvedTag)
-                } else {
+                } else if currentBlock.segments.isEmpty {
                     currentBlock.headerLines.append(resolvedTag)
+                } else {
+                    // Mid-block key rotation or new init map MUST stay anchored to its following segment!
+                    pendingPreamble.append(resolvedTag)
                 }
                 continue
             }
@@ -231,32 +237,39 @@ enum HLSAdCleaner {
 
         for block in blocks {
             // Strip individual segments explicitly wrapped in #EXT-X-CUE-OUT / #EXT-X-CUE-IN
+            let cueSegments = block.segments.filter { $0.insideCueOut }
             let nonCueSegments = block.segments.filter { !$0.insideCueOut }
-            if nonCueSegments.count < block.segments.count {
-                let stripped = block.segments.filter { $0.insideCueOut }
-                removedSegments += stripped.count
-                removedSeconds += stripped.reduce(0) { $0 + $1.duration }
+            if !cueSegments.isEmpty {
+                removedSegments += cueSegments.count
+                removedSeconds += cueSegments.reduce(0) { $0 + $1.duration }
+                if cueSegments.count >= 2 && cueSegments.count <= 24 {
+                    let cueSig = cueSegments.map { String(format: "%.2f", $0.duration) }.joined(separator: ",")
+                    learnedSignatures.append(cueSig)
+                }
                 if nonCueSegments.isEmpty {
-                    let sig = block.durationSignature
-                    if !sig.isEmpty { learnedSignatures.append(sig) }
                     continue
                 }
             }
 
-            let dur = block.totalDuration
-            let sig = block.durationSignature
-            let urlHasAdToken = block.segments.contains { seg in
+            // Evaluate remaining block heuristics strictly against nonCueSegments!
+            let dur = nonCueSegments.reduce(0) { $0 + $1.duration }
+            let sig: String = (nonCueSegments.count >= 2 && nonCueSegments.count <= 24)
+                ? nonCueSegments.map { String(format: "%.2f", $0.duration) }.joined(separator: ",")
+                : ""
+            let urlHasAdToken = nonCueSegments.contains { seg in
                 let lower = seg.url.absoluteString.lowercased()
                 return adURLTokens.contains { lower.contains($0) }
             }
             let matchesLearnedSig = !sig.isEmpty && knownAdSignatures.contains(sig)
-            let divergesHostOrPath = (!dominantHost.isEmpty && block.dominantHost != dominantHost)
-                || (!dominantDir.isEmpty && block.dominantDirectory != dominantDir)
+            let blockHost = nonCueSegments.first?.url.host?.lowercased() ?? ""
+            let blockDir = nonCueSegments.first?.url.deletingLastPathComponent().path.lowercased() ?? ""
+            let divergesHostOrPath = (!dominantHost.isEmpty && blockHost != dominantHost)
+                || (!dominantDir.isEmpty && blockDir != dominantDir)
             let isAdDurationRange = dur >= 3.0 && dur <= 70.0
             let hasLongMovieContext = dominantContentDuration >= 90.0 && dur < dominantContentDuration * 0.35
 
             let isAdBlock: Bool = {
-                if block.hasExplicitAdMarker && isAdDurationRange { return true }
+                if block.hasExplicitAdMarker && cueSegments.isEmpty && isAdDurationRange { return true }
                 if urlHasAdToken && dur <= 90.0 { return true }
                 if hasMultipleBlocks && matchesLearnedSig && isAdDurationRange { return true }
                 if hasMultipleBlocks && hasLongMovieContext && isAdDurationRange && divergesHostOrPath {
@@ -267,7 +280,7 @@ enum HLSAdCleaner {
 
             if isAdBlock {
                 removedSegments += nonCueSegments.count
-                removedSeconds += nonCueSegments.reduce(0) { $0 + $1.duration }
+                removedSeconds += dur
                 if !sig.isEmpty { learnedSignatures.append(sig) }
             } else {
                 var cleanBlock = block
@@ -344,8 +357,11 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     private let stateLock = NSLock()
     private var listener: NWListener?
     private var listeningPort: UInt16 = 0
+    private var isStarting = false
+    private var startToken: UInt64 = 0
+    private var pendingStartContinuations: [CheckedContinuation<UInt16, Never>] = []
     private var learnedSignaturesByHost: [String: Set<String>] = [:]
-    private var latestStats: (segments: Int, seconds: Double) = (0, 0)
+    private var statsByPlaylist: [String: (segments: Int, seconds: Double)] = [:]
 
     private init() {
         if let saved = UserDefaults.standard.dictionary(forKey: "meine.hls.ad.sigs") as? [String: [String]] {
@@ -356,12 +372,12 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     func currentStats() -> (segments: Int, seconds: Double) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return latestStats
+        return statsByPlaylist.values.max(by: { $0.seconds < $1.seconds }) ?? (0, 0)
     }
 
     func resetStats() {
         stateLock.lock()
-        latestStats = (0, 0)
+        statsByPlaylist.removeAll()
         stateLock.unlock()
     }
 
@@ -395,6 +411,39 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         return URL(string: str)
     }
 
+    private func finishPendingStarts(port: UInt16) {
+        stateLock.lock()
+        let waiting = pendingStartContinuations
+        pendingStartContinuations.removeAll()
+        isStarting = false
+        stateLock.unlock()
+        for cont in waiting {
+            cont.resume(returning: port)
+        }
+    }
+
+    private func tearDownListener(expectedToken: UInt64?) {
+        stateLock.lock()
+        if let expectedToken, startToken != expectedToken {
+            stateLock.unlock()
+            return
+        }
+        let old = listener
+        listener = nil
+        listeningPort = 0
+        let waiting = pendingStartContinuations
+        pendingStartContinuations.removeAll()
+        isStarting = false
+        stateLock.unlock()
+
+        old?.stateUpdateHandler = nil
+        old?.newConnectionHandler = nil
+        old?.cancel()
+        for cont in waiting {
+            cont.resume(returning: 0)
+        }
+    }
+
     private func ensureStarted() async -> UInt16 {
         stateLock.lock()
         let existingPort = listeningPort
@@ -402,59 +451,68 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         if existingPort > 0 { return existingPort }
 
         return await withCheckedContinuation { cont in
-            queue.async { [weak self] in
-                guard let self else {
-                    cont.resume(returning: 0)
-                    return
-                }
-                self.stateLock.lock()
-                if self.listeningPort > 0 {
-                    let p = self.listeningPort
-                    self.stateLock.unlock()
-                    cont.resume(returning: p)
-                    return
-                }
-                self.stateLock.unlock()
+            stateLock.lock()
+            if listeningPort > 0 {
+                let p = listeningPort
+                stateLock.unlock()
+                cont.resume(returning: p)
+                return
+            }
+            pendingStartContinuations.append(cont)
+            if isStarting {
+                stateLock.unlock()
+                return
+            }
+            isStarting = true
+            startToken &+= 1
+            let token = startToken
+            stateLock.unlock()
 
+            queue.async { [weak self] in
+                guard let self else { return }
                 do {
                     let params = NWParameters.tcp
                     params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-                    let listener = try NWListener(using: params)
-                    var resumed = false
-                    listener.stateUpdateHandler = { [weak self] state in
+                    let newListener = try NWListener(using: params)
+
+                    newListener.stateUpdateHandler = { [weak self, weak newListener] state in
                         guard let self else { return }
                         switch state {
                         case .ready:
-                            let port = listener.port?.rawValue ?? 0
+                            let port = newListener?.port?.rawValue ?? 0
                             self.stateLock.lock()
-                            self.listeningPort = port
-                            self.stateLock.unlock()
-                            if !resumed {
-                                resumed = true
-                                cont.resume(returning: port)
+                            if self.startToken == token {
+                                self.listeningPort = port
                             }
-                        case .failed, .cancelled:
-                            self.stateLock.lock()
-                            self.listeningPort = 0
-                            self.listener = nil
                             self.stateLock.unlock()
-                            if !resumed {
-                                resumed = true
-                                cont.resume(returning: 0)
-                            }
+                            self.finishPendingStarts(port: port)
+                        case .waiting, .failed, .cancelled:
+                            self.tearDownListener(expectedToken: token)
                         default:
                             break
                         }
                     }
-                    listener.newConnectionHandler = { [weak self] conn in
+                    newListener.newConnectionHandler = { [weak self] conn in
                         self?.handleConnection(conn)
                     }
+
                     self.stateLock.lock()
-                    self.listener = listener
+                    self.listener = newListener
                     self.stateLock.unlock()
-                    listener.start(queue: self.queue)
+                    newListener.start(queue: self.queue)
+
+                    // Fail-open 3s watchdog guarantees ensureStarted() can NEVER hang indefinitely
+                    self.queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                        guard let self else { return }
+                        self.stateLock.lock()
+                        let stillWaiting = self.isStarting && self.startToken == token && self.listeningPort == 0
+                        self.stateLock.unlock()
+                        if stillWaiting {
+                            self.tearDownListener(expectedToken: token)
+                        }
+                    }
                 } catch {
-                    cont.resume(returning: 0)
+                    self.tearDownListener(expectedToken: token)
                 }
             }
         }
@@ -516,11 +574,10 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             finalPlaylist = cleaned.cleanedPlaylist
             if cleaned.removedSegments > 0 || !cleaned.learnedSignatures.isEmpty {
                 stateLock.lock()
-                latestStats.segments += cleaned.removedSegments
-                latestStats.seconds += cleaned.removedSeconds
+                // Deduplicate per variant playlist URI so ABR bitrate switches never double-count blocked segments
+                statsByPlaylist[effectiveBase.absoluteString] = (cleaned.removedSegments, cleaned.removedSeconds)
                 var sigs = learnedSignaturesByHost[hostKey] ?? []
                 for s in cleaned.learnedSignatures { sigs.insert(s) }
-                // Cap per-host learned signatures to 24 entries
                 if sigs.count > 24 { sigs = Set(Array(sigs).prefix(24)) }
                 learnedSignaturesByHost[hostKey] = sigs
                 let snapshot = learnedSignaturesByHost.mapValues { Array($0) }

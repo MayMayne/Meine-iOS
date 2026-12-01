@@ -30,6 +30,7 @@ struct MangaReaderView: View {
     @State private var activeChapterIndex = 0
     @State private var loadedChapters: [LoadedMangaChapter] = []
     @State private var appendingNextChapter = false
+    @State private var chapterStreamGeneration = 0
     @State private var chapterListDescending = false
 
     @State private var mode: ReadingMode = .webtoon
@@ -133,9 +134,10 @@ struct MangaReaderView: View {
                         } label: {
                             Label("Đang cuộn nhanh · Chạm để dừng", systemImage: "bolt.fill")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(app.theme.filledAccentInkColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 10)
+                                .frame(minHeight: 44)
                                 .background(app.theme.filledAccentColor, in: Capsule())
                         }
                         .buttonStyle(.plain)
@@ -163,11 +165,12 @@ struct MangaReaderView: View {
                                         Image(systemName: "chevron.right")
                                             .font(.caption2.weight(.bold))
                                     }
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(app.theme.filledAccentInkColor)
                                     .padding(.horizontal, 12)
                                     .frame(minHeight: 36)
-                                    .background(app.theme.filledAccentColor.opacity(0.92), in: Capsule())
+                                    .background(app.theme.filledAccentColor.opacity(0.95), in: Capsule())
                                     .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -610,7 +613,7 @@ struct MangaReaderView: View {
     private func handleTap(_ action: TapZoneAction, width: CGFloat) {
         switch action {
         case .menu:
-            withAnimation(MeineMotion.quickState) { chromeVisible.toggle() }
+            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { chromeVisible.toggle() }
         case .next:
             step(forward: !mode.reversesDirection || mode == .webtoon || mode == .singleVertical, width: width)
         case .previous:
@@ -958,7 +961,7 @@ struct MangaReaderView: View {
                     Text(TimeCodes.format(Double(remainingSeconds))).monospacedDigit()
                 }
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(app.theme.filledAccentInkColor)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(app.theme.filledAccentColor, in: Capsule())
@@ -1225,7 +1228,7 @@ struct MangaReaderView: View {
                             .font(.subheadline.monospacedDigit().weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .background(active ? app.theme.filledAccentColor : app.theme.primaryColor.opacity(0.22), in: Capsule())
-                            .foregroundStyle(active ? .white : app.theme.hsbInkColor)
+                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Dừng tự cuộn sau \(chip.minutes) phút")
@@ -1252,6 +1255,8 @@ struct MangaReaderView: View {
     private func bootstrap() async {
         guard !didBootstrap else { return }
         didBootstrap = true
+        chapterStreamGeneration &+= 1
+        let gen = chapterStreamGeneration
 
         let catalog = app.sources.first(where: { $0.id == sourceID })?.catalog ?? [item]
         let resolved = MangaSeriesResolver.resolveChapters(for: item, in: catalog)
@@ -1260,6 +1265,7 @@ struct MangaReaderView: View {
         activeChapterIndex = startIdx
 
         let firstChap = await loadChapterModel(at: startIdx)
+        guard chapterStreamGeneration == gen else { return }
         loadedChapters = [firstChap]
         restore(for: firstChap)
         await firstChap.cache.updateWindow(around: pageIndex, autoCrop: autoCrop)
@@ -1280,18 +1286,25 @@ struct MangaReaderView: View {
               !loadedChapters.contains(where: { $0.chapterIndex == nextIdx }) else { return }
 
         appendingNextChapter = true
+        let gen = chapterStreamGeneration
         defer { appendingNextChapter = false }
 
         let nextChap = await loadChapterModel(at: nextIdx)
-        if !loadedChapters.contains(where: { $0.chapterIndex == nextIdx }) {
-            loadedChapters.append(nextChap)
-            await nextChap.cache.updateWindow(around: 0, autoCrop: autoCrop)
+        guard chapterStreamGeneration == gen,
+              loadedChapters.last?.chapterIndex == nextIdx - 1,
+              !loadedChapters.contains(where: { $0.chapterIndex == nextIdx }) else {
+            await nextChap.cache.clearDecodedImages()
+            return
         }
+        loadedChapters.append(nextChap)
+        await nextChap.cache.updateWindow(around: 0, autoCrop: autoCrop)
     }
 
     private func switchToChapter(_ targetIndex: Int, startAtLastPage: Bool) async {
         guard seriesChapters.indices.contains(targetIndex) else { return }
         persist()
+        chapterStreamGeneration &+= 1
+        let gen = chapterStreamGeneration
         suppressWebtoonAppearUntil = Date().addingTimeInterval(0.45)
 
         // Evict existing chapter caches cleanly before focusing target chapter
@@ -1300,6 +1313,10 @@ struct MangaReaderView: View {
         }
 
         let targetChap = await loadChapterModel(at: targetIndex)
+        guard chapterStreamGeneration == gen else {
+            await targetChap.cache.clearDecodedImages()
+            return
+        }
         activeChapterIndex = targetIndex
         loadedChapters = [targetChap]
         let startPage = startAtLastPage ? max(0, targetChap.pageCount - 1) : 0
@@ -1323,7 +1340,16 @@ struct MangaReaderView: View {
         guard let snapshot = app.progress(for: ref) else { return }
         switch snapshot.payload {
         case .mangaPaged(let page, _):
-            pageIndex = min(max(page, 0), max(chap.pageCount - 1, 0))
+            let clamped = min(max(page, 0), max(chap.pageCount - 1, 0))
+            pageIndex = clamped
+            if mode == .webtoon && clamped > 0 {
+                suppressWebtoonAppearUntil = Date().addingTimeInterval(0.65)
+                let targetID = MangaChapterPageID(chapterID: chap.item.id, pageIndex: clamped)
+                Task {
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    webtoonJumpID = targetID
+                }
+            }
         case .mangaWebtoon(let yOffset):
             mode = .webtoon
             webtoonOffset = CGFloat(yOffset)

@@ -30,6 +30,7 @@ struct ShortsFeedView: View {
     @State private var feedItems: [CatalogItem]
     @State private var lockedSeriesTitle: String?
     @State private var activeID: String?
+    @State private var skipNextResumeOnAttach = false
     @State private var autoScrollNext = false
     @State private var liked: Set<String> = []
     @State private var hearts: [String: Int] = [:]
@@ -180,7 +181,11 @@ struct ShortsFeedView: View {
             heartBursts.removeAll()
             pool.setRate(1.0)
             if let old, old != new { persist(old) }
-            if let new, old != new { attach(new, resume: true) }
+            if let new, old != new {
+                let shouldResume = !skipNextResumeOnAttach
+                skipNextResumeOnAttach = false
+                attach(new, resume: shouldResume)
+            }
         }
         .task { await playbackClock() }
         .sheet(item: $activeModal) { modal in
@@ -218,7 +223,7 @@ struct ShortsFeedView: View {
                         Text(lockedTitle)
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
-                        if initialLockedSeriesTitle == nil && items.count > feedItems.count {
+                        if initialLockedSeriesTitle == nil {
                             Button {
                                 HapticTap.light()
                                 returnToContinuousFeed()
@@ -226,16 +231,20 @@ struct ShortsFeedView: View {
                                 Text("Đề xuất")
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(.black)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.white.opacity(0.90), in: Capsule())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.92), in: Capsule())
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Quay lại luồng Đề xuất liên tục")
                         }
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 34)
+                    .padding(.leading, 12)
+                    .padding(.trailing, initialLockedSeriesTitle == nil ? 6 : 12)
+                    .frame(minHeight: 44)
                     .background(
                         Capsule()
                             .fill(Color(hex: "#0D1018").opacity(0.76))
@@ -297,7 +306,7 @@ struct ShortsFeedView: View {
             Spacer()
         }
         .opacity(isScrubbing ? 0.0 : 1.0)
-        .animation(MeineMotion.quickState, value: isScrubbing)
+        .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: isScrubbing)
     }
 
     private func cleanModeRestoreOverlay(insets: EdgeInsets, isLandscape: Bool) -> some View {
@@ -401,7 +410,7 @@ struct ShortsFeedView: View {
                     .padding(22)
                     .background(Color(hex: "#0D1018").opacity(0.72), in: Circle())
                     .overlay(Circle().strokeBorder(.white.opacity(0.24), lineWidth: 0.9))
-                    .transition(.scale(scale: 0.84).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
                     .allowsHitTesting(false)
             } else if isCurrent && isBuffering && hasPlayableStream(item) {
                 ProgressView()
@@ -426,7 +435,7 @@ struct ShortsFeedView: View {
                     .padding(.trailing, trailPad)
                     .padding(.bottom, isLandscape ? 4 : 8)
                     .opacity(isScrubbing ? 0.22 : 1.0)
-                    .animation(MeineMotion.quickState, value: isScrubbing)
+                    .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: isScrubbing)
 
                     bottomScrubBar(item, width: size.width, safeBottom: insets.bottom)
                 }
@@ -806,7 +815,7 @@ struct ShortsFeedView: View {
                         .offset(x: min(max(0, width * fraction - 7), max(0, width - 14)))
                 }
             }
-            .animation(MeineMotion.quickState, value: activeScrub)
+            .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: activeScrub)
             .frame(height: 44, alignment: .bottom)
             .contentShape(Rectangle())
             .gesture(
@@ -1078,7 +1087,7 @@ struct ShortsFeedView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { activeModal = nil }
                 }
-                if lockedSeriesTitle != nil && initialLockedSeriesTitle == nil && items.count > feedItems.count {
+                if lockedSeriesTitle != nil && initialLockedSeriesTitle == nil {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Về Đề xuất") {
                             returnToContinuousFeed()
@@ -1100,7 +1109,7 @@ struct ShortsFeedView: View {
         let rows = commentsByItem[currentKey, default: ["Góc quay đẹp quá!", "Chuyển cảnh mượt thật."]]
         return NavigationStack {
             VStack(spacing: 12) {
-                List(rows, id: \.self) { text in
+                List(Array(rows.enumerated()), id: \.offset) { _, text in
                     Text(text).font(.subheadline)
                 }
                 .listStyle(.plain)
@@ -1152,12 +1161,21 @@ struct ShortsFeedView: View {
 
     private func focusSeriesFeed(episodes: [CatalogItem], title: String, startAtID: String) {
         guard !episodes.isEmpty else { return }
-        if let activeID { persist(activeID) }
+        let target = episodes.contains(where: { $0.id == startAtID }) ? startAtID : episodes[0].id
+        let isSameClip = (target == activeID)
+        if !isSameClip, let activeID {
+            persist(activeID)
+        }
         feedItems = episodes
         lockedSeriesTitle = title
-        let target = episodes.contains(where: { $0.id == startAtID }) ? startAtID : episodes[0].id
-        activeID = target
-        attach(target, resume: false)
+        if isSameClip {
+            // Keep seamless uninterrupted playback while locking the vertical queue to this series!
+            preloadNeighbors(of: target)
+        } else {
+            // Single clean attach handled by .onChange(of: activeID) starting from 00:00
+            skipNextResumeOnAttach = true
+            activeID = target
+        }
         app.showHUD("Đang xem trọn bộ: \(title)")
     }
 
@@ -1166,10 +1184,9 @@ struct ShortsFeedView: View {
         feedItems = items
         lockedSeriesTitle = nil
         if let current, items.contains(where: { $0.id == current }) {
-            activeID = current
+            preloadNeighbors(of: current)
         } else if let first = items.first {
             activeID = first.id
-            attach(first.id, resume: true)
         }
         app.showHUD("Đã quay lại luồng lướt liên tục")
     }

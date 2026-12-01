@@ -1598,7 +1598,7 @@ struct HomeView: View {
                             Text("Thẻ nhạc · Xem trước")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(theme.inkColor)
-                            Text("Trong suốt \(Int((theme.clampedGlassOpacity * 100).rounded()))% · \(theme.glassFrost.title)")
+                            Text("Độ đục \(Int((theme.clampedGlassOpacity * 100).rounded()))% · \(theme.glassFrost.title)")
                                 .font(.caption2)
                                 .foregroundStyle(theme.secondaryInkColor)
                         }
@@ -1679,7 +1679,7 @@ struct HomeView: View {
                                 },
                                 set: { newColor in
                                     theme.glassTintHex = newColor.toHexString()
-                                    app.persistSoon()
+                                    app.scheduleDebouncedPersist()
                                 }
                             ),
                             supportsOpacity: false
@@ -3220,6 +3220,7 @@ struct CollectionDetailView: View {
     @Environment(AppModel.self) private var app
     var collection: VaultCollection
     @State private var showShare = false
+    @State private var presentShortsPlaylist = false
 
     private var liveCollection: VaultCollection {
         app.visibleCollections.first(where: { $0.id == collection.id }) ?? collection
@@ -3240,26 +3241,20 @@ struct CollectionDetailView: View {
         }
 
         List {
-            if col.kind == .shorts, let firstShort = shortsResolved.first {
+            if col.kind == .shorts, !shortsResolved.isEmpty {
                 Section {
                     HStack(spacing: 8) {
-                        NavigationLink {
-                            ShortsFeedView(
-                                sourceID: firstShort.sourceID,
-                                items: shortsResolved.map(\.item),
-                                startID: firstShort.item.id,
-                                initialLockedSeriesTitle: col.title
-                            )
-                            .onAppear { app.isInMediaPlayer = true }
-                            .onDisappear { app.isInMediaPlayer = false }
+                        Button {
+                            HapticTap.medium()
+                            presentShortsPlaylist = true
                         } label: {
                             Label("Xem trọn bộ (\(shortsResolved.count) tập)", systemImage: "play.rectangle.on.rectangle.fill")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(app.theme.filledAccentInkColor)
                                 .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(app.theme.filledAccentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderedProminent)
+                        .tint(app.theme.filledAccentColor)
 
                         Button {
                             HapticTap.light()
@@ -3452,6 +3447,18 @@ struct CollectionDetailView: View {
         }
         .sheet(isPresented: $showShare) {
             PublicPlaylistShareSheet(collection: col)
+        }
+        .navigationDestination(isPresented: $presentShortsPlaylist) {
+            if let firstShort = shortsResolved.first {
+                ShortsFeedView(
+                    sourceID: firstShort.sourceID,
+                    items: shortsResolved.map(\.item),
+                    startID: firstShort.item.id,
+                    initialLockedSeriesTitle: col.title
+                )
+                .onAppear { app.isInMediaPlayer = true }
+                .onDisappear { app.isInMediaPlayer = false }
+            }
         }
     }
 }

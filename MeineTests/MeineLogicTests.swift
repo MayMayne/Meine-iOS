@@ -1622,7 +1622,7 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV27SampleCatalogRealDiverseMediaAndValidReferences() {
-        XCTAssertEqual(SampleCatalog.currentVersion, "2.7")
+        XCTAssertEqual(SampleCatalog.currentVersion, "2.9")
         let manifest = SampleCatalog.bundledManifest()
         let items = manifest.catalog
 
@@ -1927,11 +1927,12 @@ final class MeineLogicTests: XCTestCase {
 
     // MARK: - Meine v2.9 Unit Tests
 
+    @MainActor
     func testV29LiquidGlassFullTransparencyRangeAndCustomTintHex() {
         XCTAssertEqual(GlassTintPreset.allCases.count, 8)
         XCTAssertNil(GlassTintPreset.auto.hex)
         XCTAssertEqual(GlassTintPreset.iceBlue.hex, "#38BDF8")
-        XCTAssertEqual(GlassTintPreset.obsidian.hex, "#0B0F1A")
+        XCTAssertEqual(GlassTintPreset.obsidian.hex, "#0F131C")
 
         let theme = ThemeStore(background: .snowWhite, glassOpacity: 0.0, glassFrost: .clear, glassTintHex: "#7C3AED")
         XCTAssertEqual(theme.clampedGlassOpacity, 0.0, accuracy: 0.001)
@@ -1996,7 +1997,22 @@ final class MeineLogicTests: XCTestCase {
         let dialogueBassRMS = rms(bassL)
         XCTAssertGreaterThan(voiceRMS, dialogueBassRMS * 1.6, "Dialogue Boost must lift vocal band significantly over low rumble")
 
-        // 3) Action Bass boosts 85 Hz punch above original level
+        // 3) 5.1 Surround Center channel (ch index 2) ALSO receives Dialogue Boost cleanly!
+        dsp.prepare(sampleRate: sr)
+        dsp.update(mode: .dialogueBoost, volumeBoost: 1.0)
+        var surround = [Float](repeating: 0, count: count * 6)
+        let centerSine = makeSine(freq: 2300, amp: 0.12)
+        let centerOrigRMS = rms(centerSine)
+        for i in 0..<count {
+            surround[i * 6 + 2] = centerSine[i]
+        }
+        surround.withUnsafeMutableBufferPointer { buf in
+            dsp.processInterleaved(buffer: buf.baseAddress!, frameCount: count, channels: 6, sampleRate: sr)
+        }
+        let processedCenter = (0..<count).map { surround[$0 * 6 + 2] }
+        XCTAssertGreaterThan(rms(processedCenter), centerOrigRMS * 1.45, "5.1 Center channel dialogue must be lifted by Dialogue Boost")
+
+        // 4) Action Bass boosts 85 Hz punch above original level
         dsp.prepare(sampleRate: sr)
         dsp.update(mode: .actionBass, volumeBoost: 1.0)
         var actionL = makeSine(freq: 85, amp: 0.15)
@@ -2009,7 +2025,7 @@ final class MeineLogicTests: XCTestCase {
         }
         XCTAssertGreaterThan(rms(actionL), baseActionRMS * 1.35, "Action Bass must noticeably boost sub-bass punch")
 
-        // 4) Night Mode lifts quiet 0.06 dialogue while compressing loud 0.85 explosions + 2.0x boost NEVER clips > 0.96
+        // 5) Night Mode lifts quiet 0.06 dialogue + 2.0x boost NEVER clips > 0.96
         dsp.prepare(sampleRate: sr)
         dsp.update(mode: .nightMode, volumeBoost: 1.0)
         var quietL = makeSine(freq: 2000, amp: 0.06)
@@ -2067,10 +2083,12 @@ final class MeineLogicTests: XCTestCase {
     func testV29HLSAdCleanerDiscontinuityCueOutMasterAndFingerprint() throws {
         let baseURL = try XCTUnwrap(URL(string: "https://cdn.moviehost.example/ep1/index.m3u8"))
 
-        // 1) Master playlist variant rewriting through local proxy
+        // 1) Master playlist rewrites BOTH video variants AND demuxed TYPE=AUDIO renditions through local proxy (keeps A/V synced!)
         let master = """
         #EXTM3U
-        #EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1920x1080
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Vietnamese",URI="audio/vi.m3u8"
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="VI",URI="subs/vi.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1920x1080,AUDIO="aud"
         1080p/video.m3u8
         """
         XCTAssertTrue(HLSAdCleaner.isMasterPlaylist(master))
@@ -2078,11 +2096,17 @@ final class MeineLogicTests: XCTestCase {
             URL(string: "http://127.0.0.1:9999/proxy.m3u8?u=\(variant.lastPathComponent)")!
         }
         XCTAssertTrue(rewrittenMaster.contains("http://127.0.0.1:9999/proxy.m3u8?u=video.m3u8"))
+        XCTAssertTrue(rewrittenMaster.contains("http://127.0.0.1:9999/proxy.m3u8?u=vi.m3u8"), "Demuxed audio rendition must be proxied for A/V sync")
+        XCTAssertTrue(rewrittenMaster.contains("https://cdn.moviehost.example/ep1/subs/vi.m3u8"), "Subtitles must resolve cleanly without ad proxy")
 
-        // 2) Media playlist with a 15s discontinuity mid-roll ad from a divergent path + relative URI + key resolution
+        // 2) Media playlist with a 15s discontinuity mid-roll ad + mid-block AES-128 key rotation preservation!
         var movieSegs: [String] = []
         for i in 1...25 {
-            movieSegs.append("#EXTINF:6.000,\nseg_\(i).ts")
+            if i == 6 {
+                movieSegs.append("#EXT-X-KEY:METHOD=AES-128,URI=\"enc_rot.key\"\n#EXTINF:6.000,\nseg_\(i).ts")
+            } else {
+                movieSegs.append("#EXTINF:6.000,\nseg_\(i).ts")
+            }
         }
         let adBlock = """
         #EXT-X-DISCONTINUITY
@@ -2112,9 +2136,40 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(cleaned.cleanedPlaylist.contains("https://cdn.moviehost.example/ep1/enc.key"))
         XCTAssertTrue(cleaned.cleanedPlaylist.contains("https://cdn.moviehost.example/ep1/seg_1.ts"))
         XCTAssertTrue(cleaned.cleanedPlaylist.contains("https://cdn.moviehost.example/ep1/seg_25.ts"))
+        // Verify rotated key stayed AFTER seg_5 and BEFORE seg_6 (never hoisted to block header!)
+        let idxSeg5 = try XCTUnwrap(cleaned.cleanedPlaylist.range(of: "seg_5.ts")?.lowerBound)
+        let idxRotKey = try XCTUnwrap(cleaned.cleanedPlaylist.range(of: "enc_rot.key")?.lowerBound)
+        let idxSeg6 = try XCTUnwrap(cleaned.cleanedPlaylist.range(of: "seg_6.ts")?.lowerBound)
+        XCTAssertLessThan(idxSeg5, idxRotKey)
+        XCTAssertLessThan(idxRotKey, idxSeg6)
         XCTAssertTrue(cleaned.learnedSignatures.contains("5.12,5.12,4.76"), "Must learn ad duration cadence signature")
 
-        // 3) Episode 2 serves the SAME ad clip on the SAME host/directory -> learned signature STILL strips it cleanly!
+        // 3) Mid-block #EXT-X-CUE-OUT..IN without discontinuity strips ONLY ad segments, keeping surrounding movie intact!
+        let midCueOut = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXTINF:10.000,
+        part1.ts
+        #EXTINF:10.000,
+        part2.ts
+        #EXT-X-CUE-OUT:10.0
+        #EXTINF:5.000,
+        ad_cue1.ts
+        #EXTINF:5.000,
+        ad_cue2.ts
+        #EXT-X-CUE-IN
+        #EXTINF:10.000,
+        part3.ts
+        #EXT-X-ENDLIST
+        """
+        let cueCleaned = HLSAdCleaner.cleanMediaPlaylist(midCueOut, baseURL: baseURL)
+        XCTAssertEqual(cueCleaned.removedSegments, 2)
+        XCTAssertEqual(cueCleaned.removedSeconds, 10.0, accuracy: 0.05)
+        XCTAssertFalse(cueCleaned.cleanedPlaylist.contains("ad_cue1.ts"))
+        XCTAssertTrue(cueCleaned.cleanedPlaylist.contains("part1.ts"))
+        XCTAssertTrue(cueCleaned.cleanedPlaylist.contains("part3.ts"))
+
+        // 4) Episode 2 serves the SAME ad clip on the SAME host/directory -> learned signature STILL strips it cleanly!
         let ep2Base = try XCTUnwrap(URL(string: "https://cdn.moviehost.example/ep2/index.m3u8"))
         let ep2Media = """
         #EXTM3U
@@ -2140,7 +2195,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(ep2Cleaned.cleanedPlaylist.contains("m_ad1.ts"))
         XCTAssertTrue(ep2Cleaned.cleanedPlaylist.contains("m3.ts"))
 
-        // 4) Clean normal movie with zero ads MUST NOT drop any segments (0 false positives)
+        // 5) Clean normal movie with zero ads MUST NOT drop any segments (0 false positives)
         let normalMedia = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n" + movieSegs.joined(separator: "\n") + "\n#EXT-X-ENDLIST\n"
         let normalCleaned = HLSAdCleaner.cleanMediaPlaylist(normalMedia, baseURL: baseURL)
         XCTAssertEqual(normalCleaned.removedSegments, 0)

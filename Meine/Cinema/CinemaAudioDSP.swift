@@ -2,23 +2,28 @@ import AVFoundation
 import Foundation
 import MediaToolbox
 
-// MARK: - Real-Time 3-Band Cinema Audio EQ, Dialogue Clarity, Night Compressor & Volume Boost Limiter
+// MARK: - Real-Time Multi-Channel Cinema Audio EQ, Dialogue Clarity, Night Compressor & Volume Boost Limiter
 
-/// Real-time-safe stereo DSP processor for Cinema playback (usable both inside MTAudioProcessingTap and unit tests).
+/// Real-time-safe multi-channel (up to 8ch / 7.1) DSP processor for Cinema playback.
+/// Uses pre-allocated fixed-size filter state buffers and non-blocking `lock.try()` so the CoreAudio
+/// real-time thread NEVER allocates memory or suffers priority inversion.
 final class CinemaAudioDSPProcessor: @unchecked Sendable {
-    private struct Biquad {
+    private static let maxChannels = 8
+
+    private struct BiquadBank {
         var b0: Double = 1
         var b1: Double = 0
         var b2: Double = 0
         var a1: Double = 0
         var a2: Double = 0
-        var z1L: Double = 0
-        var z2L: Double = 0
-        var z1R: Double = 0
-        var z2R: Double = 0
+        var z1: [Double] = Array(repeating: 0, count: maxChannels)
+        var z2: [Double] = Array(repeating: 0, count: maxChannels)
 
         mutating func reset() {
-            z1L = 0; z2L = 0; z1R = 0; z2R = 0
+            for c in 0..<maxChannels {
+                z1[c] = 0
+                z2[c] = 0
+            }
         }
 
         mutating func configureLowShelf(freq: Double, gainDB: Double, sampleRate: Double) {
@@ -99,18 +104,10 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         }
 
         @inline(__always)
-        mutating func processL(_ x: Double) -> Double {
-            let y = b0 * x + z1L
-            z1L = b1 * x - a1 * y + z2L
-            z2L = b2 * x - a2 * y
-            return y
-        }
-
-        @inline(__always)
-        mutating func processR(_ x: Double) -> Double {
-            let y = b0 * x + z1R
-            z1R = b1 * x - a1 * y + z2R
-            z2R = b2 * x - a2 * y
+        mutating func process(_ x: Double, channel c: Int) -> Double {
+            let y = b0 * x + z1[c]
+            z1[c] = b1 * x - a1 * y + z2[c]
+            z2[c] = b2 * x - a2 * y
             return y
         }
     }
@@ -121,10 +118,11 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
     private var sampleRate: Double = 48_000
     private var dirty = true
 
-    private var lowShelf = Biquad()
-    private var midPeak = Biquad()
-    private var highShelf = Biquad()
+    private var lowShelf = BiquadBank()
+    private var midPeak = BiquadBank()
+    private var highShelf = BiquadBank()
     private var nightEnv: Double = 0.0
+    private var scratchFrame: [Double] = Array(repeating: 0, count: maxChannels)
 
     func update(mode: CinemaAudioMode, volumeBoost: Double) {
         lock.lock()
@@ -176,7 +174,7 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         dirty = false
     }
 
-    /// Processes stereo Float32 audio buffers in-place with zero heap allocations.
+    /// Processes stereo (or mono) Float32 audio buffers in-place with zero heap allocations and non-blocking RT lock.
     func processStereo(
         left: UnsafeMutablePointer<Float>,
         right: UnsafeMutablePointer<Float>?,
@@ -184,7 +182,9 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         sampleRate incomingRate: Double
     ) {
         guard frameCount > 0 else { return }
-        lock.lock()
+        guard lock.try() else { return }
+        defer { lock.unlock() }
+
         if incomingRate > 8000 && abs(incomingRate - sampleRate) > 1.0 {
             sampleRate = incomingRate
             dirty = true
@@ -194,66 +194,93 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         let activeMode = mode
         let boost = volumeBoost
         let sr = sampleRate
+        if activeMode == .standard && boost <= 1.005 { return }
 
-        // Fast bypass when completely neutral
-        if activeMode == .standard && boost <= 1.005 {
-            lock.unlock()
-            return
-        }
-
-        // Smooth envelope constants for Night Mode dynamic range compression
         let attack = exp(-1.0 / (0.008 * sr))
         let release = exp(-1.0 / (0.180 * sr))
         let isNight = activeMode == .nightMode
 
         for i in 0..<frameCount {
-            var l = Double(left[i])
-            var r = right != nil ? Double(right![i]) : l
-
-            l = highShelf.processL(midPeak.processL(lowShelf.processL(l)))
-            if right != nil {
-                r = highShelf.processR(midPeak.processR(lowShelf.processR(r)))
+            var l = highShelf.process(midPeak.process(lowShelf.process(Double(left[i]), channel: 0), channel: 0), channel: 0)
+            var r: Double
+            if let right {
+                r = highShelf.process(midPeak.process(lowShelf.process(Double(right[i]), channel: 1), channel: 1), channel: 1)
             } else {
                 r = l
             }
 
-            // Apply Night Mode DRC (boosts quiet dialogue, compresses loud peaks >= 0.25)
             if isNight {
                 let peak = max(abs(l), abs(r))
-                let coeff = peak > nightEnv ? attack : release
-                nightEnv = coeff * nightEnv + (1.0 - coeff) * peak
-                let threshold = 0.22
-                let makeup = 1.45
-                let gain: Double
-                if nightEnv > threshold {
-                    // 4:1 compression above threshold
-                    let over = nightEnv / threshold
-                    let compressed = pow(over, -0.75)
-                    gain = compressed * makeup
-                } else {
-                    gain = makeup
-                }
+                let gain = nightGain(peak: peak, attack: attack, release: release)
                 l *= gain
                 r *= gain
             }
 
-            // Apply Volume Boost (1.0x .. 2.0x)
-            l *= boost
-            r *= boost
-
-            // Gentle soft-clip mastering ceiling (guarantees zero harsh digital clipping & finite output)
-            l = softLimit(l)
-            r = softLimit(r)
-
-            left[i] = Float(l)
+            left[i] = Float(softLimit(l * boost))
             if let right {
-                right[i] = Float(r)
+                right[i] = Float(softLimit(r * boost))
             }
         }
-        lock.unlock()
     }
 
-    /// Processes interleaved Float32 audio buffers in-place.
+    /// Processes planar multi-channel (1...8 ch, including 5.1/7.1 Center dialogue channel) Float32 buffers in-place.
+    func processPlanar(
+        bufferList: UnsafeMutableAudioBufferListPointer,
+        frameCount: Int,
+        sampleRate incomingRate: Double
+    ) {
+        let chCount = min(bufferList.count, Self.maxChannels)
+        guard frameCount > 0, chCount >= 1 else { return }
+        if chCount <= 2 {
+            guard let lData = bufferList[0].mData else { return }
+            let lPtr = lData.assumingMemoryBound(to: Float.self)
+            let rPtr = chCount > 1 ? bufferList[1].mData?.assumingMemoryBound(to: Float.self) : nil
+            processStereo(left: lPtr, right: rPtr, frameCount: frameCount, sampleRate: incomingRate)
+            return
+        }
+
+        guard lock.try() else { return }
+        defer { lock.unlock() }
+
+        if incomingRate > 8000 && abs(incomingRate - sampleRate) > 1.0 {
+            sampleRate = incomingRate
+            dirty = true
+        }
+        if dirty { rebuildFiltersLocked() }
+
+        let activeMode = mode
+        let boost = volumeBoost
+        let sr = sampleRate
+        if activeMode == .standard && boost <= 1.005 { return }
+
+        let attack = exp(-1.0 / (0.008 * sr))
+        let release = exp(-1.0 / (0.180 * sr))
+        let isNight = activeMode == .nightMode
+
+        for i in 0..<frameCount {
+            var peak = 0.0
+            for c in 0..<chCount {
+                guard let raw = bufferList[c].mData else {
+                    scratchFrame[c] = 0
+                    continue
+                }
+                let sample = Double(raw.assumingMemoryBound(to: Float.self)[i])
+                let eq = highShelf.process(midPeak.process(lowShelf.process(sample, channel: c), channel: c), channel: c)
+                scratchFrame[c] = eq
+                let a = abs(eq)
+                if a > peak { peak = a }
+            }
+
+            let gain = isNight ? nightGain(peak: peak, attack: attack, release: release) : 1.0
+            let totalGain = gain * boost
+            for c in 0..<chCount {
+                guard let raw = bufferList[c].mData else { continue }
+                raw.assumingMemoryBound(to: Float.self)[i] = Float(softLimit(scratchFrame[c] * totalGain))
+            }
+        }
+    }
+
+    /// Processes interleaved multi-channel (1...8 ch) Float32 audio buffers in-place with zero allocations.
     func processInterleaved(
         buffer: UnsafeMutablePointer<Float>,
         frameCount: Int,
@@ -265,7 +292,9 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
             processStereo(left: buffer, right: nil, frameCount: frameCount, sampleRate: incomingRate)
             return
         }
-        lock.lock()
+        guard lock.try() else { return }
+        defer { lock.unlock() }
+
         if incomingRate > 8000 && abs(incomingRate - sampleRate) > 1.0 {
             sampleRate = incomingRate
             dirty = true
@@ -274,38 +303,42 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         let activeMode = mode
         let boost = volumeBoost
         let sr = sampleRate
-        if activeMode == .standard && boost <= 1.005 {
-            lock.unlock()
-            return
-        }
+        if activeMode == .standard && boost <= 1.005 { return }
 
         let attack = exp(-1.0 / (0.008 * sr))
         let release = exp(-1.0 / (0.180 * sr))
         let isNight = activeMode == .nightMode
+        let procCh = min(channels, Self.maxChannels)
 
         for i in 0..<frameCount {
             let base = i * channels
-            var l = Double(buffer[base])
-            var r = Double(buffer[base + 1])
-
-            l = highShelf.processL(midPeak.processL(lowShelf.processL(l)))
-            r = highShelf.processR(midPeak.processR(lowShelf.processR(r)))
-
-            if isNight {
-                let peak = max(abs(l), abs(r))
-                let coeff = peak > nightEnv ? attack : release
-                nightEnv = coeff * nightEnv + (1.0 - coeff) * peak
-                let threshold = 0.22
-                let makeup = 1.45
-                let gain = nightEnv > threshold ? pow(nightEnv / threshold, -0.75) * makeup : makeup
-                l *= gain
-                r *= gain
+            var peak = 0.0
+            for c in 0..<procCh {
+                let sample = Double(buffer[base + c])
+                let eq = highShelf.process(midPeak.process(lowShelf.process(sample, channel: c), channel: c), channel: c)
+                scratchFrame[c] = eq
+                let a = abs(eq)
+                if a > peak { peak = a }
             }
 
-            buffer[base] = Float(softLimit(l * boost))
-            buffer[base + 1] = Float(softLimit(r * boost))
+            let gain = isNight ? nightGain(peak: peak, attack: attack, release: release) : 1.0
+            let totalGain = gain * boost
+            for c in 0..<procCh {
+                buffer[base + c] = Float(softLimit(scratchFrame[c] * totalGain))
+            }
         }
-        lock.unlock()
+    }
+
+    @inline(__always)
+    private func nightGain(peak: Double, attack: Double, release: Double) -> Double {
+        let coeff = peak > nightEnv ? attack : release
+        nightEnv = coeff * nightEnv + (1.0 - coeff) * peak
+        let threshold = 0.22
+        let makeup = 1.45
+        if nightEnv > threshold {
+            return pow(nightEnv / threshold, -0.75) * makeup
+        }
+        return makeup
     }
 
     @inline(__always)
@@ -362,10 +395,7 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
                     let ptr = data.assumingMemoryBound(to: Float.self)
                     box.processor.processInterleaved(buffer: ptr, frameCount: count, channels: box.channelCount, sampleRate: box.sampleRate)
                 } else {
-                    guard !abl.isEmpty, let lData = abl[0].mData else { return }
-                    let lPtr = lData.assumingMemoryBound(to: Float.self)
-                    let rPtr: UnsafeMutablePointer<Float>? = abl.count > 1 ? abl[1].mData?.assumingMemoryBound(to: Float.self) : nil
-                    box.processor.processStereo(left: lPtr, right: rPtr, frameCount: count, sampleRate: box.sampleRate)
+                    box.processor.processPlanar(bufferList: abl, frameCount: count, sampleRate: box.sampleRate)
                 }
             }
         )

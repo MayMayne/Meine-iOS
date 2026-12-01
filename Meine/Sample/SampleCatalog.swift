@@ -1,11 +1,12 @@
 import Foundation
 
 enum SampleCatalog {
-    static let currentVersion = "2.7"
+    static let currentVersion = "2.9"
+    static let sourceID = SourceID(rawValue: "meine.demo")
 
     static func bundledManifest() -> SourceManifest {
         SourceManifest(
-            id: SourceID(rawValue: "meine.demo"),
+            id: sourceID,
             name: "Khám phá",
             version: currentVersion,
             design: SourceDesignTheme(
