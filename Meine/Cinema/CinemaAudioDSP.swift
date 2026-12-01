@@ -400,14 +400,14 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
             }
         )
 
-        var tap: Unmanaged<MTAudioProcessingTap>?
+        var tap: MTAudioProcessingTap?
         let err = MTAudioProcessingTapCreate(
             kCFAllocatorDefault,
             &callbacks,
             kMTAudioProcessingTapCreationFlag_PostEffects,
             &tap
         )
-        guard err == noErr, let createdTap = tap?.takeRetainedValue() else {
+        guard err == noErr, let createdTap = tap else {
             unmanaged.release()
             return nil
         }
