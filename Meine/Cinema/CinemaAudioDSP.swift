@@ -112,6 +112,9 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         }
     }
 
+    private static let delayBufferSize = 2048
+    private static let delayBufferMask = delayBufferSize - 1
+
     private let lock = NSLock()
     private var mode: CinemaAudioMode = .standard
     private var volumeBoost: Double = 1.0
@@ -123,6 +126,20 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
     private var highShelf = BiquadBank()
     private var nightEnv: Double = 0.0
     private var scratchFrame: [Double] = Array(repeating: 0, count: maxChannels)
+
+    // Pre-allocated RT-safe feedforward delay ring buffers for Dolby Atmos / Wide 3D Spatial early reflections
+    private var delayL: [Double] = Array(repeating: 0, count: delayBufferSize)
+    private var delayR: [Double] = Array(repeating: 0, count: delayBufferSize)
+    private var delayWriteIdx: Int = 0
+    private var midGain: Double = 1.0
+    private var sideGain: Double = 1.0
+    private var tap1Samples: Int = 432
+    private var tap2Samples: Int = 768
+    private var tap3Samples: Int = 1248
+    private var tap1Gain: Double = 0.0
+    private var tap2Gain: Double = 0.0
+    private var tap3Gain: Double = 0.0
+    private var surroundChannelGain: Double = 1.0
 
     func update(mode: CinemaAudioMode, volumeBoost: Double) {
         lock.lock()
@@ -139,32 +156,103 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         self.midPeak.reset()
         self.highShelf.reset()
         self.nightEnv = 0.0
+        for i in 0..<Self.delayBufferSize {
+            delayL[i] = 0
+            delayR[i] = 0
+        }
+        delayWriteIdx = 0
         self.dirty = true
         lock.unlock()
     }
 
+    private func clampDelaySamples(_ ms: Double, sampleRate sr: Double) -> Int {
+        min(Self.delayBufferSize - 2, max(16, Int((ms * sr / 1000.0).rounded())))
+    }
+
     private func rebuildFiltersLocked() {
         let sr = sampleRate
+        midGain = 1.0
+        sideGain = 1.0
+        tap1Gain = 0.0
+        tap2Gain = 0.0
+        tap3Gain = 0.0
+        surroundChannelGain = 1.0
+
         switch mode {
         case .standard:
             lowShelf.configureLowShelf(freq: 100, gainDB: 0, sampleRate: sr)
             midPeak.configurePeaking(freq: 2200, q: 1.0, gainDB: 0, sampleRate: sr)
             highShelf.configureHighShelf(freq: 9500, gainDB: 0, sampleRate: sr)
+
+        case .dolbyAtmos:
+            // Spatial Atmos virtualization: deep controlled sub, anchored center voice, wide overhead height air + Haas taps
+            lowShelf.configureLowShelf(freq: 68, gainDB: 4.5, sampleRate: sr)
+            midPeak.configurePeaking(freq: 2600, q: 0.95, gainDB: 2.0, sampleRate: sr)
+            highShelf.configureHighShelf(freq: 10_500, gainDB: 3.8, sampleRate: sr)
+            midGain = 1.04
+            sideGain = 1.48
+            tap1Samples = clampDelaySamples(9.0, sampleRate: sr)
+            tap2Samples = clampDelaySamples(16.5, sampleRate: sr)
+            tap3Samples = clampDelaySamples(24.0, sampleRate: sr)
+            tap1Gain = 0.13
+            tap2Gain = -0.08
+            tap3Gain = 0.05
+            surroundChannelGain = 1.22
+
+        case .dolbyCinema:
+            // Theatrical Dolby X-curve warmth with cohesive stage width and rich dialogue body
+            lowShelf.configureLowShelf(freq: 78, gainDB: 4.2, sampleRate: sr)
+            midPeak.configurePeaking(freq: 1900, q: 1.0, gainDB: 1.8, sampleRate: sr)
+            highShelf.configureHighShelf(freq: 9200, gainDB: 2.4, sampleRate: sr)
+            midGain = 1.02
+            sideGain = 1.24
+            tap1Samples = clampDelaySamples(12.0, sampleRate: sr)
+            tap2Samples = clampDelaySamples(21.0, sampleRate: sr)
+            tap1Gain = 0.07
+            tap2Gain = -0.04
+            surroundChannelGain = 1.14
+
+        case .wideSpatial:
+            // Expansive 3D wide hall / IMAX soundstage with multi-tap early reflections
+            lowShelf.configureLowShelf(freq: 85, gainDB: 2.4, sampleRate: sr)
+            midPeak.configurePeaking(freq: 2100, q: 1.05, gainDB: 1.0, sampleRate: sr)
+            highShelf.configureHighShelf(freq: 11_000, gainDB: 3.5, sampleRate: sr)
+            midGain = 0.98
+            sideGain = 1.65
+            tap1Samples = clampDelaySamples(11.0, sampleRate: sr)
+            tap2Samples = clampDelaySamples(19.5, sampleRate: sr)
+            tap3Samples = clampDelaySamples(29.0, sampleRate: sr)
+            tap1Gain = 0.16
+            tap2Gain = -0.11
+            tap3Gain = 0.08
+            surroundChannelGain = 1.26
+
+        case .cinemaSurround:
+            // Warm cinematic theater response with gentle surround width
+            lowShelf.configureLowShelf(freq: 90, gainDB: 4.0, sampleRate: sr)
+            midPeak.configurePeaking(freq: 1800, q: 1.1, gainDB: 1.2, sampleRate: sr)
+            highShelf.configureHighShelf(freq: 10_000, gainDB: 3.0, sampleRate: sr)
+            midGain = 1.0
+            sideGain = 1.25
+            tap1Samples = clampDelaySamples(13.0, sampleRate: sr)
+            tap1Gain = 0.07
+            surroundChannelGain = 1.15
+
         case .dialogueBoost:
             // Cut muddy low-end rumble and lift vocal intelligibility band (1-4 kHz)
             lowShelf.configureLowShelf(freq: 130, gainDB: -3.5, sampleRate: sr)
             midPeak.configurePeaking(freq: 2300, q: 0.9, gainDB: 5.5, sampleRate: sr)
             highShelf.configureHighShelf(freq: 8500, gainDB: 1.5, sampleRate: sr)
-        case .cinemaSurround:
-            // Warm cinematic theater response
-            lowShelf.configureLowShelf(freq: 90, gainDB: 4.0, sampleRate: sr)
-            midPeak.configurePeaking(freq: 1800, q: 1.1, gainDB: 1.2, sampleRate: sr)
-            highShelf.configureHighShelf(freq: 10_000, gainDB: 3.0, sampleRate: sr)
+            midGain = 1.12
+            sideGain = 0.88
+
         case .actionBass:
             // Deep punchy sub-bass impact for explosions & action scores
             lowShelf.configureLowShelf(freq: 95, gainDB: 6.0, sampleRate: sr)
             midPeak.configurePeaking(freq: 2500, q: 1.0, gainDB: 1.0, sampleRate: sr)
             highShelf.configureHighShelf(freq: 11_000, gainDB: 2.0, sampleRate: sr)
+            sideGain = 1.15
+
         case .nightMode:
             // Lift quiet dialogue while dynamic compressor tames sudden explosions
             lowShelf.configureLowShelf(freq: 110, gainDB: -4.5, sampleRate: sr)
@@ -172,6 +260,41 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
             highShelf.configureHighShelf(freq: 9000, gainDB: -1.5, sampleRate: sr)
         }
         dirty = false
+    }
+
+    /// Zero-allocation spatial Mid/Side matrix + decorrelated feedforward early reflections.
+    @inline(__always)
+    private func applySpatialPair(l: inout Double, r: inout Double) {
+        let needsMS = abs(sideGain - 1.0) > 0.005 || abs(midGain - 1.0) > 0.005
+        let needsTaps = abs(tap1Gain) > 0.001 || abs(tap2Gain) > 0.001 || abs(tap3Gain) > 0.001
+        guard needsMS || needsTaps else { return }
+
+        let idx = delayWriteIdx
+        let inL = l
+        let inR = r
+
+        if needsMS {
+            let m = 0.5 * (l + r) * midGain
+            let s = 0.5 * (l - r) * sideGain
+            l = m + s
+            r = m - s
+        }
+
+        if needsTaps {
+            let r1 = (idx - tap1Samples) & Self.delayBufferMask
+            let r2 = (idx - tap2Samples) & Self.delayBufferMask
+            let r3 = (idx - tap3Samples) & Self.delayBufferMask
+
+            // Cross-channel decorrelated early reflections create vivid width without hollow comb-filtering at center
+            let reflL = delayR[r1] * tap1Gain + delayL[r2] * tap2Gain + delayR[r3] * tap3Gain
+            let reflR = delayL[r1] * tap1Gain + delayR[r2] * tap2Gain + delayL[r3] * tap3Gain
+            l += reflL
+            r += reflR
+
+            delayL[idx] = inL
+            delayR[idx] = inR
+            delayWriteIdx = (idx + 1) & Self.delayBufferMask
+        }
     }
 
     /// Processes stereo (or mono) Float32 audio buffers in-place with zero heap allocations and non-blocking RT lock.
@@ -205,6 +328,7 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
             var r: Double
             if let right {
                 r = highShelf.process(midPeak.process(lowShelf.process(Double(right[i]), channel: 1), channel: 1), channel: 1)
+                applySpatialPair(l: &l, r: &r)
             } else {
                 r = l
             }
@@ -265,9 +389,24 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
                     continue
                 }
                 let sample = Double(raw.assumingMemoryBound(to: Float.self)[i])
-                let eq = highShelf.process(midPeak.process(lowShelf.process(sample, channel: c), channel: c), channel: c)
+                var eq = highShelf.process(midPeak.process(lowShelf.process(sample, channel: c), channel: c), channel: c)
+                // Boost dedicated surround channels (Ls/Rs/Lb/Rb) in 5.1/7.1 spatial modes while keeping Center (2) & LFE (3) crisp
+                if c >= 4 {
+                    eq *= surroundChannelGain
+                }
                 scratchFrame[c] = eq
-                let a = abs(eq)
+            }
+
+            if chCount >= 2 {
+                var fl = scratchFrame[0]
+                var fr = scratchFrame[1]
+                applySpatialPair(l: &fl, r: &fr)
+                scratchFrame[0] = fl
+                scratchFrame[1] = fr
+            }
+
+            for c in 0..<chCount {
+                let a = abs(scratchFrame[c])
                 if a > peak { peak = a }
             }
 
@@ -315,9 +454,23 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
             var peak = 0.0
             for c in 0..<procCh {
                 let sample = Double(buffer[base + c])
-                let eq = highShelf.process(midPeak.process(lowShelf.process(sample, channel: c), channel: c), channel: c)
+                var eq = highShelf.process(midPeak.process(lowShelf.process(sample, channel: c), channel: c), channel: c)
+                if c >= 4 {
+                    eq *= surroundChannelGain
+                }
                 scratchFrame[c] = eq
-                let a = abs(eq)
+            }
+
+            if procCh >= 2 {
+                var fl = scratchFrame[0]
+                var fr = scratchFrame[1]
+                applySpatialPair(l: &fl, r: &fr)
+                scratchFrame[0] = fl
+                scratchFrame[1] = fr
+            }
+
+            for c in 0..<procCh {
+                let a = abs(scratchFrame[c])
                 if a > peak { peak = a }
             }
 
@@ -423,5 +576,8 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         let session = AVAudioSession.sharedInstance()
         let desiredMode: AVAudioSession.Mode = (mode == .dialogueBoost) ? .spokenAudio : .moviePlayback
         try? session.setCategory(.playback, mode: desiredMode, options: [])
+        if #available(iOS 15.0, *) {
+            try? session.setSupportsMultichannelContent(mode.prefersMultichannelSpatial)
+        }
     }
 }

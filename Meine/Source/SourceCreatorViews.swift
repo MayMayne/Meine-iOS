@@ -114,16 +114,100 @@ enum LocalSourceTemplate: String, CaseIterable, Identifiable, Sendable {
 enum MeineSourceMarkdownGuide {
     static let fileName = "MEINE_SOURCE_GUIDE.md"
 
-    static let fullMarkdown: String = """
-    # Hướng dẫn tạo nguồn cho Meine iOS (v2.4)
+    static let sampleDynamicAPIJSON: String = """
+    {
+      "id": "vn.meine.itunes-dynamic-api",
+      "name": "iTunes Music (API Động + Tìm kiếm)",
+      "version": "1.0",
+      "design": {
+        "eyebrow": "DYNAMIC API · LIVE SEARCH",
+        "tagline": "Map trường JSON động & tìm kiếm trực tiếp qua REST API",
+        "iconSymbol": "magnifyingglass.circle.fill",
+        "accentHex": "#177A94",
+        "fontStyle": "cleanSans",
+        "cardStyle": "glass",
+        "defaultLayout": "trackList",
+        "cornerRadius": 22
+      },
+      "upstreams": [
+        {
+          "id": "itunes-api",
+          "kind": "rest",
+          "config": {
+            "listURL": "https://itunes.apple.com/search?term=vpop&entity=song&limit=25",
+            "searchURL": "https://itunes.apple.com/search?term={query}&entity=song&limit=30",
+            "method": "GET",
+            "defaultKind": "music",
+            "itemsPath": "results",
+            "mapping": {
+              "id": "trackId",
+              "title": "trackName",
+              "subtitle": "artistName",
+              "artist": "artistName",
+              "album": "collectionName",
+              "streamURL": "previewUrl",
+              "coverURL": "artworkUrl100",
+              "duration": "trackTimeMillis",
+              "badge": "primaryGenreName"
+            }
+          }
+        }
+      ],
+      "catalog": []
+    }
+    """
 
-    Meine hỗ trợ nạp nguồn **độc lập hoàn toàn** (mỗi nguồn giữ giao diện thiết kế riêng) từ **REST API**, **Web Scraper HTML**, **Google Drive**, **OneDrive / Dropbox / Cloudflare R2 / S3 / WebDAV / NAS**, hoặc **thư mục Local** trên iPhone/iPad.
+    static let fullMarkdown: String = """
+    # Hướng dẫn tạo nguồn cho Meine iOS (v3.0)
+
+    Meine hỗ trợ nạp nguồn **độc lập hoàn toàn** (mỗi nguồn giữ giao diện thiết kế riêng) từ **REST API Map Động + Tìm kiếm trực tiếp**, **Web Scraper HTML**, **Google Drive**, **OneDrive / Dropbox / Cloudflare R2 / S3 / WebDAV / NAS**, hoặc **thư mục Local** trên iPhone/iPad.
 
     ---
 
-    ## 1. Cấu trúc tệp `source.json` chuẩn (REST API / Direct Storage / R2 / S3 / WebDAV)
+    ## 1. Nguồn API Động (Dynamic JSON Mapping + Tìm kiếm qua API)
 
-    Chỉ cần đặt tệp JSON này lên GitHub Gist, Cloudflare Pages, VPS hoặc bất kỳ đường dẫn HTTPS nào rồi dán link vào mục **Nạp nguồn → URL**.
+    Khai báo `kind: "rest"` kèm `listURL`, `searchURL` (hỗ trợ `{query}`, `{q}`, `{keyword}`, `{page}`), `itemsPath` (đường dẫn tới mảng dữ liệu như `data.items` hoặc để trống để tự nhận diện), và `mapping` (hỗ trợ dot-path `a.b.0.c` và chuỗi dự phòng `poster_url|thumb_url|cover`):
+
+    ```json
+    {
+      "id": "vn.my-film-api",
+      "name": "Kho Phim API Động",
+      "version": "1.0",
+      "upstreams": [
+        {
+          "id": "film-rest",
+          "kind": "rest",
+          "config": {
+            "listURL": "https://api.example.com/v1/movies?page={page}",
+            "searchURL": "https://api.example.com/v1/search?keyword={query}&page={page}",
+            "method": "GET",
+            "headers": {
+              "Accept": "application/json"
+            },
+            "defaultKind": "cinema",
+            "itemsPath": "data.items",
+            "coverBaseURL": "https://img.example.com/",
+            "mapping": {
+              "id": "_id|slug",
+              "title": "name|title",
+              "subtitle": "origin_name|year",
+              "coverURL": "poster_url|thumb_url",
+              "streamURL": "episodes.0.link_m3u8|stream_url",
+              "badge": "quality|episode_current",
+              "rating": "tmdb.vote_average"
+            }
+          }
+        }
+      ],
+      "catalog": []
+    }
+    ```
+
+    ---
+
+    ## 2. Cấu trúc tệp `source.json` tĩnh (R2 / S3 / WebDAV / GitHub Gist)
+
+    Chỉ cần đặt tệp JSON này lên GitHub Gist, Cloudflare Pages, VPS hoặc bất kỳ đường dẫn HTTPS nào rồi dán link vào mục **Nạp có sẵn → URL**, hoặc dán trực tiếp JSON vào ô JSON (hỗ trợ tự làm sạch dấu ngoặc thông minh, dấu phẩy thừa và khung markdown code fence JSON).
 
     ```json
     {
@@ -142,15 +226,7 @@ enum MeineSourceMarkdownGuide {
         "defaultLayout": "trackList",
         "cornerRadius": 22
       },
-      "upstreams": [
-        {
-          "id": "primary-cdn",
-          "kind": "rest",
-          "config": {
-            "url": "https://r2.example.com/audio/"
-          }
-        }
-      ],
+      "upstreams": [],
       "mirrors": [
         "https://backup-cdn.example.com/audio/"
       ],
@@ -195,17 +271,17 @@ enum MeineSourceMarkdownGuide {
 
     ---
 
-    ## 2. Nguồn từ Google Drive / OneDrive / WebDAV / Lưu trữ đám mây bất kỳ
+    ## 3. Nguồn từ Google Drive / OneDrive / WebDAV / Lưu trữ đám mây bất kỳ
 
-    - **Google Drive Công Khai**: Chia sẻ thư mục ở chế độ *"Bất kỳ ai có đường liên kết đều có thể xem"*, rồi dán thẳng link `https://drive.google.com/drive/folders/<FOLDER_ID>` vào tab **Nạp nhanh**. Meine tự quét, tự ghép lời `.lrc/.elrc/.yrc/.krc/.qrc/.ttml/.ass/.srt` trùng tên bài hát và tự gắn `cover.jpg` làm ảnh bìa!
+    - **Google Drive Công Khai**: Chia sẻ thư mục ở chế độ *"Bất kỳ ai có đường liên kết đều có thể xem"*, rồi dán thẳng link `https://drive.google.com/drive/folders/<FOLDER_ID>` vào tab **Nạp có sẵn**. Meine tự quét, tự ghép lời `.lrc/.elrc/.yrc/.krc/.qrc/.ttml/.ass/.srt` trùng tên bài hát và tự gắn `cover.jpg` làm ảnh bìa!
     - **Cloudflare R2 / AWS S3 / Backblaze B2 / NAS WebDAV / BunnyCDN**: Trỏ `streamURL`, `coverURL`, `lyricsURL` tới URL HTTPS trực tiếp (hỗ trợ HTTP `Range` để tua mượt không cần tải toàn tệp).
     - **Dự phòng link chết**: Thêm mảng `"mirrors": ["https://mirror1...", "https://mirror2..."]` vào từng mục để Meine tự động chuyển mirror nếu link chính lỗi `403/404/5xx`.
 
     ---
 
-    ## 3. Nguồn Web HTML Scraper (không cần API riêng)
+    ## 4. Nguồn Web HTML Scraper (hỗ trợ cả Tìm kiếm web)
 
-    Khai báo `upstream` loại `"scraper"` kèm regex trích xuất mục từ trang web bất kỳ:
+    Khai báo `upstream` loại `"scraper"` kèm regex trích xuất mục từ trang web bất kỳ (`itemPattern`, `hrefGroup`, `titleGroup`, tùy chọn `searchURL`):
 
     ```json
     {
@@ -218,6 +294,8 @@ enum MeineSourceMarkdownGuide {
           "kind": "scraper",
           "config": {
             "url": "https://example.com/truyen-moi",
+            "searchURL": "https://example.com/tim-kiem?q={query}",
+            "kind": "novel",
             "itemPattern": "<a class=\\"story\\" href=\\"([^\\"]+)\\">([^<]+)</a>",
             "hrefGroup": 1,
             "titleGroup": 2
@@ -230,34 +308,36 @@ enum MeineSourceMarkdownGuide {
 
     ---
 
-    ## 4. Tự do thiết kế giao diện chủ nguồn (SDUI JSON)
+    ## 5. Tự do thiết kế giao diện chủ nguồn (SDUI JSON)
 
     Chủ nguồn có thể chèn trường `"home"` để tự dựng bố cục riêng (`vStack`, `hStack`, `heroCarousel`, `segmentedPills`, `filterSheetTrigger`, `parallaxBanner`, `glassCard`, `grid`, `mediaCard`, `text`, `divider`):
 
     ```json
-    "home": {
-      "type": "vStack",
-      "children": [
-        { "type": "segmentedPills", "categories": ["Tất cả", "Nhạc", "Phim", "Truyện chữ"] },
-        { "type": "heroCarousel", "itemIDs": ["track-001"], "aspectRatio": 1.65 },
-        { "type": "grid", "columns": 2, "children": [{ "type": "mediaCard", "itemID": "track-001" }] }
-      ]
+    {
+      "home": {
+        "type": "vStack",
+        "children": [
+          { "type": "segmentedPills", "categories": ["Tất cả", "Nhạc", "Phim", "Truyện chữ"] },
+          { "type": "heroCarousel", "itemIDs": ["track-001"], "aspectRatio": 1.65 },
+          { "type": "grid", "columns": 2, "children": [{ "type": "mediaCard", "itemID": "track-001" }] }
+        ]
+      }
     }
     ```
 
     ---
 
-    ## 5. Quy ước đặt tên tệp Local & Cloud để tự nhận siêu tốc
+    ## 6. Định dạng tệp Local & Cloud hỗ trợ mở rộng (v3.0)
 
-    | Loại | Quy ước đặt tên |
+    | Loại | Định dạng hỗ trợ |
     |---|---|
-    | **Nhạc + Lời nhiều định dạng** | `01 - Ten Bai.flac` + `01 - Ten Bai.yrc` + `01 - Ten Bai.vi.lrc` + `Ten Bai.ttml` |
-    | **Ảnh bìa chung thư mục** | `cover.jpg`, `folder.jpg`, `album.png` (hoặc bìa nhúng sẵn trong MP3/M4A/FLAC) |
-    | **Phim bộ / Anime** | `Ten Phim S01E01.mkv` + `Ten Phim S01E01.ass` (hoặc `.srt`, `.vtt`) |
-    | **Truyện tranh** | Tệp `.cbz` / `.zip` chứa ảnh theo thứ tự (đọc trực tiếp không giải nén) |
-    | **Tiểu thuyết** | Tệp `.epub` hoặc `.txt` (tự nhận Quyển / Chương) |
+    | **Phim / Video** | `MP4, M4V, MOV, MKV, AVI, WEBM, FLV, WMV, TS, M2TS, MTS, MPG, MPEG, VOB, RMVB, 3GP, OGV, M3U8, MPD` |
+    | **Nhạc & Lời** | `MP3, M4A, FLAC, WAV, AAC, ALAC, AIFF, CAF, OGG, OPUS, WMA, APE, WV, DSF, DFF, AC3, DTS` + `.lrc, .elrc, .yrc, .krc, .qrc, .ttml, .ass, .srt` |
+    | **Phụ đề phim** | `.srt, .vtt, .ass, .ssa, .sbv, .smi, .sami, .sub, .ttml, .dfxp` |
+    | **Truyện tranh** | `.cbz, .zip, .pdf` + thư mục ảnh `JPG, PNG, WEBP, HEIC, AVIF, GIF, BMP, TIFF` |
+    | **Tiểu thuyết / Sách** | `.epub, .txt, .md, .docx, .fb2, .rtf, .html, .xhtml, .pdf` |
 
-    > **Mẹo**: Bạn có thể thiết kế giao diện trực quan ngay trong ứng dụng qua nút **Thiết kế** ở đầu mỗi nguồn, rồi bấm **Sao chép Manifest JSON** để chia sẻ hoặc đăng tải cho người khác nạp bằng URL / QR!
+    > **Mẹo**: Bạn có thể tạo ngay nguồn **API Động** trực quan tại tab **API Động**, bấm **Chạy thử & Kiểm tra Map** để xem kết quả JSON thực tế trước khi lưu!
     """
 
     static let sampleStarterJSON: String = """
@@ -301,16 +381,17 @@ enum MeineSourceMarkdownGuide {
     """
 }
 
-// MARK: - Unified 2-Pillar Source Creator Sheet (Local Templates + .md Guide + Quick Import)
+// MARK: - Unified Source Creator Sheet (Local Templates + Dynamic API Mapper + .md Guide + Quick Import)
 
 struct SourceImportSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
 
     enum CreatorTab: String, CaseIterable, Identifiable {
-        case localTemplate = "Nguồn Local"
-        case markdownGuide = "Hướng dẫn .md"
-        case quickImport = "Nạp có sẵn"
+        case localTemplate = "Local"
+        case dynamicAPI = "API Động"
+        case markdownGuide = "Hướng dẫn"
+        case quickImport = "Nạp nhanh"
         var id: String { rawValue }
     }
 
@@ -342,7 +423,29 @@ struct SourceImportSheet: View {
     @State private var localAccentHex: String = "#5A67D8"
     @State private var restrictToTemplateKind: Bool = false
 
-    // Pillar 3: Quick Import
+    // Pillar 2: Interactive Dynamic API Mapper & Live API Search Builder
+    @State private var apiSourceName: String = ""
+    @State private var apiDefaultKind: MediaKind = .cinema
+    @State private var apiListURL: String = ""
+    @State private var apiSearchURL: String = ""
+    @State private var apiItemsPath: String = ""
+    @State private var apiSearchItemsPath: String = ""
+    @State private var apiCoverBaseURL: String = ""
+    @State private var apiStreamBaseURL: String = ""
+    @State private var apiMapID: String = ""
+    @State private var apiMapTitle: String = ""
+    @State private var apiMapSubtitle: String = ""
+    @State private var apiMapStream: String = ""
+    @State private var apiMapCover: String = ""
+    @State private var apiMapBadge: String = ""
+    @State private var apiMapArtist: String = ""
+    @State private var apiMapSubtitleURL: String = ""
+    @State private var apiHeadersText: String = ""
+    @State private var apiTestQuery: String = ""
+    @State private var apiTesting: Bool = false
+    @State private var apiTestResult: DynamicAPITestResult?
+
+    // Pillar 4: Quick Import
     @State private var urlText = ""
     @State private var jsonText = ""
     @State private var driveFolderLink = ""
@@ -400,6 +503,8 @@ struct SourceImportSheet: View {
                 switch selectedTab {
                 case .localTemplate:
                     localTemplateCreatorBody
+                case .dynamicAPI:
+                    dynamicAPIBuilderBody
                 case .markdownGuide:
                     markdownGuideBody
                 case .quickImport:
@@ -436,15 +541,20 @@ struct SourceImportSheet: View {
                         }
                     }
                 case .jsonFile:
-                    DocumentPicker(contentTypes: [.json, .plainText, .data]) { url in
+                    DocumentPicker(contentTypes: [.item, .json, .plainText, .data]) { url in
                         let accessed = url.startAccessingSecurityScopedResource()
                         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                        if let text = try? String(contentsOf: url, encoding: .utf8),
-                           let manifest = try? SourceImporter.decode(text) {
+                        do {
+                            let data = try Data(contentsOf: url)
+                            guard let text = TextEncodingDecoder.decode(data) else {
+                                inlineError = "Không giải mã được văn bản từ tệp \(url.lastPathComponent)."
+                                return
+                            }
+                            let manifest = try SourceImporter.decode(text)
                             app.importManifest(manifest)
                             dismiss()
-                        } else {
-                            inlineError = "Không đọc được tệp nguồn JSON/YAML."
+                        } catch {
+                            inlineError = error.localizedDescription
                         }
                     }
                 case .localFolder:
@@ -608,7 +718,7 @@ struct SourceImportSheet: View {
                                     }
                                     .foregroundStyle(picked ? .white : app.theme.inkColor)
                                     .padding(.horizontal, 12)
-                                    .frame(minHeight: 40)
+                                    .frame(minHeight: 44)
                                     .background(picked ? Color(hex: choice.hex) : app.theme.elevatedSurfaceColor, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
@@ -809,8 +919,8 @@ struct SourceImportSheet: View {
                         } label: {
                             Label("Chép mẫu", systemImage: "doc.on.doc")
                                 .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
                                 .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
                         }
                         .buttonStyle(.plain)
@@ -831,7 +941,413 @@ struct SourceImportSheet: View {
         .catalogReveal(index: index)
     }
 
-    // MARK: - Tab 3: Quick Import Existing Source (URL / Drive / JSON / QR / File)
+    // MARK: - Pillar 2: Interactive Dynamic API Mapper & Live API Search Builder
+
+    private var dynamicAPIBuilderBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Map API Động & Tìm kiếm qua API")
+                        .font(.system(.title3, design: .serif).weight(.semibold))
+                        .foregroundStyle(app.theme.inkColor)
+                    Text("Kết nối bất kỳ REST API JSON nào: tự map khóa `data.items`, trường con `a.b.0.c` hoặc dự phòng `poster_url|thumb_url`, và bật tìm kiếm trực tiếp `{query}` ngay trên thanh tìm kiếm.")
+                        .font(.caption)
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                }
+
+                // Quick Live Presets
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Mẫu điền nhanh để thử ngay")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.selection()
+                            applyITunesLivePreset()
+                        } label: {
+                            Label("iTunes Music (Live)", systemImage: "music.note.list")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(hex: "#177A94"))
+
+                        Button {
+                            HapticTap.selection()
+                            applyFilmRESTTemplatePreset()
+                        } label: {
+                            Label("Mẫu Phim REST", systemImage: "film.stack")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(14)
+                .liquidGlassCard(cornerRadius: 18, border: app.theme.hairlineBorderColor)
+
+                // Basic Info & Endpoints
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("1. Thông tin nguồn & Endpoint")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(app.theme.inkColor)
+
+                    TextField("Tên nguồn API (VD: Kho Phim API, Nhạc iTunes)", text: $apiSourceName)
+                        .padding(10)
+                        .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    Picker("Loại mặc định", selection: $apiDefaultKind) {
+                        ForEach([MediaKind.cinema, .music, .manga, .novel, .shorts], id: \.self) { k in
+                            Text(k.accessibilityName).tag(k)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    TextField("List URL (hỗ trợ {page}): https://api…/list?page={page}", text: $apiListURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                        .padding(10)
+                        .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    TextField("Search URL (hỗ trợ {query}, {page}): https://api…/search?q={query}", text: $apiSearchURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                        .padding(10)
+                        .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    HStack(spacing: 8) {
+                        TextField("itemsPath (VD: data.items)", text: $apiItemsPath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+                            .padding(10)
+                            .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        TextField("searchItemsPath (tuỳ chọn)", text: $apiSearchItemsPath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+                            .padding(10)
+                            .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("coverBaseURL (tuỳ chọn)", text: $apiCoverBaseURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+                            .padding(10)
+                            .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        TextField("streamBaseURL (tuỳ chọn)", text: $apiStreamBaseURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+                            .padding(10)
+                            .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                }
+                .padding(14)
+                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+
+                // Dynamic JSON Field Mapping
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("2. Map trường JSON động (để trống = tự nhận)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(app.theme.inkColor)
+                    Text("Hỗ trợ đường dẫn lồng nhau `a.b.0.c` và fallback ngăn cách bằng `|` (VD: `poster_url|thumb_url`).")
+                        .font(.caption2)
+                        .foregroundStyle(app.theme.secondaryInkColor)
+
+                    apiMapRow("id", placeholder: "_id|slug|trackId", text: $apiMapID)
+                    apiMapRow("title", placeholder: "name|title|trackName", text: $apiMapTitle)
+                    apiMapRow("subtitle", placeholder: "origin_name|artistName", text: $apiMapSubtitle)
+                    apiMapRow("streamURL", placeholder: "episodes.0.link_m3u8|previewUrl", text: $apiMapStream)
+                    apiMapRow("coverURL", placeholder: "poster_url|artworkUrl100", text: $apiMapCover)
+                    apiMapRow("badge", placeholder: "quality|primaryGenreName", text: $apiMapBadge)
+                    apiMapRow("artist", placeholder: "artistName|author", text: $apiMapArtist)
+                    apiMapRow("subtitleURL", placeholder: "subtitle_url|lyrics_url", text: $apiMapSubtitleURL)
+
+                    Text("Headers tuỳ chọn (mỗi dòng `Key: Value`)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .padding(.top, 4)
+                    TextField("Authorization: Bearer …", text: $apiHeadersText, axis: .vertical)
+                        .lineLimit(2...4)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                        .padding(10)
+                        .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .padding(14)
+                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+
+                // Live Test & Preview Panel
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("3. Chạy thử & Kiểm tra Map trực tiếp")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(app.theme.inkColor)
+
+                    HStack(spacing: 8) {
+                        TextField("Từ khóa test search (tuỳ chọn)", text: $apiTestQuery)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(10)
+                            .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        Button {
+                            Task { await runDynamicAPITest() }
+                        } label: {
+                            if apiTesting {
+                                ProgressView().frame(minWidth: 74, minHeight: 44)
+                            } else {
+                                Label("Test", systemImage: "play.circle.fill")
+                                    .font(.caption.weight(.bold))
+                                    .frame(minWidth: 74, minHeight: 44)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(app.theme.filledAccentColor)
+                        .disabled(apiTesting || (apiListURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && apiSearchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    }
+
+                    if let res = apiTestResult {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Image(systemName: res.items.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                    .foregroundStyle(res.items.isEmpty ? .orange : .green)
+                                Text(res.items.isEmpty ? (res.errorMessage ?? "Chưa map được mục nào") : "HTTP \(res.statusCode) · Map thành công \(res.items.count) mục!")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(app.theme.inkColor)
+                            }
+
+                            if !res.detectedItemKeys.isEmpty {
+                                Text("Khóa JSON phát hiện: \(res.detectedItemKeys.prefix(12).joined(separator: ", "))")
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(app.theme.secondaryInkColor)
+                                    .textSelection(.enabled)
+                            }
+
+                            ForEach(res.items.prefix(3)) { item in
+                                HStack(spacing: 8) {
+                                    Image(systemName: item.symbol)
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(item.streamURL ?? item.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(app.theme.secondaryInkColor)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(8)
+                                .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                        }
+                        .padding(10)
+                        .background((res.items.isEmpty ? Color.orange : Color.green).opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
+                .padding(14)
+                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+
+                HStack(spacing: 10) {
+                    Button {
+                        HapticTap.light()
+                        let manifest = buildDynamicAPIManifest()
+                        if let data = try? JSONEncoder().encode(manifest),
+                           let pretty = try? JSONSerialization.jsonObject(with: data),
+                           let out = try? JSONSerialization.data(withJSONObject: pretty, options: [.prettyPrinted, .sortedKeys]),
+                           let str = String(data: out, encoding: .utf8) {
+                            UIPasteboard.general.string = str
+                            app.showHUD("Đã sao chép JSON nguồn API Động")
+                        }
+                    } label: {
+                        Label("Chép JSON", systemImage: "doc.on.doc")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minHeight: 50)
+                            .padding(.horizontal, 14)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        HapticTap.medium()
+                        saveDynamicAPISource()
+                    } label: {
+                        Label("Tạo & Nạp nguồn API Động", systemImage: "bolt.horizontal.circle.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(app.theme.filledAccentInkColor)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(app.theme.filledAccentColor)
+                    .disabled(apiListURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && apiSearchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func apiMapRow(_ key: String, placeholder: String, text: Binding<String>) -> some View {
+        HStack(spacing: 8) {
+            Text(key)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundStyle(app.theme.filledAccentColor)
+                .frame(width: 86, alignment: .leading)
+            TextField(placeholder, text: text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(.caption, design: .monospaced))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private func applyITunesLivePreset() {
+        apiSourceName = "iTunes Music (API Động)"
+        apiDefaultKind = .music
+        apiListURL = "https://itunes.apple.com/search?term=vpop&entity=song&limit=25"
+        apiSearchURL = "https://itunes.apple.com/search?term={query}&entity=song&limit=30"
+        apiItemsPath = "results"
+        apiSearchItemsPath = "results"
+        apiCoverBaseURL = ""
+        apiStreamBaseURL = ""
+        apiMapID = "trackId"
+        apiMapTitle = "trackName"
+        apiMapSubtitle = "artistName"
+        apiMapStream = "previewUrl"
+        apiMapCover = "artworkUrl100"
+        apiMapBadge = "primaryGenreName"
+        apiMapArtist = "artistName"
+        apiMapSubtitleURL = ""
+        apiHeadersText = ""
+        apiTestQuery = "Son Tung"
+        apiTestResult = nil
+    }
+
+    private func applyFilmRESTTemplatePreset() {
+        apiSourceName = "Kho Phim API Động"
+        apiDefaultKind = .cinema
+        apiListURL = "https://api.example.com/v1/movies?page={page}"
+        apiSearchURL = "https://api.example.com/v1/search?keyword={query}&page={page}"
+        apiItemsPath = "data.items"
+        apiSearchItemsPath = "data.items"
+        apiCoverBaseURL = "https://img.example.com/"
+        apiStreamBaseURL = ""
+        apiMapID = "_id|slug"
+        apiMapTitle = "name|title"
+        apiMapSubtitle = "origin_name|year"
+        apiMapStream = "episodes.0.link_m3u8|stream_url"
+        apiMapCover = "poster_url|thumb_url"
+        apiMapBadge = "quality|episode_current"
+        apiMapArtist = ""
+        apiMapSubtitleURL = "subtitle_url"
+        apiHeadersText = ""
+        apiTestQuery = ""
+        apiTestResult = nil
+    }
+
+    private func buildDynamicAPIConfig() -> DynamicAPIConfig {
+        var mapping: [String: String] = [:]
+        func add(_ k: String, _ v: String) {
+            let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { mapping[k] = clean }
+        }
+        add("id", apiMapID)
+        add("title", apiMapTitle)
+        add("subtitle", apiMapSubtitle)
+        add("streamURL", apiMapStream)
+        add("coverURL", apiMapCover)
+        add("badge", apiMapBadge)
+        add("artist", apiMapArtist)
+        if apiDefaultKind == .music {
+            add("lyricsURL", apiMapSubtitleURL)
+        } else {
+            add("subtitleURL", apiMapSubtitleURL)
+        }
+
+        var headers: [String: String] = [:]
+        for line in apiHeadersText.split(whereSeparator: \.isNewline) {
+            let raw = String(line).trimmingCharacters(in: .whitespaces)
+            guard let colon = raw.firstIndex(of: ":") else { continue }
+            let k = String(raw[..<colon]).trimmingCharacters(in: .whitespaces)
+            let v = String(raw[raw.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty && !v.isEmpty { headers[k] = v }
+        }
+
+        return DynamicAPIConfig(
+            listURL: apiListURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            searchURL: apiSearchURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            detailURL: nil,
+            method: "GET",
+            headers: headers,
+            bodyTemplate: nil,
+            itemsPath: apiItemsPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            searchItemsPath: apiSearchItemsPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : apiSearchItemsPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            defaultKind: apiDefaultKind,
+            coverBaseURL: apiCoverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : apiCoverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            streamBaseURL: apiStreamBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : apiStreamBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            mapping: mapping
+        )
+    }
+
+    private func buildDynamicAPIManifest() -> SourceManifest {
+        let cfg = buildDynamicAPIConfig()
+        let rawName = apiSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = rawName.isEmpty ? "Nguồn API \(apiDefaultKind.accessibilityName)" : rawName
+        let slug = finalName
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
+            .lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let sourceID = SourceID(rawValue: "api.\(slug.isEmpty ? String(UUID().uuidString.prefix(8)) : slug)")
+
+        return SourceManifest(
+            id: sourceID,
+            name: finalName,
+            version: "1.0",
+            design: SourceDesignTheme(
+                eyebrow: cfg.searchURL?.isEmpty == false ? "DYNAMIC API · LIVE SEARCH" : "DYNAMIC REST API",
+                tagline: cfg.searchURL?.isEmpty == false ? "Hỗ trợ map JSON động & tìm kiếm trực tiếp qua API" : "Nguồn dữ liệu đồng bộ trực tiếp từ REST API",
+                iconSymbol: apiDefaultKind.symbol,
+                accentHex: "#177A94",
+                fontStyle: "cleanSans",
+                cardStyle: "glass",
+                defaultLayout: apiDefaultKind == .music ? "trackList" : "grid2",
+                cornerRadius: 20
+            ),
+            upstreams: [
+                UpstreamDescriptor(id: "dynamic-rest", kind: .rest, config: cfg.toJSONValue())
+            ],
+            catalog: []
+        )
+    }
+
+    private func runDynamicAPITest() async {
+        inlineError = nil
+        apiTesting = true
+        defer { apiTesting = false }
+        let cfg = buildDynamicAPIConfig()
+        let q = apiTestQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let res = await UpstreamRunner.testDynamicAPI(config: cfg, testQuery: q.isEmpty ? nil : q)
+        apiTestResult = res
+    }
+
+    private func saveDynamicAPISource() {
+        inlineError = nil
+        let manifest = buildDynamicAPIManifest()
+        app.importManifest(manifest)
+        dismiss()
+    }
+
+    // MARK: - Tab 4: Quick Import Existing Source (URL / Drive / JSON / QR / File)
 
     private var quickImportBody: some View {
         Form {
@@ -852,17 +1368,29 @@ struct SourceImportSheet: View {
                     .disabled(driveFolderLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
-            Section("Dán JSON / YAML trực tiếp") {
-                TextEditor(text: $jsonText).frame(minHeight: 110)
-                Button("Nạp JSON / YAML") { importJSON() }
-                    .disabled(jsonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Section {
+                TextEditor(text: $jsonText)
+                    .font(.system(.caption, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .frame(minHeight: 130)
+                HStack(spacing: 12) {
+                    Button("Nạp JSON / YAML") { importJSON() }
+                        .disabled(jsonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Spacer()
+                    Button("Dán từ Clipboard") { paste() }
+                        .foregroundStyle(app.theme.filledAccentColor)
+                }
+            } header: {
+                Text("Dán JSON / YAML trực tiếp")
+            } footer: {
+                Text("Tự động làm sạch ngoặc kép thông minh (“ ”), khung ```json, chú thích // và dấu phẩy thừa khi dán từ hướng dẫn hoặc Notes.")
             }
 
             Section("Tệp, Thư mục nhanh & QR") {
                 Button { activePicker = .qr } label: { Label("Quét mã QR", systemImage: "qrcode.viewfinder") }
-                Button { activePicker = .jsonFile } label: { Label("Chọn tệp .json từ Files", systemImage: "doc") }
+                Button { activePicker = .jsonFile } label: { Label("Chọn tệp .json / .yaml / .meine từ Files", systemImage: "doc") }
                 Button { activePicker = .quickFolder } label: { Label("Chọn nhanh thư mục máy", systemImage: "folder") }
-                Button { paste() } label: { Label("Dán từ Clipboard", systemImage: "doc.on.clipboard") }
             }
         }
         .scrollContentBackground(.hidden)
@@ -944,7 +1472,7 @@ struct SourceImportSheet: View {
             app.importManifest(manifest)
             dismiss()
         } catch {
-            inlineError = "JSON / YAML nguồn không hợp lệ: \(error.localizedDescription)"
+            inlineError = error.localizedDescription
         }
     }
 
@@ -954,11 +1482,12 @@ struct SourceImportSheet: View {
             inlineError = "Clipboard đang trống."
             return
         }
-        if text.hasPrefix("http://") || text.hasPrefix("https://") {
-            if DrivePublicResolver.folderID(from: text) != nil {
-                driveFolderLink = text
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            if DrivePublicResolver.folderID(from: trimmed) != nil {
+                driveFolderLink = trimmed
             } else {
-                urlText = text
+                urlText = trimmed
             }
         } else {
             jsonText = text

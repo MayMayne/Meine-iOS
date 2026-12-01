@@ -40,7 +40,9 @@ enum CinemaEngineMode: String, CaseIterable, Identifiable {
 
 enum CinemaFormatSupport {
     static let extendedVideoExtensions: Set<String> = [
-        "mkv", "avi", "flv", "wmv", "webm", "ts", "m2ts", "rmvb", "3gp", "ogv", "iso"
+        "mkv", "avi", "flv", "f4v", "wmv", "asf", "webm", "ts", "m2ts", "mts",
+        "rmvb", "rm", "3gp", "3g2", "ogv", "mpg", "mpeg", "mpe", "vob",
+        "divx", "xvid", "mpd", "iso", "mxf", "wtv", "nut"
     ]
 
     static func requiresExtendedDecoder(_ url: URL?) -> Bool {
@@ -98,7 +100,26 @@ enum SubtitleParser {
             let ass = parseASS(normalized)
             if !ass.isEmpty { return ass }
         }
-        return parseSRTAndVTT(normalized)
+        if normalized.range(of: "<tt", options: .caseInsensitive) != nil
+            || normalized.range(of: "begin=\"", options: .caseInsensitive) != nil {
+            let ttml = parseTTML(normalized)
+            if !ttml.isEmpty { return ttml }
+        }
+        if normalized.range(of: "<SYNC", options: .caseInsensitive) != nil {
+            let smi = parseSAMI(normalized)
+            if !smi.isEmpty { return smi }
+        }
+
+        let srt = parseSRTAndVTT(normalized)
+        if !srt.isEmpty { return srt }
+
+        let sbv = parseSBV(normalized)
+        if !sbv.isEmpty { return sbv }
+
+        let micro = parseMicroDVD(normalized)
+        if !micro.isEmpty { return micro }
+
+        return parseLRCFallback(normalized)
     }
 
     private static func parseSRTAndVTT(_ normalized: String) -> [SubtitleCue] {
@@ -119,6 +140,159 @@ enum SubtitleParser {
             let cleaned = stripTags(body).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
             cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: cleaned))
+        }
+        return cues
+    }
+
+    /// Parses YouTube `.sbv` blocks (`0:00:01.000,0:00:04.200\nDialogue`).
+    private static func parseSBV(_ normalized: String) -> [SubtitleCue] {
+        let blocks = normalized.components(separatedBy: "\n\n")
+        var cues: [SubtitleCue] = []
+        for block in blocks {
+            let lines = block.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }
+            guard lines.count >= 2 else { continue }
+            let parts = lines[0].split(separator: ",").map(String.init)
+            guard parts.count == 2,
+                  let start = stamp(parts[0]),
+                  let end = stamp(parts[1]),
+                  end > start else { continue }
+            let body = stripTags(lines.dropFirst().joined(separator: "\n")).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: body))
+        }
+        return cues
+    }
+
+    /// Parses TTML / DFXP timed-text XML (`<p begin="..." end="...">...</p>` in any attribute order or quote style).
+    private static func parseTTML(_ normalized: String) -> [SubtitleCue] {
+        let pPattern = #"<p\b([^>]*)>([\s\S]*?)</p>"#
+        guard let pRegex = try? NSRegularExpression(pattern: pPattern, options: [.caseInsensitive]),
+              let beginRegex = try? NSRegularExpression(pattern: #"\bbegin\s*=\s*["']([^"']+)["']"#, options: [.caseInsensitive]),
+              let endRegex = try? NSRegularExpression(pattern: #"\bend\s*=\s*["']([^"']+)["']"#, options: [.caseInsensitive]) else {
+            return []
+        }
+        let ns = normalized as NSString
+        var cues: [SubtitleCue] = []
+        pRegex.enumerateMatches(in: normalized, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+            guard let m, m.numberOfRanges >= 3 else { return }
+            let attrs = ns.substring(with: m.range(at: 1))
+            let attrsNS = attrs as NSString
+            let attrsRange = NSRange(location: 0, length: attrsNS.length)
+            guard let bMatch = beginRegex.firstMatch(in: attrs, range: attrsRange),
+                  let eMatch = endRegex.firstMatch(in: attrs, range: attrsRange) else { return }
+            let bStr = attrsNS.substring(with: bMatch.range(at: 1))
+            let eStr = attrsNS.substring(with: eMatch.range(at: 1))
+            let rawBody = ns.substring(with: m.range(at: 2))
+                .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+            guard let start = ttmlTime(bStr), let end = ttmlTime(eStr), end > start else { return }
+            let clean = decodeSubtitleEntities(stripTags(rawBody)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: clean))
+        }
+        return cues.sorted { $0.start < $1.start }
+    }
+
+    private static func ttmlTime(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasSuffix("ms"), let v = Double(trimmed.dropLast(2)) { return v / 1000.0 }
+        if trimmed.hasSuffix("s"), let v = Double(trimmed.dropLast(1)) { return v }
+        if trimmed.hasSuffix("m"), let v = Double(trimmed.dropLast(1)) { return v * 60.0 }
+        return stamp(trimmed)
+    }
+
+    /// Parses SAMI (`.smi`/`.sami`) captions (`<SYNC Start=1200><P ...>Text`).
+    private static func parseSAMI(_ normalized: String) -> [SubtitleCue] {
+        let pattern = #"<SYNC\s+Start\s*=\s*(\d+)[^>]*>([\s\S]*?)(?=<SYNC\s+Start=|</BODY>|$)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let ns = normalized as NSString
+        var timed: [(Double, String)] = []
+        regex.enumerateMatches(in: normalized, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+            guard let m, m.numberOfRanges >= 3,
+                  let ms = Double(ns.substring(with: m.range(at: 1))) else { return }
+            let rawText = ns.substring(with: m.range(at: 2))
+                .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: "&nbsp;", with: " ", options: .caseInsensitive)
+            let clean = decodeSubtitleEntities(stripTags(rawText)).trimmingCharacters(in: .whitespacesAndNewlines)
+            timed.append((ms / 1000.0, clean))
+        }
+        var cues: [SubtitleCue] = []
+        for i in 0..<timed.count {
+            let (start, text) = timed[i]
+            guard !text.isEmpty else { continue }
+            let nextStart = (i + 1 < timed.count) ? timed[i + 1].0 : (start + 4.0)
+            let end = max(start + 0.5, min(nextStart, start + 10.0))
+            cues.append(SubtitleCue(id: cues.count, start: start, end: end, text: text))
+        }
+        return cues
+    }
+
+    private static func decodeSubtitleEntities(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+        var s = text
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+        if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
+            let mutable = NSMutableString(string: s)
+            let matches = regex.matches(in: s, range: NSRange(location: 0, length: mutable.length))
+            for m in matches.reversed() {
+                let raw = mutable.substring(with: m.range(at: 1))
+                let val: UInt32? = raw.lowercased().hasPrefix("x")
+                    ? UInt32(raw.dropFirst(), radix: 16)
+                    : UInt32(raw, radix: 10)
+                if let val, let scalar = UnicodeScalar(val) {
+                    mutable.replaceCharacters(in: m.range, with: String(scalar))
+                }
+            }
+            s = mutable as String
+        }
+        return s.replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    /// Parses MicroDVD `.sub` frame-based subtitles (`{startFrame}{endFrame}Line 1|Line 2`, default 23.976 fps).
+    private static func parseMicroDVD(_ normalized: String, fps: Double = 23.976) -> [SubtitleCue] {
+        let pattern = #"^\{(\d+)\}\{(\d+)\}(.+)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { return [] }
+        let ns = normalized as NSString
+        var cues: [SubtitleCue] = []
+        regex.enumerateMatches(in: normalized, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+            guard let m, m.numberOfRanges >= 4,
+                  let f1 = Double(ns.substring(with: m.range(at: 1))),
+                  let f2 = Double(ns.substring(with: m.range(at: 2))),
+                  f2 > f1 else { return }
+            let text = ns.substring(with: m.range(at: 3))
+                .replacingOccurrences(of: "|", with: "\n")
+                .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            cues.append(SubtitleCue(id: cues.count, start: f1 / fps, end: f2 / fps, text: text))
+        }
+        return cues
+    }
+
+    /// Fallback for `.lrc` files loaded as video subtitles.
+    private static func parseLRCFallback(_ normalized: String) -> [SubtitleCue] {
+        let pattern = #"^\[(\d{1,2}):(\d{2}(?:[.,]\d{1,3})?)\]\s*(.+)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { return [] }
+        let ns = normalized as NSString
+        var rows: [(Double, String)] = []
+        regex.enumerateMatches(in: normalized, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+            guard let m, m.numberOfRanges >= 4,
+                  let mins = Double(ns.substring(with: m.range(at: 1))),
+                  let secs = Double(ns.substring(with: m.range(at: 2)).replacingOccurrences(of: ",", with: ".")) else { return }
+            let text = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            rows.append((mins * 60.0 + secs, text))
+        }
+        rows.sort { $0.0 < $1.0 }
+        var cues: [SubtitleCue] = []
+        for i in 0..<rows.count {
+            let start = rows[i].0
+            let next = (i + 1 < rows.count) ? rows[i + 1].0 : (start + 4.0)
+            cues.append(SubtitleCue(id: i, start: start, end: max(start + 0.5, min(next, start + 8.0)), text: rows[i].1))
         }
         return cues
     }

@@ -50,6 +50,9 @@ struct MeineApp: App {
                 .preferredColorScheme(app.theme.ink == .light ? .dark : .light)
                 .tint(app.theme.filledAccentColor)
                 .onAppear { app.loadPersisted() }
+                .onOpenURL { url in
+                    app.handleIncomingExternalURL(url)
+                }
         }
     }
 }
@@ -356,6 +359,11 @@ struct HomeView: View {
     @State private var refreshingSourceID: SourceID?
     @State private var homeWallpaperItem: PhotosPickerItem?
     @State private var homePath = NavigationPath()
+    @State private var apiSearchHits: [(SourceID, CatalogItem)] = []
+    @State private var apiSearchErrors: [String] = []
+    @State private var apiSearching = false
+    @State private var apiSearchTask: Task<Void, Never>?
+    @State private var apiSearchGen = 0
 
     private var navTitleText: String {
         if app.isMergedHome {
@@ -1266,20 +1274,89 @@ struct HomeView: View {
         .padding(.vertical, 48)
     }
 
+    private var currentSearchScope: Set<String>? {
+        app.isMergedHome
+            ? Set(app.effectiveMergedSources.map(\.id.rawValue))
+            : app.selectedHomeSource.map { Set([$0.id.rawValue]) }
+    }
+
+    private var hasLiveAPISearchInScope: Bool {
+        !app.liveSearchableSources(scopeSourceIDs: currentSearchScope).isEmpty
+    }
+
+    private func scheduleLiveAPISearch(immediate: Bool = false) {
+        apiSearchTask?.cancel()
+        apiSearchGen &+= 1
+        let gen = apiSearchGen
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, hasLiveAPISearchInScope else {
+            apiSearchHits = []
+            apiSearchErrors = []
+            apiSearching = false
+            return
+        }
+        let scope = currentSearchScope
+        apiSearching = true
+        apiSearchErrors = []
+        apiSearchTask = Task {
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            guard !Task.isCancelled, gen == apiSearchGen else { return }
+            let result = await app.liveSearchAPI(trimmed, scopeSourceIDs: scope)
+            guard !Task.isCancelled, gen == apiSearchGen else { return }
+            apiSearchHits = result.hits
+            apiSearchErrors = result.errors
+            apiSearching = false
+        }
+    }
+
     private var expandedSearchBar: some View {
-        let placeholder = app.isMergedHome
-            ? "Tìm xuyên \(app.effectiveMergedSources.count) nguồn…"
-            : "Tìm kiếm…"
+        let placeholder: String = {
+            if hasLiveAPISearchInScope {
+                return app.isMergedHome
+                    ? "Tìm cục bộ & API xuyên \(app.effectiveMergedSources.count) nguồn…"
+                    : "Tìm trong nguồn & API trực tiếp…"
+            }
+            return app.isMergedHome
+                ? "Tìm xuyên \(app.effectiveMergedSources.count) nguồn…"
+                : "Tìm kiếm…"
+        }()
         return HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(app.theme.secondaryInkColor)
+            if apiSearching {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(app.theme.filledAccentColor)
+            } else {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(app.theme.secondaryInkColor)
+            }
             TextField(placeholder, text: $query)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .submitLabel(.search)
                 .foregroundStyle(app.theme.inkColor)
+                .onSubmit {
+                    scheduleLiveAPISearch(immediate: true)
+                }
+                .onChange(of: query) { _, _ in
+                    scheduleLiveAPISearch(immediate: false)
+                }
+            if hasLiveAPISearchInScope && query.isEmpty {
+                Text("API")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(app.theme.filledAccentInkColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(app.theme.filledAccentColor, in: Capsule())
+            }
             if !query.isEmpty {
                 Button {
                     query = ""
+                    apiSearchTask?.cancel()
+                    apiSearchHits = []
+                    apiSearchErrors = []
+                    apiSearching = false
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(app.theme.secondaryInkColor)
@@ -1294,6 +1371,15 @@ struct HomeView: View {
         .padding(.trailing, query.isEmpty ? 16 : 4)
         .padding(.vertical, query.isEmpty ? 12 : 4)
         .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+        .onChange(of: app.activeHomeSourceID) { _, _ in
+            if !query.isEmpty { scheduleLiveAPISearch(immediate: true) }
+        }
+        .onChange(of: app.isMergedHome) { _, _ in
+            if !query.isEmpty { scheduleLiveAPISearch(immediate: true) }
+        }
+        .onDisappear {
+            apiSearchTask?.cancel()
+        }
     }
 
     private func recentItems(in allowedIDs: [SourceID]) -> [(SourceID, CatalogItem, ProgressSnapshot)] {
@@ -1371,12 +1457,48 @@ struct HomeView: View {
     }
 
     private var searchResults: some View {
-        let scope: Set<String>? = app.isMergedHome
-            ? Set(app.effectiveMergedSources.map(\.id.rawValue))
-            : app.selectedHomeSource.map { Set([$0.id.rawValue]) }
-        let hits = app.search(query, scopeSourceIDs: scope)
-        return VStack(spacing: 10) {
-            if hits.isEmpty {
+        let scope = currentSearchScope
+        let localHits = app.search(query, scopeSourceIDs: scope)
+        let localKeys = Set(localHits.map { "\($0.0.rawValue)::\($0.1.id)" })
+        let remoteOnlyHits = apiSearchHits.filter { !localKeys.contains("\($0.0.rawValue)::\($0.1.id)") }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if hasLiveAPISearchInScope {
+                HStack(spacing: 8) {
+                    Label(
+                        apiSearching ? "Đang tìm trực tiếp qua API…" : "Tìm kiếm API trực tiếp (\(remoteOnlyHits.count) kết quả mới)",
+                        systemImage: "network"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+                    Spacer()
+                    if !apiSearching {
+                        Button {
+                            scheduleLiveAPISearch(immediate: true)
+                        } label: {
+                            Label("Tìm lại", systemImage: "arrow.clockwise")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                if !apiSearchErrors.isEmpty {
+                    Text(apiSearchErrors.joined(separator: " · "))
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+
+            if localHits.isEmpty && remoteOnlyHits.isEmpty && !apiSearching {
                 VStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 36, weight: .ultraLight))
@@ -1388,18 +1510,42 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 44)
             } else {
-                ForEach(Array(hits.enumerated()), id: \.offset) { idx, pair in
-                    let srcName = app.sources.first(where: { $0.id == pair.0 })?.name
-                    NavigationLink(value: Route.item(pair.0.rawValue, pair.1.id)) {
-                        TrackRowView(
-                            index: idx + 1,
-                            sourceID: pair.0,
-                            item: pair.1,
-                            accent: app.theme.filledAccentColor,
-                            sourceNameBadge: app.isMergedHome ? srcName : nil
-                        )
+                if !localHits.isEmpty {
+                    ForEach(Array(localHits.enumerated()), id: \.offset) { idx, pair in
+                        let srcName = app.sources.first(where: { $0.id == pair.0 })?.name
+                        NavigationLink(value: Route.item(pair.0.rawValue, pair.1.id)) {
+                            TrackRowView(
+                                index: idx + 1,
+                                sourceID: pair.0,
+                                item: pair.1,
+                                accent: app.theme.filledAccentColor,
+                                sourceNameBadge: app.isMergedHome ? srcName : nil
+                            )
+                        }
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                     }
-                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                }
+
+                if !remoteOnlyHits.isEmpty {
+                    Text("Kết quả từ API trực tiếp")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .padding(.top, localHits.isEmpty ? 0 : 8)
+                        .padding(.horizontal, 4)
+
+                    ForEach(Array(remoteOnlyHits.enumerated()), id: \.offset) { idx, pair in
+                        let srcName = app.sources.first(where: { $0.id == pair.0 })?.name
+                        NavigationLink(value: Route.item(pair.0.rawValue, pair.1.id)) {
+                            TrackRowView(
+                                index: idx + 1,
+                                sourceID: pair.0,
+                                item: pair.1,
+                                accent: app.theme.filledAccentColor,
+                                sourceNameBadge: srcName.map { "API · \($0)" } ?? "API"
+                            )
+                        }
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                    }
                 }
             }
         }
@@ -2915,7 +3061,7 @@ struct VaultView: View {
                         }
                     }
                 case .importPlaylist:
-                    DocumentPicker(contentTypes: [.json, .data]) { url in
+                    DocumentPicker(contentTypes: [.item, .json, .plainText, .data]) { url in
                         if let text = try? String(contentsOf: url, encoding: .utf8),
                            app.importPublicPlaylistPayload(text) {
                             return

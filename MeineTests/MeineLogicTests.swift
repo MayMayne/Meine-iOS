@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import XCTest
 @testable import Meine
 
@@ -1426,7 +1427,8 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testPlayerCustomArtStoreAndRingBufferExactDuration() throws {
-        XCTAssertEqual(LyricDisplayStyle.allCases.count, 6)
+        XCTAssertEqual(LyricDisplayStyle.allCases.count, 11)
+        XCTAssertEqual(LyricDisplayStyle.effectStyles.count, 10)
         XCTAssertEqual(AudioEffectPalette.allCases.count, 6)
 
         // 1) Custom per-track cover persistence round-trip
@@ -1679,7 +1681,9 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV28LyricDisplayStyleSixModesAndBackwardDecoding() throws {
-        XCTAssertEqual(LyricDisplayStyle.allCases.count, 6)
+        XCTAssertEqual(LyricDisplayStyle.allCases.count, 11)
+        XCTAssertEqual(LyricDisplayStyle.effectStyles.count, 10)
+        XCTAssertFalse(LyricDisplayStyle.effectStyles.contains(.fullScreenFlow))
         for style in LyricDisplayStyle.allCases {
             XCTAssertFalse(style.title.isEmpty)
             XCTAssertFalse(style.symbol.isEmpty)
@@ -1691,6 +1695,16 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(legacyFull, .fullScreenFlow)
         let karaoke = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""karaokeSweep""#.utf8))
         XCTAssertEqual(karaoke, .karaokeSweep)
+        let wave = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""waveRipple""#.utf8))
+        XCTAssertEqual(wave, .waveRipple)
+        let typewriter = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""typewriterGlow""#.utf8))
+        XCTAssertEqual(typewriter, .typewriterGlow)
+        let comet = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""cometSweep""#.utf8))
+        XCTAssertEqual(comet, .cometSweep)
+        let flip = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""kineticFlip""#.utf8))
+        XCTAssertEqual(flip, .kineticFlip)
+        let pulse = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""liquidPulse""#.utf8))
+        XCTAssertEqual(pulse, .liquidPulse)
         let unknown = try JSONDecoder().decode(LyricDisplayStyle.self, from: Data(#""futureStyle""#.utf8))
         XCTAssertEqual(unknown, .standard)
     }
@@ -2302,7 +2316,526 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(col1.id, col2.id)
         XCTAssertEqual(col2.items.count, 3)
     }
+
+    // MARK: - Meine v3.0 Tests
+
+    func testV30SourceImporterSanitizerAndAllGuideExamples() throws {
+        // 1) Smart quotes, BOM, markdown code fence, // and /* */ comments preserving https://, trailing commas, numeric id, kind aliases
+        let messyJSON = "\u{FEFF}" + """
+        ```json
+        {
+          // Nguồn phim mẫu dán từ Notes iOS có dấu ngoặc kép thông minh
+          “name”: “Nguồn Test v3”,
+          /* Phiên bản dạng số + updateURL rỗng */
+          “version”: 3,
+          “updateURL”: “”,
+          “catalog”: [
+            {
+              “id”: 101,
+              “name”: “Phim Hành Động Test”,
+              “kind”: “movie”,
+              “url”: “https://cdn.example.com/hls/movie-101/index.m3u8”,
+              “poster”: “https://cdn.example.com/img/101.jpg”,
+              “duration”: “120”,
+            },
+            {
+              “title”: “Bài Hát Tự Tạo ID”,
+              “kind”: “song”,
+              “streamURL”: “https://cdn.example.com/audio/track.flac”,
+            },
+          ],
+        }
+        ```
+        """
+        let imported = try SourceImporter.importRawJSON(messyJSON)
+        XCTAssertEqual(imported.name, "Nguồn Test v3")
+        XCTAssertEqual(imported.version, "3")
+        XCTAssertNil(imported.updateURL)
+        XCTAssertEqual(imported.catalog.count, 2)
+        XCTAssertEqual(imported.catalog[0].id, "101")
+        XCTAssertEqual(imported.catalog[0].kind, .cinema)
+        XCTAssertEqual(imported.catalog[0].streamURL, "https://cdn.example.com/hls/movie-101/index.m3u8")
+        XCTAssertEqual(imported.catalog[0].coverURL, "https://cdn.example.com/img/101.jpg")
+        XCTAssertEqual(imported.catalog[1].kind, .music)
+        XCTAssertFalse(imported.catalog[1].id.isEmpty)
+
+        // 2) Bare [CatalogItem] JSON array auto-wraps into a valid SourceManifest
+        let bareArray = """
+        [
+          { "title": "Tập 1", "kind": "anime", "streamURL": "https://cdn.example.com/ep1.m3u8" },
+          { "title": "Chương 1", "kind": "comic", "pageURLs": ["https://cdn.example.com/p1.jpg"] }
+        ]
+        """
+        let wrapped = try SourceImporter.importRawJSON(bareArray)
+        XCTAssertEqual(wrapped.catalog.count, 2)
+        XCTAssertEqual(wrapped.catalog[0].kind, .cinema)
+        XCTAssertEqual(wrapped.catalog[1].kind, .manga)
+
+        // 3) Invalid JSON throws descriptive Vietnamese SourceImportDiagnosticError
+        do {
+            _ = try SourceImporter.importRawJSON("{ broken json")
+            XCTFail("Malformed JSON must throw SourceImportDiagnosticError")
+        } catch let err as SourceImportDiagnosticError {
+            XCTAssertFalse(err.localizedDescription.isEmpty)
+        }
+
+        // 4) Every single JSON template in MeineSourceMarkdownGuide MUST import cleanly!
+        let starter = try SourceImporter.importRawJSON(MeineSourceMarkdownGuide.sampleStarterJSON)
+        XCTAssertFalse(starter.catalog.isEmpty)
+        let dynAPI = try SourceImporter.importRawJSON(MeineSourceMarkdownGuide.sampleDynamicAPIJSON)
+        XCTAssertTrue(dynAPI.hasLiveAPISearch, "Dynamic API guide template must advertise live API search")
+        XCTAssertTrue(dynAPI.hasDynamicUpstream)
+
+        // Verify ALL ```json blocks in fullMarkdown that define a manifest decode cleanly
+        let fenceRegex = try NSRegularExpression(pattern: #"(?m)^[ \t]*```json[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*$"#)
+        let md = MeineSourceMarkdownGuide.fullMarkdown
+        let nsMD = md as NSString
+        let matches = fenceRegex.matches(in: md, range: NSRange(location: 0, length: nsMD.length))
+        XCTAssertGreaterThanOrEqual(matches.count, 3)
+        var verifiedManifestBlocks = 0
+        for m in matches {
+            let block = nsMD.substring(with: m.range(at: 1))
+            if block.contains("\"upstreams\"") || block.contains("\"catalog\"") {
+                let parsed = try SourceImporter.importRawJSON(block)
+                XCTAssertFalse(parsed.name.isEmpty)
+                verifiedManifestBlocks += 1
+            }
+        }
+        XCTAssertGreaterThanOrEqual(verifiedManifestBlocks, 3)
+
+        // Trailing comma immediately before a line comment must also sanitize cleanly
+        let commaBeforeComment = """
+        {
+          "name": "Comment Edge",
+          "catalog": [
+            { "id": "c1", "title": "Track 1", // trailing comment before brace
+            },
+          ],
+        }
+        """
+        let sanitizedEdge = try SourceImporter.importRawJSON(commaBeforeComment)
+        XCTAssertEqual(sanitizedEdge.catalog.count, 1)
+
+        // 5) Scraper rule respects itemPattern + hrefGroup + titleGroup & HTML entity decoding
+        let html = #"<a class="story" href="/doc/1">Kiếm &amp; Đao</a><a class="story" href="/doc/2">Huyền Huyễn</a>"#
+        let rule = ScrapeRule(
+            itemPattern: #"<a class="story" href="([^"]+)">([^<]+)</a>"#,
+            titleGroup: 2,
+            hrefGroup: 1
+        )
+        let scraped = ScraperUpstream.extract(html: html, rule: rule)
+        XCTAssertEqual(scraped.count, 2)
+        XCTAssertEqual(scraped[0].title, "Kiếm & Đao")
+        XCTAssertEqual(scraped[0].href, "/doc/1")
+    }
+
+    func testV30DynamicAPIMapperDotPathFallbackAndURLTemplates() throws {
+        // 1) URL template expansion encodes Vietnamese query & reserved query chars (&, +, =) cleanly
+        let searchURL = DynamicAPIMapper.expandURLTemplate(
+            "https://api.example.com/search?keyword={query}&page={page}",
+            query: "R&B + Đào Phở",
+            page: 2
+        )
+        XCTAssertNotNil(searchURL)
+        XCTAssertTrue(searchURL?.absoluteString.contains("page=2") == true)
+        XCTAssertTrue(searchURL?.absoluteString.contains("R%26B") == true, "Ampersands in {query} must be percent-encoded")
+        XCTAssertFalse(searchURL?.absoluteString.contains(" ") == true)
+
+        // 2) Nested KKPhim-style film API with dot-path + array index + pipe fallback + APP_DOMAIN_CDN_IMAGE
+        let filmPayload = """
+        {
+          "status": true,
+          "data": {
+            "APP_DOMAIN_CDN_IMAGE": "https://img.cdn.example",
+            "items": [
+              {
+                "_id": "phim-01",
+                "name": "Đại Đường Địch Công Án",
+                "origin_name": "Judge Dee's Mystery",
+                "thumb_url": "uploads/movies/dee-thumb.jpg",
+                "episodes": [
+                  { "link_m3u8": "https://stream.cdn.example/dee/ep1.m3u8" }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        let filmRoot = try JSONDecoder().decode(JSONValue.self, from: Data(filmPayload.utf8))
+        XCTAssertEqual(
+            JSONPathResolver.extractString(from: filmRoot, path: "data.items.0.episodes.0.link_m3u8"),
+            "https://stream.cdn.example/dee/ep1.m3u8"
+        )
+        XCTAssertEqual(
+            JSONPathResolver.extractString(from: filmRoot, path: "data.items[0].poster_url|data.items[0].thumb_url"),
+            "uploads/movies/dee-thumb.jpg"
+        )
+
+        let filmCfg = DynamicAPIConfig.parse(from: .object([
+            "listURL": .string("https://api.example.com/list"),
+            "searchURL": .string("https://api.example.com/search?q={query}"),
+            "itemsPath": .string("data.items"),
+            "defaultKind": .string("cinema"),
+            "mapping": .object([
+                "id": .string("_id"),
+                "title": .string("name"),
+                "subtitle": .string("origin_name"),
+                "coverURL": .string("poster_url|thumb_url"),
+                "streamURL": .string("episodes.0.link_m3u8")
+            ])
+        ]))
+        let mappedFilms = DynamicAPIMapper.mapResponse(filmRoot, config: filmCfg)
+        XCTAssertEqual(mappedFilms.count, 1)
+        XCTAssertEqual(mappedFilms[0].id, "api-phim-01")
+        XCTAssertEqual(mappedFilms[0].title, "Đại Đường Địch Công Án")
+        XCTAssertEqual(mappedFilms[0].coverURL, "https://img.cdn.example/uploads/movies/dee-thumb.jpg")
+        XCTAssertEqual(mappedFilms[0].streamURL, "https://stream.cdn.example/dee/ep1.m3u8")
+
+        // 3) iTunes Search API payload mapping
+        let itunesPayload = """
+        {
+          "resultCount": 1,
+          "results": [
+            {
+              "trackId": 1440857781,
+              "trackName": "Lạc Trôi",
+              "artistName": "Sơn Tùng M-TP",
+              "collectionName": "m-tp M-TP",
+              "previewUrl": "https://audio-ssl.itunes.apple.com/preview.m4a",
+              "artworkUrl100": "https://is1-ssl.mzstatic.com/image/100x100bb.jpg"
+            }
+          ]
+        }
+        """
+        let itunesRoot = try JSONDecoder().decode(JSONValue.self, from: Data(itunesPayload.utf8))
+        let itunesCfg = DynamicAPIConfig.parse(from: .object([
+            "listURL": .string("https://itunes.apple.com/search?term=vpop&media=music"),
+            "searchURL": .string("https://itunes.apple.com/search?term={query}&media=music"),
+            "itemsPath": .string("results"),
+            "defaultKind": .string("music")
+        ]))
+        let mappedSongs = DynamicAPIMapper.mapResponse(itunesRoot, config: itunesCfg, isSearch: true)
+        XCTAssertEqual(mappedSongs.count, 1)
+        XCTAssertEqual(mappedSongs[0].kind, .music)
+        XCTAssertEqual(mappedSongs[0].title, "Lạc Trôi")
+        XCTAssertEqual(mappedSongs[0].artist, "Sơn Tùng M-TP")
+        XCTAssertEqual(mappedSongs[0].streamURL, "https://audio-ssl.itunes.apple.com/preview.m4a")
+    }
+
+    @MainActor
+    func testV30CinemaSpatialDolbyModesAndCustomColorPresets() {
+        // 1) All 8 CinemaAudioMode cases including Dolby Atmos, Dolby Cinema, Wide Spatial
+        XCTAssertEqual(CinemaAudioMode.allCases.count, 8)
+        for mode in CinemaAudioMode.allCases {
+            XCTAssertFalse(mode.title.isEmpty)
+            XCTAssertFalse(mode.symbol.isEmpty)
+            XCTAssertEqual(mode.vlcTenBandEQ.count, 10, "VLC 10-band EQ curve must have exactly 10 bands for \(mode.rawValue)")
+        }
+        XCTAssertTrue(CinemaAudioMode.dolbyAtmos.prefersMultichannelSpatial)
+        XCTAssertTrue(CinemaAudioMode.dolbyCinema.prefersMultichannelSpatial)
+        XCTAssertTrue(CinemaAudioMode.wideSpatial.prefersMultichannelSpatial)
+
+        // 2) Spatial / Dolby DSP widens stereo difference signal safely with zero NaN & soft-limited peak <= 1.0
+        let sr = 48_000.0
+        let count = 4096
+        let dsp = CinemaAudioDSPProcessor()
+        for spatialMode in [CinemaAudioMode.dolbyAtmos, .dolbyCinema, .wideSpatial] {
+            dsp.prepare(sampleRate: sr)
+            dsp.update(mode: spatialMode, volumeBoost: 2.0)
+            var left = (0..<count).map { i in Float(0.35 * sin(2.0 * Double.pi * 620.0 * Double(i) / sr)) }
+            var right = (0..<count).map { i in Float(0.20 * sin(2.0 * Double.pi * 620.0 * Double(i) / sr + 0.55)) }
+            let origDiff = zip(left.dropFirst(1024), right.dropFirst(1024)).reduce(0.0) { acc, pair in
+                let d = Double(pair.0 - pair.1)
+                return acc + d * d
+            }
+            left.withUnsafeMutableBufferPointer { l in
+                right.withUnsafeMutableBufferPointer { r in
+                    dsp.processStereo(left: l.baseAddress!, right: r.baseAddress, frameCount: count, sampleRate: sr)
+                }
+            }
+            let outDiff = zip(left.dropFirst(1024), right.dropFirst(1024)).reduce(0.0) { acc, pair in
+                let d = Double(pair.0 - pair.1)
+                return acc + d * d
+            }
+            XCTAssertGreaterThan(outDiff, origDiff, "\(spatialMode.rawValue) must widen stereo spatial image")
+            for sample in left + right {
+                XCTAssertTrue(sample.isFinite)
+                XCTAssertLessThanOrEqual(abs(sample), 1.0, "\(spatialMode.rawValue) must soft-limit peaks under 2x boost")
+            }
+        }
+
+        // 3) CinemaColorPreset built-ins, auto-clamping, and AppModel CRUD + per-series attachment
+        XCTAssertEqual(CinemaColorPreset.builtInPresets.count, 8)
+        XCTAssertTrue(CinemaColorPreset.builtInPresets[0].isNeutral)
+        let wild = CinemaColorPreset(
+            id: "custom-wild",
+            name: "Hoang Dã",
+            brightness: 2.5,
+            contrast: 9.0,
+            saturation: -4.0,
+            warmth: 5.0,
+            hueShift: 900,
+            vignette: 3.0,
+            tintHex: "#FF8A00",
+            tintStrength: 2.0
+        )
+        XCTAssertEqual(wild.brightness, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(wild.contrast, 1.65, accuracy: 1e-6)
+        XCTAssertEqual(wild.saturation, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(wild.hueShift, 45.0, accuracy: 1e-6)
+        XCTAssertEqual(wild.vignette, 0.65, accuracy: 1e-6)
+        XCTAssertEqual(wild.tintStrength, 0.35, accuracy: 1e-6)
+        XCTAssertFalse(wild.isNeutral)
+
+        let app = AppModel()
+        app.upsertCinemaColorPreset(wild)
+        XCTAssertEqual(app.allCinemaColorPresets.count, 9)
+        app.assignCinemaColorPreset(presetID: wild.id, forSeriesKey: "series.cyber", applyGlobally: false)
+        XCTAssertEqual(app.effectiveCinemaColorPreset(forSeriesKey: "series.cyber").id, wild.id)
+        XCTAssertEqual(app.effectiveCinemaColorPreset(forSeriesKey: "series.other").id, CinemaColorPreset.originalID)
+        app.deleteCinemaColorPreset(id: wild.id)
+        XCTAssertEqual(app.allCinemaColorPresets.count, 8)
+        XCTAssertEqual(app.effectiveCinemaColorPreset(forSeriesKey: "series.cyber").id, CinemaColorPreset.originalID)
+    }
+
+    @MainActor
+    func testV30SubtitleTranslatorGlossaryBulkNegativeRulesErrorLogAndSeriesSharing() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-sub-v30-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = SubtitleTranslationStore(directory: tmpDir)
+        let client = AIGatewayClient()
+        let cfg = AIGatewayConfig(provider: .openAICompatible, baseURL: "https://primary.example", model: "gpt-4o-mini", apiKey: "k")
+        await client.setConfig(cfg)
+        await client.setTransport { _ in
+            (429, Data("rate limit".utf8))
+        }
+
+        let ep1Cues = [
+            SubtitleCue(id: 0, start: 0, end: 2, text: "Lin Feng draws his sword."),
+            SubtitleCue(id: 1, start: 3, end: 5, text: "Shen Qing stands beside him.")
+        ]
+        let ep2Cues = [
+            SubtitleCue(id: 0, start: 0, end: 2, text: "Lin Feng speaks again.")
+        ]
+
+        let ep1Translator = MovieSubtitleTranslator(store: store, client: client)
+        ep1Translator.bind(mediaKey: "src::ep1", seriesKey: "series.co-trang-1", movieTitle: "Kiếm Vực Tập 1", cues: ep1Cues)
+
+        // 1) Bulk glossary paste ("Tên gốc = Tên dịch | Xưng hô")
+        let importedCount = ep1Translator.importGlossaryBulk("""
+        Lin Feng = Lâm Phong | Ta / Ngươi
+        Shen Qing = Thẩm Thanh | Huynh / Muội
+        """)
+        XCTAssertEqual(importedCount, 2)
+        XCTAssertEqual(ep1Translator.glossaryEntries.count, 2)
+
+        // 2) Negative rules & pronoun rules inject directly into StoryAIContext
+        ep1Translator.pronounRules = "Cổ trang trang nghiêm, dùng Ta/Ngươi và Huynh/Muội"
+        ep1Translator.addNegativeRule("Không chêm tiếng Anh hiện đại")
+        let builtCtx = SubtitleContextMemory.buildStoryContext(
+            movieTitle: "Kiếm Vực Tập 1",
+            genre: FilmGenreLibrary.template(id: ep1Translator.selectedGenreID),
+            synopsis: ep1Translator.synopsis,
+            glossaryEntries: ep1Translator.glossaryEntries,
+            targetLanguage: .vi,
+            pronounRules: ep1Translator.pronounRules,
+            customPrompt: ep1Translator.customPrompt,
+            negativeRules: ep1Translator.negativeRules
+        )
+        XCTAssertTrue(builtCtx.negative.contains("Không chêm tiếng Anh hiện đại"))
+        XCTAssertTrue(builtCtx.pronounRules.contains("Cổ trang trang nghiêm"))
+        XCTAssertEqual(builtCtx.glossaryEntries.count, 2)
+
+        // 3) Translating against a 429 provider logs exact batch error entry into Bảng lỗi
+        ep1Translator.startOrResume(cues: ep1Cues, config: cfg, maxCuesPerBatch: 2)
+        await ep1Translator.waitUntilFinished()
+        XCTAssertFalse(ep1Translator.errorLog.isEmpty, "Failed batch must be logged in Bảng lỗi phiên dịch")
+        XCTAssertTrue(ep1Translator.errorLog.first?.reason.contains("429") == true)
+
+        // 4) Episode 2 of the SAME series automatically inherits shared Bảng tên, Quy tắc xưng hô & Bảng lỗi cấm lặp lại!
+        let ep2Translator = MovieSubtitleTranslator(store: store, client: client)
+        ep2Translator.bind(mediaKey: "src::ep2", seriesKey: "series.co-trang-1", movieTitle: "Kiếm Vực Tập 2", cues: ep2Cues)
+        XCTAssertEqual(ep2Translator.glossaryEntries.count, 2, "Episode 2 must inherit shared series Bảng tên")
+        XCTAssertEqual(ep2Translator.pronounRules, "Cổ trang trang nghiêm, dùng Ta/Ngươi và Huynh/Muội")
+        XCTAssertTrue(ep2Translator.negativeRules.contains("Không chêm tiếng Anh hiện đại"))
+
+        // 5) Binding a completely different unprofiled movie MUST reset glossary/synopsis so zero context leaks!
+        ep2Translator.bind(mediaKey: "src::other", seriesKey: "series.unrelated", movieTitle: "Phim Khác", cues: ep2Cues)
+        XCTAssertTrue(ep2Translator.glossaryEntries.isEmpty, "Switching to an unprofiled series must clear previous movie glossary")
+    }
+
+    func testV30ExtendedSubtitlesDocumentsAndPDFComicRenderer() async throws {
+        // 1) SubtitleParser supports SBV, TTML/DFXP (with XML entities), SAMI, MicroDVD .sub, and LRC-as-subtitle
+        let sbv = """
+        0:00:01.200,0:00:04.500
+        Xin chào YouTube SBV
+        Dòng thứ hai
+        """
+        let sbvCues = SubtitleParser.parse(sbv)
+        XCTAssertEqual(sbvCues.count, 1)
+        XCTAssertEqual(sbvCues[0].start, 1.2, accuracy: 0.01)
+        XCTAssertEqual(sbvCues[0].end, 4.5, accuracy: 0.01)
+        XCTAssertTrue(sbvCues[0].text.contains("Xin chào YouTube SBV"))
+
+        let ttml = """
+        <tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+          <p end='00:00:05.500' begin='00:00:02.000'>Phụ đề <span>TTML</span>&amp;DFXP</p>
+        </div></body></tt>
+        """
+        let ttmlCues = SubtitleParser.parse(ttml)
+        XCTAssertEqual(ttmlCues.count, 1)
+        XCTAssertEqual(ttmlCues[0].text, "Phụ đề TTML&DFXP")
+
+        let sami = """
+        <SAMI><BODY>
+        <SYNC Start=1000><P Class=VI>Lời thoại SAMI &amp; 1</P>
+        <SYNC Start=4000><P Class=VI>&nbsp;</P>
+        </BODY></SAMI>
+        """
+        let samiCues = SubtitleParser.parse(sami)
+        XCTAssertEqual(samiCues.count, 1)
+        XCTAssertEqual(samiCues[0].text, "Lời thoại SAMI & 1")
+
+        let microDVD = "{25}{100}MicroDVD dòng 1|MicroDVD dòng 2\n"
+        let subCues = SubtitleParser.parse(microDVD)
+        XCTAssertEqual(subCues.count, 1)
+        XCTAssertEqual(subCues[0].start, 1.0, accuracy: 0.05)
+        XCTAssertEqual(subCues[0].text, "MicroDVD dòng 1\nMicroDVD dòng 2")
+
+        let lrcSub = "[00:03.50]Lời bài hát làm phụ đề\n[00:07.00]Câu kế tiếp\n"
+        let lrcCues = SubtitleParser.parse(lrcSub)
+        XCTAssertEqual(lrcCues.count, 2)
+        XCTAssertEqual(lrcCues[0].text, "Lời bài hát làm phụ đề")
+
+        // 2) DocumentTextExtractor: nested FB2 sections, HTML, RTF (with Vietnamese \u escapes), and DOCX (real ZIP)
+        let fb2XML = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <FictionBook><body>
+          <section>
+            <title><p>Quyển 1</p></title>
+            <section><title><p>Chương 1: Khởi Đầu</p></title><p>Trời vừa hửng sáng.</p></section>
+            <section><title><p>Chương 2: Lên Đường</p></title><p>Đoàn người rời khỏi thành.</p></section>
+          </section>
+        </body></FictionBook>
+        """
+        let fb2Chapters = DocumentTextExtractor.extractFB2(from: Data(fb2XML.utf8))
+        XCTAssertEqual(fb2Chapters.count, 2, "Nested FB2 Part/Volume wrapper must never drop Chapter 1")
+        XCTAssertEqual(fb2Chapters[0].title, "Chương 1: Khởi Đầu")
+        XCTAssertTrue(fb2Chapters[1].body.contains("rời khỏi thành"))
+
+        let htmlDoc = "<html><head><title>Skip</title><style>body{color:red}</style></head><body><script>alert(1)</script><h1>Tiêu đề</h1><p>Đoạn văn &amp; ký tự &ldquo;đẹp&rdquo;.</p></body></html>"
+        let htmlText = DocumentTextExtractor.extractHTML(from: Data(htmlDoc.utf8))
+        XCTAssertFalse(htmlText.contains("alert(1)"))
+        XCTAssertTrue(htmlText.contains("Đoạn văn & ký tự “đẹp”."))
+
+        let rtfDoc = #"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}{\*\generator Meine;}Ti\u7871?ng Vi\u7879?t\par D\u242?ng hai}"#
+        let rtfText = DocumentTextExtractor.extractRTF(from: Data(rtfDoc.utf8))
+        XCTAssertTrue(rtfText.contains("Tiếng Việt"))
+        XCTAssertTrue(rtfText.contains("Dòng hai"))
+        XCTAssertFalse(rtfText.contains("Helvetica"))
+
+        // Build a minimal valid stored ZIP containing word/document.xml to test DOCX extraction
+        func makeStoredZIP(entries: [(name: String, data: Data)]) -> Data {
+            var archive = Data()
+            var centralDir = Data()
+            func appendU16(_ d: inout Data, _ v: UInt16) {
+                d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
+            }
+            func appendU32(_ d: inout Data, _ v: UInt32) {
+                d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
+                d.append(UInt8((v >> 16) & 0xFF)); d.append(UInt8((v >> 24) & 0xFF))
+            }
+            for entry in entries {
+                let nameData = Data(entry.name.utf8)
+                let localOffset = UInt32(archive.count)
+                appendU32(&archive, 0x04034b50)
+                appendU16(&archive, 20); appendU16(&archive, 0); appendU16(&archive, 0)
+                appendU16(&archive, 0); appendU16(&archive, 0)
+                appendU32(&archive, 0)
+                appendU32(&archive, UInt32(entry.data.count))
+                appendU32(&archive, UInt32(entry.data.count))
+                appendU16(&archive, UInt16(nameData.count))
+                appendU16(&archive, 0)
+                archive.append(nameData)
+                archive.append(entry.data)
+
+                appendU32(&centralDir, 0x02014b50)
+                appendU16(&centralDir, 20); appendU16(&centralDir, 20)
+                appendU16(&centralDir, 0); appendU16(&centralDir, 0)
+                appendU16(&centralDir, 0); appendU16(&centralDir, 0)
+                appendU32(&centralDir, 0)
+                appendU32(&centralDir, UInt32(entry.data.count))
+                appendU32(&centralDir, UInt32(entry.data.count))
+                appendU16(&centralDir, UInt16(nameData.count))
+                appendU16(&centralDir, 0); appendU16(&centralDir, 0)
+                appendU16(&centralDir, 0); appendU16(&centralDir, 0)
+                appendU32(&centralDir, 0)
+                appendU32(&centralDir, localOffset)
+                centralDir.append(nameData)
+            }
+            let cdOffset = UInt32(archive.count)
+            let cdSize = UInt32(centralDir.count)
+            archive.append(centralDir)
+            appendU32(&archive, 0x06054b50)
+            appendU16(&archive, 0); appendU16(&archive, 0)
+            appendU16(&archive, UInt16(entries.count))
+            appendU16(&archive, UInt16(entries.count))
+            appendU32(&archive, cdSize)
+            appendU32(&archive, cdOffset)
+            appendU16(&archive, 0)
+            return archive
+        }
+
+        let docxXML = #"<w:document><w:body><w:p><w:r><w:t>Chương 1: Mở đầu DOCX</w:t></w:r></w:p><w:p><w:r><w:t>Nội dung &amp; chi tiết.</w:t></w:r></w:p></w:body></w:document>"#
+        let docxData = makeStoredZIP(entries: [("word/document.xml", Data(docxXML.utf8))])
+        let docxText = DocumentTextExtractor.extractDOCX(from: docxData)
+        XCTAssertNotNil(docxText)
+        XCTAssertTrue(docxText?.contains("Chương 1: Mở đầu DOCX") == true)
+        XCTAssertTrue(docxText?.contains("Nội dung & chi tiết.") == true)
+
+        // 3) PDF Comic vs Text-PDF classification & MangaRingBufferCache native PDF page rendering
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-pdf-v30-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let comicPDF = tmpDir.appendingPathComponent("Manga_Vol1.pdf")
+        let pdfRenderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 420))
+        try pdfRenderer.writePDF(to: comicPDF) { ctx in
+            ctx.beginPage()
+            UIColor.systemIndigo.setFill()
+            ctx.fill(CGRect(x: 20, y: 20, width: 260, height: 380))
+            ctx.beginPage()
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 20, y: 20, width: 260, height: 380))
+        }
+        XCTAssertTrue(DocumentTextExtractor.isImageHeavyPDF(at: comicPDF))
+        let scannedComic = LocalFolderScanner.scanSingleFile(comicPDF)
+        XCTAssertEqual(scannedComic?.kind, .manga)
+        XCTAssertEqual(scannedComic?.badge, "PDF")
+
+        let cache = MangaRingBufferCache()
+        let pageCount = await cache.configure(archivePath: comicPDF.path, pageURLs: [])
+        XCTAssertEqual(pageCount, 2)
+        let renderedPage = await cache.image(at: 0, autoCrop: false)
+        XCTAssertNotNil(renderedPage, "MangaRingBufferCache must natively render PDF comic pages")
+        XCTAssertGreaterThan(renderedPage?.size.width ?? 0, 600, "MangaPDFRenderer must scale standard PDFs cleanly above 1:1")
+
+        let textPDF = tmpDir.appendingPathComponent("Tieu_Thuyet.pdf")
+        try pdfRenderer.writePDF(to: textPDF) { ctx in
+            ctx.beginPage()
+            let sampleProse = "Chương 1: Đêm sương mù trên đỉnh núi tuyết. Ánh đèn từ thung lũng xa xa hắt lên những bức tường đá cổ kính, báo hiệu hành trình dài mới chỉ bắt đầu với bao thử thách phía trước."
+            (sampleProse as NSString).draw(
+                in: CGRect(x: 20, y: 20, width: 260, height: 380),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 12)]
+            )
+        }
+        XCTAssertFalse(DocumentTextExtractor.isImageHeavyPDF(at: textPDF))
+        let scannedNovel = LocalFolderScanner.scanSingleFile(textPDF)
+        XCTAssertEqual(scannedNovel?.kind, .novel)
+        XCTAssertFalse(scannedNovel?.chapters.isEmpty ?? true)
+    }
 }
+
 
 
 

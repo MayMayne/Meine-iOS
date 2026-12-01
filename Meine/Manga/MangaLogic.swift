@@ -221,14 +221,62 @@ enum MangaAutoCrop {
     }
 }
 
+/// Thread-safe CoreGraphics PDF page renderer for scanned comics, manga PDFs, and artbooks.
+enum MangaPDFRenderer {
+    static func pageCount(at url: URL) -> Int {
+        CGPDFDocument(url as CFURL)?.numberOfPages ?? 0
+    }
+
+    static func renderPage(at url: URL, pageIndex: Int, maxPixelWidth: CGFloat = 1800) -> UIImage? {
+        guard let doc = CGPDFDocument(url as CFURL),
+              pageIndex >= 0,
+              pageIndex < doc.numberOfPages,
+              let page = doc.page(at: pageIndex + 1) else {
+            return nil
+        }
+        let mediaBox = page.getBoxRect(.mediaBox)
+        guard mediaBox.width > 1, mediaBox.height > 1 else { return nil }
+        let rotated = (page.rotationAngle % 180) != 0
+        let pageW = rotated ? mediaBox.height : mediaBox.width
+        let pageH = rotated ? mediaBox.width : mediaBox.height
+        let scale = min(maxPixelWidth / pageW, 3600.0 / pageH, 3.0)
+        let renderSize = CGSize(
+            width: max(1, floor(pageW * scale)),
+            height: max(1, floor(pageH * scale))
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: renderSize, format: format)
+        let image = renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: renderSize)
+            UIColor.white.setFill()
+            ctx.fill(rect)
+            let cgCtx = ctx.cgContext
+            cgCtx.saveGState()
+            cgCtx.translateBy(x: 0, y: renderSize.height)
+            cgCtx.scaleBy(x: scale, y: -scale)
+            let unscaledRect = CGRect(x: 0, y: 0, width: pageW, height: pageH)
+            let drawTransform = page.getDrawingTransform(.mediaBox, rect: unscaledRect, rotate: 0, preserveAspectRatio: true)
+            cgCtx.concatenate(drawTransform)
+            cgCtx.interpolationQuality = .high
+            cgCtx.drawPDFPage(page)
+            cgCtx.restoreGState()
+        }
+        return image.preparingForDisplay() ?? image
+    }
+}
+
 /// 5-page-ahead Ring-Buffer asynchronous image loader & decoder for zero-extraction CBZ/ZIP,
-/// local image folders, and remote page URLs. Evicts distant pages automatically to stay <60 MB RAM.
+/// native PDF comics, local image folders, and remote page URLs. Evicts distant pages automatically to stay <60 MB RAM.
 actor MangaRingBufferCache {
     static let prefetchAhead = 5
     static let retainBehind = 2
 
     private var archiveURL: URL?
     private var archiveEntries: [ZIPEntry] = []
+    private var pdfURL: URL?
+    private var pdfPageCount: Int = 0
     private var pageURLs: [String] = []
     private var decoded: [Int: UIImage] = [:]
     private var croppedDecoded: [Int: UIImage] = [:]
@@ -240,21 +288,31 @@ actor MangaRingBufferCache {
         for task in inFlight.values { task.cancel() }
         inFlight.removeAll()
         self.pageURLs = pageURLs
+        self.archiveURL = nil
+        self.archiveEntries = []
+        self.pdfURL = nil
+        self.pdfPageCount = 0
 
         if let archivePath, !archivePath.isEmpty {
             let url = URL(fileURLWithPath: archivePath)
-            if let entries = try? ZIPStreamArchive.sortedImageEntries(at: url), !entries.isEmpty {
+            if url.pathExtension.lowercased() == "pdf" {
+                let count = MangaPDFRenderer.pageCount(at: url)
+                if count > 0 {
+                    self.pdfURL = url
+                    self.pdfPageCount = count
+                    return count
+                }
+            } else if let entries = try? ZIPStreamArchive.sortedImageEntries(at: url), !entries.isEmpty {
                 self.archiveURL = url
                 self.archiveEntries = entries
                 return entries.count
             }
         }
-        self.archiveURL = nil
-        self.archiveEntries = []
         return pageURLs.count
     }
 
     func totalPages() -> Int {
+        if pdfPageCount > 0 { return pdfPageCount }
         if !archiveEntries.isEmpty { return archiveEntries.count }
         return pageURLs.count
     }
@@ -343,11 +401,16 @@ actor MangaRingBufferCache {
     }
 
     private func makeDecodeTask(for index: Int) -> Task<UIImage?, Never> {
+        let pdfFileURL = pdfURL
+        let pdfCount = pdfPageCount
         let archURL = archiveURL
         let entry = archiveEntries.indices.contains(index) ? archiveEntries[index] : nil
         let rawURL = pageURLs.indices.contains(index) ? pageURLs[index] : nil
 
         return Task.detached(priority: .userInitiated) {
+            if let pdfFileURL, index >= 0, index < pdfCount {
+                return MangaPDFRenderer.renderPage(at: pdfFileURL, pageIndex: index)
+            }
             if let archURL, let entry {
                 guard let data = try? ZIPStreamArchive.readEntry(entry, from: archURL) else { return nil }
                 return UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)

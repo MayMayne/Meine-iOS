@@ -426,6 +426,11 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case standard
     case fullScreenFlow
     case karaokeSweep
+    case waveRipple
+    case typewriterGlow
+    case cometSweep
+    case kineticFlip
+    case liquidPulse
     case centerSpotlight
     case editorialWave
     case bilingualFocus
@@ -438,11 +443,30 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         self = LyricDisplayStyle(rawValue: raw) ?? .standard
     }
 
+    /// Styles shown in the effect picker strip (full-screen is an independent toggle that preserves ANY chosen effect!).
+    static var effectStyles: [LyricDisplayStyle] {
+        allCases.filter { $0 != .fullScreenFlow }
+    }
+
+    var isCenteredStyle: Bool {
+        switch self {
+        case .karaokeSweep, .waveRipple, .typewriterGlow, .cometSweep, .kineticFlip, .liquidPulse, .centerSpotlight:
+            return true
+        case .standard, .fullScreenFlow, .editorialWave, .bilingualFocus:
+            return false
+        }
+    }
+
     var title: String {
         switch self {
         case .standard: return "Cổ điển"
         case .fullScreenFlow: return "Toàn màn hình"
         case .karaokeSweep: return "Karaoke Quét"
+        case .waveRipple: return "Sóng chữ"
+        case .typewriterGlow: return "Đánh máy Neon"
+        case .cometSweep: return "Sao băng"
+        case .kineticFlip: return "Lật 3D"
+        case .liquidPulse: return "Nhịp tim"
         case .centerSpotlight: return "Sân khấu"
         case .editorialWave: return "Tạp chí"
         case .bilingualFocus: return "Song ngữ"
@@ -454,6 +478,11 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         case .standard: return "text.alignleft"
         case .fullScreenFlow: return "arrow.up.left.and.arrow.down.right"
         case .karaokeSweep: return "sparkles.tv"
+        case .waveRipple: return "waveform.path"
+        case .typewriterGlow: return "character.cursor.ibeam"
+        case .cometSweep: return "sparkle"
+        case .kineticFlip: return "rectangle.portrait.rotate"
+        case .liquidPulse: return "heart.fill"
         case .centerSpotlight: return "sun.max.fill"
         case .editorialWave: return "text.book.closed"
         case .bilingualFocus: return "character.book.closed"
@@ -465,9 +494,19 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         case .standard:
             return "Cổ điển: cuộn lời căn trái phong cách Apple Music, làm mờ chiều sâu và chạm từng câu để tua."
         case .fullScreenFlow:
-            return "Toàn màn hình: chạy lời xuyên suốt không vướng thanh công cụ; chạm màn hình để về ngay trình phát."
+            return "Toàn màn hình: giữ nguyên hiệu ứng lời bạn chọn trên toàn màn hình không vướng thanh công cụ."
         case .karaokeSweep:
             return "Karaoke Quét: chữ câu đang hát được quét sáng mượt từ trái sang phải theo nhịp từng giây hoặc từng chữ."
+        case .waveRipple:
+            return "Sóng chữ: từng từ/cụm chữ nhấp nhô nhẹ theo sóng sin mượt mà đồng bộ theo tiến độ câu hát."
+        case .typewriterGlow:
+            return "Đánh máy Neon: chữ câu đang hát hiện dần theo từng nhịp kèm con trỏ sáng neon sắc nét."
+        case .cometSweep:
+            return "Sao băng: tia sáng sao băng lướt ngang câu hát để lại vệt ánh kim phát sáng mượt mà."
+        case .kineticFlip:
+            return "Lật 3D: các câu lời xoay lật 3D theo trục ngang rồi hạ phẳng sắc nét khi đến lượt hát."
+        case .liquidPulse:
+            return "Nhịp tim: câu hát đang vang tỏa hào quang nhịp điệu cùng thanh năng lượng sóng âm bên dưới."
         case .centerSpotlight:
             return "Sân khấu: tập trung cực đại vào câu đang hát ở tâm màn hình kèm câu trước và câu kế tiếp."
         case .editorialWave:
@@ -620,7 +659,10 @@ enum AudioEQPreset: String, CaseIterable, Identifiable {
 }
 
 enum AudioFormatSupport {
-    static let extendedVLCExtensions: Set<String> = ["ogg", "opus", "ape", "dsf", "dff", "wma", "mpc", "tta"]
+    static let extendedVLCExtensions: Set<String> = [
+        "ogg", "oga", "opus", "ape", "dsf", "dff", "wma", "wv", "mpc", "tta",
+        "mka", "ac3", "eac3", "dts", "amr", "awb", "spx", "ra", "mid", "midi"
+    ]
 
     static func requiresExtendedDecoder(_ url: URL?) -> Bool {
         guard let url else { return false }
@@ -641,14 +683,17 @@ enum AudioFormatSupport {
             ?? url?.pathExtension.lowercased()
             ?? ""
         switch ext {
-        case "m4a", "alac", "mp4": return "audio/mp4"
-        case "mp3": return "audio/mpeg"
+        case "m4a", "m4b", "m4r", "alac", "mp4": return "audio/mp4"
+        case "mp3", "mp2": return "audio/mpeg"
         case "flac": return "audio/flac"
         case "wav": return "audio/wav"
         case "aac": return "audio/aac"
-        case "aiff", "aif": return "audio/aiff"
-        case "ogg": return "audio/ogg"
+        case "aiff", "aif", "aifc": return "audio/aiff"
+        case "caf": return "audio/x-caf"
+        case "ogg", "oga": return "audio/ogg"
         case "opus": return "audio/opus"
+        case "wma": return "audio/x-ms-wma"
+        case "amr": return "audio/amr"
         default: return nil
         }
     }

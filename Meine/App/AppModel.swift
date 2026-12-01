@@ -204,6 +204,73 @@ final class AppModel {
         persistSoon()
     }
 
+    // Cinema Custom Color Grading Presets & Per-Movie Attachment (v3.0)
+    var cinemaCustomColorPresets: [CinemaColorPreset] = []
+    var cinemaGlobalColorPresetID: String = CinemaColorPreset.originalID
+    var cinemaSeriesColorPresetMap: [String: String] = [:]
+    var transientSearchItems: [String: CatalogItem] = [:]
+
+    var allCinemaColorPresets: [CinemaColorPreset] {
+        CinemaColorPreset.builtInPresets + cinemaCustomColorPresets
+    }
+
+    func cinemaColorPreset(id: String) -> CinemaColorPreset? {
+        allCinemaColorPresets.first(where: { $0.id == id })
+    }
+
+    func effectiveCinemaColorPreset(forSeriesKey seriesKey: String) -> CinemaColorPreset {
+        if let attachedID = cinemaSeriesColorPresetMap[seriesKey],
+           let found = cinemaColorPreset(id: attachedID) {
+            return found
+        }
+        return cinemaColorPreset(id: cinemaGlobalColorPresetID) ?? CinemaColorPreset.builtInPresets[0]
+    }
+
+    func hasAttachedColorPreset(forSeriesKey seriesKey: String) -> Bool {
+        cinemaSeriesColorPresetMap[seriesKey] != nil
+    }
+
+    func assignCinemaColorPreset(presetID: String, forSeriesKey seriesKey: String?, applyGlobally: Bool) {
+        if applyGlobally {
+            cinemaGlobalColorPresetID = presetID
+            if let seriesKey {
+                cinemaSeriesColorPresetMap.removeValue(forKey: seriesKey)
+            }
+        } else if let seriesKey {
+            cinemaSeriesColorPresetMap[seriesKey] = presetID
+        }
+        persistSoon()
+    }
+
+    func clearAttachedColorPreset(forSeriesKey seriesKey: String) {
+        cinemaSeriesColorPresetMap.removeValue(forKey: seriesKey)
+        persistSoon()
+    }
+
+    func upsertCinemaColorPreset(_ preset: CinemaColorPreset) {
+        var clean = preset
+        clean.isBuiltIn = false
+        let trimmed = clean.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.name = trimmed.isEmpty ? "Preset màu tùy chỉnh" : trimmed
+        if let idx = cinemaCustomColorPresets.firstIndex(where: { $0.id == clean.id }) {
+            cinemaCustomColorPresets[idx] = clean
+        } else {
+            cinemaCustomColorPresets.append(clean)
+        }
+        persistSoon()
+    }
+
+    func deleteCinemaColorPreset(id: String) {
+        cinemaCustomColorPresets.removeAll { $0.id == id }
+        if cinemaGlobalColorPresetID == id {
+            cinemaGlobalColorPresetID = CinemaColorPreset.originalID
+        }
+        for (k, v) in cinemaSeriesColorPresetMap where v == id {
+            cinemaSeriesColorPresetMap.removeValue(forKey: k)
+        }
+        persistSoon()
+    }
+
     private var didLoad = false
     private var didCheckETags = false
     private var privateVaultLoaded = false
@@ -590,7 +657,21 @@ final class AppModel {
     }
 
     func item(sourceID: SourceID, itemID: String) -> CatalogItem? {
-        sources.first { $0.id == sourceID }?.catalog.first { $0.id == itemID }
+        if let found = sources.first(where: { $0.id == sourceID })?.catalog.first(where: { $0.id == itemID }) {
+            return found
+        }
+        return transientSearchItems["\(sourceID.rawValue)::\(itemID)"]
+    }
+
+    func registerTransientSearchItem(sourceID: SourceID, item: CatalogItem) {
+        transientSearchItems["\(sourceID.rawValue)::\(item.id)"] = item
+        // Bound transient cache cleanly at 300 entries
+        if transientSearchItems.count > 300 {
+            let overflow = transientSearchItems.count - 200
+            for key in transientSearchItems.keys.prefix(overflow) {
+                transientSearchItems.removeValue(forKey: key)
+            }
+        }
     }
 
     // MARK: - Sources, ETag Refresh, Local Bookmarks & Biometric Lock
@@ -916,6 +997,97 @@ final class AppModel {
             sources.insert(manifest, at: 0)
         }
         persistSoon()
+    }
+
+    /// Handles files opened from iOS Files, Safari Downloads, AirDrop, or Share Sheet ("Mở bằng Meine").
+    func handleIncomingExternalURL(_ url: URL) {
+        guard url.isFileURL else { return }
+        enum ExternalImportOutcome: Sendable {
+            case manifest(SourceManifest)
+            case playlistText(String)
+            case mediaItem(CatalogItem)
+            case unsupported(String)
+        }
+
+        Task {
+            let outcome: ExternalImportOutcome = await Task.detached(priority: .userInitiated) {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+                let ext = url.pathExtension.lowercased()
+                if ext == "json", let data = try? Data(contentsOf: url), let text = TextEncodingDecoder.decode(data) {
+                    if let manifest = try? SourceImporter.decode(text) {
+                        return .manifest(manifest)
+                    }
+                    if text.contains("\"items\"") || text.contains("\"collection\"") {
+                        return .playlistText(text)
+                    }
+                }
+
+                let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                    ?? URL(fileURLWithPath: NSTemporaryDirectory())
+                let inboxDir = base.appendingPathComponent("Meine/Inbox", isDirectory: true)
+                try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+
+                let filename = url.lastPathComponent.isEmpty ? "media-\(UUID().uuidString)" : url.lastPathComponent
+                let destURL = inboxDir.appendingPathComponent(filename)
+                if destURL.standardizedFileURL != url.standardizedFileURL {
+                    try? FileManager.default.removeItem(at: destURL)
+                    do {
+                        try FileManager.default.copyItem(at: url, to: destURL)
+                    } catch {
+                        return .unsupported("Không thể sao chép tệp \(filename).")
+                    }
+                }
+
+                if let item = LocalFolderScanner.scanSingleFile(destURL, rootFolderName: "Tệp đã mở") {
+                    return .mediaItem(item)
+                }
+                return .unsupported("Định dạng .\(ext.isEmpty ? "?" : ext) chưa có nội dung media đọc được.")
+            }.value
+
+            switch outcome {
+            case .manifest(let manifest):
+                importManifest(manifest)
+                showHUD("Đã nạp nguồn \(manifest.name)")
+            case .playlistText(let text):
+                if importPublicPlaylistPayload(text) {
+                    showHUD("Đã nhập danh sách phát")
+                } else {
+                    showError("Tệp JSON không đúng chuẩn nguồn hoặc danh sách Meine.")
+                }
+            case .mediaItem(let item):
+                let inboxSourceID = SourceID(rawValue: "local.meine.inbox")
+                if let idx = sources.firstIndex(where: { $0.id == inboxSourceID }) {
+                    sources[idx].catalog.removeAll { $0.id == item.id }
+                    sources[idx].catalog.insert(item, at: 0)
+                } else {
+                    let manifest = SourceManifest(
+                        id: inboxSourceID,
+                        name: "Tệp đã mở",
+                        version: "inbox-1",
+                        design: SourceDesignTheme(
+                            eyebrow: "TỆP TỪ FILES / CHIA SẺ",
+                            tagline: "Phim, nhạc, truyện tranh, sách & tài liệu mở trực tiếp trên máy",
+                            iconSymbol: "tray.and.arrow.down.fill",
+                            accentHex: "#4F8EF7",
+                            defaultLayout: "auto"
+                        ),
+                        upstreams: [],
+                        mirrors: [],
+                        home: nil,
+                        catalog: [item]
+                    )
+                    sources.insert(manifest, at: 0)
+                }
+                activeHomeSourceID = inboxSourceID.rawValue
+                isMergedHome = false
+                persistSoon()
+                showHUD("Đã mở: \(item.title)")
+            case .unsupported(let message):
+                showError(message)
+            }
+        }
     }
 
     func rescanLocalBookmarksAsync() {
@@ -1323,6 +1495,44 @@ final class AppModel {
         return rows
     }
 
+    func liveSearchableSources(scopeSourceIDs: Set<String>? = nil) -> [SourceManifest] {
+        let pool: [SourceManifest]
+        if let scope = scopeSourceIDs, !scope.isEmpty {
+            pool = visibleSources.filter { scope.contains($0.id.rawValue) }
+        } else {
+            pool = visibleSources
+        }
+        return pool.filter(\.hasLiveAPISearch)
+    }
+
+    func liveSearchAPI(_ query: String, scopeSourceIDs: Set<String>? = nil) async -> (hits: [(SourceID, CatalogItem)], errors: [String]) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ([], []) }
+        let targets = liveSearchableSources(scopeSourceIDs: scopeSourceIDs)
+        guard !targets.isEmpty else { return ([], []) }
+
+        var allHits: [(SourceID, CatalogItem)] = []
+        var errors: [String] = []
+        await withTaskGroup(of: (SourceID, [CatalogItem], String?).self) { group in
+            for source in targets {
+                group.addTask {
+                    let res = await UpstreamRunner.search(source: source, query: trimmed, page: 1)
+                    return (source.id, res.items, res.error)
+                }
+            }
+            for await (sid, items, err) in group {
+                for item in items {
+                    registerTransientSearchItem(sourceID: sid, item: item)
+                    allHits.append((sid, item))
+                }
+                if let err, !err.isEmpty {
+                    errors.append(err)
+                }
+            }
+        }
+        return (allHits, errors)
+    }
+
     // MARK: - Multi-Provider AI Manager (Open Minis Architecture)
 
     func upsertAIProvider(_ instance: AIProviderInstance, setActiveIfFirst: Bool) {
@@ -1482,6 +1692,9 @@ final class AppModel {
             if let biAuto = blob.cinemaBurnInAutoSkip { cinemaBurnInAutoSkip = biAuto }
             if let kw = blob.cinemaCustomAdKeywords { cinemaCustomAdKeywords = kw }
             if let mask = blob.cinemaBannerMaskFraction { cinemaBannerMaskFraction = min(max(mask, 0.0), 0.18) }
+            if let cPresets = blob.cinemaCustomColorPresets { cinemaCustomColorPresets = cPresets }
+            if let gPreset = blob.cinemaGlobalColorPresetID, !gPreset.isEmpty { cinemaGlobalColorPresetID = gPreset }
+            if let sMap = blob.cinemaSeriesColorPresetMap { cinemaSeriesColorPresetMap = sMap }
             cacheQuotaGB = blob.cacheQuotaGB
             allowBackgroundTranslate = blob.allowBackgroundTranslate
             if let providers = blob.aiProviders { aiProviders = providers }
@@ -1659,7 +1872,10 @@ final class AppModel {
             cinemaBurnInAdDetectEnabled: cinemaBurnInAdDetectEnabled,
             cinemaBurnInAutoSkip: cinemaBurnInAutoSkip,
             cinemaCustomAdKeywords: cinemaCustomAdKeywords,
-            cinemaBannerMaskFraction: cinemaBannerMaskFraction
+            cinemaBannerMaskFraction: cinemaBannerMaskFraction,
+            cinemaCustomColorPresets: cinemaCustomColorPresets,
+            cinemaGlobalColorPresetID: cinemaGlobalColorPresetID,
+            cinemaSeriesColorPresetMap: cinemaSeriesColorPresetMap
         )
         let dir = supportDir()
         if let data = try? JSONEncoder().encode(blob) {
@@ -1797,6 +2013,9 @@ struct LibraryBlob: Codable {
     var cinemaBurnInAutoSkip: Bool?
     var cinemaCustomAdKeywords: [String]?
     var cinemaBannerMaskFraction: Double?
+    var cinemaCustomColorPresets: [CinemaColorPreset]?
+    var cinemaGlobalColorPresetID: String?
+    var cinemaSeriesColorPresetMap: [String: String]?
 }
 
 @MainActor

@@ -3,6 +3,37 @@ import Foundation
 enum MediaKind: String, Codable, Sendable, Hashable, CaseIterable, Identifiable {
     case novel, manga, music, cinema, shortFilm, shorts
     var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = (try? c.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let exact = MediaKind(rawValue: raw) {
+            self = exact
+            return
+        }
+        self = MediaKind.parseFlexible(raw) ?? .cinema
+    }
+
+    static func parseFlexible(_ raw: String) -> MediaKind? {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "novel", "book", "ebook", "story", "text", "truyen", "truyện chữ", "tiểu thuyết", "lightnovel", "ln":
+            return .novel
+        case "manga", "comic", "comics", "manhwa", "manhua", "webtoon", "cbz", "truyện tranh":
+            return .manga
+        case "music", "audio", "song", "track", "album", "podcast", "nhạc", "âm nhạc", "lossless":
+            return .music
+        case "cinema", "movie", "movies", "film", "video", "anime", "tv", "series", "drama", "phim":
+            return .cinema
+        case "shortfilm", "short_film", "short-film", "phim ngắn":
+            return .shortFilm
+        case "shorts", "short", "reel", "reels", "tiktok", "douyin", "vertical":
+            return .shorts
+        default:
+            return nil
+        }
+    }
+
     var symbol: String {
         switch self {
         case .novel: return "text.book.closed"
@@ -277,38 +308,123 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, subtitle, kind, symbol, streamURL, coverURL, rating, badge, tags, mirrors
+        case id, title, name, subtitle, description, kind, type, symbol
+        case streamURL, url, coverURL, poster, image, rating, badge, tags, mirrors
         case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, lyricOptions, subtitles, subtitleURL
         case duration, artist, album, seriesID, episode, episodeTotal
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        title = try c.decode(String.self, forKey: .title)
-        subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
-        kind = try c.decode(MediaKind.self, forKey: .kind)
-        symbol = try c.decodeIfPresent(String.self, forKey: .symbol) ?? kind.symbol
-        streamURL = try c.decodeIfPresent(String.self, forKey: .streamURL)
-        coverURL = try c.decodeIfPresent(String.self, forKey: .coverURL)
-        rating = try c.decodeIfPresent(Double.self, forKey: .rating)
-        badge = try c.decodeIfPresent(String.self, forKey: .badge)
-        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
-        mirrors = try c.decodeIfPresent([String].self, forKey: .mirrors) ?? []
-        localArchivePath = try c.decodeIfPresent(String.self, forKey: .localArchivePath)
-        chapters = try c.decodeIfPresent([TextChapter].self, forKey: .chapters) ?? []
-        pageURLs = try c.decodeIfPresent([String].self, forKey: .pageURLs) ?? []
-        lyrics = try c.decodeIfPresent(String.self, forKey: .lyrics)
-        lyricsURL = try c.decodeIfPresent(String.self, forKey: .lyricsURL)
-        lyricOptions = try c.decodeIfPresent([LyricTrackOption].self, forKey: .lyricOptions) ?? []
-        subtitles = try c.decodeIfPresent(String.self, forKey: .subtitles)
-        subtitleURL = try c.decodeIfPresent(String.self, forKey: .subtitleURL)
-        duration = try c.decodeIfPresent(Double.self, forKey: .duration)
-        artist = try c.decodeIfPresent(String.self, forKey: .artist)
-        album = try c.decodeIfPresent(String.self, forKey: .album)
-        seriesID = try c.decodeIfPresent(String.self, forKey: .seriesID)
-        episode = try c.decodeIfPresent(Int.self, forKey: .episode)
-        episodeTotal = try c.decodeIfPresent(Int.self, forKey: .episodeTotal)
+
+        func decodeFlexibleString(_ keys: [CodingKeys]) -> String? {
+            for k in keys {
+                if let s = try? c.decodeIfPresent(String.self, forKey: k), !s.isEmpty { return s }
+                if let i = try? c.decodeIfPresent(Int.self, forKey: k) { return String(i) }
+                if let d = try? c.decodeIfPresent(Double.self, forKey: k) { return String(d) }
+            }
+            return nil
+        }
+
+        func decodeFlexibleDouble(_ key: CodingKeys) -> Double? {
+            if let d = try? c.decodeIfPresent(Double.self, forKey: key) { return d }
+            if let i = try? c.decodeIfPresent(Int.self, forKey: key) { return Double(i) }
+            if let s = try? c.decodeIfPresent(String.self, forKey: key) { return Double(s.trimmingCharacters(in: .whitespaces)) }
+            return nil
+        }
+
+        func decodeFlexibleInt(_ key: CodingKeys) -> Int? {
+            if let i = try? c.decodeIfPresent(Int.self, forKey: key) { return i }
+            if let d = try? c.decodeIfPresent(Double.self, forKey: key) { return Int(d) }
+            if let s = try? c.decodeIfPresent(String.self, forKey: key) { return Int(s.trimmingCharacters(in: .whitespaces)) }
+            return nil
+        }
+
+        let decodedTitle = decodeFlexibleString([.title, .name]) ?? ""
+        guard !decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.title,
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Thiếu trường 'title' (tên mục) trong danh mục.")
+            )
+        }
+        title = decodedTitle
+        let rawID = decodeFlexibleString([.id])
+        subtitle = decodeFlexibleString([.subtitle, .description]) ?? ""
+        streamURL = decodeFlexibleString([.streamURL, .url])
+        coverURL = decodeFlexibleString([.coverURL, .poster, .image])
+        rating = decodeFlexibleDouble(.rating)
+        badge = decodeFlexibleString([.badge])
+        tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
+        mirrors = (try? c.decodeIfPresent([String].self, forKey: .mirrors)) ?? []
+        localArchivePath = try? c.decodeIfPresent(String.self, forKey: .localArchivePath)
+        chapters = (try? c.decodeIfPresent([TextChapter].self, forKey: .chapters)) ?? []
+        pageURLs = (try? c.decodeIfPresent([String].self, forKey: .pageURLs)) ?? []
+        lyrics = try? c.decodeIfPresent(String.self, forKey: .lyrics)
+        lyricsURL = try? c.decodeIfPresent(String.self, forKey: .lyricsURL)
+        lyricOptions = (try? c.decodeIfPresent([LyricTrackOption].self, forKey: .lyricOptions)) ?? []
+        subtitles = try? c.decodeIfPresent(String.self, forKey: .subtitles)
+        subtitleURL = try? c.decodeIfPresent(String.self, forKey: .subtitleURL)
+        duration = decodeFlexibleDouble(.duration)
+        artist = try? c.decodeIfPresent(String.self, forKey: .artist)
+        album = try? c.decodeIfPresent(String.self, forKey: .album)
+        seriesID = decodeFlexibleString([.seriesID])
+        episode = decodeFlexibleInt(.episode)
+        episodeTotal = decodeFlexibleInt(.episodeTotal)
+
+        if let explicitKind = try? c.decodeIfPresent(MediaKind.self, forKey: .kind) {
+            kind = explicitKind
+        } else if let rawType = decodeFlexibleString([.type]), let parsed = MediaKind.parseFlexible(rawType) {
+            kind = parsed
+        } else if !chapters.isEmpty {
+            kind = .novel
+        } else if !pageURLs.isEmpty {
+            kind = .manga
+        } else if lyrics != nil || lyricsURL != nil || !lyricOptions.isEmpty || artist != nil {
+            kind = .music
+        } else {
+            kind = .cinema
+        }
+        symbol = decodeFlexibleString([.symbol]) ?? kind.symbol
+        if let rawID, !rawID.isEmpty {
+            id = rawID
+        } else {
+            let slug = decodedTitle.lowercased().replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+            var h: UInt64 = 14695981039346656037
+            for b in (decodedTitle + "|" + (streamURL ?? "")).utf8 {
+                h ^= UInt64(b)
+                h = h &* 1099511628211
+            }
+            id = "item-\(slug.prefix(24))-\(String(format: "%08llx", h & 0xFFFF_FFFF))"
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(subtitle, forKey: .subtitle)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(symbol, forKey: .symbol)
+        try c.encodeIfPresent(streamURL, forKey: .streamURL)
+        try c.encodeIfPresent(coverURL, forKey: .coverURL)
+        try c.encodeIfPresent(rating, forKey: .rating)
+        try c.encodeIfPresent(badge, forKey: .badge)
+        try c.encode(tags, forKey: .tags)
+        try c.encode(mirrors, forKey: .mirrors)
+        try c.encodeIfPresent(localArchivePath, forKey: .localArchivePath)
+        try c.encode(chapters, forKey: .chapters)
+        try c.encode(pageURLs, forKey: .pageURLs)
+        try c.encodeIfPresent(lyrics, forKey: .lyrics)
+        try c.encodeIfPresent(lyricsURL, forKey: .lyricsURL)
+        try c.encode(lyricOptions, forKey: .lyricOptions)
+        try c.encodeIfPresent(subtitles, forKey: .subtitles)
+        try c.encodeIfPresent(subtitleURL, forKey: .subtitleURL)
+        try c.encodeIfPresent(duration, forKey: .duration)
+        try c.encodeIfPresent(artist, forKey: .artist)
+        try c.encodeIfPresent(album, forKey: .album)
+        try c.encodeIfPresent(seriesID, forKey: .seriesID)
+        try c.encodeIfPresent(episode, forKey: .episode)
+        try c.encodeIfPresent(episodeTotal, forKey: .episodeTotal)
     }
 }
 
@@ -459,11 +575,14 @@ struct SeriesSkipMarkers: Codable, Hashable, Sendable {
     }
 }
 
-/// Real-time cinema audio soundstage presets applied cleanly to video playback.
+/// Real-time cinema audio soundstage presets applied cleanly to video playback (AVPlayer 8ch Spatial DSP & VLCKit 10-band EQ).
 enum CinemaAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case standard
-    case dialogueBoost
+    case dolbyAtmos
+    case dolbyCinema
+    case wideSpatial
     case cinemaSurround
+    case dialogueBoost
     case actionBass
     case nightMode
 
@@ -478,18 +597,33 @@ enum CinemaAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .standard: return "Tiêu chuẩn"
-        case .dialogueBoost: return "Rõ thoại"
+        case .dolbyAtmos: return "Dolby Atmos"
+        case .dolbyCinema: return "Dolby Cinema"
+        case .wideSpatial: return "Không gian rộng"
         case .cinemaSurround: return "Rạp phim"
+        case .dialogueBoost: return "Rõ thoại"
         case .actionBass: return "Hành động"
         case .nightMode: return "Ban đêm"
+        }
+    }
+
+    var badge: String? {
+        switch self {
+        case .dolbyAtmos: return "ATMOS 3D"
+        case .dolbyCinema: return "DOLBY"
+        case .wideSpatial: return "SPATIAL"
+        default: return nil
         }
     }
 
     var symbol: String {
         switch self {
         case .standard: return "speaker.wave.2"
-        case .dialogueBoost: return "waveform.badge.mic"
+        case .dolbyAtmos: return "dot.radiowaves.left.and.right"
+        case .dolbyCinema: return "hifispeaker.2.fill"
+        case .wideSpatial: return "globe.asia.australia.fill"
         case .cinemaSurround: return "theatermasks.fill"
+        case .dialogueBoost: return "waveform.badge.mic"
         case .actionBass: return "flame.fill"
         case .nightMode: return "moon.stars.fill"
         }
@@ -498,12 +632,202 @@ enum CinemaAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var detail: String {
         switch self {
         case .standard: return "Âm thanh nguyên bản cân bằng theo bản phối gốc của phim."
-        case .dialogueBoost: return "Đẩy rõ dải giọng nói 1–4 kHz, giảm ù nền để nghe rõ lời nhân vật."
-        case .cinemaSurround: return "Âm trường rạp ấm sâu: tăng trầm 90 Hz và độ thoáng dải cao."
-        case .actionBass: return "Tăng lực dải siêu trầm cho cảnh hành động, cháy nổ giàu uy lực."
-        case .nightMode: return "Nén đỉnh tiếng nổ lớn và nâng thoại nhỏ để xem ban đêm êm tai."
+        case .dolbyAtmos: return "Mô phỏng không gian 3D Dolby Atmos: mở rộng âm trường M/S + tầng chiều cao thoáng rộng, giữ thoại rõ nét ở tâm."
+        case .dolbyCinema: return "Đường cong chuẩn rạp Dolby Cinema: bass sâu ấm, thoại đầy đặn và dải cao mượt chuẩn phòng chiếu."
+        case .wideSpatial: return "Không gian vòm cực rộng đa phản xạ sớm (Early Reflections) cho cảm giác sân khấu 3D bao quanh tai."
+        case .cinemaSurround: return "Âm trường rạp ấm sâu: tăng trầm 90 Hz, mở rộng kênh vòm nhẹ và độ thoáng dải cao."
+        case .dialogueBoost: return "Đẩy rõ dải giọng nói 1–4 kHz, giảm ù nền để nghe rõ từng lời nhân vật."
+        case .actionBass: return "Tăng lực dải siêu trầm IMAX cho cảnh hành động, cháy nổ giàu uy lực."
+        case .nightMode: return "Nén đỉnh tiếng nổ lớn (DRC) và nâng thoại nhỏ để xem ban đêm êm tai."
         }
     }
+
+    var prefersMultichannelSpatial: Bool {
+        switch self {
+        case .dolbyAtmos, .dolbyCinema, .wideSpatial, .cinemaSurround:
+            return true
+        case .standard, .dialogueBoost, .actionBass, .nightMode:
+            return false
+        }
+    }
+
+    /// 10-band EQ curve (60, 170, 310, 600, 1k, 3k, 6k, 12k, 14k, 16k Hz) for VLCKit/FFmpeg fallback playback.
+    var vlcTenBandEQ: [Float] {
+        switch self {
+        case .standard:       return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        case .dolbyAtmos:     return [4.2, 2.8, 0.8, -0.5, 1.2, 2.4, 2.6, 3.8, 4.0, 3.2]
+        case .dolbyCinema:    return [3.8, 3.0, 1.5, 0.5, 1.4, 2.0, 1.8, 2.4, 2.0, 1.5]
+        case .wideSpatial:    return [2.2, 1.2, 0.0, -0.6, 0.8, 1.8, 2.8, 3.6, 4.2, 3.5]
+        case .cinemaSurround: return [3.5, 2.5, 1.0, 0.0, 0.8, 1.4, 1.8, 2.8, 2.5, 2.0]
+        case .dialogueBoost:  return [-4.0, -2.5, -0.5, 1.5, 3.8, 5.2, 3.5, 1.5, 0.5, 0.0]
+        case .actionBass:     return [6.0, 4.8, 2.2, 0.0, 0.5, 1.5, 1.8, 2.2, 1.5, 1.0]
+        case .nightMode:      return [-5.0, -3.5, -1.0, 1.5, 3.2, 4.0, 2.2, -1.0, -2.0, -2.5]
+        }
+    }
+}
+
+/// Customizable color grading preset that can be created, saved, and attached globally or per-movie/series.
+struct CinemaColorPreset: Codable, Hashable, Sendable, Identifiable {
+    var id: String
+    var name: String
+    var symbol: String
+    var isBuiltIn: Bool
+    var brightness: Double     // -0.35 ... +0.35 (neutral: 0.0)
+    var contrast: Double       //  0.55 ...  1.65 (neutral: 1.0)
+    var saturation: Double     //  0.00 ...  2.00 (neutral: 1.0)
+    var warmth: Double         // -1.00 ... +1.00 (cool blue ↔ golden warm, neutral: 0.0)
+    var hueShift: Double       // -45.0 ... +45.0 degrees (neutral: 0.0)
+    var vignette: Double       //  0.00 ...  0.65 (neutral: 0.0)
+    var tintHex: String?       // optional artistic color cast hex (e.g. "#FF9E44")
+    var tintStrength: Double   //  0.00 ...  0.35 (neutral: 0.0)
+
+    init(
+        id: String = "custom.\(UUID().uuidString)",
+        name: String,
+        symbol: String = "slider.horizontal.3",
+        isBuiltIn: Bool = false,
+        brightness: Double = 0.0,
+        contrast: Double = 1.0,
+        saturation: Double = 1.0,
+        warmth: Double = 0.0,
+        hueShift: Double = 0.0,
+        vignette: Double = 0.0,
+        tintHex: String? = nil,
+        tintStrength: Double = 0.0
+    ) {
+        self.id = id
+        self.name = name
+        self.symbol = symbol
+        self.isBuiltIn = isBuiltIn
+        self.brightness = min(max(brightness, -0.35), 0.35)
+        self.contrast = min(max(contrast, 0.55), 1.65)
+        self.saturation = min(max(saturation, 0.0), 2.0)
+        self.warmth = min(max(warmth, -1.0), 1.0)
+        self.hueShift = min(max(hueShift, -45.0), 45.0)
+        self.vignette = min(max(vignette, 0.0), 0.65)
+        self.tintHex = tintHex
+        self.tintStrength = min(max(tintStrength, 0.0), 0.35)
+    }
+
+    var isNeutral: Bool {
+        abs(brightness) < 0.005
+            && abs(contrast - 1.0) < 0.005
+            && abs(saturation - 1.0) < 0.005
+            && abs(warmth) < 0.01
+            && abs(hueShift) < 0.2
+            && vignette < 0.01
+            && (tintHex == nil || tintStrength < 0.005)
+    }
+
+    var previewHexes: [String] {
+        if let hex = tintHex, tintStrength > 0.02 {
+            return [hex, warmth >= 0 ? "#F59E0B" : "#38BDF8"]
+        }
+        if saturation < 0.15 { return ["#E2E8F0", "#334155"] }
+        if warmth > 0.2 { return ["#F59E0B", "#EA580C"] }
+        if warmth < -0.2 { return ["#38BDF8", "#1E3A8A"] }
+        if saturation > 1.2 { return ["#EC4899", "#6366F1"] }
+        return ["#94A3B8", "#475569"]
+    }
+
+    static let originalID = "builtin.original"
+
+    static let builtInPresets: [CinemaColorPreset] = [
+        CinemaColorPreset(
+            id: originalID,
+            name: "Gốc",
+            symbol: "circle.lefthalf.filled",
+            isBuiltIn: true
+        ),
+        CinemaColorPreset(
+            id: "builtin.kodak",
+            name: "Phim nhựa Kodak",
+            symbol: "film.fill",
+            isBuiltIn: true,
+            brightness: 0.02,
+            contrast: 1.14,
+            saturation: 1.12,
+            warmth: 0.36,
+            hueShift: 2,
+            vignette: 0.22,
+            tintHex: "#F59E0B",
+            tintStrength: 0.09
+        ),
+        CinemaColorPreset(
+            id: "builtin.hdrVivid",
+            name: "HDR Sống động",
+            symbol: "sun.max.fill",
+            isBuiltIn: true,
+            brightness: 0.03,
+            contrast: 1.22,
+            saturation: 1.28,
+            warmth: 0.06,
+            vignette: 0.08
+        ),
+        CinemaColorPreset(
+            id: "builtin.anime",
+            name: "Anime Rực rỡ",
+            symbol: "sparkles",
+            isBuiltIn: true,
+            brightness: 0.03,
+            contrast: 1.12,
+            saturation: 1.36,
+            warmth: -0.06,
+            tintHex: "#60A5FA",
+            tintStrength: 0.05
+        ),
+        CinemaColorPreset(
+            id: "builtin.cyberpunk",
+            name: "Cyberpunk Neon",
+            symbol: "bolt.fill",
+            isBuiltIn: true,
+            brightness: -0.02,
+            contrast: 1.26,
+            saturation: 1.34,
+            warmth: -0.32,
+            hueShift: -8,
+            vignette: 0.28,
+            tintHex: "#A855F7",
+            tintStrength: 0.14
+        ),
+        CinemaColorPreset(
+            id: "builtin.nordic",
+            name: "Tuyết lạnh Nordic",
+            symbol: "snowflake",
+            isBuiltIn: true,
+            brightness: 0.01,
+            contrast: 1.12,
+            saturation: 0.88,
+            warmth: -0.48,
+            vignette: 0.18,
+            tintHex: "#38BDF8",
+            tintStrength: 0.11
+        ),
+        CinemaColorPreset(
+            id: "builtin.sunset",
+            name: "Hoàng hôn Ánh kim",
+            symbol: "sunset.fill",
+            isBuiltIn: true,
+            brightness: 0.02,
+            contrast: 1.10,
+            saturation: 1.18,
+            warmth: 0.55,
+            vignette: 0.16,
+            tintHex: "#FB923C",
+            tintStrength: 0.12
+        ),
+        CinemaColorPreset(
+            id: "builtin.noir",
+            name: "Cổ điển Noir",
+            symbol: "camera.filters",
+            isBuiltIn: true,
+            brightness: -0.02,
+            contrast: 1.34,
+            saturation: 0.0,
+            warmth: 0.0,
+            vignette: 0.40
+        )
+    ]
 }
 
 struct PhoneticRule: Codable, Hashable, Sendable, Identifiable {

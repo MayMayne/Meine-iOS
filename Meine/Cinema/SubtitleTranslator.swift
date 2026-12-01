@@ -236,13 +236,16 @@ enum SubtitleBatchPlanner {
 
 enum SubtitleContextMemory {
     /// Builds a 4-layer cinema-specific StoryAIContext keeping film genre, world synopsis,
-    /// character pronoun glossary, and screen-subtitle conciseness locked across all batches.
+    /// character pronoun glossary, and user-defined negative error rules locked across all batches.
     static func buildStoryContext(
         movieTitle: String,
         genre: FilmGenreLibrary.Template,
         synopsis: String,
         glossaryEntries: [GlossaryEntry],
-        targetLanguage: LyricTranslationLanguage
+        targetLanguage: LyricTranslationLanguage,
+        pronounRules: String? = nil,
+        customPrompt: String? = nil,
+        negativeRules: [String]? = nil
     ) -> StoryAIContext {
         let cleanTitle = movieTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSynopsis = synopsis.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -251,23 +254,31 @@ enum SubtitleContextMemory {
             combinedSynopsis = combinedSynopsis.isEmpty ? cleanSynopsis : "\(combinedSynopsis)\n\(cleanSynopsis)"
         }
 
+        let extraCustom = (customPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let subtitleDirective = """
         ĐỊNH DẠNG PHỤ ĐỀ PHIM (\(targetLanguage.title)):
         - Mỗi mục [i] là MỘT câu phụ đề xuất hiện ngắn trên màn hình video; dịch ngắn gọn, tự nhiên như lời thoại phim chuyên nghiệp (tối đa 1-2 dòng).
         - Nếu một câu gốc bị ngắt đôi sang câu [i+1] kế tiếp, nối ý tự nhiên theo đúng mạch thoại nhưng vẫn giữ riêng từng thẻ [i] và [i+1] đúng thứ tự để khớp timecode.
         - Giữ nguyên nhịp cảm xúc, dấu '- ' nếu có 2 người thoại trong cùng thẻ.
-        \(genre.customPrompt)
+        \(genre.customPrompt)\(extraCustom.isEmpty ? "" : "\n\(extraCustom)")
         """
+
+        let cleanPronouns = (pronounRules ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePronouns = cleanPronouns.isEmpty ? genre.pronounRules : cleanPronouns
+        let cleanNegatives = (negativeRules ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let effectiveNegatives = cleanNegatives.isEmpty ? genre.negative : cleanNegatives
 
         return StoryAIContext(
             storyID: "cinema:\(cleanTitle)",
             glossary: [:],
             glossaryEntries: glossaryEntries,
             genrePrompt: genre.genrePrompt,
-            pronounRules: genre.pronounRules,
+            pronounRules: effectivePronouns,
             storySynopsis: combinedSynopsis,
             customPrompt: subtitleDirective,
-            negative: genre.negative
+            negative: effectiveNegatives
         )
     }
 
@@ -336,6 +347,47 @@ enum SubtitleContextMemory {
     }
 }
 
+// MARK: - Live Batch Error Record & Shared Per-Series Profile (Bảng tên & Bảng lỗi xuyên tập)
+
+struct SubtitleTranslationErrorEntry: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var batchIndex: Int
+    var timeRange: String
+    var cueCount: Int
+    var reason: String
+    var timestamp: Date
+    var cueIDs: [Int]
+
+    init(
+        id: String = UUID().uuidString,
+        batchIndex: Int,
+        timeRange: String,
+        cueCount: Int,
+        reason: String,
+        timestamp: Date = Date(),
+        cueIDs: [Int]
+    ) {
+        self.id = id
+        self.batchIndex = batchIndex
+        self.timeRange = timeRange
+        self.cueCount = cueCount
+        self.reason = reason
+        self.timestamp = timestamp
+        self.cueIDs = cueIDs
+    }
+}
+
+struct SubtitleSeriesProfile: Codable, Equatable, Sendable {
+    var seriesKey: String
+    var genreID: String
+    var synopsis: String
+    var pronounRules: String
+    var customPrompt: String
+    var glossaryEntries: [GlossaryEntry]
+    var negativeRules: [String]
+    var updatedAt: Date
+}
+
 // MARK: - Atomic Disk Checkpoint Store (Survives App Kill, Session Cut & Rate Limits)
 
 struct SubtitleTranslationCheckpoint: Codable, Equatable, Sendable {
@@ -344,9 +396,62 @@ struct SubtitleTranslationCheckpoint: Codable, Equatable, Sendable {
     var targetLanguage: LyricTranslationLanguage
     var genreID: String
     var synopsis: String
+    var pronounRules: String
+    var customPrompt: String
     var glossaryEntries: [GlossaryEntry]
+    var negativeRules: [String]
+    var errorLog: [SubtitleTranslationErrorEntry]
     var translatedByCueID: [Int: String]
     var updatedAt: Date
+
+    init(
+        mediaKey: String,
+        subtitleFingerprint: String,
+        targetLanguage: LyricTranslationLanguage,
+        genreID: String,
+        synopsis: String,
+        pronounRules: String = "",
+        customPrompt: String = "",
+        glossaryEntries: [GlossaryEntry],
+        negativeRules: [String] = [],
+        errorLog: [SubtitleTranslationErrorEntry] = [],
+        translatedByCueID: [Int: String],
+        updatedAt: Date
+    ) {
+        self.mediaKey = mediaKey
+        self.subtitleFingerprint = subtitleFingerprint
+        self.targetLanguage = targetLanguage
+        self.genreID = genreID
+        self.synopsis = synopsis
+        self.pronounRules = pronounRules
+        self.customPrompt = customPrompt
+        self.glossaryEntries = glossaryEntries
+        self.negativeRules = negativeRules
+        self.errorLog = errorLog
+        self.translatedByCueID = translatedByCueID
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mediaKey, subtitleFingerprint, targetLanguage, genreID, synopsis, pronounRules, customPrompt
+        case glossaryEntries, negativeRules, errorLog, translatedByCueID, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mediaKey = try c.decode(String.self, forKey: .mediaKey)
+        subtitleFingerprint = try c.decode(String.self, forKey: .subtitleFingerprint)
+        targetLanguage = try c.decode(LyricTranslationLanguage.self, forKey: .targetLanguage)
+        genreID = try c.decodeIfPresent(String.self, forKey: .genreID) ?? FilmGenreLibrary.defaultTemplate.id
+        synopsis = try c.decodeIfPresent(String.self, forKey: .synopsis) ?? ""
+        pronounRules = try c.decodeIfPresent(String.self, forKey: .pronounRules) ?? ""
+        customPrompt = try c.decodeIfPresent(String.self, forKey: .customPrompt) ?? ""
+        glossaryEntries = try c.decodeIfPresent([GlossaryEntry].self, forKey: .glossaryEntries) ?? []
+        negativeRules = try c.decodeIfPresent([String].self, forKey: .negativeRules) ?? []
+        errorLog = try c.decodeIfPresent([SubtitleTranslationErrorEntry].self, forKey: .errorLog) ?? []
+        translatedByCueID = try c.decodeIfPresent([Int: String].self, forKey: .translatedByCueID) ?? [:]
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
 }
 
 final class SubtitleTranslationStore: @unchecked Sendable {
@@ -373,9 +478,18 @@ final class SubtitleTranslationStore: @unchecked Sendable {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    static func seriesProfileKey(seriesKey: String) -> String {
+        let digest = SHA256.hash(data: Data("series-profile|\(seriesKey)".utf8))
+        return "series_" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     private func fileURL(mediaKey: String, subtitleFingerprint: String, targetLanguage: LyricTranslationLanguage) -> URL {
         let key = Self.storageKey(mediaKey: mediaKey, subtitleFingerprint: subtitleFingerprint, targetLanguage: targetLanguage)
         return directory.appendingPathComponent("\(key).json")
+    }
+
+    private func seriesProfileURL(seriesKey: String) -> URL {
+        directory.appendingPathComponent("\(Self.seriesProfileKey(seriesKey: seriesKey)).json")
     }
 
     func load(mediaKey: String, subtitleFingerprint: String, targetLanguage: LyricTranslationLanguage) -> SubtitleTranslationCheckpoint? {
@@ -392,6 +506,21 @@ final class SubtitleTranslationStore: @unchecked Sendable {
             targetLanguage: checkpoint.targetLanguage
         )
         guard let data = try? JSONEncoder().encode(checkpoint) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    func loadSeriesProfile(seriesKey: String) -> SubtitleSeriesProfile? {
+        guard !seriesKey.isEmpty else { return nil }
+        let url = seriesProfileURL(seriesKey: seriesKey)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(SubtitleSeriesProfile.self, from: data)
+    }
+
+    func saveSeriesProfile(_ profile: SubtitleSeriesProfile) {
+        guard !profile.seriesKey.isEmpty else { return }
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = seriesProfileURL(seriesKey: profile.seriesKey)
+        guard let data = try? JSONEncoder().encode(profile) else { return }
         try? data.write(to: url, options: .atomic)
     }
 
@@ -475,7 +604,11 @@ final class MovieSubtitleTranslator {
     var targetLanguage: LyricTranslationLanguage = .vi
     var selectedGenreID: String = FilmGenreLibrary.defaultTemplate.id
     var synopsis: String = ""
+    var pronounRules: String = FilmGenreLibrary.defaultTemplate.pronounRules
+    var customPrompt: String = ""
     var glossaryEntries: [GlossaryEntry] = []
+    var negativeRules: [String] = FilmGenreLibrary.defaultTemplate.negative
+    var errorLog: [SubtitleTranslationErrorEntry] = []
 
     var isTranslating = false
     var currentBatchIndex = 0
@@ -487,6 +620,7 @@ final class MovieSubtitleTranslator {
     private let store: SubtitleTranslationStore
     private let client: AIGatewayClient
     private var mediaKey: String = ""
+    private var seriesKey: String = ""
     private var movieTitle: String = ""
     private var subtitleFingerprint: String = ""
     private var activeTask: Task<Void, Never>?
@@ -515,14 +649,19 @@ final class MovieSubtitleTranslator {
         totalCueCount > 0 && translatedByCueID.count >= totalCueCount
     }
 
-    /// Binds to a movie + subtitle track and immediately restores any previously saved checkpoint from disk.
-    func bind(mediaKey: String, movieTitle: String, cues: [SubtitleCue]) {
+    /// Binds to a movie + subtitle track and immediately restores any previously saved checkpoint
+    /// and shared per-series Bảng tên / Bảng lỗi profile from disk.
+    func bind(mediaKey: String, seriesKey: String? = nil, movieTitle: String, cues: [SubtitleCue]) {
         let newFP = SubtitleBatchPlanner.fingerprint(for: cues)
-        let sameBinding = (self.mediaKey == mediaKey && self.subtitleFingerprint == newFP && self.totalCueCount == cues.count)
+        let resolvedSeries = (seriesKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? seriesKey!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : mediaKey
+        let sameBinding = (self.mediaKey == mediaKey && self.seriesKey == resolvedSeries && self.subtitleFingerprint == newFP && self.totalCueCount == cues.count)
         if sameBinding { return }
 
         pause()
         self.mediaKey = mediaKey
+        self.seriesKey = resolvedSeries
         self.movieTitle = movieTitle
         self.subtitleFingerprint = newFP
         self.totalCueCount = cues.count
@@ -543,6 +682,19 @@ final class MovieSubtitleTranslator {
         restoreCheckpoint(validCueIDs: Set(cues.map(\.id)))
     }
 
+    func selectGenre(_ genreID: String, replaceDefaults: Bool = false) {
+        let prevDefault = selectedGenre
+        selectedGenreID = genreID
+        let next = selectedGenre
+        if replaceDefaults || pronounRules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pronounRules == prevDefault.pronounRules {
+            pronounRules = next.pronounRules
+        }
+        if replaceDefaults || negativeRules.isEmpty || negativeRules == prevDefault.negative {
+            negativeRules = next.negative
+        }
+        persistCheckpoint()
+    }
+
     func addGlossaryEntry(original: String, translated: String, pronoun: String) {
         let o = original.trimmingCharacters(in: .whitespacesAndNewlines)
         let t = translated.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -556,8 +708,84 @@ final class MovieSubtitleTranslator {
         persistCheckpoint()
     }
 
+    /// Parses bulk cast/name lines (`Original = Translated | Pronoun`, `Original -> Translated`, or tab/colon-separated).
+    @discardableResult
+    func importGlossaryBulk(_ rawText: String) -> Int {
+        var added = 0
+        for rawLine in rawText.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            var mainPart = line
+            var pronoun = ""
+            if let pipe = line.firstIndex(of: "|") {
+                mainPart = String(line[..<pipe]).trimmingCharacters(in: .whitespaces)
+                pronoun = String(line[line.index(after: pipe)...]).trimmingCharacters(in: .whitespaces)
+            }
+            let pair: (String, String)? = {
+                for sep in ["->", "=>", "→", "=", "\t", ":"] {
+                    if let range = mainPart.range(of: sep) {
+                        let left = String(mainPart[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                        let right = String(mainPart[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                        if !left.isEmpty && !right.isEmpty { return (left, right) }
+                    }
+                }
+                return nil
+            }()
+            if let (orig, trans) = pair {
+                if let idx = glossaryEntries.firstIndex(where: { $0.original.caseInsensitiveCompare(orig) == .orderedSame }) {
+                    glossaryEntries[idx] = GlossaryEntry(original: orig, translated: trans, pronoun: pronoun)
+                } else {
+                    glossaryEntries.append(GlossaryEntry(original: orig, translated: trans, pronoun: pronoun))
+                }
+                added += 1
+            }
+        }
+        if added > 0 { persistCheckpoint() }
+        return added
+    }
+
     func removeGlossaryEntry(_ entry: GlossaryEntry) {
         glossaryEntries.removeAll { $0.id == entry.id }
+        persistCheckpoint()
+    }
+
+    func addNegativeRule(_ raw: String) {
+        let items = raw
+            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !items.isEmpty else { return }
+        for item in items {
+            if !negativeRules.contains(where: { $0.caseInsensitiveCompare(item) == .orderedSame }) {
+                negativeRules.append(item)
+            }
+        }
+        persistCheckpoint()
+    }
+
+    func removeNegativeRule(_ rule: String) {
+        negativeRules.removeAll { $0 == rule }
+        persistCheckpoint()
+    }
+
+    func setNegativeRulesFromCSV(_ csv: String) {
+        let parsed = csv
+            .split(whereSeparator: { $0 == "," || $0 == "\n" })
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var seen = Set<String>()
+        negativeRules = parsed.filter { seen.insert($0.lowercased()).inserted }
+        persistCheckpoint()
+    }
+
+    func resetNegativeRulesToGenre() {
+        negativeRules = selectedGenre.negative
+        persistCheckpoint()
+    }
+
+    func clearErrorLog() {
+        errorLog.removeAll()
+        lastError = nil
         persistCheckpoint()
     }
 
@@ -620,6 +848,7 @@ final class MovieSubtitleTranslator {
             maxChars: maxCharsPerBatch
         )
         if batches.isEmpty {
+            errorLog.removeAll()
             statusMessage = "Đã dịch hoàn tất \(cues.count)/\(cues.count) câu phụ đề."
             lastError = nil
             return
@@ -661,6 +890,7 @@ final class MovieSubtitleTranslator {
     func clearSavedTranslations(cues: [SubtitleCue]) {
         pause()
         translatedByCueID = [:]
+        errorLog = []
         lastError = nil
         statusMessage = "Đã xóa bản dịch đã lưu."
         if !mediaKey.isEmpty, !subtitleFingerprint.isEmpty {
@@ -670,6 +900,29 @@ final class MovieSubtitleTranslator {
     }
 
     // MARK: - Internal Batch Pipeline
+
+    private func pruneResolvedErrors() {
+        errorLog.removeAll { entry in
+            !entry.cueIDs.isEmpty && entry.cueIDs.allSatisfy { translatedByCueID[$0]?.isEmpty == false }
+        }
+    }
+
+    private func recordBatchError(batchIndex: Int, batch: SubtitleBatch, reason: String) {
+        let startT = batch.cues.first.map { TimeCodes.format($0.start) } ?? "00:00"
+        let endT = batch.cues.last.map { TimeCodes.format($0.end) } ?? startT
+        let rangeText = startT == endT ? startT : "\(startT)–\(endT)"
+        let entry = SubtitleTranslationErrorEntry(
+            batchIndex: batchIndex,
+            timeRange: rangeText,
+            cueCount: batch.cues.count,
+            reason: reason,
+            cueIDs: batch.cues.map(\.id)
+        )
+        errorLog.insert(entry, at: 0)
+        if errorLog.count > 40 {
+            errorLog = Array(errorLog.prefix(40))
+        }
+    }
 
     private func runBatches(cues: [SubtitleCue], batches: [SubtitleBatch], config: AIGatewayConfig, generation: Int) async {
         defer {
@@ -686,7 +939,10 @@ final class MovieSubtitleTranslator {
             genre: selectedGenre,
             synopsis: synopsis,
             glossaryEntries: glossaryEntries,
-            targetLanguage: targetLanguage
+            targetLanguage: targetLanguage,
+            pronounRules: pronounRules,
+            customPrompt: customPrompt,
+            negativeRules: negativeRules
         )
 
         for (index, batch) in batches.enumerated() {
@@ -723,11 +979,9 @@ final class MovieSubtitleTranslator {
                         missingCues.append(cue)
                     }
                 }
-                // Checkpoint atomically right after primary batch lands!
+                pruneResolvedErrors()
                 persistCheckpoint()
 
-                // If the LLM skipped a couple of [i] tags inside a long batch, recover ONLY missing cues
-                // in tiny sub-batches (max 8 cues) WITHOUT repeating already-translated cues.
                 if !missingCues.isEmpty && generation == runGeneration && !Task.isCancelled {
                     try await recoverMissingCues(
                         allCues: cues,
@@ -737,6 +991,22 @@ final class MovieSubtitleTranslator {
                         generation: generation
                     )
                     guard generation == runGeneration, !Task.isCancelled else { return }
+                    let stillMissing = missingCues.filter { translatedByCueID[$0.id]?.isEmpty != false }
+                    if !stillMissing.isEmpty {
+                        let startT = stillMissing.first.map { TimeCodes.format($0.start) } ?? firstTime
+                        let endT = stillMissing.last.map { TimeCodes.format($0.end) } ?? startT
+                        errorLog.insert(
+                            SubtitleTranslationErrorEntry(
+                                batchIndex: index + 1,
+                                timeRange: "\(startT)–\(endT)",
+                                cueCount: stillMissing.count,
+                                reason: "AI bỏ sót \(stillMissing.count) câu sau khi thử bổ sung — chạm Dịch lại để điền đủ.",
+                                cueIDs: stillMissing.map(\.id)
+                            ),
+                            at: 0
+                        )
+                    }
+                    pruneResolvedErrors()
                     persistCheckpoint()
                 }
             } catch is CancellationError {
@@ -748,12 +1018,15 @@ final class MovieSubtitleTranslator {
                 guard generation == runGeneration, !Task.isCancelled else { return }
                 // STRICT ERROR TRANSPARENCY: halt immediately on 429 / 401 / 403 / unreachable host.
                 lastError = gwError.hudText
+                recordBatchError(batchIndex: index + 1, batch: batch, reason: gwError.hudText)
                 statusMessage = "Đã lưu \(translatedByCueID.count)/\(cues.count) câu — Chạm Tiếp tục sau khi xử lý API."
                 persistCheckpoint()
                 return
             } catch {
                 guard generation == runGeneration, !Task.isCancelled else { return }
-                lastError = "Lỗi kết nối khi dịch lô \(index + 1): \(error.localizedDescription)"
+                let msg = "Lỗi kết nối lô \(index + 1): \(error.localizedDescription)"
+                lastError = msg
+                recordBatchError(batchIndex: index + 1, batch: batch, reason: msg)
                 statusMessage = "Đã lưu \(translatedByCueID.count)/\(cues.count) câu — Chạm Tiếp tục để dịch tiếp."
                 persistCheckpoint()
                 return
@@ -761,6 +1034,7 @@ final class MovieSubtitleTranslator {
         }
 
         guard generation == runGeneration, !Task.isCancelled else { return }
+        pruneResolvedErrors()
         if translatedByCueID.count >= cues.count {
             statusMessage = "Hoàn tất dịch \(cues.count)/\(cues.count) câu phụ đề (\(targetLanguage.title))."
         } else {
@@ -807,21 +1081,57 @@ final class MovieSubtitleTranslator {
     }
 
     private func restoreCheckpoint(validCueIDs: Set<Int>) {
+        // Hydrate shared Series Profile first so Episode 2..N inherit Bảng tên & Bảng lỗi automatically!
+        if let profile = store.loadSeriesProfile(seriesKey: seriesKey) {
+            selectedGenreID = profile.genreID
+            synopsis = profile.synopsis
+            pronounRules = profile.pronounRules.isEmpty ? selectedGenre.pronounRules : profile.pronounRules
+            customPrompt = profile.customPrompt
+            glossaryEntries = profile.glossaryEntries
+            negativeRules = profile.negativeRules.isEmpty ? selectedGenre.negative : profile.negativeRules
+        } else {
+            selectedGenreID = FilmGenreLibrary.defaultTemplate.id
+            synopsis = ""
+            customPrompt = ""
+            glossaryEntries = []
+            pronounRules = selectedGenre.pronounRules
+            negativeRules = selectedGenre.negative
+        }
+
         guard !mediaKey.isEmpty, !subtitleFingerprint.isEmpty,
               let saved = store.load(mediaKey: mediaKey, subtitleFingerprint: subtitleFingerprint, targetLanguage: targetLanguage) else {
             translatedByCueID = [:]
+            errorLog = []
             return
         }
         selectedGenreID = saved.genreID
-        synopsis = saved.synopsis
-        glossaryEntries = saved.glossaryEntries
+        if !saved.synopsis.isEmpty { synopsis = saved.synopsis }
+        if !saved.pronounRules.isEmpty { pronounRules = saved.pronounRules }
+        if !saved.customPrompt.isEmpty { customPrompt = saved.customPrompt }
+        if !saved.glossaryEntries.isEmpty { glossaryEntries = saved.glossaryEntries }
+        if !saved.negativeRules.isEmpty { negativeRules = saved.negativeRules }
+        errorLog = saved.errorLog
         translatedByCueID = saved.translatedByCueID.filter { validCueIDs.contains($0.key) && !$0.value.isEmpty }
+        pruneResolvedErrors()
         if !translatedByCueID.isEmpty {
             statusMessage = "Đã khôi phục \(translatedByCueID.count)/\(totalCueCount) câu đã dịch từ bộ nhớ."
         }
     }
 
     private func persistCheckpoint() {
+        if !seriesKey.isEmpty {
+            let profile = SubtitleSeriesProfile(
+                seriesKey: seriesKey,
+                genreID: selectedGenreID,
+                synopsis: synopsis,
+                pronounRules: pronounRules,
+                customPrompt: customPrompt,
+                glossaryEntries: glossaryEntries,
+                negativeRules: negativeRules,
+                updatedAt: Date()
+            )
+            store.saveSeriesProfile(profile)
+        }
         guard !mediaKey.isEmpty, !subtitleFingerprint.isEmpty else { return }
         let cp = SubtitleTranslationCheckpoint(
             mediaKey: mediaKey,
@@ -829,7 +1139,11 @@ final class MovieSubtitleTranslator {
             targetLanguage: targetLanguage,
             genreID: selectedGenreID,
             synopsis: synopsis,
+            pronounRules: pronounRules,
+            customPrompt: customPrompt,
             glossaryEntries: glossaryEntries,
+            negativeRules: negativeRules,
+            errorLog: errorLog,
             translatedByCueID: translatedByCueID,
             updatedAt: Date()
         )

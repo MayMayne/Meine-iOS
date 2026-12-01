@@ -44,6 +44,63 @@ enum JSONValue: Codable, Sendable, Equatable {
         return nil
     }
 
+    var double: Double? {
+        switch self {
+        case .number(let v): return v
+        case .string(let s): return Double(s.trimmingCharacters(in: .whitespaces))
+        default: return nil
+        }
+    }
+
+    var int: Int? {
+        switch self {
+        case .number(let v):
+            guard v.isFinite else { return nil }
+            return Int(exactly: v.rounded())
+        case .string(let s): return Int(s.trimmingCharacters(in: .whitespaces))
+        default: return nil
+        }
+    }
+
+    var bool: Bool? {
+        switch self {
+        case .bool(let v): return v
+        case .string(let s):
+            let l = s.lowercased()
+            if l == "true" || l == "1" { return true }
+            if l == "false" || l == "0" { return false }
+            return nil
+        default: return nil
+        }
+    }
+
+    var array: [JSONValue]? {
+        if case .array(let arr) = self { return arr }
+        return nil
+    }
+
+    var object: [String: JSONValue]? {
+        if case .object(let obj) = self { return obj }
+        return nil
+    }
+
+    var stringified: String? {
+        switch self {
+        case .string(let s):
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        case .number(let v):
+            if v.isFinite, v.rounded() == v, let exact = Int64(exactly: v) {
+                return String(exact)
+            }
+            return String(v)
+        case .bool(let b):
+            return b ? "true" : "false"
+        case .null, .array, .object:
+            return nil
+        }
+    }
+
     subscript(key: String) -> JSONValue? {
         if case .object(let object) = self { return object[key] }
         return nil

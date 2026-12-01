@@ -81,6 +81,7 @@ struct AudioPlayerView: View {
     // Player Template, 2-Mode Lyrics & Custom Backdrop display
     @State private var playerTemplate: AudioPlayerTemplate = .appleMusic
     @State private var lyricsFull = false
+    @State private var isImmersiveFullScreen = false
     @State private var lyricViewStyle: LyricDisplayStyle = .standard
     @State private var showFullScreenExitHint = false
     @State private var fullScreenHintTask: Task<Void, Never>?
@@ -144,20 +145,29 @@ struct AudioPlayerView: View {
             let stageHeight = max(geo.size.height - 252, 260)
 
             ZStack {
-                if lyricsFull && lyricViewStyle == .fullScreenFlow {
-                    // MODE 2: Immersive Edge-to-Edge Full-Screen Continuous Lyrics — tap anywhere to return to player!
+                if lyricsFull && isImmersiveFullScreen {
+                    // MODE 2: Immersive Edge-to-Edge Full-Screen Lyrics — PRESERVES EXACT CHOSEN LYRIC EFFECT!
+                    let fsStyle = activeLyricEffect
                     ZStack(alignment: .bottom) {
-                        dynamicLyricsList(
-                            centered: true,
-                            fullScreenFlow: true,
-                            viewportHeight: max(geo.size.height - 16, 360)
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if fsStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
+                            centerSpotlightLyricsStage(fullScreen: true)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                                .onTapGesture { closeFullLyrics() }
+                        } else {
+                            dynamicLyricsList(
+                                centered: fsStyle.isCenteredStyle,
+                                fullScreenFlow: true,
+                                viewportHeight: max(geo.size.height - 16, 360),
+                                displayStyle: fsStyle
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
 
                         if showFullScreenExitHint {
-                            Text("Chạm màn hình để về trình phát nhạc")
+                            Text("\(fsStyle.title) · Chạm màn hình để về trình phát nhạc")
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(stageInk.opacity(0.86))
+                                .foregroundStyle(stageInk.opacity(0.88))
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
                                 .background(.ultraThinMaterial, in: Capsule())
@@ -171,11 +181,12 @@ struct AudioPlayerView: View {
                     .accessibilityAction(named: "Về trình phát nhạc") {
                         closeFullLyrics()
                     }
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
                 } else {
                     VStack(spacing: 0) {
                         if lyricsFull {
-                            // Interactive Kinetic Lyrics View (Cổ điển · Karaoke Quét · Sân khấu · Tạp chí · Song ngữ + 1-tap Full-Screen)
+                            // Interactive Kinetic Lyrics View (10 animated lyric effects + 1-tap Full-Screen preserving exact effect)
+                            let effectStyle = activeLyricEffect
                             lyricsPinnedHeaderBar
                                 .padding(.bottom, 4)
 
@@ -209,14 +220,14 @@ struct AudioPlayerView: View {
                                 .padding(.bottom, 6)
                             }
 
-                            if lyricViewStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
-                                centerSpotlightLyricsStage
+                            if effectStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
+                                centerSpotlightLyricsStage(fullScreen: false)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
                                 dynamicLyricsList(
-                                    centered: lyricViewStyle == .karaokeSweep,
+                                    centered: effectStyle.isCenteredStyle,
                                     fullScreenFlow: false,
-                                    displayStyle: lyricViewStyle
+                                    displayStyle: effectStyle
                                 )
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
@@ -230,6 +241,7 @@ struct AudioPlayerView: View {
                                 let leftW = max((geo.size.width - 72) * 0.48, 220)
                                 let leftH = max(geo.size.height - 196, 170)
                                 let compactLandscape = geo.size.height < 520
+                                let inlineStyle = activeLyricEffect
                                 HStack(spacing: 20) {
                                     VStack(spacing: compactLandscape ? 6 : 10) {
                                         if compactLandscape {
@@ -246,12 +258,11 @@ struct AudioPlayerView: View {
                                     Group {
                                         if showQueue {
                                             queuePanel
-                                        } else if lyricViewStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
-                                            centerSpotlightLyricsStage
+                                        } else if inlineStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
+                                            centerSpotlightLyricsStage(fullScreen: false)
                                         } else {
-                                            let inlineStyle: LyricDisplayStyle = (lyricViewStyle == .fullScreenFlow) ? .standard : lyricViewStyle
                                             dynamicLyricsList(
-                                                centered: inlineStyle == .karaokeSweep,
+                                                centered: inlineStyle.isCenteredStyle,
                                                 fullScreenFlow: false,
                                                 displayStyle: inlineStyle
                                             )
@@ -584,35 +595,57 @@ struct AudioPlayerView: View {
         return Array(list.prefix(3))
     }
 
+    /// Resolves the concrete kinetic/display effect without letting legacy `.fullScreenFlow` wipe the animation style.
+    private var activeLyricEffect: LyricDisplayStyle {
+        if lyricViewStyle == .fullScreenFlow {
+            return .karaokeSweep
+        }
+        return lyricViewStyle
+    }
+
     private func openLyrics(style: LyricDisplayStyle? = nil) {
-        let targetStyle = style ?? lyricViewStyle
+        let requested = style ?? lyricViewStyle
         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-            lyricViewStyle = targetStyle
+            if requested == .fullScreenFlow {
+                isImmersiveFullScreen = true
+            } else {
+                lyricViewStyle = requested
+                isImmersiveFullScreen = false
+            }
             lyricsFull = true
         }
-        if targetStyle == .fullScreenFlow {
+        if isImmersiveFullScreen {
             scheduleFullScreenExitHint()
         }
     }
 
+    private func enterImmersiveFullScreenLyrics() {
+        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+            isImmersiveFullScreen = true
+            lyricsFull = true
+        }
+        scheduleFullScreenExitHint()
+    }
+
     private func openFullLyrics() {
-        openLyrics(style: lyricViewStyle)
+        openLyrics(style: activeLyricEffect)
     }
 
     private func switchLyricStyle(to style: LyricDisplayStyle) {
         HapticTap.selection()
+        if style == .fullScreenFlow {
+            enterImmersiveFullScreenLyrics()
+            return
+        }
         app.audioLyricDisplayStyle = style
         app.persistSoon()
         withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.42, dampingFraction: 0.82)) {
             lyricViewStyle = style
+            isImmersiveFullScreen = false
             lyricsFull = true
         }
-        if style == .fullScreenFlow {
-            scheduleFullScreenExitHint()
-        } else {
-            fullScreenHintTask?.cancel()
-            showFullScreenExitHint = false
-        }
+        fullScreenHintTask?.cancel()
+        showFullScreenExitHint = false
     }
 
     private func scheduleFullScreenExitHint() {
@@ -632,6 +665,7 @@ struct AudioPlayerView: View {
         fullScreenHintTask?.cancel()
         showFullScreenExitHint = false
         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+            isImmersiveFullScreen = false
             lyricsFull = false
         }
     }
@@ -914,10 +948,10 @@ struct AudioPlayerView: View {
 
             Spacer(minLength: 4)
 
-            // 1-Tap Switch to Full-Screen Continuous Lyrics Flow (keeps user's preferred default intact)
+            // 1-Tap Immersive Full-Screen Lyrics (preserves the exact selected lyric animation effect!)
             Button {
                 HapticTap.selection()
-                openLyrics(style: .fullScreenFlow)
+                enterImmersiveFullScreenLyrics()
             } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                     .font(.caption.weight(.bold))
@@ -926,15 +960,15 @@ struct AudioPlayerView: View {
                     .background(.ultraThinMaterial, in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Xem lời toàn màn hình chạy xuyên suốt")
+            .accessibilityLabel("Xem lời toàn màn hình giữ nguyên hiệu ứng đang chọn")
 
             Menu {
-                Section("Kiểu hiển thị lời") {
-                    ForEach(LyricDisplayStyle.allCases) { style in
+                Section("Hiệu ứng chạy lời (\(LyricDisplayStyle.effectStyles.count))") {
+                    ForEach(LyricDisplayStyle.effectStyles) { style in
                         Button {
                             switchLyricStyle(to: style)
                         } label: {
-                            if lyricViewStyle == style {
+                            if activeLyricEffect == style {
                                 Label(style.title, systemImage: "checkmark")
                             } else {
                                 Label(style.title, systemImage: style.symbol)
@@ -1049,8 +1083,8 @@ struct AudioPlayerView: View {
     private var lyricStyleStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ForEach(LyricDisplayStyle.allCases) { style in
-                    let active = lyricViewStyle == style
+                ForEach(LyricDisplayStyle.effectStyles) { style in
+                    let active = activeLyricEffect == style
                     Button {
                         switchLyricStyle(to: style)
                     } label: {
@@ -1231,15 +1265,21 @@ struct AudioPlayerView: View {
                         Label("Mẫu phát · Nền động · Ảnh bìa", systemImage: "paintbrush.pointed")
                     }
                     Menu {
-                        ForEach(LyricDisplayStyle.allCases) { style in
+                        ForEach(LyricDisplayStyle.effectStyles) { style in
                             Button {
                                 switchLyricStyle(to: style)
                             } label: {
                                 Label(style.title, systemImage: style.symbol)
                             }
                         }
+                        Divider()
+                        Button {
+                            enterImmersiveFullScreenLyrics()
+                        } label: {
+                            Label("Toàn màn hình (\(activeLyricEffect.title))", systemImage: "arrow.up.left.and.arrow.down.right")
+                        }
                     } label: {
-                        Label("Mở lời · 6 kiểu chạy", systemImage: "text.quote")
+                        Label("Mở lời · \(LyricDisplayStyle.effectStyles.count) hiệu ứng", systemImage: "text.quote")
                     }
                     Button {
                         sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
@@ -1406,7 +1446,7 @@ struct AudioPlayerView: View {
                     case .vinyl:
                         VStack(spacing: 14) {
                             if showHalfLyrics && !lines.isEmpty {
-                                dynamicLyricsList(centered: true, fullScreenFlow: false)
+                                dynamicLyricsList(centered: activeLyricEffect.isCenteredStyle, fullScreenFlow: false, displayStyle: activeLyricEffect)
                                     .frame(maxHeight: min(210, max(120, availableHeight * 0.42)))
                             }
                             VinylTurntableStageView(
@@ -1740,7 +1780,7 @@ struct AudioPlayerView: View {
         return 3.8
     }
 
-    private var centerSpotlightLyricsStage: some View {
+    private func centerSpotlightLyricsStage(fullScreen: Bool) -> some View {
         let currentActive = activeLine
         let activeIdx = lines.firstIndex(where: { $0.id == currentActive })
         let prevLine: LyricLine? = activeIdx.flatMap { $0 > 0 ? lines[$0 - 1] : nil }
@@ -1748,18 +1788,22 @@ struct AudioPlayerView: View {
         let nextLine1: LyricLine? = activeIdx.flatMap { $0 + 1 < lines.count ? lines[$0 + 1] : nil }
         let nextLine2: LyricLine? = activeIdx.flatMap { $0 + 2 < lines.count ? lines[$0 + 2] : nil }
 
-        return VStack(spacing: 18) {
+        return VStack(spacing: fullScreen ? 24 : 18) {
             Spacer(minLength: 8)
 
-            // Previous Verse Echo (tap to jump back)
+            // Previous Verse Echo (tap to jump back or exit in full-screen)
             Group {
                 if let prev = prevLine {
                     Button {
-                        HapticTap.light()
-                        seekTrack(to: max(0, prev.time - lyricTimeOffset))
+                        if fullScreen {
+                            closeFullLyrics()
+                        } else {
+                            HapticTap.light()
+                            seekTrack(to: max(0, prev.time - lyricTimeOffset))
+                        }
                     } label: {
                         Text(prev.text)
-                            .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: 17 * lyricFontScale, fallbackDesign: .default).weight(.medium))
+                            .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: (fullScreen ? 20 : 17) * lyricFontScale, fallbackDesign: .default).weight(.medium))
                             .foregroundStyle(stageSecondaryInk.opacity(0.44))
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
@@ -1778,7 +1822,7 @@ struct AudioPlayerView: View {
                 if let active = activeObj {
                     let heroFont = CustomFontManager.resolvedFont(
                         choice: app.theme.lyricFontName,
-                        size: 30 * lyricFontScale,
+                        size: (fullScreen ? 34 : 30) * lyricFontScale,
                         fallbackDesign: .default
                     )
                     VStack(spacing: 12) {
@@ -1786,14 +1830,14 @@ struct AudioPlayerView: View {
 
                         if let trans = effectiveTranslation(for: active), !trans.isEmpty {
                             Text(trans)
-                                .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(14, 19 * lyricFontScale), fallbackDesign: .default).weight(.medium))
+                                .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(14, (fullScreen ? 21 : 19) * lyricFontScale), fallbackDesign: .default).weight(.medium))
                                 .foregroundStyle(lyricHighlightAccent.opacity(0.95))
                                 .multilineTextAlignment(.center)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 18)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, fullScreen ? 22 : 18)
                     .frame(maxWidth: .infinity)
                     .background(
                         RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -1839,15 +1883,19 @@ struct AudioPlayerView: View {
             }
             .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.44, dampingFraction: 0.82), value: currentActive)
 
-            // Upcoming 2 Lines Preview (tap to jump ahead)
+            // Upcoming 2 Lines Preview (tap to jump ahead or exit in full-screen)
             VStack(spacing: 10) {
                 if let next1 = nextLine1 {
                     Button {
-                        HapticTap.light()
-                        seekTrack(to: max(0, next1.time - lyricTimeOffset))
+                        if fullScreen {
+                            closeFullLyrics()
+                        } else {
+                            HapticTap.light()
+                            seekTrack(to: max(0, next1.time - lyricTimeOffset))
+                        }
                     } label: {
                         Text(next1.text)
-                            .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: 18 * lyricFontScale, fallbackDesign: .default).weight(.medium))
+                            .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: (fullScreen ? 21 : 18) * lyricFontScale, fallbackDesign: .default).weight(.medium))
                             .foregroundStyle(stageInk.opacity(0.52))
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
@@ -1859,11 +1907,15 @@ struct AudioPlayerView: View {
                 }
                 if let next2 = nextLine2 {
                     Button {
-                        HapticTap.light()
-                        seekTrack(to: max(0, next2.time - lyricTimeOffset))
+                        if fullScreen {
+                            closeFullLyrics()
+                        } else {
+                            HapticTap.light()
+                            seekTrack(to: max(0, next2.time - lyricTimeOffset))
+                        }
                     } label: {
                         Text(next2.text)
-                            .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: 15 * lyricFontScale, fallbackDesign: .default))
+                            .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: (fullScreen ? 17 : 15) * lyricFontScale, fallbackDesign: .default))
                             .foregroundStyle(stageSecondaryInk.opacity(0.32))
                             .multilineTextAlignment(.center)
                             .lineLimit(1)
@@ -1886,11 +1938,12 @@ struct AudioPlayerView: View {
         displayStyle: LyricDisplayStyle = .standard
     ) -> some View {
         let currentActive = activeLine
-        let effectiveCentered = centered || displayStyle == .karaokeSweep
+        let effectiveCentered = centered || displayStyle.isCenteredStyle
         let rowSpacing: CGFloat = {
             if fullScreenFlow { return 26 }
             if displayStyle == .bilingualFocus { return 16 }
             if displayStyle == .editorialWave { return 22 }
+            if displayStyle == .kineticFlip { return 24 }
             return lyricsFull ? 20 : 14
         }()
 
@@ -1998,7 +2051,8 @@ struct AudioPlayerView: View {
 
                         ForEach(lines) { line in
                             let isActive = lyricsAreSynced ? (line.id == currentActive) : true
-                            let distance = lyricsAreSynced ? abs(line.id - max(0, currentActive)) : 0
+                            let signedDistance = lyricsAreSynced ? (line.id - max(0, currentActive)) : 0
+                            let distance = abs(signedDistance)
                             let blurRadius: CGFloat = {
                                 if !lyricsAreSynced || isActive || displayStyle == .bilingualFocus { return 0 }
                                 let step: CGFloat = fullScreenFlow ? 1.1 : (displayStyle == .editorialWave ? 0.55 : 0.85)
@@ -2007,6 +2061,9 @@ struct AudioPlayerView: View {
                             let lineOpacity: Double = !lyricsAreSynced
                                 ? 0.92
                                 : (isActive ? 1.0 : max(fullScreenFlow ? 0.24 : 0.30, (displayStyle == .bilingualFocus ? 0.66 : 0.58) - Double(distance) * 0.11))
+                            let flipDegrees: Double = (displayStyle == .kineticFlip && lyricsAreSynced && !isActive && !reduceMotion)
+                                ? max(-48, min(48, Double(signedDistance) * -15.0))
+                                : 0.0
 
                             // Active line uses crisp 1.0 scale (NEVER > 1.0!) so text NEVER overflows or clips horizontally at screen edges!
                             lyricRowView(
@@ -2020,6 +2077,7 @@ struct AudioPlayerView: View {
                             .blur(radius: reduceMotion ? 0 : blurRadius)
                             .opacity(lineOpacity)
                             .scaleEffect((lyricsAreSynced && isActive) ? 1.0 : (displayStyle == .bilingualFocus ? 0.96 : 0.93), anchor: effectiveCentered ? .center : .leading)
+                            .rotation3DEffect(.degrees(flipDegrees), axis: (x: 1, y: 0, z: 0), perspective: 0.48)
                             .frame(maxWidth: .infinity, alignment: effectiveCentered ? .center : .leading)
                             .id(line.id)
                             .contentShape(Rectangle())
@@ -2080,7 +2138,7 @@ struct AudioPlayerView: View {
             ? (isActive ? 29 : 21)
             : (lyricsFull ? (isActive ? 26 : 20) : (isActive ? 19 : 15))
         let scaledSize = baseSize * lyricFontScale
-        let fallbackDesign: Font.Design = (displayStyle == .editorialWave) ? .serif : .default
+        let fallbackDesign: Font.Design = (displayStyle == .editorialWave) ? .serif : (displayStyle == .typewriterGlow ? .monospaced : .default)
         let font = CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: scaledSize, fallbackDesign: fallbackDesign)
         let translation = effectiveTranslation(for: line)
 
@@ -2104,6 +2162,115 @@ struct AudioPlayerView: View {
             }
             .multilineTextAlignment(.center)
             .padding(.vertical, isActive ? 4 : 0)
+
+        case .waveRipple:
+            VStack(alignment: .center, spacing: 7) {
+                if isActive {
+                    waveRippleText(line: line, font: font)
+                } else {
+                    Text(line.text)
+                        .font(font.weight(.medium))
+                        .foregroundStyle(stageInk.opacity(0.64))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let trans = translation, !trans.isEmpty {
+                    Text(trans)
+                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .medium : .regular))
+                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.72))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .padding(.vertical, isActive ? 6 : 0)
+
+        case .typewriterGlow:
+            VStack(alignment: .center, spacing: 7) {
+                if isActive {
+                    typewriterGlowText(line: line, font: font)
+                } else {
+                    Text(line.text)
+                        .font(font.weight(.medium))
+                        .foregroundStyle(stageInk.opacity(0.58))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let trans = translation, !trans.isEmpty {
+                    Text(trans)
+                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .medium : .regular))
+                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.70))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .padding(.vertical, isActive ? 5 : 0)
+
+        case .cometSweep:
+            VStack(alignment: .center, spacing: 8) {
+                if isActive {
+                    cometSweepText(line: line, font: font)
+                } else {
+                    Text(line.text)
+                        .font(font.weight(.medium))
+                        .foregroundStyle(stageInk.opacity(0.62))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let trans = translation, !trans.isEmpty {
+                    Text(trans)
+                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .medium : .regular))
+                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.70))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .padding(.vertical, isActive ? 5 : 0)
+
+        case .kineticFlip:
+            VStack(alignment: .center, spacing: 7) {
+                if isActive {
+                    karaokeSweepText(line: line, font: font, centered: true, showGlowBar: false)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(stageInk.opacity(0.09))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .strokeBorder(lyricHighlightAccent.opacity(0.32), lineWidth: 0.9)
+                                )
+                        )
+                } else {
+                    Text(line.text)
+                        .font(font.weight(.semibold))
+                        .foregroundStyle(stageInk.opacity(0.66))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let trans = translation, !trans.isEmpty {
+                    Text(trans)
+                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .semibold : .regular))
+                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.72))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .multilineTextAlignment(.center)
+
+        case .liquidPulse:
+            VStack(alignment: .center, spacing: 8) {
+                if isActive {
+                    liquidPulseText(line: line, font: font)
+                } else {
+                    Text(line.text)
+                        .font(font.weight(.medium))
+                        .foregroundStyle(stageInk.opacity(0.62))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let trans = translation, !trans.isEmpty {
+                    Text(trans)
+                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .medium : .regular))
+                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.70))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .padding(.vertical, isActive ? 5 : 0)
 
         case .editorialWave:
             HStack(alignment: .top, spacing: 12) {
@@ -2173,7 +2340,7 @@ struct AudioPlayerView: View {
                         .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(13, scaledSize * 0.72), fallbackDesign: .default).weight(isActive ? .semibold : .regular))
                         .foregroundStyle(isActive ? lyricHighlightAccent : stageSecondaryInk.opacity(0.84))
                         .fixedSize(horizontal: false, vertical: true)
-                } else if isActive && lyricsFull {
+                } else if isActive && lyricsFull && !fullScreenFlow {
                     Text("Chạm \"Dịch AI\" bên dưới để hiện song ngữ \(app.lyricTranslationLanguage.title)")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(stageSecondaryInk.opacity(0.72))
@@ -2213,6 +2380,198 @@ struct AudioPlayerView: View {
                 }
             }
             .multilineTextAlignment(centered ? .center : .leading)
+        }
+    }
+
+    // MARK: - 5 Animated Kinetic Lyric Effects (Zero Horizontal Clip, Full-Screen & Inline Identical!)
+
+    /// 1. Wave Ripple ("Sóng chữ"): multi-line wrapping Text where each word rides a smooth audio-synced sine crest.
+    @ViewBuilder
+    private func waveRippleText(line: LyricLine, font: Font) -> some View {
+        let duration = lineDuration(for: line)
+        let accent = lyricHighlightAccent
+        let pauseTimeline = !engine.playing || scrubPreview != nil || reduceMotion
+        let tokens: [String] = {
+            if !line.words.isEmpty {
+                return line.words.enumerated().map { idx, w in
+                    idx + 1 < line.words.count ? w.displaySegment : w.text
+                }
+            }
+            let parts = line.text.split(separator: " ").map(String.init)
+            return parts.enumerated().map { idx, w in idx + 1 < parts.count ? "\(w) " : w }
+        }()
+
+        TimelineView(.animation(paused: pauseTimeline)) { ctx in
+            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
+            let progress = reduceMotion ? 1.0 : min(max((liveNow - line.time) / duration, 0.0), 1.0)
+            let crestPos = progress * Double(max(1, tokens.count))
+
+            let composed: Text = tokens.enumerated().reduce(Text("")) { acc, pair in
+                let idx = pair.offset
+                let token = pair.element
+                let dist = abs(Double(idx) + 0.5 - crestPos)
+                let wave = reduceMotion ? 0.0 : max(0.0, cos(min(dist * 1.15, .pi / 2.0)))
+                let passed = Double(idx) < crestPos
+                let offset = CGFloat(wave * 5.2)
+                let color: Color = wave > 0.45 ? accent : (passed ? stageInk : stageInk.opacity(0.38))
+                return acc + Text(token)
+                    .font(font.weight(passed || wave > 0.35 ? .bold : .medium))
+                    .foregroundColor(color)
+                    .baselineOffset(offset)
+            }
+
+            composed
+                .fixedSize(horizontal: false, vertical: true)
+                .shadow(color: accent.opacity(0.28), radius: 8, y: 1)
+        }
+    }
+
+    /// 2. Typewriter Neon ("Đánh máy Neon"): progressive character reveal synced to timing with pulsing neon cursor & zero layout jump.
+    @ViewBuilder
+    private func typewriterGlowText(line: LyricLine, font: Font) -> some View {
+        let duration = lineDuration(for: line)
+        let accent = lyricHighlightAccent
+        let pauseTimeline = !engine.playing || scrubPreview != nil || reduceMotion
+        let chars = Array(line.text)
+
+        TimelineView(.animation(paused: pauseTimeline)) { ctx in
+            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
+            let progress = reduceMotion ? 1.0 : min(max((liveNow - line.time) / max(0.35, duration * 0.92), 0.0), 1.0)
+            let revealedCount = max(1, min(chars.count, Int((Double(chars.count) * progress).rounded(.up))))
+            let shown = String(chars.prefix(revealedCount))
+            let hidden = String(chars.dropFirst(revealedCount))
+            let blink = (Int(ctx.date.timeIntervalSinceReferenceDate * 3.0) % 2) == 0
+
+            let composed: Text = Text(shown)
+                .font(font.weight(.bold))
+                .foregroundColor(stageInk)
+            + (revealedCount < chars.count && !reduceMotion
+               ? Text("▍").font(font.weight(.bold)).foregroundColor(blink ? accent : accent.opacity(0.25))
+               : Text(""))
+            + Text(hidden)
+                .font(font.weight(.medium))
+                .foregroundColor(stageInk.opacity(0.20))
+
+            composed
+                .fixedSize(horizontal: false, vertical: true)
+                .shadow(color: accent.opacity(0.42), radius: 10, y: 0)
+        }
+    }
+
+    /// 3. Comet Sweep ("Sao băng"): luminous comet light beam glides horizontally across the active sentence with a glowing tail.
+    @ViewBuilder
+    private func cometSweepText(line: LyricLine, font: Font) -> some View {
+        let duration = lineDuration(for: line)
+        let accent = lyricHighlightAccent
+        let pauseTimeline = !engine.playing || scrubPreview != nil || reduceMotion
+
+        TimelineView(.animation(paused: pauseTimeline)) { ctx in
+            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
+            let progress = reduceMotion ? 1.0 : min(max((liveNow - line.time) / duration, 0.0), 1.0)
+
+            VStack(spacing: 8) {
+                if reduceMotion {
+                    Text(line.text)
+                        .font(font.weight(.bold))
+                        .foregroundStyle(stageInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .shadow(color: accent.opacity(0.38), radius: 8, y: 0)
+                } else {
+                    Text(line.text)
+                        .font(font.weight(.bold))
+                        .foregroundStyle(stageInk.opacity(0.30))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .overlay {
+                            let head = max(0.02, min(0.98, progress))
+                            let tail = max(0.0, head - 0.34)
+                            Text(line.text)
+                                .font(font.weight(.bold))
+                                .foregroundStyle(
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: stageInk.opacity(0.88), location: 0),
+                                            .init(color: stageInk, location: tail),
+                                            .init(color: accent, location: max(tail, head - 0.06)),
+                                            .init(color: .white, location: head),
+                                            .init(color: .clear, location: min(1.0, head + 0.04))
+                                        ],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .fixedSize(horizontal: false, vertical: true)
+                                .shadow(color: accent.opacity(0.45), radius: 9, y: 0)
+                        }
+                }
+
+                // Luminous comet spark track
+                GeometryReader { g in
+                    let x = g.size.width * CGFloat(progress)
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(stageInk.opacity(0.14))
+                            .frame(height: 2.5)
+                        Capsule()
+                            .fill(LinearGradient(colors: [.clear, accent, .white], startPoint: .leading, endPoint: .trailing))
+                            .frame(width: max(12, x), height: 2.5)
+                        if !reduceMotion && progress > 0.02 && progress < 0.99 {
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 6, height: 6)
+                                .shadow(color: accent, radius: 5)
+                                .offset(x: max(0, x - 3))
+                        }
+                    }
+                }
+                .frame(maxWidth: 210, minHeight: 6, maxHeight: 6)
+            }
+        }
+    }
+
+    /// 4. Liquid Pulse ("Nhịp tim"): rhythmic acoustic heartbeat aura + live 5-bar micro spectrum under the active lyric.
+    @ViewBuilder
+    private func liquidPulseText(line: LyricLine, font: Font) -> some View {
+        let accent = lyricHighlightAccent
+        let pauseTimeline = !engine.playing || scrubPreview != nil || reduceMotion
+
+        TimelineView(.animation(paused: pauseTimeline)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
+            let pulse = reduceMotion ? 0.5 : (0.5 + 0.5 * sin(t * 2.0 * .pi * 1.65))
+
+            VStack(spacing: 10) {
+                Group {
+                    if lyricSyncMode == .wordSynced && !line.words.isEmpty {
+                        wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: accent)
+                    } else {
+                        Text(line.text)
+                            .font(font.weight(.bold))
+                            .foregroundStyle(stageInk)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .shadow(color: accent.opacity(0.24 + pulse * 0.36), radius: 6 + CGFloat(pulse * 8), y: 0)
+
+                HStack(spacing: 5) {
+                    ForEach(0..<5, id: \.self) { idx in
+                        let wave = reduceMotion ? 0.5 : (0.35 + 0.65 * abs(sin(t * 4.4 + Double(idx) * 0.85)))
+                        Capsule()
+                            .fill(LinearGradient(colors: [accent, stageInk.opacity(0.85)], startPoint: .bottom, endPoint: .top))
+                            .frame(width: 3.5, height: CGFloat(5 + wave * 11))
+                    }
+                }
+                .frame(height: 16)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(accent.opacity(0.07 + pulse * 0.07))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(accent.opacity(0.20 + pulse * 0.22), lineWidth: 0.9)
+                    )
+            )
         }
     }
 
@@ -2724,9 +3083,9 @@ struct AudioPlayerView: View {
 
             Divider()
 
-            // 6 Kinetic Lyric Playback Styles + Precision Lyric Offset Sync
+            // 10 Animated Kinetic Lyric Playback Styles + Precision Lyric Offset Sync
             VStack(alignment: .leading, spacing: 10) {
-                Text("Kiểu chạy lời bài hát (\(LyricDisplayStyle.allCases.count))")
+                Text("Hiệu ứng chạy lời bài hát (\(LyricDisplayStyle.effectStyles.count))")
                     .font(.subheadline.weight(.semibold))
 
                 LazyVGrid(
@@ -2736,8 +3095,8 @@ struct AudioPlayerView: View {
                     ],
                     spacing: 8
                 ) {
-                    ForEach(LyricDisplayStyle.allCases) { style in
-                        let selected = app.audioLyricDisplayStyle == style
+                    ForEach(LyricDisplayStyle.effectStyles) { style in
+                        let selected = activeLyricEffect == style
                         Button {
                             HapticTap.selection()
                             lyricViewStyle = style
@@ -2758,7 +3117,7 @@ struct AudioPlayerView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                Text(app.audioLyricDisplayStyle.detailDescription)
+                Text(activeLyricEffect.detailDescription)
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -3709,7 +4068,7 @@ struct AudioPlayerView: View {
                       activeTranslationToken == token,
                       current.id == trackID else { return }
                 lyricTranslationError = err.hudText
-                if !lyricsFull || lyricViewStyle == .fullScreenFlow {
+                if !lyricsFull || isImmersiveFullScreen {
                     app.showError(err.hudText)
                 }
             } catch {
@@ -3718,7 +4077,7 @@ struct AudioPlayerView: View {
                       current.id == trackID else { return }
                 let msg = "Không thể dịch lời bài hát: \(error.localizedDescription)"
                 lyricTranslationError = msg
-                if !lyricsFull || lyricViewStyle == .fullScreenFlow {
+                if !lyricsFull || isImmersiveFullScreen {
                     app.showError(msg)
                 }
             }

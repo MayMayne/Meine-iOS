@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import PDFKit
 
 struct ZIPEntry: Codable, Hashable, Sendable, Identifiable {
     var id: String { name }
@@ -12,7 +13,7 @@ struct ZIPEntry: Codable, Hashable, Sendable, Identifiable {
     var isDirectory: Bool { name.hasSuffix("/") }
     var isImage: Bool {
         let lower = name.lowercased()
-        let exts = [".jpg", ".jpeg", ".png", ".webp", ".heic", ".avif", ".gif", ".bmp"]
+        let exts = [".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".avif", ".gif", ".bmp", ".tiff", ".tif", ".jp2"]
         return !isDirectory && !name.contains("__MACOSX") && exts.contains { lower.hasSuffix($0) }
     }
 }
@@ -258,12 +259,27 @@ enum ZIPStreamArchive {
 
 /// Scans user-selected local folders using Meine's automatic naming conventions (Section 4.3).
 enum LocalFolderScanner {
-    static let videoExts: Set<String> = ["mp4", "mkv", "avi", "mov", "flv", "wmv", "webm", "ts", "m2ts", "rmvb", "3gp", "ogv", "m4v"]
-    static let audioExts: Set<String> = ["mp3", "flac", "m4a", "wav", "aac", "ogg", "opus", "ape", "aiff", "dsf", "dff", "wma", "mpc", "tta"]
-    static let comicArchiveExts: Set<String> = ["cbz", "zip"]
-    static let imageExts: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "avif"]
-    static let novelExts: Set<String> = ["epub", "txt", "md"]
-    static let subtitleExts: Set<String> = ["srt", "ass", "ssa", "vtt"]
+    static let videoExts: Set<String> = [
+        "mp4", "mkv", "avi", "mov", "flv", "wmv", "webm", "ts", "m2ts", "mts",
+        "rmvb", "rm", "3gp", "3g2", "ogv", "m4v", "mpg", "mpeg", "vob", "asf",
+        "f4v", "divx", "mxf", "m3u8", "mpd", "m4s", "wtv"
+    ]
+    static let audioExts: Set<String> = [
+        "mp3", "flac", "m4a", "m4b", "m4r", "wav", "aac", "ogg", "oga", "opus",
+        "ape", "aiff", "aif", "aifc", "alac", "caf", "dsf", "dff", "wma", "mpc",
+        "tta", "wv", "mka", "amr", "ac3", "eac3", "dts", "mp2", "mid", "midi",
+        "spx", "tak"
+    ]
+    static let comicArchiveExts: Set<String> = ["cbz", "zip", "pdf"]
+    static let imageExts: Set<String> = [
+        "jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "gif", "bmp", "tiff", "tif", "jp2"
+    ]
+    static let novelExts: Set<String> = [
+        "epub", "txt", "md", "markdown", "docx", "fb2", "rtf", "html", "htm", "xhtml", "csv", "log"
+    ]
+    static let subtitleExts: Set<String> = [
+        "srt", "ass", "ssa", "vtt", "sbv", "smi", "sami", "sub", "ttml", "dfxp"
+    ]
 
     struct ParsedFilename: Equatable, Sendable {
         var title: String
@@ -296,6 +312,145 @@ enum LocalFolderScanner {
         return ParsedFilename(title: clean.isEmpty ? base : clean, year: year, season: season, episode: episode)
     }
 
+    /// Scans a single local file (e.g. opened from Files / Share Sheet) into a playable `CatalogItem`.
+    static func scanSingleFile(_ fileURL: URL, rootFolderName: String? = nil) -> CatalogItem? {
+        let ext = fileURL.pathExtension.lowercased()
+        let parent = fileURL.deletingLastPathComponent()
+        let parsed = parseFilename(fileURL.lastPathComponent)
+        let rootName = rootFolderName ?? parent.lastPathComponent
+
+        if videoExts.contains(ext) {
+            let subtitleText = findSidecarText(
+                near: fileURL,
+                extensions: ["vie.srt", "vi.srt", "srt", "ass", "ssa", "vtt", "sbv", "ttml", "dfxp", "smi", "sami", "sub"]
+            )
+            let poster = findSiblingFile(
+                in: parent,
+                names: ["poster.jpg", "poster.png", "poster.webp", "cover.jpg", "cover.png", "cover.webp", "folder.jpg", "folder.png"]
+            )
+            let seriesName = parsed.season != nil ? parent.deletingLastPathComponent().lastPathComponent : nil
+            return CatalogItem(
+                id: "local-vid-\(stableID(fileURL))",
+                title: parsed.title,
+                subtitle: parsed.year.map { "\($0) · Cục bộ" } ?? (parsed.season.map { "Mùa \($0) · Tập \(parsed.episode ?? 1)" } ?? "Video cục bộ"),
+                kind: .cinema,
+                symbol: "film",
+                streamURL: fileURL.absoluteString,
+                coverURL: poster?.absoluteString,
+                badge: ext.uppercased(),
+                subtitles: subtitleText,
+                seriesID: seriesName,
+                episode: parsed.episode
+            )
+        }
+
+        if audioExts.contains(ext) {
+            let allSidecars = findAllSidecarLyrics(near: fileURL)
+            let primarySidecar = allSidecars.first
+            let cover = findSiblingFile(
+                in: parent,
+                names: ["cover.jpg", "cover.png", "cover.webp", "folder.jpg", "folder.png", "artwork.jpg", "artwork.png"]
+            )
+            let album = parent.lastPathComponent
+            let parentArtist = parent.deletingLastPathComponent().lastPathComponent
+            let split = MediaFolderGrouper.splitArtistAndTitle(parsed.title)
+            let resolvedArtist = split.artist ?? (parentArtist == rootName ? nil : parentArtist)
+            var tags = [MediaKind.music.accessibilityName]
+            for sc in allSidecars {
+                let tag = sc.formatRaw.uppercased()
+                if !tag.isEmpty && !tags.contains(tag) {
+                    tags.append(tag)
+                }
+            }
+            return CatalogItem(
+                id: "local-aud-\(stableID(fileURL))",
+                title: split.title,
+                subtitle: resolvedArtist ?? album,
+                kind: .music,
+                symbol: "music.note",
+                streamURL: fileURL.absoluteString,
+                coverURL: cover?.absoluteString,
+                badge: ext.uppercased(),
+                tags: tags,
+                lyrics: primarySidecar?.inlineText,
+                lyricsURL: primarySidecar?.url,
+                lyricOptions: allSidecars,
+                artist: resolvedArtist,
+                album: album == rootName ? nil : album,
+                seriesID: "album-\(stableID(parent))"
+            )
+        }
+
+        if ext == "pdf" {
+            if DocumentTextExtractor.isImageHeavyPDF(at: fileURL) {
+                let pageCount = CGPDFDocument(fileURL as CFURL)?.numberOfPages ?? 0
+                return CatalogItem(
+                    id: "local-pdf-\(stableID(fileURL))",
+                    title: parsed.title,
+                    subtitle: pageCount > 0 ? "\(pageCount) trang · PDF truyện tranh" : "PDF truyện tranh · Stream trực tiếp",
+                    kind: .manga,
+                    symbol: "doc.richtext",
+                    badge: "PDF",
+                    localArchivePath: fileURL.path,
+                    seriesID: parent.lastPathComponent
+                )
+            } else {
+                let chapters = DocumentTextExtractor.extractPDFChapters(at: fileURL)
+                return CatalogItem(
+                    id: "local-pdfnov-\(stableID(fileURL))",
+                    title: parsed.title,
+                    subtitle: "\(max(chapters.count, 1)) phần · PDF sách chữ",
+                    kind: .novel,
+                    symbol: "doc.text",
+                    badge: "PDF",
+                    chapters: chapters
+                )
+            }
+        }
+
+        if comicArchiveExts.contains(ext) {
+            return CatalogItem(
+                id: "local-cbz-\(stableID(fileURL))",
+                title: parsed.title,
+                subtitle: "Kho nén \(ext.uppercased()) · Stream không giải nén",
+                kind: .manga,
+                symbol: "book.pages",
+                badge: ext.uppercased(),
+                localArchivePath: fileURL.path,
+                seriesID: parent.lastPathComponent
+            )
+        }
+
+        if novelExts.contains(ext) {
+            let chapters = DocumentTextExtractor.extractChapters(from: fileURL)
+            return CatalogItem(
+                id: "local-nov-\(stableID(fileURL))",
+                title: parsed.title,
+                subtitle: "\(max(chapters.count, 1)) chương · \(ext.uppercased())",
+                kind: .novel,
+                symbol: "text.book.closed",
+                badge: ext.uppercased(),
+                localArchivePath: ext == "epub" ? fileURL.path : nil,
+                chapters: chapters
+            )
+        }
+
+        if imageExts.contains(ext) {
+            return CatalogItem(
+                id: "local-img-\(stableID(fileURL))",
+                title: parsed.title,
+                subtitle: "1 ảnh · \(ext.uppercased())",
+                kind: .manga,
+                symbol: "photo",
+                coverURL: fileURL.absoluteString,
+                badge: ext.uppercased(),
+                pageURLs: [fileURL.absoluteString]
+            )
+        }
+
+        return nil
+    }
+
     static func scanFolder(_ folderURL: URL) -> SourceManifest {
         let accessing = folderURL.startAccessingSecurityScopedResource()
         defer { if accessing { folderURL.stopAccessingSecurityScopedResource() } }
@@ -313,93 +468,17 @@ enum LocalFolderScanner {
                 let ext = fileURL.pathExtension.lowercased()
                 let parent = fileURL.deletingLastPathComponent()
                 let stem = fileURL.deletingPathExtension().lastPathComponent
-                let parsed = parseFilename(fileURL.lastPathComponent)
 
-                if videoExts.contains(ext) {
-                    let subtitleText = findSidecarText(near: fileURL, extensions: ["vie.srt", "vi.srt", "srt", "ass", "vtt"])
-                    let poster = findSiblingFile(in: parent, names: ["poster.jpg", "poster.png", "cover.jpg", "folder.jpg"])
-                    let seriesName = parsed.season != nil ? parent.deletingLastPathComponent().lastPathComponent : nil
-                    items.append(CatalogItem(
-                        id: "local-vid-\(stableID(fileURL))",
-                        title: parsed.title,
-                        subtitle: parsed.year.map { "\($0) · Cục bộ" } ?? (parsed.season.map { "Mùa \($0) · Tập \(parsed.episode ?? 1)" } ?? "Video cục bộ"),
-                        kind: .cinema,
-                        symbol: "film",
-                        streamURL: fileURL.absoluteString,
-                        coverURL: poster?.absoluteString,
-                        badge: ext.uppercased(),
-                        subtitles: subtitleText,
-                        seriesID: seriesName,
-                        episode: parsed.episode
-                    ))
-                } else if audioExts.contains(ext) {
-                    let allSidecars = findAllSidecarLyrics(near: fileURL)
-                    let primarySidecar = allSidecars.first
-                    let cover = findSiblingFile(in: parent, names: ["cover.jpg", "cover.png", "folder.jpg", "artwork.jpg"])
-                    let album = parent.lastPathComponent
-                    let parentArtist = parent.deletingLastPathComponent().lastPathComponent
-                    let split = MediaFolderGrouper.splitArtistAndTitle(parsed.title)
-                    let resolvedArtist = split.artist ?? (parentArtist == folderURL.lastPathComponent ? nil : parentArtist)
-                    var tags = [MediaKind.music.accessibilityName]
-                    for sc in allSidecars {
-                        let tag = sc.formatRaw.uppercased()
-                        if !tag.isEmpty && !tags.contains(tag) {
-                            tags.append(tag)
-                        }
-                    }
-                    items.append(CatalogItem(
-                        id: "local-aud-\(stableID(fileURL))",
-                        title: split.title,
-                        subtitle: resolvedArtist ?? album,
-                        kind: .music,
-                        symbol: "music.note",
-                        streamURL: fileURL.absoluteString,
-                        coverURL: cover?.absoluteString,
-                        badge: ext.uppercased(),
-                        tags: tags,
-                        lyrics: primarySidecar?.inlineText,
-                        lyricsURL: primarySidecar?.url,
-                        lyricOptions: allSidecars,
-                        artist: resolvedArtist,
-                        album: album == folderURL.lastPathComponent ? nil : album,
-                        seriesID: "album-\(stableID(parent))"
-                    ))
-                } else if comicArchiveExts.contains(ext) {
-                    items.append(CatalogItem(
-                        id: "local-cbz-\(stableID(fileURL))",
-                        title: parsed.title,
-                        subtitle: "Kho nén \(ext.uppercased()) · Stream không giải nén",
-                        kind: .manga,
-                        symbol: "book.pages",
-                        badge: ext.uppercased(),
-                        localArchivePath: fileURL.path,
-                        seriesID: parent.lastPathComponent
-                    ))
-                } else if novelExts.contains(ext) {
-                    let chapters: [TextChapter]
-                    if ext == "epub" {
-                        chapters = (try? EPUBTOCParser.lazyIndexChapters(at: fileURL)) ?? []
-                    } else if let data = try? Data(contentsOf: fileURL),
-                              let text = TextEncodingDecoder.decode(data) {
-                        chapters = HeuristicChapterSplitter.split(text)
-                    } else {
-                        chapters = []
-                    }
-                    items.append(CatalogItem(
-                        id: "local-nov-\(stableID(fileURL))",
-                        title: parsed.title,
-                        subtitle: "\(max(chapters.count, 1)) chương · \(ext.uppercased())",
-                        kind: .novel,
-                        symbol: "text.book.closed",
-                        badge: ext.uppercased(),
-                        localArchivePath: ext == "epub" ? fileURL.path : nil,
-                        chapters: chapters
-                    ))
-                } else if imageExts.contains(ext) {
+                if imageExts.contains(ext) {
                     let lowerName = stem.lowercased()
-                    if lowerName != "poster" && lowerName != "cover" && lowerName != "folder" {
+                    if lowerName != "poster" && lowerName != "cover" && lowerName != "folder" && lowerName != "artwork" {
                         imageBuckets[parent, default: []].append(fileURL)
                     }
+                    continue
+                }
+
+                if let scanned = scanSingleFile(fileURL, rootFolderName: folderURL.lastPathComponent) {
+                    items.append(scanned)
                 }
             }
         }
@@ -424,7 +503,7 @@ enum LocalFolderScanner {
         return SourceManifest(
             id: sourceID,
             name: folderURL.lastPathComponent,
-            version: "local-2",
+            version: "local-3",
             updateURL: nil,
             passwordProtected: false,
             upstreams: [UpstreamDescriptor(id: "local-folder", kind: .local, config: .object(["path": .string(folderURL.path)]))],
@@ -434,7 +513,9 @@ enum LocalFolderScanner {
         )
     }
 
-    static let allLyricSidecarExts: Set<String> = ["ttml", "xml", "yrc", "krc", "qrc", "elrc", "lrcx", "lrc", "ass", "ssa", "srt", "vtt"]
+    static let allLyricSidecarExts: Set<String> = [
+        "ttml", "dfxp", "xml", "yrc", "krc", "qrc", "elrc", "lrcx", "lrc", "ass", "ssa", "srt", "vtt", "sbv", "smi", "sami", "sub"
+    ]
 
     /// Finds EVERY matching sidecar lyric file in the same folder as `fileURL` in < 1ms
     /// (zero full-file reads during discovery — only checks non-empty file size & filename stems!).
@@ -652,3 +733,390 @@ enum TextEncodingDecoder {
         return String(data: data, encoding: .isoLatin1)
     }
 }
+
+/// Universal offline document & ebook extractor supporting EPUB, DOCX, FB2, RTF, HTML/XHTML, PDF, TXT, MD, CSV, JSON, LOG.
+enum DocumentTextExtractor {
+    static func extractChapters(from fileURL: URL) -> [TextChapter] {
+        let ext = fileURL.pathExtension.lowercased()
+        switch ext {
+        case "epub":
+            return (try? EPUBTOCParser.lazyIndexChapters(at: fileURL)) ?? []
+        case "docx":
+            if let text = extractDOCX(from: fileURL), !text.isEmpty {
+                return HeuristicChapterSplitter.split(text)
+            }
+            return []
+        case "fb2":
+            guard let data = try? Data(contentsOf: fileURL) else { return [] }
+            return extractFB2(from: data)
+        case "rtf":
+            guard let data = try? Data(contentsOf: fileURL) else { return [] }
+            let text = extractRTF(from: data)
+            return text.isEmpty ? [] : HeuristicChapterSplitter.split(text)
+        case "html", "htm", "xhtml":
+            guard let data = try? Data(contentsOf: fileURL) else { return [] }
+            let text = extractHTML(from: data)
+            return text.isEmpty ? [] : HeuristicChapterSplitter.split(text)
+        case "pdf":
+            return extractPDFChapters(at: fileURL)
+        default:
+            guard let data = try? Data(contentsOf: fileURL),
+                  let text = TextEncodingDecoder.decode(data) else { return [] }
+            return HeuristicChapterSplitter.split(text)
+        }
+    }
+
+    // MARK: - DOCX (OpenXML word/document.xml inside ZIP)
+
+    static func extractDOCX(from fileURL: URL) -> String? {
+        guard let entries = try? ZIPStreamArchive.indexEntries(at: fileURL),
+              let docEntry = entries.first(where: { $0.name.lowercased() == "word/document.xml" }),
+              let xmlData = try? ZIPStreamArchive.readEntry(docEntry, from: fileURL) else {
+            return nil
+        }
+        return extractDOCXDocumentXML(xmlData)
+    }
+
+    static func extractDOCX(from data: Data) -> String? {
+        guard let entries = try? ZIPStreamArchive.indexEntries(in: data),
+              let docEntry = entries.first(where: { $0.name.lowercased() == "word/document.xml" }),
+              let xmlData = try? ZIPStreamArchive.readEntry(docEntry, from: data) else {
+            return nil
+        }
+        return extractDOCXDocumentXML(xmlData)
+    }
+
+    private static func extractDOCXDocumentXML(_ xmlData: Data) -> String? {
+        guard let xml = TextEncodingDecoder.decode(xmlData) else { return nil }
+        var normalized = xml
+            .replacingOccurrences(of: #"<w:tab\b[^>]*/?>"#, with: "\t", options: .regularExpression)
+            .replacingOccurrences(of: #"<w:br\b[^>]*/?>"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"</w:p>"#, with: "\n\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"</w:tr>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        normalized = decodeXMLEntities(normalized)
+        return collapseExcessNewlines(normalized)
+    }
+
+    // MARK: - FB2 (FictionBook XML)
+
+    static func extractFB2(from data: Data) -> [TextChapter] {
+        guard let raw = TextEncodingDecoder.decode(data) else { return [] }
+        // Isolate <body>...</body> if present (skip binary cover attachments)
+        let bodyXML: String
+        if let bodyRegex = try? NSRegularExpression(pattern: #"<body\b[^>]*>([\s\S]*?)</body>"#, options: .caseInsensitive),
+           let match = bodyRegex.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)) {
+            bodyXML = (raw as NSString).substring(with: match.range(at: 1))
+        } else {
+            bodyXML = raw.replacingOccurrences(of: #"<binary\b[^>]*>[\s\S]*?</binary>"#, with: "", options: [.regularExpression, .caseInsensitive])
+        }
+
+        // Extract leaf <section> blocks (even inside nested Part/Volume <section> wrappers) without dropping Chapter 1
+        if let secRegex = try? NSRegularExpression(
+            pattern: #"<section\b[^>]*>((?:(?!</?section\b)[\s\S])*?)</section>"#,
+            options: .caseInsensitive
+        ) {
+            let ns = bodyXML as NSString
+            let matches = secRegex.matches(in: bodyXML, range: NSRange(location: 0, length: ns.length))
+            var chapters: [TextChapter] = []
+            for (idx, match) in matches.enumerated() {
+                let inner = ns.substring(with: match.range(at: 1))
+                var title = "Chương \(chapters.count + 1)"
+                var bodyPart = inner
+                if let titleRegex = try? NSRegularExpression(pattern: #"<title\b[^>]*>([\s\S]*?)</title>"#, options: .caseInsensitive),
+                   let tMatch = titleRegex.firstMatch(in: inner, range: NSRange(location: 0, length: (inner as NSString).length)) {
+                    let rawTitle = (inner as NSString).substring(with: tMatch.range(at: 1))
+                    let cleanTitle = stripMarkupToPlainText(rawTitle)
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanTitle.isEmpty { title = cleanTitle }
+                    bodyPart = titleRegex.stringByReplacingMatches(
+                        in: inner,
+                        range: NSRange(location: 0, length: (inner as NSString).length),
+                        withTemplate: ""
+                    )
+                }
+                let text = stripMarkupToPlainText(bodyPart)
+                if !text.isEmpty {
+                    chapters.append(TextChapter(id: "fb2-\(idx + 1)", title: title, body: text))
+                }
+            }
+            if !chapters.isEmpty { return chapters }
+        }
+
+        let fallback = stripMarkupToPlainText(bodyXML)
+        return fallback.isEmpty ? [] : HeuristicChapterSplitter.split(fallback)
+    }
+
+    // MARK: - RTF (Unicode-aware Pure-Swift Extractor)
+
+    static func extractRTF(from data: Data) -> String {
+        guard let source = String(data: data, encoding: .ascii) ?? String(data: data, encoding: .isoLatin1) else {
+            return ""
+        }
+        let chars = Array(source.unicodeScalars)
+        let n = chars.count
+        var i = 0
+        var out = ""
+        out.reserveCapacity(n / 2)
+
+        struct GroupState {
+            var ucSkip: Int
+            var skipContent: Bool
+        }
+        var stack: [GroupState] = [GroupState(ucSkip: 1, skipContent: false)]
+        let skipDestinations: Set<String> = [
+            "fonttbl", "colortbl", "stylesheet", "info", "pict", "header", "footer",
+            "headerl", "headerr", "headerf", "footerl", "footerr", "footerf",
+            "footnote", "xe", "tc", "rxe", "bkmkstart", "bkmkend", "listtable",
+            "listoverridetable", "revtbl", "rsidtbl", "generator", "fldinst", "object"
+        ]
+
+        var skipFallbackChars = 0
+
+        while i < n {
+            let c = chars[i]
+            if c == "{" {
+                let current = stack.last ?? GroupState(ucSkip: 1, skipContent: false)
+                stack.append(current)
+                i += 1
+                continue
+            }
+            if c == "}" {
+                if stack.count > 1 { stack.removeLast() }
+                i += 1
+                continue
+            }
+            let current = stack.last ?? GroupState(ucSkip: 1, skipContent: false)
+            if c == "\r" || c == "\n" {
+                i += 1
+                continue
+            }
+            if c == "\\" {
+                i += 1
+                guard i < n else { break }
+                let next = chars[i]
+                if next == "\\" || next == "{" || next == "}" {
+                    if !current.skipContent {
+                        if skipFallbackChars > 0 { skipFallbackChars -= 1 } else { out.unicodeScalars.append(next) }
+                    }
+                    i += 1
+                    continue
+                }
+                if next == "*" {
+                    if !stack.isEmpty { stack[stack.count - 1].skipContent = true }
+                    i += 1
+                    continue
+                }
+                if next == "~" {
+                    if !current.skipContent { out.append(" ") }
+                    i += 1
+                    continue
+                }
+                if next == "\n" || next == "\r" {
+                    if !current.skipContent { out.append("\n") }
+                    i += 1
+                    continue
+                }
+                if next == "'" {
+                    i += 1
+                    if i + 1 < n {
+                        let hex = String([Character(chars[i]), Character(chars[i + 1])])
+                        i += 2
+                        if !current.skipContent {
+                            if skipFallbackChars > 0 {
+                                skipFallbackChars -= 1
+                            } else if let byte = UInt8(hex, radix: 16),
+                                      let str = String(bytes: [byte], encoding: .windowsCP1252) {
+                                out.append(str)
+                            }
+                        }
+                    }
+                    continue
+                }
+                // Parse ASCII control word
+                var word = ""
+                while i < n && ((chars[i] >= "a" && chars[i] <= "z") || (chars[i] >= "A" && chars[i] <= "Z")) {
+                    word.unicodeScalars.append(chars[i])
+                    i += 1
+                }
+                var numStr = ""
+                if i < n && (chars[i] == "-" || (chars[i] >= "0" && chars[i] <= "9")) {
+                    if chars[i] == "-" {
+                        numStr.append("-")
+                        i += 1
+                    }
+                    while i < n && chars[i] >= "0" && chars[i] <= "9" {
+                        numStr.unicodeScalars.append(chars[i])
+                        i += 1
+                    }
+                }
+                // Optional single space delimiter after control word
+                if i < n && chars[i] == " " { i += 1 }
+
+                if skipDestinations.contains(word) {
+                    if !stack.isEmpty { stack[stack.count - 1].skipContent = true }
+                    continue
+                }
+                if word == "uc", let count = Int(numStr) {
+                    if !stack.isEmpty { stack[stack.count - 1].ucSkip = max(0, count) }
+                    continue
+                }
+                if current.skipContent { continue }
+
+                switch word {
+                case "par", "line":
+                    out.append("\n")
+                case "tab":
+                    out.append("\t")
+                case "emdash":
+                    out.append("—")
+                case "endash":
+                    out.append("–")
+                case "lquote":
+                    out.append("‘")
+                case "rquote":
+                    out.append("’")
+                case "ldblquote":
+                    out.append("“")
+                case "rdblquote":
+                    out.append("”")
+                case "u":
+                    if var code = Int(numStr) {
+                        if code < 0 { code += 65536 }
+                        if let scalar = UnicodeScalar(code) {
+                            out.unicodeScalars.append(scalar)
+                        }
+                        skipFallbackChars = current.ucSkip
+                    }
+                default:
+                    break
+                }
+                continue
+            }
+
+            if !current.skipContent {
+                if skipFallbackChars > 0 {
+                    skipFallbackChars -= 1
+                } else {
+                    out.unicodeScalars.append(c)
+                }
+            }
+            i += 1
+        }
+
+        return collapseExcessNewlines(out)
+    }
+
+    // MARK: - HTML / XHTML
+
+    static func extractHTML(from data: Data) -> String {
+        guard let raw = TextEncodingDecoder.decode(data) else { return "" }
+        let noHead = raw
+            .replacingOccurrences(of: #"<(script|style|head|noscript)\b[^>]*>[\s\S]*?</\1>"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"<!--[\s\S]*?-->"#, with: "", options: .regularExpression)
+        return stripMarkupToPlainText(noHead)
+    }
+
+    // MARK: - PDF (Smart Comic vs Text Book Classification + Chapter Extraction)
+
+    static func isImageHeavyPDF(at url: URL) -> Bool {
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { return true }
+        let sampleCount = min(doc.pageCount, 5)
+        var totalChars = 0
+        for idx in 0..<sampleCount {
+            if let text = doc.page(at: idx)?.string {
+                let compact = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+                totalChars += compact
+            }
+        }
+        return (totalChars / max(sampleCount, 1)) < 80
+    }
+
+    static func extractPDFChapters(at url: URL) -> [TextChapter] {
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { return [] }
+        var fullParts: [String] = []
+        fullParts.reserveCapacity(doc.pageCount)
+        for idx in 0..<doc.pageCount {
+            if let text = doc.page(at: idx)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                fullParts.append(text)
+            }
+        }
+        guard !fullParts.isEmpty else { return [] }
+        let combined = fullParts.joined(separator: "\n\n")
+        let heuristic = HeuristicChapterSplitter.split(combined)
+        if heuristic.count > 1 || doc.pageCount <= 12 {
+            return heuristic
+        }
+        // Group long text PDFs without explicit chapter headings into 10-page sections for fast reading
+        let chunkSize = 10
+        var pagedChapters: [TextChapter] = []
+        var start = 0
+        while start < fullParts.count {
+            let end = min(start + chunkSize, fullParts.count)
+            let body = fullParts[start..<end].joined(separator: "\n\n")
+            pagedChapters.append(TextChapter(
+                id: "pdf-p\(start + 1)-\(end)",
+                title: "Trang \(start + 1)–\(end)",
+                body: body
+            ))
+            start = end
+        }
+        return pagedChapters
+    }
+
+    // MARK: - Shared Markup Helpers
+
+    private static func stripMarkupToPlainText(_ markup: String) -> String {
+        let withBreaks = markup
+            .replacingOccurrences(of: #"<br\b[^>]*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"</(p|div|section|article|h[1-6]|li|tr|blockquote|title|subtitle|epigraph)>"#, with: "\n\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        return collapseExcessNewlines(decodeXMLEntities(withBreaks))
+    }
+
+    private static func decodeXMLEntities(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+        var s = text
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&mdash;", with: "—")
+            .replacingOccurrences(of: "&ndash;", with: "–")
+            .replacingOccurrences(of: "&hellip;", with: "…")
+            .replacingOccurrences(of: "&ldquo;", with: "“")
+            .replacingOccurrences(of: "&rdquo;", with: "”")
+            .replacingOccurrences(of: "&lsquo;", with: "‘")
+            .replacingOccurrences(of: "&rsquo;", with: "’")
+        // Numeric entities &#NNNN; and &#xHHHH; via NSMutableString (linear time)
+        if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
+            let mutable = NSMutableString(string: s)
+            let matches = regex.matches(in: s, range: NSRange(location: 0, length: mutable.length))
+            for m in matches.reversed() {
+                let rawCode = mutable.substring(with: m.range(at: 1))
+                let val: UInt32? = rawCode.lowercased().hasPrefix("x")
+                    ? UInt32(rawCode.dropFirst(), radix: 16)
+                    : UInt32(rawCode, radix: 10)
+                if let val, let scalar = UnicodeScalar(val) {
+                    mutable.replaceCharacters(in: m.range, with: String(scalar))
+                }
+            }
+            s = mutable as String
+        }
+        return s.replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    private static func collapseExcessNewlines(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: #"[ \t]+\n"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+

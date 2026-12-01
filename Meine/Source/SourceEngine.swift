@@ -2,12 +2,85 @@ import Foundation
 
 enum UpstreamKind: String, Codable, Sendable {
     case scraper, rest, graphql, googleDrivePublic, oneDrive, dropbox, webdav, local
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = (try? c.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let exact = UpstreamKind(rawValue: raw) {
+            self = exact
+            return
+        }
+        switch raw.lowercased() {
+        case "rest", "api", "http", "https", "json", "dynamic", "dynamicapi", "dynamic_api", "dynamic-api":
+            self = .rest
+        case "scraper", "html", "web", "scrape", "regex":
+            self = .scraper
+        case "graphql", "gql":
+            self = .graphql
+        case "googledrivepublic", "googledrive", "google_drive", "google-drive", "gdrive", "drive":
+            self = .googleDrivePublic
+        case "onedrive", "one_drive":
+            self = .oneDrive
+        case "dropbox":
+            self = .dropbox
+        case "webdav", "dav", "nas":
+            self = .webdav
+        case "local", "folder", "files":
+            self = .local
+        default:
+            self = .rest
+        }
+    }
 }
 
 struct UpstreamDescriptor: Codable, Sendable, Equatable {
     var id: String
     var kind: UpstreamKind
     var config: JSONValue
+
+    init(id: String, kind: UpstreamKind, config: JSONValue) {
+        self.id = id
+        self.kind = kind
+        self.config = config
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, type, config
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedKind: UpstreamKind
+        if let k = try? c.decodeIfPresent(UpstreamKind.self, forKey: .kind) {
+            decodedKind = k
+        } else if let t = try? c.decodeIfPresent(UpstreamKind.self, forKey: .type) {
+            decodedKind = t
+        } else {
+            decodedKind = .rest
+        }
+        kind = decodedKind
+        let decodedID = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        id = (decodedID?.isEmpty == false) ? decodedID! : "upstream-\(decodedKind.rawValue)"
+
+        if let explicitConfig = try? c.decodeIfPresent(JSONValue.self, forKey: .config), explicitConfig != .null {
+            config = explicitConfig
+        } else if let whole = try? JSONValue(from: decoder), case .object(var dict) = whole {
+            // Allow flat upstream objects (e.g. { "kind": "rest", "url": "...", "searchURL": "...", "mapping": {...} })
+            dict.removeValue(forKey: "id")
+            dict.removeValue(forKey: "kind")
+            dict.removeValue(forKey: "type")
+            config = .object(dict)
+        } else {
+            config = .object([:])
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(config, forKey: .config)
+    }
 }
 
 struct SDUIStatItem: Codable, Hashable, Sendable {
@@ -54,23 +127,124 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         self.catalog = catalog
     }
 
+    /// True if at least one upstream defines a live remote `searchURL` (REST dynamic API or web scraper search).
+    var hasLiveAPISearch: Bool {
+        upstreams.contains { up in
+            let s = up.config["searchURL"]?.string
+                ?? up.config["searchUrl"]?.string
+                ?? up.config["search_url"]?.string
+            return (s?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        }
+    }
+
+    /// True if this manifest fetches its catalog dynamically from a REST/Scraper/Drive upstream.
+    var hasDynamicUpstream: Bool {
+        upstreams.contains { up in
+            switch up.kind {
+            case .rest, .scraper, .googleDrivePublic, .graphql:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case id, name, version, updateURL, etag, passwordProtected, design, upstreams, mirrors, home, catalog
+        case id, name, title, version, updateURL, etag, passwordProtected, design, upstreams, api, mirrors, home, catalog, items
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(SourceID.self, forKey: .id)
-        name = try c.decode(String.self, forKey: .name)
-        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1"
-        updateURL = try c.decodeIfPresent(URL.self, forKey: .updateURL)
-        etag = try c.decodeIfPresent(String.self, forKey: .etag)
-        passwordProtected = try c.decodeIfPresent(Bool.self, forKey: .passwordProtected) ?? false
-        design = try c.decodeIfPresent(SourceDesignTheme.self, forKey: .design)
-        upstreams = try c.decodeIfPresent([UpstreamDescriptor].self, forKey: .upstreams) ?? []
-        mirrors = try c.decodeIfPresent([URL].self, forKey: .mirrors) ?? []
-        home = try c.decodeIfPresent(SDUINode.self, forKey: .home)
-        catalog = try c.decodeIfPresent([CatalogItem].self, forKey: .catalog) ?? []
+
+        let rawName = (try? c.decodeIfPresent(String.self, forKey: .name))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .title))
+            ?? ""
+        let rawID: String = {
+            if let sid = try? c.decodeIfPresent(SourceID.self, forKey: .id), !sid.rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return sid.rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let intID = try? c.decodeIfPresent(Int.self, forKey: .id) {
+                return "source.\(intID)"
+            }
+            let slug = rawName
+                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
+                .lowercased()
+                .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            return slug.isEmpty ? "" : "custom.\(slug)"
+        }()
+
+        let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawID.isEmpty || !cleanName.isEmpty else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.id,
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Nguồn JSON cần có ít nhất trường 'id' hoặc 'name'.")
+            )
+        }
+        id = SourceID(rawValue: rawID.isEmpty ? "custom.\(UUID().uuidString.prefix(8))" : rawID)
+        name = cleanName.isEmpty ? id.rawValue : cleanName
+
+        if let vStr = try? c.decodeIfPresent(String.self, forKey: .version), !vStr.isEmpty {
+            version = vStr
+        } else if let vInt = try? c.decodeIfPresent(Int.self, forKey: .version) {
+            version = String(vInt)
+        } else if let vDbl = try? c.decodeIfPresent(Double.self, forKey: .version) {
+            version = String(vDbl)
+        } else {
+            version = "1"
+        }
+
+        if let rawUpdate = try? c.decodeIfPresent(String.self, forKey: .updateURL) {
+            let trimmed = rawUpdate.trimmingCharacters(in: .whitespacesAndNewlines)
+            updateURL = trimmed.isEmpty ? nil : URL(string: trimmed)
+        } else {
+            updateURL = try? c.decodeIfPresent(URL.self, forKey: .updateURL)
+        }
+
+        etag = try? c.decodeIfPresent(String.self, forKey: .etag)
+        passwordProtected = (try? c.decodeIfPresent(Bool.self, forKey: .passwordProtected)) ?? false
+        design = try? c.decodeIfPresent(SourceDesignTheme.self, forKey: .design)
+
+        var parsedUpstreams = (try? c.decodeIfPresent([UpstreamDescriptor].self, forKey: .upstreams)) ?? []
+        // Convenience top-level `"api": { "listURL": "...", "searchURL": "...", "mapping": {...} }`
+        if let apiConfig = try? c.decodeIfPresent(JSONValue.self, forKey: .api), case .object(let dict) = apiConfig, !dict.isEmpty {
+            parsedUpstreams.append(UpstreamDescriptor(id: "dynamic-api", kind: .rest, config: apiConfig))
+        }
+        upstreams = parsedUpstreams
+
+        if let rawMirrors = try? c.decodeIfPresent([String].self, forKey: .mirrors) {
+            mirrors = rawMirrors.compactMap { str in
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : URL(string: trimmed)
+            }
+        } else {
+            mirrors = (try? c.decodeIfPresent([URL].self, forKey: .mirrors)) ?? []
+        }
+
+        home = try? c.decodeIfPresent(SDUINode.self, forKey: .home)
+
+        if c.contains(.catalog) {
+            catalog = (try c.decodeIfPresent([CatalogItem].self, forKey: .catalog)) ?? []
+        } else if c.contains(.items) {
+            catalog = (try c.decodeIfPresent([CatalogItem].self, forKey: .items)) ?? []
+        } else {
+            catalog = []
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(version, forKey: .version)
+        try c.encodeIfPresent(updateURL, forKey: .updateURL)
+        try c.encodeIfPresent(etag, forKey: .etag)
+        try c.encode(passwordProtected, forKey: .passwordProtected)
+        try c.encodeIfPresent(design, forKey: .design)
+        try c.encode(upstreams, forKey: .upstreams)
+        try c.encode(mirrors, forKey: .mirrors)
+        try c.encodeIfPresent(home, forKey: .home)
+        try c.encode(catalog, forKey: .catalog)
     }
 }
 
@@ -303,49 +477,258 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
 
 enum ClipboardSourceDetector {
     static func detect(_ string: String) -> SourceManifest? {
-        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.contains("\"id\""), trimmed.contains("\"upstreams\"") || trimmed.contains("\"catalog\"") else {
+        let cleaned = SourceImporter.sanitizeJSONInput(string)
+        guard cleaned.contains("\"id\"") || cleaned.contains("\"name\""),
+              cleaned.contains("\"upstreams\"") || cleaned.contains("\"catalog\"") || cleaned.contains("\"api\"") else {
             return nil
         }
-        return try? SourceImporter.decode(trimmed)
+        return try? SourceImporter.decode(cleaned)
     }
 }
 
+struct SourceImportDiagnosticError: LocalizedError, Equatable, Sendable {
+    let reason: String
+    var errorDescription: String? { reason }
+}
+
 enum SourceImporter {
+    /// Sanitizes real-world pasted JSON from Markdown guides, iOS Notes, Safari, or TextEditor:
+    /// strips UTF-8 BOM, extracts ```json fenced blocks, fixes iOS smart quotes (“ ”),
+    /// removes JS-style comments without harming URLs (`https://...`), and trims trailing commas.
+    static func sanitizeJSONInput(_ raw: String) -> String {
+        var text = raw
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{200C}", with: "")
+            .replacingOccurrences(of: "\u{200D}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Extract fenced markdown block if user copied ```json ... ``` (line-anchored so inline backticks never match)
+        if let fenceRegex = try? NSRegularExpression(
+            pattern: #"(?m)^[ \t]*```(?:json|jsonc|yaml|yml)?[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*$"#,
+            options: [.caseInsensitive]
+        ),
+           let match = fenceRegex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)),
+           match.numberOfRanges >= 2 {
+            let inner = (text as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty {
+                text = inner
+            }
+        }
+
+        // Normalize iOS smart quotes (which SwiftUI TextEditor & Notes insert automatically)
+        text = text
+            .replacingOccurrences(of: "\u{201C}", with: "\"")
+            .replacingOccurrences(of: "\u{201D}", with: "\"")
+            .replacingOccurrences(of: "\u{201E}", with: "\"")
+            .replacingOccurrences(of: "\u{201F}", with: "\"")
+            .replacingOccurrences(of: "\u{00AB}", with: "\"")
+            .replacingOccurrences(of: "\u{00BB}", with: "\"")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+
+        // If user pasted prose + JSON object from a guide, slice from first `{` to last `}` when outer text isn't JSON/YAML
+        if !text.hasPrefix("{") && !text.hasPrefix("["),
+           let openIdx = text.firstIndex(of: "{"),
+           let closeIdx = text.lastIndex(of: "}"),
+           openIdx < closeIdx {
+            let candidate = String(text[openIdx...closeIdx])
+            if candidate.contains("\"") && candidate.contains(":") {
+                text = candidate
+            }
+        }
+
+        guard text.hasPrefix("{") || text.hasPrefix("[") else { return text }
+
+        // Pass 1: String-aware `//` and `/* */` comment stripping (preserves `https://` inside JSON strings)
+        let chars = Array(text)
+        var noComments: [Character] = []
+        noComments.reserveCapacity(chars.count)
+        var inString = false
+        var escaped = false
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if inString {
+                noComments.append(ch)
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                i += 1
+                continue
+            }
+
+            if ch == "\"" {
+                inString = true
+                noComments.append(ch)
+                i += 1
+                continue
+            }
+
+            // Strip `// ...` line comment outside strings
+            if ch == "/", i + 1 < chars.count, chars[i + 1] == "/" {
+                i += 2
+                while i < chars.count && chars[i] != "\n" && chars[i] != "\r" {
+                    i += 1
+                }
+                continue
+            }
+
+            // Strip `/* ... */` block comment outside strings
+            if ch == "/", i + 1 < chars.count, chars[i + 1] == "*" {
+                i += 2
+                while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") {
+                    i += 1
+                }
+                i = min(chars.count, i + 2)
+                continue
+            }
+
+            noComments.append(ch)
+            i += 1
+        }
+
+        // Pass 2: String-aware trailing-comma removal (handles `, // comment\n}` cleanly)
+        var out: [Character] = []
+        out.reserveCapacity(noComments.count)
+        inString = false
+        escaped = false
+        i = 0
+        while i < noComments.count {
+            let ch = noComments[i]
+            if inString {
+                out.append(ch)
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                i += 1
+                continue
+            }
+            if ch == "\"" {
+                inString = true
+                out.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "," {
+                var look = i + 1
+                while look < noComments.count && (noComments[look] == " " || noComments[look] == "\t" || noComments[look] == "\n" || noComments[look] == "\r") {
+                    look += 1
+                }
+                if look < noComments.count && (noComments[look] == "}" || noComments[look] == "]") {
+                    i += 1
+                    continue
+                }
+            }
+            out.append(ch)
+            i += 1
+        }
+        return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func decode(_ text: String) throws -> SourceManifest {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.hasPrefix("{"), let converted = SimpleYAMLConverter.toJSONIfYAML(trimmed) {
+        let sanitized = sanitizeJSONInput(text)
+        if !sanitized.hasPrefix("{") && !sanitized.hasPrefix("["),
+           let converted = SimpleYAMLConverter.toJSONIfYAML(sanitized) {
             return try decodeJSON(converted)
         }
-        return try decodeJSON(trimmed)
+        return try decodeJSON(sanitized)
     }
 
     private static func decodeJSON(_ text: String) throws -> SourceManifest {
-        guard let data = text.data(using: .utf8) else { throw MeineError.invalidSource }
+        guard let data = text.data(using: .utf8), !data.isEmpty else {
+            throw SourceImportDiagnosticError(reason: "Nội dung nguồn đang trống hoặc không phải UTF-8 hợp lệ.")
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let manifest = try? decoder.decode(SourceManifest.self, from: data), !manifest.id.rawValue.isEmpty else {
-            throw MeineError.invalidSource
+
+        // Support pasting a bare `[CatalogItem]` JSON array directly
+        if text.hasPrefix("[") {
+            do {
+                let items = try decoder.decode([CatalogItem].self, from: data)
+                guard !items.isEmpty else {
+                    throw SourceImportDiagnosticError(reason: "Danh sách mục JSON đang trống.")
+                }
+                return SourceManifest(
+                    id: SourceID(rawValue: "custom.list.\(abs(text.hashValue % 999_999))"),
+                    name: "Nguồn JSON (\(items.count) mục)",
+                    version: "1.0",
+                    catalog: items
+                )
+            } catch let err as SourceImportDiagnosticError {
+                throw err
+            } catch {
+                throw SourceImportDiagnosticError(reason: describeDecodingError(error))
+            }
         }
-        return manifest
+
+        do {
+            let manifest = try decoder.decode(SourceManifest.self, from: data)
+            guard !manifest.id.rawValue.isEmpty else {
+                throw SourceImportDiagnosticError(reason: "Thiếu trường 'id' hoặc 'name' trong manifest nguồn.")
+            }
+            return manifest
+        } catch let err as SourceImportDiagnosticError {
+            throw err
+        } catch {
+            throw SourceImportDiagnosticError(reason: describeDecodingError(error))
+        }
+    }
+
+    private static func describeDecodingError(_ error: Error) -> String {
+        if let dec = error as? DecodingError {
+            switch dec {
+            case .keyNotFound(let key, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                let loc = path.isEmpty ? "gốc JSON" : path
+                return "Thiếu trường bắt buộc '\(key.stringValue)' tại \(loc)."
+            case .typeMismatch(let expected, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                return "Sai kiểu dữ liệu tại '\(path.isEmpty ? "gốc" : path)' (cần kiểu \(expected))."
+            case .valueNotFound(_, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                return "Giá trị bị null không hợp lệ tại '\(path)'."
+            case .dataCorrupted(let ctx):
+                if let underlying = ctx.underlyingError as NSError? {
+                    let msg = underlying.userInfo["NSDebugDescription"] as? String ?? underlying.localizedDescription
+                    return "Lỗi cú pháp JSON: \(msg)"
+                }
+                return "Lỗi cú pháp JSON: \(ctx.debugDescription)"
+            @unknown default:
+                return "Không thể phân tích JSON nguồn: \(dec.localizedDescription)"
+            }
+        }
+        return "Không thể phân tích nguồn: \(error.localizedDescription)"
     }
 
     static func importRawJSON(_ text: String) throws -> SourceManifest { try decode(text) }
 
     static func importQRPayload(_ payload: String) throws -> SourceManifest {
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("{") { return try decode(trimmed) }
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") || trimmed.contains("```") {
+            return try decode(trimmed)
+        }
         if let data = Data(base64Encoded: trimmed), let text = String(data: data, encoding: .utf8) {
             return try decode(text)
         }
-        throw MeineError.invalidSource
+        throw SourceImportDiagnosticError(reason: "Mã QR không chứa dữ liệu nguồn Meine hợp lệ.")
     }
 
     static func importFile(_ url: URL) throws -> SourceManifest {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let data = try Data(contentsOf: url)
-        guard let text = String(data: data, encoding: .utf8) else { throw MeineError.invalidSource }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw SourceImportDiagnosticError(reason: "Không đọc được tệp dưới dạng văn bản UTF-8.")
+        }
         return try decode(text)
     }
 }
@@ -374,7 +757,13 @@ enum SimpleYAMLConverter {
                 dict[key] = value
             }
         }
-        guard dict["id"] != nil, dict["name"] != nil else { return nil }
+        guard dict["id"] != nil || dict["name"] != nil else { return nil }
+        if dict["id"] == nil, let n = dict["name"] as? String {
+            dict["id"] = "yaml.\(abs(n.hashValue % 999_999))"
+        }
+        if dict["name"] == nil, let i = dict["id"] as? String {
+            dict["name"] = i
+        }
         if dict["upstreams"] == nil { dict["upstreams"] = [Any]() }
         if dict["mirrors"] == nil { dict["mirrors"] = [Any]() }
         if dict["catalog"] == nil { dict["catalog"] = [Any]() }
@@ -385,13 +774,13 @@ enum SimpleYAMLConverter {
 }
 
 /// Pairs media entries with sidecar lyrics (`.lrc`, `.elrc`, `.lrcx`, `.yrc`, `.krc`, `.qrc`, `.ttml`, `.xml`),
-/// subtitles (`.srt`, `.ass`, `.vtt`), and cover artwork (`.jpg`, `.png`, `.webp`)
+/// subtitles (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sbv`, `.smi`, `.sami`, `.sub`, `.dfxp`), and cover artwork
 /// so sidecar files never appear as standalone cards.
 enum MediaFolderGrouper {
     static let lyricSidecarExts: Set<String> = ["lrc", "elrc", "lrcx", "ttml", "xml", "yrc", "krc", "qrc"]
-    static let subtitleSidecarExts: Set<String> = ["srt", "ass", "ssa", "vtt"]
-    static let coverSidecarExts: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
-    private static let doubleAudioExts: [String] = [".m4a", ".mp3", ".flac", ".wav", ".aac", ".alac", ".ogg", ".opus", ".aiff", ".aif", ".wma", ".ape"]
+    static let subtitleSidecarExts: Set<String> = ["srt", "ass", "ssa", "vtt", "sbv", "smi", "sami", "sub", "dfxp"]
+    static let coverSidecarExts: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "gif", "bmp", "tiff", "tif"]
+    private static let doubleAudioExts: [String] = [".m4a", ".mp3", ".flac", ".wav", ".aac", ".alac", ".ogg", ".oga", ".opus", ".aiff", ".aif", ".wma", ".ape", ".wv", ".mka", ".caf"]
 
     /// Priority rank when multiple lyric files exist for the same track (word-synced formats outrank plain LRC).
     static func lyricFormatPriority(_ ext: String) -> Int {
@@ -1298,6 +1687,408 @@ enum SourceAutoUpdater {
     }
 }
 
+// MARK: - Dynamic REST API Mapping & Live API Search Engine
+
+/// Extracts nested values from arbitrary JSON responses using dot paths (`data.items`),
+/// array indices (`episodes.0.link_m3u8`), and `|` fallback chains (`poster_url|thumb_url|cover`).
+enum JSONPathResolver {
+    static func extract(from root: JSONValue, path: String) -> JSONValue? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return root }
+
+        // Support `|` fallback chains (e.g. "poster_url|thumb_url|image")
+        let alternatives = trimmed.split(separator: "|").map {
+            String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for alt in alternatives where !alt.isEmpty {
+            if let hit = walk(root, segments: splitPath(alt)), hit != .null {
+                if let str = hit.string, str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continue
+                }
+                return hit
+            }
+        }
+        return nil
+    }
+
+    static func extractString(from root: JSONValue, path: String) -> String? {
+        extract(from: root, path: path)?.stringified
+    }
+
+    static func extractDouble(from root: JSONValue, path: String) -> Double? {
+        extract(from: root, path: path)?.double
+    }
+
+    static func extractInt(from root: JSONValue, path: String) -> Int? {
+        extract(from: root, path: path)?.int
+    }
+
+    static func extractStringArray(from root: JSONValue, path: String) -> [String] {
+        guard let val = extract(from: root, path: path) else { return [] }
+        if let arr = val.array {
+            return arr.compactMap { elem -> String? in
+                if let s = elem.stringified { return s }
+                // Handle object arrays like `[{"name": "Action"}]`
+                return elem["name"]?.stringified ?? elem["title"]?.stringified ?? elem["url"]?.stringified
+            }
+        }
+        if let s = val.stringified {
+            return s.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        return []
+    }
+
+    private static func splitPath(_ path: String) -> [String] {
+        // Normalize bracket array indexing `items[0].url` -> `items.0.url`
+        let normalized = path
+            .replacingOccurrences(of: "[", with: ".")
+            .replacingOccurrences(of: "]", with: "")
+        return normalized.split(separator: ".").map(String.init).filter { !$0.isEmpty && $0 != "$" }
+    }
+
+    private static func walk(_ current: JSONValue, segments: [String]) -> JSONValue? {
+        var cursor = current
+        for seg in segments {
+            switch cursor {
+            case .object(let dict):
+                if let next = dict[seg] {
+                    cursor = next
+                } else {
+                    return nil
+                }
+            case .array(let arr):
+                guard let idx = Int(seg), arr.indices.contains(idx) else { return nil }
+                cursor = arr[idx]
+            default:
+                return nil
+            }
+        }
+        return cursor
+    }
+}
+
+/// Declarative configuration for mapping ANY REST/JSON API (catalog listing + live search + detail resolver) into Meine CatalogItems.
+struct DynamicAPIConfig: Sendable, Equatable {
+    var listURL: String?
+    var searchURL: String?
+    var detailURL: String?
+    var method: String
+    var headers: [String: String]
+    var bodyTemplate: String?
+    var itemsPath: String
+    var searchItemsPath: String?
+    var defaultKind: MediaKind
+    var coverBaseURL: String?
+    var streamBaseURL: String?
+    var mapping: [String: String]
+
+    static func parse(from config: JSONValue) -> DynamicAPIConfig {
+        let listURL = config["listURL"]?.string
+            ?? config["listUrl"]?.string
+            ?? config["list_url"]?.string
+            ?? config["catalogURL"]?.string
+            ?? config["url"]?.string
+        let searchURL = config["searchURL"]?.string
+            ?? config["searchUrl"]?.string
+            ?? config["search_url"]?.string
+        let detailURL = config["detailURL"]?.string
+            ?? config["detailUrl"]?.string
+            ?? config["detail_url"]?.string
+        let method = (config["method"]?.string ?? "GET").uppercased()
+
+        var headers: [String: String] = [:]
+        if let hdrObj = config["headers"]?.object {
+            for (k, v) in hdrObj {
+                if let s = v.stringified { headers[k] = s }
+            }
+        }
+
+        let bodyTemplate = config["bodyTemplate"]?.string ?? config["body"]?.string
+        let itemsPath = config["itemsPath"]?.string
+            ?? config["items_path"]?.string
+            ?? config["dataPath"]?.string
+            ?? config["listPath"]?.string
+            ?? ""
+        let searchItemsPath = config["searchItemsPath"]?.string
+            ?? config["search_items_path"]?.string
+
+        let kindRaw = config["defaultKind"]?.string
+            ?? config["kind"]?.string
+            ?? config["mediaKind"]?.string
+            ?? ""
+        let defaultKind = MediaKind.parseFlexible(kindRaw) ?? .cinema
+
+        let coverBaseURL = config["coverBaseURL"]?.string
+            ?? config["cover_base_url"]?.string
+            ?? config["imageBaseURL"]?.string
+            ?? config["cdnImage"]?.string
+        let streamBaseURL = config["streamBaseURL"]?.string
+            ?? config["stream_base_url"]?.string
+
+        var mapping: [String: String] = [:]
+        if let mapObj = (config["mapping"] ?? config["fieldMap"] ?? config["fields"])?.object {
+            for (k, v) in mapObj {
+                if let s = v.stringified { mapping[k] = s }
+            }
+        }
+
+        return DynamicAPIConfig(
+            listURL: listURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            searchURL: searchURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            detailURL: detailURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            method: method,
+            headers: headers,
+            bodyTemplate: bodyTemplate,
+            itemsPath: itemsPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            searchItemsPath: searchItemsPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+            defaultKind: defaultKind,
+            coverBaseURL: coverBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            streamBaseURL: streamBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            mapping: mapping
+        )
+    }
+
+    func toJSONValue() -> JSONValue {
+        var dict: [String: JSONValue] = [
+            "method": .string(method),
+            "defaultKind": .string(defaultKind.rawValue)
+        ]
+        if let listURL, !listURL.isEmpty { dict["listURL"] = .string(listURL) }
+        if let searchURL, !searchURL.isEmpty { dict["searchURL"] = .string(searchURL) }
+        if let detailURL, !detailURL.isEmpty { dict["detailURL"] = .string(detailURL) }
+        if !itemsPath.isEmpty { dict["itemsPath"] = .string(itemsPath) }
+        if let searchItemsPath, !searchItemsPath.isEmpty { dict["searchItemsPath"] = .string(searchItemsPath) }
+        if let coverBaseURL, !coverBaseURL.isEmpty { dict["coverBaseURL"] = .string(coverBaseURL) }
+        if let streamBaseURL, !streamBaseURL.isEmpty { dict["streamBaseURL"] = .string(streamBaseURL) }
+        if let bodyTemplate, !bodyTemplate.isEmpty { dict["bodyTemplate"] = .string(bodyTemplate) }
+        if !headers.isEmpty {
+            dict["headers"] = .object(headers.mapValues { .string($0) })
+        }
+        if !mapping.isEmpty {
+            dict["mapping"] = .object(mapping.mapValues { .string($0) })
+        }
+        return .object(dict)
+    }
+}
+
+struct DynamicAPITestResult: Sendable {
+    var statusCode: Int
+    var items: [CatalogItem]
+    var detectedTopKeys: [String]
+    var detectedItemKeys: [String]
+    var errorMessage: String?
+}
+
+enum DynamicAPIMapper {
+    private static let queryValueAllowed: CharacterSet = {
+        var set = CharacterSet.urlQueryAllowed
+        set.remove(charactersIn: "&=?+#;")
+        return set
+    }()
+
+    /// Expands `{query}`, `{q}`, `{keyword}`, `{page}`, `{id}`, `{slug}` cleanly into an HTTP URL.
+    static func expandURLTemplate(_ template: String, query: String? = nil, page: Int = 1, id: String? = nil) -> URL? {
+        var expanded = template.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expanded.isEmpty else { return nil }
+        let encodedQuery = (query ?? "").addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? (query ?? "")
+        let encodedID = (id ?? "").addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? (id ?? "")
+
+        expanded = expanded
+            .replacingOccurrences(of: "{query}", with: encodedQuery)
+            .replacingOccurrences(of: "{q}", with: encodedQuery)
+            .replacingOccurrences(of: "{keyword}", with: encodedQuery)
+            .replacingOccurrences(of: "{page}", with: String(max(1, page)))
+            .replacingOccurrences(of: "{id}", with: encodedID)
+            .replacingOccurrences(of: "{slug}", with: encodedID)
+
+        if let url = URL(string: expanded) { return url }
+        if let safe = expanded.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) {
+            return URL(string: safe)
+        }
+        return nil
+    }
+
+    static func resolveAssetURL(_ raw: String?, baseURL: String?, fallbackOrigin: URL?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.hasPrefix("file://") {
+            return trimmed
+        }
+        if trimmed.hasPrefix("//") {
+            return "https:\(trimmed)"
+        }
+        if let baseURL, !baseURL.isEmpty {
+            let cleanBase = baseURL.hasSuffix("/") ? baseURL : "\(baseURL)/"
+            let cleanRel = trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : trimmed
+            return cleanBase + cleanRel
+        }
+        if let fallbackOrigin, let resolved = URL(string: trimmed, relativeTo: fallbackOrigin)?.absoluteString {
+            return resolved
+        }
+        return trimmed
+    }
+
+    /// Locates the array of raw JSON item objects using explicit `itemsPath` or intelligent auto-detection.
+    static func extractItemArray(from root: JSONValue, itemsPath: String) -> [JSONValue] {
+        if !itemsPath.isEmpty {
+            if let arr = JSONPathResolver.extract(from: root, path: itemsPath)?.array {
+                return arr
+            }
+            if let single = JSONPathResolver.extract(from: root, path: itemsPath), case .object = single {
+                return [single]
+            }
+            return []
+        }
+
+        if let arr = root.array { return arr }
+        // Auto-detect common REST response wrappers (KKPhim/OPhim/TMDB/iTunes/Jikan/Subsonic/generic)
+        let candidatePaths = [
+            "data.items", "items", "results", "data.list", "data.data", "data.results",
+            "data", "list", "songs", "tracks", "movies", "films", "entries", "catalog", "episodes"
+        ]
+        for path in candidatePaths {
+            if let arr = JSONPathResolver.extract(from: root, path: path)?.array, !arr.isEmpty {
+                return arr
+            }
+        }
+        return []
+    }
+
+    /// Maps a JSON API response payload into `[CatalogItem]` using `DynamicAPIConfig` dot-path field mapping.
+    static func mapResponse(
+        _ root: JSONValue,
+        config: DynamicAPIConfig,
+        isSearch: Bool = false,
+        sourceIDPrefix: String = "api",
+        originURL: URL? = nil
+    ) -> [CatalogItem] {
+        let activePath = (isSearch ? (config.searchItemsPath ?? config.itemsPath) : config.itemsPath)
+        let rawItems = extractItemArray(from: root, itemsPath: activePath)
+        guard !rawItems.isEmpty else { return [] }
+
+        // Optional response-level image CDN base (e.g. OPhim/KKPhim `APP_DOMAIN_CDN_IMAGE` or `pathImage`)
+        let dynamicCoverBase = config.coverBaseURL
+            ?? JSONPathResolver.extractString(from: root, path: "data.APP_DOMAIN_CDN_IMAGE|APP_DOMAIN_CDN_IMAGE|pathImage")
+
+        let m = config.mapping
+        let idPath = m["id"] ?? "id|_id|slug|trackId|collectionId|mal_id"
+        let titlePath = m["title"] ?? "title|name|trackName|origin_name"
+        let subtitlePath = m["subtitle"] ?? "subtitle|origin_name|collectionName|artistName|description|year"
+        let kindPath = m["kind"] ?? "kind|mediaKind|type"
+        let streamPath = m["streamURL"] ?? "streamURL|stream_url|link_m3u8|m3u8|video_url|previewUrl|play_url|url"
+        let coverPath = m["coverURL"] ?? "coverURL|cover_url|poster_url|thumb_url|artworkUrl100|poster|cover|thumb|image|images.jpg.image_url"
+        let artistPath = m["artist"] ?? "artist|artistName|author"
+        let albumPath = m["album"] ?? "album|collectionName"
+        let badgePath = m["badge"] ?? "badge|quality|episode_current|lang|format"
+        let ratingPath = m["rating"] ?? "rating|score|vote_average|tmdb.vote_average"
+        let durationPath = m["duration"] ?? "duration|trackTimeMillis|runtime"
+        let tagsPath = m["tags"] ?? "tags|category|genres"
+        let lyricsPath = m["lyricsURL"] ?? "lyricsURL|lyrics_url|lrc"
+        let subtitleURLPath = m["subtitleURL"] ?? "subtitleURL|subtitle_url|sub"
+        let seriesPath = m["seriesID"] ?? "seriesID|series_id|collectionId|slug"
+        let episodePath = m["episode"] ?? "episode|trackNumber"
+        let episodeTotalPath = m["episodeTotal"] ?? "episodeTotal|episode_total|trackCount"
+        let pageURLsPath = m["pageURLs"] ?? "pageURLs|pages|images"
+
+        var results: [CatalogItem] = []
+        results.reserveCapacity(rawItems.count)
+        var seen = Set<String>()
+
+        for (idx, row) in rawItems.enumerated() {
+            guard let rawTitle = JSONPathResolver.extractString(from: row, path: titlePath), !rawTitle.isEmpty else {
+                continue
+            }
+            let rawID = JSONPathResolver.extractString(from: row, path: idPath) ?? "\(idx)"
+            let itemID = "\(sourceIDPrefix)-\(rawID)"
+            guard seen.insert(itemID).inserted else { continue }
+
+            let kindStr = JSONPathResolver.extractString(from: row, path: kindPath)
+            let kind = kindStr.flatMap(MediaKind.parseFlexible) ?? config.defaultKind
+
+            let subtitle = JSONPathResolver.extractString(from: row, path: subtitlePath) ?? ""
+            let rawStream = JSONPathResolver.extractString(from: row, path: streamPath)
+            let streamURL = resolveAssetURL(rawStream, baseURL: config.streamBaseURL, fallbackOrigin: originURL)
+
+            var rawCover = JSONPathResolver.extractString(from: row, path: coverPath)
+            // Upgrade iTunes 100x100bb thumbnails automatically to crisp 600x600bb artwork
+            if let c = rawCover, c.contains("100x100bb") {
+                rawCover = c.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+            }
+            let coverURL = resolveAssetURL(rawCover, baseURL: dynamicCoverBase, fallbackOrigin: originURL)
+
+            let artist = JSONPathResolver.extractString(from: row, path: artistPath)
+            let album = JSONPathResolver.extractString(from: row, path: albumPath)
+            let badge = JSONPathResolver.extractString(from: row, path: badgePath)
+            let rating = JSONPathResolver.extractDouble(from: row, path: ratingPath)
+            var duration = JSONPathResolver.extractDouble(from: row, path: durationPath)
+            // Normalize millisecond durations (e.g. iTunes `trackTimeMillis`) to seconds cleanly
+            if let d = duration, d > 36_000 {
+                duration = d / 1000.0
+            }
+            let tags = JSONPathResolver.extractStringArray(from: row, path: tagsPath)
+            let lyricsURL = resolveAssetURL(JSONPathResolver.extractString(from: row, path: lyricsPath), baseURL: config.streamBaseURL, fallbackOrigin: originURL)
+            let subtitleURL = resolveAssetURL(JSONPathResolver.extractString(from: row, path: subtitleURLPath), baseURL: config.streamBaseURL, fallbackOrigin: originURL)
+            let seriesID = JSONPathResolver.extractString(from: row, path: seriesPath)
+            let episode = JSONPathResolver.extractInt(from: row, path: episodePath)
+            let episodeTotal = JSONPathResolver.extractInt(from: row, path: episodeTotalPath)
+            let pages = JSONPathResolver.extractStringArray(from: row, path: pageURLsPath)
+                .compactMap { resolveAssetURL($0, baseURL: dynamicCoverBase, fallbackOrigin: originURL) }
+
+            results.append(CatalogItem(
+                id: itemID,
+                title: rawTitle,
+                subtitle: subtitle.isEmpty ? (artist ?? originURL?.host ?? "API Động") : subtitle,
+                kind: kind,
+                symbol: kind.symbol,
+                streamURL: streamURL,
+                coverURL: coverURL,
+                rating: rating,
+                badge: badge,
+                tags: tags,
+                pageURLs: pages,
+                lyricsURL: lyricsURL,
+                subtitleURL: subtitleURL,
+                duration: duration,
+                artist: artist,
+                album: album,
+                seriesID: seriesID,
+                episode: episode,
+                episodeTotal: episodeTotal
+            ))
+        }
+        return results
+    }
+
+    static func buildRequest(url: URL, config: DynamicAPIConfig, query: String? = nil, page: Int = 1) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = config.method
+        req.timeoutInterval = 18
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        req.setValue("MeineiOS/3.0", forHTTPHeaderField: "User-Agent")
+        for (k, v) in config.headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if config.method == "POST", let tpl = config.bodyTemplate, !tpl.isEmpty {
+            let escapedQ = (query ?? "")
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\n", with: "\\n")
+                .replacingOccurrences(of: "\r", with: "\\r")
+            let body = tpl
+                .replacingOccurrences(of: "{query}", with: escapedQ)
+                .replacingOccurrences(of: "{q}", with: escapedQ)
+                .replacingOccurrences(of: "{keyword}", with: escapedQ)
+                .replacingOccurrences(of: "{page}", with: String(max(1, page)))
+            req.httpBody = body.data(using: .utf8)
+            if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
+        }
+        return req
+    }
+}
+
 struct ScrapeRule: Equatable {
     var itemPattern: String
     var titleGroup: Int
@@ -1317,7 +2108,7 @@ enum ScraperUpstream {
                 guard index < match.numberOfRanges, match.range(at: index).location != NSNotFound else { return "" }
                 return ns.substring(with: match.range(at: index))
             }
-            let title = group(rule.titleGroup).trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = MediaFolderGrouper.decodeHTMLEntities(group(rule.titleGroup)).trimmingCharacters(in: .whitespacesAndNewlines)
             let href = group(rule.hrefGroup).trimmingCharacters(in: .whitespacesAndNewlines)
             if !title.isEmpty, !href.isEmpty { rows.append((title, href)) }
         }
@@ -1325,7 +2116,7 @@ enum ScraperUpstream {
     }
 }
 
-/// Executes meta-source upstream pipelines (Scraper, REST, GraphQL, Google Drive Public, WebDAV/Cloud) on demand.
+/// Executes meta-source upstream pipelines (Dynamic REST API, Live API Search, Web Scraper, Google Drive Public) on demand.
 enum UpstreamRunner {
     static func hydrate(_ source: SourceManifest) async -> SourceManifest {
         var updated = source
@@ -1338,7 +2129,6 @@ enum UpstreamRunner {
                     let id = DrivePublicResolver.folderID(from: rawFolder) ?? rawFolder
                     let driveItems = await DrivePublicResolver.fetchPublicFolderItems(folderID: id)
                     if !driveItems.isEmpty {
-                        // Replace only items belonging to this Drive folder (plus legacy unpaired entries)
                         let folderPrefix = "gdrive-folder-\(id)"
                         let musicSeries = "\(folderPrefix)-music"
                         updated.catalog.removeAll { item in
@@ -1353,33 +2143,61 @@ enum UpstreamRunner {
                     }
                 }
             case .scraper:
-                if let urlString = upstream.config["url"]?.string,
-                   let url = URL(string: urlString),
-                   let pattern = upstream.config["pattern"]?.string,
-                   let (data, _) = try? await URLSession.shared.data(from: url),
-                   let html = String(data: data, encoding: .utf8) {
-                    let rule = ScrapeRule(itemPattern: pattern, titleGroup: 2, hrefGroup: 1)
-                    let kind = MediaKind(rawValue: upstream.config["kind"]?.string ?? "") ?? .cinema
-                    for (idx, row) in ScraperUpstream.extract(html: html, rule: rule).enumerated() {
-                        let id = "\(upstream.id)-\(idx)"
-                        guard existingIDs.insert(id).inserted else { continue }
-                        let resolvedHref = URL(string: row.href, relativeTo: url)?.absoluteString ?? row.href
-                        updated.catalog.append(CatalogItem(
-                            id: id,
-                            title: row.title,
-                            subtitle: url.host ?? "Web Upstream",
-                            kind: kind,
-                            symbol: kind.symbol,
-                            streamURL: resolvedHref
-                        ))
+                if let urlString = upstream.config["url"]?.string ?? upstream.config["listURL"]?.string,
+                   let url = DynamicAPIMapper.expandURLTemplate(urlString, page: 1),
+                   let pattern = upstream.config["itemPattern"]?.string ?? upstream.config["pattern"]?.string {
+                    var req = URLRequest(url: url)
+                    req.timeoutInterval = 18
+                    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                    if let (data, _) = try? await URLSession.shared.data(for: req),
+                       let html = String(data: data, encoding: .utf8) {
+                        let hrefGroup = upstream.config["hrefGroup"]?.int ?? 1
+                        let titleGroup = upstream.config["titleGroup"]?.int ?? 2
+                        let rule = ScrapeRule(itemPattern: pattern, titleGroup: titleGroup, hrefGroup: hrefGroup)
+                        let kind = (upstream.config["kind"]?.string ?? upstream.config["defaultKind"]?.string)
+                            .flatMap(MediaKind.parseFlexible) ?? .cinema
+                        for (idx, row) in ScraperUpstream.extract(html: html, rule: rule).enumerated() {
+                            let id = "\(upstream.id)-\(idx)"
+                            guard existingIDs.insert(id).inserted else { continue }
+                            let resolvedHref = URL(string: row.href, relativeTo: url)?.absoluteString ?? row.href
+                            updated.catalog.append(CatalogItem(
+                                id: id,
+                                title: row.title,
+                                subtitle: url.host ?? "Web Upstream",
+                                kind: kind,
+                                symbol: kind.symbol,
+                                streamURL: resolvedHref
+                            ))
+                        }
                     }
                 }
-            case .rest:
-                if let urlString = upstream.config["url"]?.string,
-                   let url = URL(string: urlString),
-                   let (data, _) = try? await URLSession.shared.data(from: url),
-                   let decoded = try? JSONDecoder().decode([CatalogItem].self, from: data) {
-                    for item in decoded where existingIDs.insert(item.id).inserted {
+            case .rest, .graphql:
+                let cfg = DynamicAPIConfig.parse(from: upstream.config)
+                guard let listTpl = cfg.listURL, !listTpl.isEmpty,
+                      let url = DynamicAPIMapper.expandURLTemplate(listTpl, page: 1) else {
+                    continue
+                }
+                let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, page: 1)
+                guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200) else {
+                    continue
+                }
+                // First try native `[CatalogItem]` when no explicit dynamic mapping / wrapper is specified
+                if cfg.mapping.isEmpty && cfg.itemsPath.isEmpty,
+                   let direct = try? JSONDecoder().decode([CatalogItem].self, from: data),
+                   !direct.isEmpty {
+                    for item in direct where existingIDs.insert(item.id).inserted {
+                        updated.catalog.append(item)
+                    }
+                } else if let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
+                    let mapped = DynamicAPIMapper.mapResponse(
+                        json,
+                        config: cfg,
+                        isSearch: false,
+                        sourceIDPrefix: upstream.id,
+                        originURL: url
+                    )
+                    for item in mapped where existingIDs.insert(item.id).inserted {
                         updated.catalog.append(item)
                     }
                 }
@@ -1388,5 +2206,137 @@ enum UpstreamRunner {
             }
         }
         return updated
+    }
+
+    /// Executes live API / web search against a source's configured `searchURL` upstreams.
+    static func search(source: SourceManifest, query: String, page: Int = 1) async -> (items: [CatalogItem], error: String?) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ([], nil) }
+
+        var hits: [CatalogItem] = []
+        var seen = Set<String>()
+        var lastError: String?
+
+        for upstream in source.upstreams {
+            switch upstream.kind {
+            case .rest, .graphql:
+                let cfg = DynamicAPIConfig.parse(from: upstream.config)
+                guard let searchTpl = cfg.searchURL, !searchTpl.isEmpty,
+                      let url = DynamicAPIMapper.expandURLTemplate(searchTpl, query: trimmed, page: page) else {
+                    continue
+                }
+                let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, query: trimmed, page: page)
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                    guard (200..<300).contains(code) else {
+                        lastError = "\(source.name): HTTP \(code)"
+                        continue
+                    }
+                    if let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
+                        let mapped = DynamicAPIMapper.mapResponse(
+                            json,
+                            config: cfg,
+                            isSearch: true,
+                            sourceIDPrefix: "\(upstream.id)-s",
+                            originURL: url
+                        )
+                        for item in mapped where seen.insert(item.id).inserted {
+                            hits.append(item)
+                        }
+                    } else if let direct = try? JSONDecoder().decode([CatalogItem].self, from: data) {
+                        for item in direct where seen.insert(item.id).inserted {
+                            hits.append(item)
+                        }
+                    } else {
+                        lastError = "\(source.name): API tìm kiếm trả về không phải JSON hợp lệ."
+                    }
+                } catch is CancellationError {
+                    return (hits, nil)
+                } catch {
+                    lastError = "\(source.name): \(error.localizedDescription)"
+                }
+
+            case .scraper:
+                guard let searchTpl = upstream.config["searchURL"]?.string
+                        ?? upstream.config["searchUrl"]?.string
+                        ?? upstream.config["search_url"]?.string,
+                      !searchTpl.isEmpty,
+                      let url = DynamicAPIMapper.expandURLTemplate(searchTpl, query: trimmed, page: page),
+                      let pattern = upstream.config["searchItemPattern"]?.string
+                        ?? upstream.config["itemPattern"]?.string
+                        ?? upstream.config["pattern"]?.string else {
+                    continue
+                }
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 18
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
+                   let html = String(data: data, encoding: .utf8) {
+                    let hrefGroup = upstream.config["hrefGroup"]?.int ?? 1
+                    let titleGroup = upstream.config["titleGroup"]?.int ?? 2
+                    let rule = ScrapeRule(itemPattern: pattern, titleGroup: titleGroup, hrefGroup: hrefGroup)
+                    let kind = (upstream.config["kind"]?.string ?? upstream.config["defaultKind"]?.string)
+                        .flatMap(MediaKind.parseFlexible) ?? .cinema
+                    for (idx, row) in ScraperUpstream.extract(html: html, rule: rule).enumerated() {
+                        let id = "\(upstream.id)-s-\(idx)"
+                        guard seen.insert(id).inserted else { continue }
+                        let resolvedHref = URL(string: row.href, relativeTo: url)?.absoluteString ?? row.href
+                        hits.append(CatalogItem(
+                            id: id,
+                            title: row.title,
+                            subtitle: url.host ?? source.name,
+                            kind: kind,
+                            symbol: kind.symbol,
+                            streamURL: resolvedHref
+                        ))
+                    }
+                }
+            default:
+                break
+            }
+        }
+        return (hits, hits.isEmpty ? lastError : nil)
+    }
+
+    /// Runs a live diagnostic test of a `DynamicAPIConfig` for the interactive API Builder UI.
+    static func testDynamicAPI(config: DynamicAPIConfig, testQuery: String? = nil) async -> DynamicAPITestResult {
+        let isSearch = (testQuery?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            && (config.searchURL?.isEmpty == false)
+        let template = isSearch ? (config.searchURL ?? "") : (config.listURL ?? config.searchURL ?? "")
+        guard let url = DynamicAPIMapper.expandURLTemplate(template, query: testQuery ?? "music", page: 1) else {
+            return DynamicAPITestResult(statusCode: 0, items: [], detectedTopKeys: [], detectedItemKeys: [], errorMessage: "URL endpoint không hợp lệ.")
+        }
+
+        let req = DynamicAPIMapper.buildRequest(url: url, config: config, query: testQuery ?? "music", page: 1)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+            guard (200..<300).contains(code) else {
+                return DynamicAPITestResult(statusCode: code, items: [], detectedTopKeys: [], detectedItemKeys: [], errorMessage: "Máy chủ phản hồi mã HTTP \(code).")
+            }
+            guard let json = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+                return DynamicAPITestResult(statusCode: code, items: [], detectedTopKeys: [], detectedItemKeys: [], errorMessage: "Phản hồi không phải JSON hợp lệ.")
+            }
+            let topKeys = json.object.map { Array($0.keys).sorted() } ?? []
+            let rawItems = DynamicAPIMapper.extractItemArray(from: json, itemsPath: isSearch ? (config.searchItemsPath ?? config.itemsPath) : config.itemsPath)
+            let itemKeys = rawItems.first?.object.map { Array($0.keys).sorted() } ?? []
+            let mapped = DynamicAPIMapper.mapResponse(json, config: config, isSearch: isSearch, sourceIDPrefix: "preview", originURL: url)
+            let err: String? = mapped.isEmpty
+                ? (rawItems.isEmpty
+                    ? "Tìm thấy JSON nhưng không có mảng mục ở itemsPath='\(config.itemsPath.isEmpty ? "tự động" : config.itemsPath)'. Các khóa gốc: \(topKeys.prefix(8).joined(separator: ", "))"
+                    : "Tìm thấy \(rawItems.count) mục nhưng không khớp trường 'title'. Các khóa của mục: \(itemKeys.prefix(10).joined(separator: ", "))")
+                : nil
+            return DynamicAPITestResult(
+                statusCode: code,
+                items: mapped,
+                detectedTopKeys: topKeys,
+                detectedItemKeys: itemKeys,
+                errorMessage: err
+            )
+        } catch {
+            return DynamicAPITestResult(statusCode: 0, items: [], detectedTopKeys: [], detectedItemKeys: [], errorMessage: "Lỗi kết nối API: \(error.localizedDescription)")
+        }
     }
 }
