@@ -1030,7 +1030,7 @@ enum DocumentTextExtractor {
                 totalChars += compact
             }
         }
-        return (totalChars / max(sampleCount, 1)) < 80
+        return (totalChars / max(sampleCount, 1)) < 40
     }
 
     static func extractPDFChapters(at url: URL) -> [TextChapter] {

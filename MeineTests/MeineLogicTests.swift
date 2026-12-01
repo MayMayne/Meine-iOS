@@ -2820,19 +2820,51 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertNotNil(renderedPage, "MangaRingBufferCache must natively render PDF comic pages")
         XCTAssertGreaterThan(renderedPage?.size.width ?? 0, 600, "MangaPDFRenderer must scale standard PDFs cleanly above 1:1")
 
-        let textPDF = tmpDir.appendingPathComponent("Tieu_Thuyet.pdf")
-        try pdfRenderer.writePDF(to: textPDF) { ctx in
-            ctx.beginPage()
-            let sampleProse = "Chương 1: Đêm sương mù trên đỉnh núi tuyết. Ánh đèn từ thung lũng xa xa hắt lên những bức tường đá cổ kính, báo hiệu hành trình dài mới chỉ bắt đầu với bao thử thách phía trước."
-            (sampleProse as NSString).draw(
-                in: CGRect(x: 20, y: 20, width: 260, height: 380),
-                withAttributes: [.font: UIFont.systemFont(ofSize: 12)]
-            )
+        func makeMinimalTextPDF(lines: [String]) -> Data {
+            var pdf = Data("%PDF-1.4\n".utf8)
+            var offsets: [Int] = []
+            func addObj(_ body: String) {
+                offsets.append(pdf.count)
+                pdf.append(Data("\(offsets.count) 0 obj\n\(body)\nendobj\n".utf8))
+            }
+            var streamBody = "BT\n/F1 12 Tf\n36 380 Td\n16 TL\n"
+            for (idx, rawLine) in lines.enumerated() {
+                let escaped = rawLine
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "(", with: "\\(")
+                    .replacingOccurrences(of: ")", with: "\\)")
+                streamBody += idx == 0 ? "(\(escaped)) Tj\n" : "T* (\(escaped)) Tj\n"
+            }
+            streamBody += "ET\n"
+            let streamBytes = Data(streamBody.utf8)
+
+            addObj("<< /Type /Catalog /Pages 2 0 R >>")
+            addObj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            addObj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 420] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>")
+            addObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            addObj("<< /Length \(streamBytes.count) >>\nstream\n\(streamBody)endstream")
+
+            let xrefOffset = pdf.count
+            pdf.append(Data("xref\n0 \(offsets.count + 1)\n0000000000 65535 f \n".utf8))
+            for off in offsets {
+                pdf.append(Data(String(format: "%010d 00000 n \n", off).utf8))
+            }
+            pdf.append(Data("trailer\n<< /Size \(offsets.count + 1) /Root 1 0 R >>\nstartxref\n\(xrefOffset)\n%%EOF\n".utf8))
+            return pdf
         }
+
+        let textPDF = tmpDir.appendingPathComponent("Tieu_Thuyet.pdf")
+        let textPDFData = makeMinimalTextPDF(lines: [
+            "Chapter 1: Midnight on the Mountain",
+            "The lanterns from the distant valley glowed against the ancient stone walls,",
+            "marking the beginning of a long journey through mist, wind, and uncharted peaks."
+        ])
+        try textPDFData.write(to: textPDF)
         XCTAssertFalse(DocumentTextExtractor.isImageHeavyPDF(at: textPDF))
         let scannedNovel = LocalFolderScanner.scanSingleFile(textPDF)
         XCTAssertEqual(scannedNovel?.kind, .novel)
         XCTAssertFalse(scannedNovel?.chapters.isEmpty ?? true)
+        XCTAssertTrue(scannedNovel?.chapters.first?.body.contains("lanterns") == true)
     }
 }
 
