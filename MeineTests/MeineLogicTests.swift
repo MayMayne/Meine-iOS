@@ -3299,7 +3299,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(theme.posterAspect, "poster")
 
         // Legacy v3.1 theme omitting all v4.0 keys still decodes cleanly
-        let legacyTheme = try JSONDecoder().decode(SourceDesignTheme.self, from: Data(#"{"accentHex":"#5A67D8","cardStyle":"glass"}"#.utf8))
+        let legacyTheme = try JSONDecoder().decode(SourceDesignTheme.self, from: Data(##"{"accentHex":"#5A67D8","cardStyle":"glass"}"##.utf8))
         XCTAssertEqual(legacyTheme.accentHex, "#5A67D8")
         XCTAssertNil(legacyTheme.backgroundHex)
         XCTAssertNil(legacyTheme.headerStyle)
