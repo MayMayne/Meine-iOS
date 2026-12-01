@@ -26,6 +26,19 @@ struct CinemaPlayerView: View {
     @State private var playbackRate: Float = 1.0
     @State private var smartSkipEnabled = true
 
+    // Smooth Per-Series Intro/Outro Auto-Skip & Undo
+    @State private var introSkipCancelledForEpisode = false
+    @State private var outroSkipCancelledForEpisode = false
+    @State private var introCountdownRemaining: Double?
+    @State private var outroCountdownRemaining: Double?
+    @State private var skipUndoContext: (label: String, returnTo: Double, expiresAt: Date)?
+    @State private var isPerformingSmoothSkip = false
+
+    // 2-Tier In-Stream Ad Blocker (HLS Proxy stats + Safe Anti-Loop Burn-In OCR)
+    @State private var burnInAdDetector = CinemaBurnInAdDetector()
+    @State private var hlsAdBlockedStats: (segments: Int, seconds: Double) = (0, 0)
+    @State private var customAdKeywordDraft = ""
+
     private enum CinemaModal: String, Identifiable {
         case captions, options, openSubtitles, aiSubtitles, subtitleFilePicker
         var id: String { rawValue }
@@ -50,7 +63,7 @@ struct CinemaPlayerView: View {
     @State private var cueInk = Color.white
     @State private var cueInkOpacity: Double = 1.0
     @State private var cueBox = Color.black
-    @State private var cueBoxOpacity: Double = 0.62
+    @State private var cueBoxOpacity: Double = 0.72
     @State private var danmakuOn = false
     @State private var danmakuOpacity: Double = 0.85
     @State private var danmakuSpeed: Double = 1.0
@@ -85,6 +98,9 @@ struct CinemaPlayerView: View {
     @State private var showPlayTip = false
     @State private var suppressPlayTap = false
 
+    private let hudObsidian = Color(hex: "#0D1018")
+    private let hudCyan = Color(hex: "#7DD3FC")
+
     init(sourceID: SourceID, item: CatalogItem) {
         self.sourceID = sourceID
         self.item = item
@@ -102,14 +118,25 @@ struct CinemaPlayerView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let size = geo.size
+            let insets = geo.safeAreaInsets
+            let fullSize = CGSize(
+                width: geo.size.width + insets.leading + insets.trailing,
+                height: geo.size.height + insets.top + insets.bottom
+            )
             ZStack {
                 Color.black.ignoresSafeArea()
                 CinemaVolumeHostView()
                     .frame(width: 1, height: 1)
                     .opacity(0.001)
                     .allowsHitTesting(false)
-                videoStage(in: size)
+
+                videoStage(in: fullSize)
+                    .frame(width: fullSize.width, height: fullSize.height)
+
+                if app.cinemaBannerMaskFraction > 0.005 {
+                    bannerMaskOverlay(in: fullSize)
+                }
+
                 if danmakuOn {
                     CinemaDanmakuLayer(
                         lines: danmakuLines,
@@ -118,19 +145,27 @@ struct CinemaPlayerView: View {
                         reduceMotion: reduceMotion
                     )
                 }
-                captionOverlay
-                gestureCatcher(in: size)
+
+                captionOverlay(insets: insets)
+
+                gestureCatcher(in: fullSize)
+
                 if let scrubLabel {
                     scrubPreviewPill(label: scrubLabel)
                 }
                 if let gestureMeter {
                     meterPill(symbol: gestureMeter.symbol, value: gestureMeter.value)
                 }
+
                 if chrome {
-                    controlsOverlay(in: size)
+                    controlsOverlay(in: fullSize, insets: insets)
                         .transition(.opacity)
                 }
+
+                floatingSkipAndAdOverlays(insets: insets)
             }
+            .frame(width: fullSize.width, height: fullSize.height)
+            .ignoresSafeArea()
         }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
@@ -184,10 +219,10 @@ struct CinemaPlayerView: View {
         }
     }
 
-    // MARK: - Video Stage (Hybrid VideoToolbox AVPlayer + VLCKit FFmpeg)
+    // MARK: - Video Stage (True Edge-to-Edge Full-Screen Fill + Banner Edge Matte Mask)
 
     @ViewBuilder
-    private func videoStage(in size: CGSize) -> some View {
+    private func videoStage(in fullSize: CGSize) -> some View {
         if playURL == nil {
             VStack(spacing: 14) {
                 Image(systemName: "film.stack")
@@ -208,24 +243,46 @@ struct CinemaPlayerView: View {
                 if host.usingVLC {
                     #if canImport(VLCKitSPM)
                     CinemaVLCSurface(host: host, aspectMode: aspectMode)
-                        .ignoresSafeArea()
+                        .frame(width: fullSize.width, height: fullSize.height)
                     #endif
                 } else {
                     CinemaVideoSurface(
                         host: host,
                         aspectMode: aspectMode,
-                        videoSize: videoSize,
-                        container: size
+                        videoSize: videoSize
                     )
-                    .ignoresSafeArea()
+                    .frame(width: fullSize.width, height: fullSize.height)
                 }
             }
+            .frame(width: fullSize.width, height: fullSize.height)
+            .clipped()
         }
     }
 
-    // MARK: - Subtitles, Scrub Thumbnail & Gesture Meter Overlays
+    private func bannerMaskOverlay(in fullSize: CGSize) -> some View {
+        let stripH = fullSize.height * CGFloat(min(max(app.cinemaBannerMaskFraction, 0), 0.18))
+        return VStack(spacing: 0) {
+            LinearGradient(
+                colors: [.black, .black.opacity(0.95), .black.opacity(0.0)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: stripH)
+            Spacer()
+            LinearGradient(
+                colors: [.black.opacity(0.0), .black.opacity(0.95), .black],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: stripH)
+        }
+        .frame(width: fullSize.width, height: fullSize.height)
+        .allowsHitTesting(false)
+    }
 
-    private var captionOverlay: some View {
+    // MARK: - Subtitles, Scrub Thumbnail, Gesture Meter & Floating Skip/Ad Pills
+
+    private func captionOverlay(insets: EdgeInsets) -> some View {
         VStack {
             Spacer()
             if let cue = activeCues.last(where: { seconds >= $0.start && seconds <= $0.end }) {
@@ -234,11 +291,13 @@ struct CinemaPlayerView: View {
                     Text(rendered.primary)
                         .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: cueFontSize, fallbackDesign: .default).weight(.semibold))
                         .foregroundStyle(cueInk.opacity(cueInkOpacity))
+                        .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
                         .multilineTextAlignment(.center)
                     if let secondary = rendered.secondary, !secondary.isEmpty {
                         Text(secondary)
                             .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: max(11, cueFontSize * 0.76), fallbackDesign: .default).weight(.regular))
-                            .foregroundStyle(cueInk.opacity(cueInkOpacity * 0.80))
+                            .foregroundStyle(cueInk.opacity(cueInkOpacity * 0.86))
+                            .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
                             .multilineTextAlignment(.center)
                     }
                 }
@@ -248,8 +307,8 @@ struct CinemaPlayerView: View {
                     cueBox.opacity(cueBoxOpacity),
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
-                .padding(.horizontal, 36)
-                .padding(.bottom, chrome ? 124 : 38)
+                .padding(.horizontal, max(insets.leading, insets.trailing) + 28)
+                .padding(.bottom, max(insets.bottom, 12) + (chrome ? 128 : 34))
                 .accessibilityLabel(rendered.secondary.map { "\(rendered.primary). \($0)" } ?? rendered.primary)
             }
         }
@@ -264,16 +323,21 @@ struct CinemaPlayerView: View {
                     .aspectRatio(16 / 9, contentMode: .fill)
                     .frame(width: 176, height: 100)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.25), lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.32), lineWidth: 1))
             }
             Text(label)
                 .font(.title3.monospacedDigit().weight(.bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.vertical, 7)
+                .background(
+                    Capsule()
+                        .fill(hudObsidian.opacity(0.84))
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.9))
+                )
         }
-        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        .shadow(color: .black.opacity(0.55), radius: 16, y: 6)
         .allowsHitTesting(false)
     }
 
@@ -285,205 +349,443 @@ struct CinemaPlayerView: View {
             GeometryReader { g in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.24))
-                    Capsule().fill(Color(hex: "#8ECAE6")).frame(width: g.size.width * min(max(value, 0), 1))
+                    Capsule().fill(hudCyan).frame(width: g.size.width * min(max(value, 0), 1))
                 }
             }
             .frame(width: 112, height: 5)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
+        .background(
+            Capsule()
+                .fill(hudObsidian.opacity(0.84))
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.9))
+        )
+        .shadow(color: .black.opacity(0.5), radius: 14, y: 5)
         .allowsHitTesting(false)
     }
 
-    // MARK: - Floating Liquid Glass Cinema Chrome
+    /// Always-visible high-contrast floating overlay for Smooth Intro/Outro Skip, Undo, and Safe Burn-In Ad Confirmation.
+    private func floatingSkipAndAdOverlays(insets: EdgeInsets) -> some View {
+        let introTarget = (smartSkipEnabled && !introSkipCancelledForEpisode && skipUndoContext == nil)
+            ? IntroOutroHint.introSkipTarget(current: seconds, duration: length, markers: activeSkipMarkers)
+            : nil
+        let showOutro = smartSkipEnabled
+            && !outroSkipCancelledForEpisode
+            && !sleepEndOfEpisode
+            && nextEpisode != nil
+            && IntroOutroHint.isInOutro(current: seconds, duration: length, markers: activeSkipMarkers)
 
-    private func controlsOverlay(in size: CGSize) -> some View {
-        let wideChrome = size.width >= 430
-        return VStack(spacing: 0) {
-            HStack(spacing: 2) {
-                IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
-                    persist()
-                    dismiss()
-                }
-                Text(activeItem.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                if host.usingVLC {
-                    Text("FFmpeg")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(app.theme.filledAccentColor, in: Capsule())
-                }
-                Spacer(minLength: 6)
-                IconButton(
-                    systemName: "sparkles",
-                    tooltip: "AI Dịch phụ đề phim",
-                    isActive: subtitleTranslator.isTranslating || subtitleTranslator.translatedCount > 0,
-                    activeColor: Color(hex: "#7DD3FC")
-                ) {
-                    syncSubtitleTranslator()
-                    presentModal(.aiSubtitles)
-                }
-                IconButton(systemName: "captions.bubble", tooltip: "Phụ đề & Đạn mạc") {
-                    presentModal(.captions)
-                }
-                IconButton(systemName: aspectMode.symbol, tooltip: aspectMode.title) {
-                    cycleAspectMode()
-                }
-                if wideChrome {
-                    IconButton(systemName: "rotate.right", tooltip: landscapeLocked ? "Mở khóa hướng xoay" : "Khóa xoay ngang", isActive: landscapeLocked) {
-                        toggleLandscapeLock()
-                    }
-                    CinemaAirPlayButton()
-                        .frame(width: 44, height: 44)
-                        .accessibilityLabel("AirPlay xuất TV")
-                    IconButton(systemName: pipWanted ? "pip.exit" : "pip.enter", tooltip: "Hình trong hình (PiP)", isActive: pipWanted) {
-                        togglePiP()
-                    }
-                }
-                IconButton(systemName: "ellipsis.circle", tooltip: "Giải mã, PiP, AirPlay & Hẹn giờ") {
-                    presentModal(.options)
-                }
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, EdgeDeadzone.margin)
-            .padding(.top, 8)
-
-            if subtitleTranslator.isTranslating {
-                Button {
-                    presentModal(.aiSubtitles)
-                } label: {
-                    HStack(spacing: 7) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(Color(hex: "#7DD3FC"))
-                        Text("AI đang dịch phụ đề \(subtitleTranslator.translatedCount)/\(subtitleTranslator.totalCueCount) câu…")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.66), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color(hex: "#7DD3FC").opacity(0.45), lineWidth: 0.8))
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-
+        return VStack {
             Spacer()
+            VStack(alignment: .trailing, spacing: 10) {
+                // 1. Safe Burn-In Ad Suggestion Pill (when auto-skip is off)
+                if let ad = burnInAdDetector.suggestion {
+                    HStack(spacing: 8) {
+                        Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                            .foregroundStyle(hudCyan)
+                        Text("Nghi QC (~\(Int(ad.durationSeconds))s)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                        Button {
+                            HapticTap.medium()
+                            let target = ad.targetSeconds
+                            let dur = Int(ad.durationSeconds)
+                            burnInAdDetector.markSkippedNow()
+                            performSmoothSkip(to: target, label: "Đã vượt QC (~\(dur)s)", undoable: true)
+                        } label: {
+                            Text("Bỏ qua")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(app.theme.filledAccentInkColor)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 34)
+                                .background(app.theme.filledAccentColor, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .frame(minHeight: 44)
 
-            // Center Play/Pause + ±10s Seek cluster
-            HStack(spacing: 36) {
-                IconButton(systemName: "gobackward.10", tooltip: "Tua lùi 10 giây") {
-                    let t = max(0, seconds - 10)
-                    host.seek(to: t)
-                    seconds = t
-                    armHide()
-                }
-                Button {
-                    if suppressPlayTap {
-                        suppressPlayTap = false
-                        return
+                        Button {
+                            HapticTap.light()
+                            burnInAdDetector.dismissSuggestion(ignoreKeyword: true)
+                            app.showHUD("Đã bỏ qua mẫu chữ này cho tập hiện tại")
+                        } label: {
+                            Text("Không phải")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    HapticTap.medium()
-                    host.togglePlayPause()
-                    armHide()
-                } label: {
-                    Image(systemName: host.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title.weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 64, height: 64)
-                        .background(.ultraThinMaterial, in: Circle())
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+                    .background(frostedObsidianCapsule(opacity: 0.86))
+                    .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-                .accessibilityLabel(host.isPlaying ? "Tạm dừng" : "Phát")
-                .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.42).onEnded { _ in
-                        suppressPlayTap = true
-                        HapticTap.selection()
-                        showPlayTip = true
-                        Task {
-                            try? await Task.sleep(nanoseconds: 1_500_000_000)
-                            showPlayTip = false
+
+                // 2. Smooth Skip Undo Pill (4.5s window after any Intro or Ad skip)
+                if let undo = skipUndoContext {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color(hex: "#4ADE80"))
+                        Text(undo.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                        Button {
+                            HapticTap.medium()
+                            let back = undo.returnTo
+                            skipUndoContext = nil
+                            introSkipCancelledForEpisode = true
+                            performSmoothSkip(to: back, label: "Đã quay lại", undoable: false)
+                        } label: {
+                            Text("Hoàn tác")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(hudCyan)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+                    .background(frostedObsidianCapsule(opacity: 0.86))
+                    .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+
+                // 3. Smooth Intro Skip Pill (with animated auto-skip countdown ring when enabled)
+                if let target = introTarget {
+                    HStack(spacing: 8) {
+                        if let rem = introCountdownRemaining {
+                            ZStack {
+                                Circle().stroke(.white.opacity(0.22), lineWidth: 2.2)
+                                Circle()
+                                    .trim(from: 0, to: CGFloat(min(max(rem / 3.0, 0), 1)))
+                                    .stroke(hudCyan, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                                    .animation(.linear(duration: 0.25), value: rem)
+                                Text("\(max(1, Int(ceil(rem))))")
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                            }
+                            .frame(width: 22, height: 22)
+                        } else {
+                            Image(systemName: "forward.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(hudCyan)
+                        }
+
+                        Button {
+                            HapticTap.medium()
+                            introCountdownRemaining = nil
+                            performSmoothSkip(to: target, label: "Đã bỏ qua Intro", undoable: true)
+                        } label: {
+                            Text(introCountdownRemaining != nil ? "Bỏ qua Intro ngay" : "Bỏ qua Intro (\(TimeCodes.format(target)))")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+
+                        if introCountdownRemaining != nil {
+                            Button {
+                                HapticTap.light()
+                                introCountdownRemaining = nil
+                                introSkipCancelledForEpisode = true
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white.opacity(0.78))
+                                    .frame(width: 36, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Hủy tự bỏ qua Intro")
                         }
                     }
-                )
-                .popover(isPresented: $showPlayTip, arrowEdge: .bottom) {
-                    Text(host.isPlaying ? "Tạm dừng phát phim" : "Phát phim")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .presentationCompactAdaptation(.popover)
-                        .presentationBackground(.ultraThinMaterial)
+                    .padding(.leading, 14)
+                    .padding(.trailing, introCountdownRemaining != nil ? 6 : 16)
+                    .background(frostedObsidianCapsule(opacity: 0.86))
+                    .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-                IconButton(systemName: "goforward.10", tooltip: "Tua tới 10 giây") {
-                    let t = min(max(length, 1), seconds + 10)
-                    host.seek(to: t)
-                    seconds = t
-                    armHide()
+
+                // 4. Smooth Outro Auto-Next Episode Pill (with 5s animated countdown)
+                if showOutro, let next = nextEpisode {
+                    HStack(spacing: 10) {
+                        if let rem = outroCountdownRemaining {
+                            ZStack {
+                                Circle().stroke(.white.opacity(0.24), lineWidth: 2.2)
+                                Circle()
+                                    .trim(from: 0, to: CGFloat(min(max(rem / 5.0, 0), 1)))
+                                    .stroke(.white, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                                    .animation(.linear(duration: 0.25), value: rem)
+                                Text("\(max(1, Int(ceil(rem))))")
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                            }
+                            .frame(width: 24, height: 24)
+                        }
+
+                        Button {
+                            HapticTap.medium()
+                            outroCountdownRemaining = nil
+                            smoothSwitchToEpisode(next)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "forward.end.fill")
+                                    .font(.caption.weight(.bold))
+                                Text("Tập tiếp: \(next.title)")
+                                    .font(.caption.weight(.bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            HapticTap.light()
+                            outroCountdownRemaining = nil
+                            outroSkipCancelledForEpisode = true
+                        } label: {
+                            Text("Ở lại")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.84))
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+                    .background(
+                        Capsule()
+                            .fill(app.theme.filledAccentColor.opacity(0.92))
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 1))
+                    )
+                    .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
-            .foregroundStyle(.white)
-
-            Spacer()
-
-            bottomTransport
-                .padding(.horizontal, EdgeDeadzone.margin)
-                .padding(.bottom, EdgeDeadzone.margin)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.trailing, max(insets.trailing, 14) + 6)
+            .padding(.bottom, max(insets.bottom, 12) + (chrome ? 116 : 20))
         }
+        .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: introTarget != nil)
+        .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: showOutro)
+        .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: skipUndoContext?.label)
+        .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: burnInAdDetector.suggestion)
+    }
+
+    private func frostedObsidianCapsule(opacity: Double = 0.78) -> some View {
+        Capsule()
+            .fill(hudObsidian.opacity(opacity))
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9))
+    }
+
+    private func frostedObsidianCircle(size: CGFloat, opacity: Double = 0.72) -> some View {
+        Circle()
+            .fill(hudObsidian.opacity(opacity))
+            .background(.ultraThinMaterial, in: Circle())
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.9))
+            .frame(width: size, height: size)
+            .shadow(color: .black.opacity(0.50), radius: 12, y: 4)
+    }
+
+    // MARK: - High-Contrast Frosted Obsidian Cinema Chrome (Readable on 100% Pure White Scenes!)
+
+    private func controlsOverlay(in fullSize: CGSize, insets: EdgeInsets) -> some View {
+        let wideChrome = fullSize.width >= 430
+        let hPad = max(max(insets.leading, insets.trailing), EdgeDeadzone.margin)
+
+        return ZStack {
+            // Top & bottom contrast gradient scrims guaranteeing WCAG legibility even on pure white frames
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [Color.black.opacity(0.70), Color.black.opacity(0.28), .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: max(insets.top, 20) + 104)
+
+                Spacer()
+
+                LinearGradient(
+                    colors: [.clear, Color.black.opacity(0.30), Color.black.opacity(0.76)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: max(insets.bottom, 20) + 148)
+            }
+            .allowsHitTesting(false)
+
+            VStack(spacing: 0) {
+                // TOP FROSTED OBSIDIAN CAPSULE
+                HStack(spacing: 2) {
+                    IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: hudCyan) {
+                        persist()
+                        dismiss()
+                    }
+                    Text(activeItem.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if host.usingVLC {
+                        Text("FFmpeg")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(app.theme.filledAccentColor, in: Capsule())
+                    }
+                    if hlsAdBlockedStats.segments > 0 {
+                        Image(systemName: "shield.checkmark.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color(hex: "#4ADE80"))
+                            .padding(.leading, 4)
+                            .accessibilityLabel("Đã chặn \(hlsAdBlockedStats.segments) đoạn quảng cáo")
+                    }
+                    Spacer(minLength: 6)
+                    IconButton(
+                        systemName: "sparkles",
+                        tooltip: "AI Dịch phụ đề phim",
+                        isActive: subtitleTranslator.isTranslating || subtitleTranslator.translatedCount > 0,
+                        hierarchical: false,
+                        activeColor: hudCyan
+                    ) {
+                        syncSubtitleTranslator()
+                        presentModal(.aiSubtitles)
+                    }
+                    IconButton(systemName: "captions.bubble", tooltip: "Phụ đề & Đạn mạc", hierarchical: false, activeColor: hudCyan) {
+                        presentModal(.captions)
+                    }
+                    IconButton(systemName: aspectMode.symbol, tooltip: aspectMode.title, hierarchical: false, activeColor: hudCyan) {
+                        cycleAspectMode()
+                    }
+                    if wideChrome {
+                        IconButton(systemName: "rotate.right", tooltip: landscapeLocked ? "Mở khóa hướng xoay" : "Khóa xoay ngang", isActive: landscapeLocked, hierarchical: false, activeColor: hudCyan) {
+                            toggleLandscapeLock()
+                        }
+                        CinemaAirPlayButton()
+                            .frame(width: 44, height: 44)
+                            .accessibilityLabel("AirPlay xuất TV")
+                        IconButton(systemName: pipWanted ? "pip.exit" : "pip.enter", tooltip: "Hình trong hình (PiP)", isActive: pipWanted, hierarchical: false, activeColor: hudCyan) {
+                            togglePiP()
+                        }
+                    }
+                    IconButton(systemName: "ellipsis.circle", tooltip: "Âm thanh, Cắt Intro/Outro, Chặn QC & Giải mã", hierarchical: false, activeColor: hudCyan) {
+                        presentModal(.options)
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(frostedObsidianCapsule(opacity: 0.78))
+                .shadow(color: .black.opacity(0.45), radius: 14, y: 5)
+                .padding(.horizontal, hPad)
+                .padding(.top, max(insets.top, 10) + 6)
+
+                if subtitleTranslator.isTranslating {
+                    Button {
+                        presentModal(.aiSubtitles)
+                    } label: {
+                        HStack(spacing: 7) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(hudCyan)
+                            Text("AI đang dịch phụ đề \(subtitleTranslator.translatedCount)/\(subtitleTranslator.totalCueCount) câu…")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(frostedObsidianCapsule(opacity: 0.84))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                // CENTER PLAY/PAUSE + ±10s SEEK CLUSTER (Every button has a frosted obsidian halo!)
+                HStack(spacing: 34) {
+                    IconButton(systemName: "gobackward.10", tooltip: "Tua lùi 10 giây", hierarchical: false, activeColor: hudCyan) {
+                        let t = max(0, seconds - 10)
+                        host.seek(to: t)
+                        seconds = t
+                        armHide()
+                    }
+                    .background(frostedObsidianCircle(size: 52, opacity: 0.72))
+
+                    Button {
+                        if suppressPlayTap {
+                            suppressPlayTap = false
+                            return
+                        }
+                        HapticTap.medium()
+                        host.togglePlayPause()
+                        armHide()
+                    } label: {
+                        Image(systemName: host.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.title.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 68, height: 68)
+                            .background(frostedObsidianCircle(size: 68, opacity: 0.76))
+                    }
+                    .accessibilityLabel(host.isPlaying ? "Tạm dừng" : "Phát")
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                            suppressPlayTap = true
+                            HapticTap.selection()
+                            showPlayTip = true
+                            Task {
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                showPlayTip = false
+                            }
+                        }
+                    )
+                    .popover(isPresented: $showPlayTip, arrowEdge: .bottom) {
+                        Text(host.isPlaying ? "Tạm dừng phát phim" : "Phát phim")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .presentationCompactAdaptation(.popover)
+                            .presentationBackground(.ultraThinMaterial)
+                    }
+
+                    IconButton(systemName: "goforward.10", tooltip: "Tua tới 10 giây", hierarchical: false, activeColor: hudCyan) {
+                        let t = min(max(length, 1), seconds + 10)
+                        host.seek(to: t)
+                        seconds = t
+                        armHide()
+                    }
+                    .background(frostedObsidianCircle(size: 52, opacity: 0.72))
+                }
+                .foregroundStyle(.white)
+
+                Spacer()
+
+                bottomTransport
+                    .padding(.horizontal, hPad)
+                    .padding(.bottom, max(insets.bottom, 12) + 6)
+            }
+        }
+        .environment(\.colorScheme, .dark)
+        .foregroundStyle(.white)
     }
 
     private var bottomTransport: some View {
         let shownSeconds = sliderPreview ?? min(seconds, max(length, 1))
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                if smartSkipEnabled && IntroOutroHint.showIntroSkip(current: seconds) {
-                    Button {
-                        HapticTap.medium()
-                        host.seek(to: 90)
-                        seconds = 90
-                        app.showHUD("Đã bỏ qua phần mở đầu")
-                    } label: {
-                        Label("Bỏ qua Intro", systemImage: "forward.fill")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .frame(minHeight: 44)
-                            .background(.ultraThinMaterial, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                if smartSkipEnabled && IntroOutroHint.inCredits(current: seconds, duration: length), let next = nextEpisode {
-                    Button {
-                        HapticTap.medium()
-                        switchToEpisode(next)
-                    } label: {
-                        Label("Tập tiếp theo", systemImage: "forward.end.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .frame(minHeight: 44)
-                            .background(app.theme.filledAccentColor, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                Spacer()
-                IconButton(
-                    systemName: app.inVault(sourceID: sourceID, item: activeItem) ? "bookmark.fill" : "bookmark",
-                    tooltip: "Thư viện riêng",
-                    isActive: app.inVault(sourceID: sourceID, item: activeItem)
-                ) {
-                    app.toggleVault(sourceID: sourceID, item: activeItem)
-                }
-            }
-
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Text(TimeCodes.format(shownSeconds))
-                    .font(.caption2.monospacedDigit())
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white)
                     .frame(width: 54, alignment: .leading)
                 Slider(
                     value: Binding(
@@ -500,14 +802,36 @@ struct CinemaPlayerView: View {
                         }
                     }
                 )
-                .tint(Color(hex: "#8ECAE6"))
+                .tint(hudCyan)
                 .accessibilityLabel("Tiến trình phát")
                 Text(TimeCodes.format(length))
-                    .font(.caption2.monospacedDigit())
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.84))
                     .frame(width: 54, alignment: .trailing)
+
+                IconButton(
+                    systemName: app.inVault(sourceID: sourceID, item: activeItem) ? "bookmark.fill" : "bookmark",
+                    tooltip: "Thư viện riêng",
+                    isActive: app.inVault(sourceID: sourceID, item: activeItem),
+                    hierarchical: false,
+                    activeColor: hudCyan
+                ) {
+                    app.toggleVault(sourceID: sourceID, item: activeItem)
+                }
             }
-            .foregroundStyle(.white)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(hudObsidian.opacity(0.80))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
+                )
+        )
+        .shadow(color: .black.opacity(0.50), radius: 16, y: 6)
     }
 
     // MARK: - In-Context Drawer 1: Subtitles, Box Styling, OpenSubtitles & Danmaku
@@ -685,15 +1009,18 @@ struct CinemaPlayerView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - In-Context Drawer 2: Decoder Engine, AirPlay/PiP/Rotation, Speed & Sleep Timer
+    // MARK: - In-Context Drawer 2: Cinema Audio Modes, Intro/Outro Cut, In-Stream Ad Blocker, Decoder & Timer
 
     private var optionsDrawer: some View {
         let dlStatus = app.downloads.status(sourceID: sourceID, itemID: activeItem.id)
+        let markers = activeSkipMarkers
+        let isSeries = !(activeItem.seriesID ?? "").isEmpty
+
         return VStack(alignment: .leading, spacing: 18) {
-            Text("Giải mã & Tùy chọn phát")
+            Text("Âm thanh, Intro/Outro & Tùy chọn phát")
                 .font(.headline)
 
-            // Quick display, cast & offline download actions (accessible on both portrait & landscape)
+            // 1. Quick display, cast & offline download actions (accessible on both portrait & landscape)
             HStack(spacing: 10) {
                 Button {
                     toggleLandscapeLock()
@@ -752,6 +1079,313 @@ struct CinemaPlayerView: View {
                 .tint(dlStatus == .completed ? Color(hex: "#4ADE80") : app.theme.filledAccentColor)
             }
 
+            Divider()
+
+            // 2. Cinema Audio Modes (Real-Time 3-Band Biquad EQ + Night DRC + 200% Safe Limiter Boost)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Chế độ âm thanh phim", systemImage: "waveform.and.magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(app.cinemaAudioMode.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(CinemaAudioMode.allCases) { mode in
+                            let selected = app.cinemaAudioMode == mode
+                            Button {
+                                HapticTap.selection()
+                                app.cinemaAudioMode = mode
+                                app.persistSoon()
+                                host.configureAudioDSP(mode: mode, volumeBoost: app.cinemaVolumeBoost)
+                                app.showHUD("Âm thanh phim: \(mode.title)")
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: mode.symbol)
+                                        .font(.caption.weight(.semibold))
+                                    Text(mode.title)
+                                        .font(.caption.weight(selected ? .bold : .medium))
+                                }
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                .padding(.horizontal, 13)
+                                .frame(minHeight: 44)
+                                .background(
+                                    selected ? app.theme.filledAccentColor : Color.secondary.opacity(0.16),
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Text(app.cinemaAudioMode.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Text("Tăng âm lượng phim (Limiter chống rè)")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Text("\(Int((app.cinemaVolumeBoost * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(app.cinemaVolumeBoost > 1.02 ? app.theme.filledAccentColor : .secondary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { app.cinemaVolumeBoost },
+                        set: { val in
+                            app.cinemaVolumeBoost = min(max(val, 1.0), 2.0)
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                        }
+                    ),
+                    in: 1.0...2.0,
+                    step: 0.05,
+                    onEditingChanged: { editing in
+                        if !editing { app.persistSoon() }
+                    }
+                )
+                .tint(app.theme.filledAccentColor)
+            }
+
+            Divider()
+
+            // 3. Per-Series Custom Intro / Outro Cut Markers (Applies Automatically to All Future Episodes!)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(isSeries ? "Cắt Intro / Outro cho cả bộ phim" : "Đánh dấu Intro / Outro", systemImage: "scissors")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if markers != nil {
+                        Text("Đã lưu")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color(hex: "#4ADE80"))
+                    }
+                }
+
+                if let m = markers {
+                    HStack(spacing: 10) {
+                        if let end = m.introEnd {
+                            let start = m.introStart ?? 0
+                            Label("Intro: \(TimeCodes.format(start)) → \(TimeCodes.format(end))", systemImage: "forward.fill")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.secondary.opacity(0.16), in: Capsule())
+                        }
+                        if let outro = m.outroOffsetFromEnd {
+                            Label("Outro: \(TimeCodes.format(outro)) cuối", systemImage: "forward.end.fill")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.secondary.opacity(0.16), in: Capsule())
+                        }
+                    }
+                } else {
+                    Text("Tua đến đúng giây bắt đầu/kết thúc Intro hoặc Outro rồi chạm để tự áp dụng cho mọi tập tiếp theo.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.light()
+                        captureIntroStart()
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text("Đầu Intro").font(.caption2.weight(.semibold))
+                            Text(TimeCodes.format(seconds)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        HapticTap.medium()
+                        captureIntroEnd()
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text("Hết Intro").font(.caption2.weight(.bold))
+                            Text(TimeCodes.format(seconds)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(app.theme.filledAccentColor)
+
+                    Button {
+                        HapticTap.light()
+                        captureOutroStart()
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text("Đầu Outro").font(.caption2.weight(.semibold))
+                            Text(length > seconds ? "-\(TimeCodes.format(max(0, length - seconds)))" : TimeCodes.format(seconds))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Toggle("Tự bỏ qua Intro mượt mà (đếm ngược 3s)", isOn: Binding(
+                    get: { activeSkipMarkers?.autoSkipIntro ?? true },
+                    set: { enabled in
+                        var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+                        m.autoSkipIntro = enabled
+                        app.saveSkipMarkers(m)
+                    }
+                ))
+                .tint(app.theme.filledAccentColor)
+
+                Toggle("Tự chuyển tập khi vào Outro (5s)", isOn: Binding(
+                    get: { activeSkipMarkers?.autoNextOnOutro ?? true },
+                    set: { enabled in
+                        var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+                        m.autoNextOnOutro = enabled
+                        app.saveSkipMarkers(m)
+                    }
+                ))
+                .tint(app.theme.filledAccentColor)
+
+                if markers != nil {
+                    Button(role: .destructive) {
+                        HapticTap.light()
+                        app.clearSkipMarkers(for: seriesSkipKey)
+                        introCountdownRemaining = nil
+                        outroCountdownRemaining = nil
+                        app.showHUD("Đã xóa mốc cắt Intro / Outro")
+                    } label: {
+                        Label("Xóa mốc Intro / Outro của bộ này", systemImage: "trash")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Divider()
+
+            // 4. Optimized 2-Tier In-Stream Ad Blocker + Banner Edge Matte Mask
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Chặn quảng cáo In-Stream & Banner", systemImage: "shield.lefthalf.filled")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if hlsAdBlockedStats.segments > 0 {
+                        Text("-\(hlsAdBlockedStats.segments) đoạn (~\(Int(hlsAdBlockedStats.seconds))s)")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(Color(hex: "#4ADE80"))
+                    }
+                }
+
+                Toggle("Tầng 1: Lọc QC luồng HLS (.m3u8 Proxy)", isOn: Binding(
+                    get: { app.cinemaHLSAdBlockEnabled },
+                    set: { val in
+                        app.cinemaHLSAdBlockEnabled = val
+                        app.persistSoon()
+                        if let u = playURL, HLSAdCleaner.isHLSURL(u) {
+                            boot(for: activeItem)
+                        }
+                    }
+                ))
+                .tint(app.theme.filledAccentColor)
+
+                Toggle("Tầng 2: Quét QC chèn cứng (OCR Lookahead an toàn)", isOn: Binding(
+                    get: { app.cinemaBurnInAdDetectEnabled },
+                    set: { val in
+                        app.cinemaBurnInAdDetectEnabled = val
+                        app.persistSoon()
+                    }
+                ))
+                .tint(app.theme.filledAccentColor)
+
+                Text("Chỉ quét vùng giữa khung hình (bỏ qua 18% viền banner trên/dưới & lúc có phụ đề) và kiểm tra trước +15s/+30s/+45s để tuyệt đối không tua lặp khi dính banner chữ cố định.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                if app.cinemaBurnInAdDetectEnabled {
+                    Toggle("Tự tua mượt khi xác nhận QC chèn cứng", isOn: Binding(
+                        get: { app.cinemaBurnInAutoSkip },
+                        set: { val in
+                            app.cinemaBurnInAutoSkip = val
+                            app.persistSoon()
+                        }
+                    ))
+                    .tint(app.theme.filledAccentColor)
+
+                    HStack(spacing: 8) {
+                        TextField("Thêm từ khóa QC (VD: abc88.vip)…", text: $customAdKeywordDraft)
+                            .textFieldStyle(.roundedBorder)
+                        Button {
+                            let clean = customAdKeywordDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if clean.count >= 3 && !app.cinemaCustomAdKeywords.contains(clean) {
+                                app.cinemaCustomAdKeywords.append(clean)
+                                app.persistSoon()
+                                customAdKeywordDraft = ""
+                                app.showHUD("Đã thêm từ khóa lọc QC: \(clean)")
+                            }
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(customAdKeywordDraft.trimmingCharacters(in: .whitespacesAndNewlines).count < 3)
+                    }
+
+                    if !app.cinemaCustomAdKeywords.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(app.cinemaCustomAdKeywords, id: \.self) { kw in
+                                    HStack(spacing: 4) {
+                                        Text(kw).font(.caption2.weight(.semibold))
+                                        Button {
+                                            app.cinemaCustomAdKeywords.removeAll { $0 == kw }
+                                            app.persistSoon()
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill").font(.caption2)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.secondary.opacity(0.18), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HStack {
+                    Text("Che viền banner quảng cáo (Matte Mask)")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Text(app.cinemaBannerMaskFraction <= 0.005 ? "Tắt" : "\(Int((app.cinemaBannerMaskFraction * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { app.cinemaBannerMaskFraction },
+                        set: { app.cinemaBannerMaskFraction = min(max($0, 0), 0.18) }
+                    ),
+                    in: 0...0.18,
+                    step: 0.01,
+                    onEditingChanged: { editing in
+                        if !editing { app.persistSoon() }
+                    }
+                )
+                .tint(app.theme.filledAccentColor)
+            }
+
+            Divider()
+
+            // 5. Decoder Engine & Playback Speed
             VStack(alignment: .leading, spacing: 8) {
                 Text("Bộ giải mã VideoToolbox / FFmpeg (VLCKit 4)")
                     .font(.subheadline.weight(.semibold))
@@ -783,7 +1417,7 @@ struct CinemaPlayerView: View {
                 }
             }
 
-            Toggle("Tự động gợi ý bỏ qua Intro / chuyển tập Outro", isOn: $smartSkipEnabled)
+            Toggle("Bật gợi ý bỏ qua Intro / chuyển tập Outro", isOn: $smartSkipEnabled)
                 .tint(app.theme.filledAccentColor)
 
             Divider()
@@ -1319,12 +1953,109 @@ struct CinemaPlayerView: View {
         importedCues.isEmpty ? cues : importedCues
     }
 
+    private var seriesSkipKey: String {
+        if let sid = activeItem.seriesID, !sid.isEmpty {
+            return "\(sourceID.rawValue)::\(sid)"
+        }
+        return "\(sourceID.rawValue)::\(activeItem.id)"
+    }
+
+    private var activeSkipMarkers: SeriesSkipMarkers? {
+        app.skipMarkers(for: seriesSkipKey)
+    }
+
     private var nextEpisode: CatalogItem? {
         guard let series = activeItem.seriesID, !series.isEmpty else { return nil }
         let rows = app.itemsForSeries(series, sourceID: sourceID)
         guard let idx = rows.firstIndex(where: { $0.id == activeItem.id }) else { return nil }
         let next = idx + 1
         return rows.indices.contains(next) ? rows[next] : nil
+    }
+
+    private func captureIntroStart() {
+        var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+        m.introStart = max(0, seconds)
+        if let end = m.introEnd, end <= (m.introStart ?? 0) + 2 {
+            m.introEnd = nil
+        }
+        app.saveSkipMarkers(m)
+        app.showHUD("Đã đặt đầu Intro tại \(TimeCodes.format(seconds))")
+    }
+
+    private func captureIntroEnd() {
+        let endSec = max(2, seconds)
+        var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+        if m.introStart == nil || (m.introStart ?? 0) >= endSec - 1 {
+            m.introStart = 0
+        }
+        m.introEnd = endSec
+        app.saveSkipMarkers(m)
+        app.showHUD("Đã lưu mốc Intro (\(TimeCodes.format(m.introStart ?? 0)) → \(TimeCodes.format(endSec))) cho cả bộ phim")
+    }
+
+    private func captureOutroStart() {
+        let total = max(length, seconds + 10)
+        let remaining = max(5, total - seconds)
+        var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+        m.outroOffsetFromEnd = remaining
+        app.saveSkipMarkers(m)
+        app.showHUD("Đã lưu mốc Outro (\(TimeCodes.format(remaining)) cuối tập) cho cả bộ phim")
+    }
+
+    private func performSmoothSkip(to target: Double, label: String, undoable: Bool) {
+        guard !isPerformingSmoothSkip else { return }
+        let clampedTarget = max(0, length > 1 ? min(target, length - 0.5) : target)
+        let origin = seconds
+        isPerformingSmoothSkip = true
+        introCountdownRemaining = nil
+
+        Task {
+            defer { isPerformingSmoothSkip = false }
+            // Silky 160ms audio fade-out before jumping keyframes (eliminates harsh audio pops)
+            if !reduceMotion {
+                for g in [Float(0.68), 0.34, 0.06] {
+                    host.setTransitionGain(g)
+                    try? await Task.sleep(nanoseconds: 45_000_000)
+                }
+            } else {
+                host.setTransitionGain(0.08)
+            }
+
+            await host.seekAsync(to: clampedTarget)
+            seconds = clampedTarget
+
+            if undoable {
+                skipUndoContext = (label: label, returnTo: origin, expiresAt: Date().addingTimeInterval(4.5))
+            } else {
+                app.showHUD(label)
+            }
+
+            // Silky 180ms audio fade-in after keyframe lands
+            if !reduceMotion {
+                for g in [Float(0.22), 0.54, 0.82, 1.0] {
+                    host.setTransitionGain(g)
+                    try? await Task.sleep(nanoseconds: 45_000_000)
+                }
+            } else {
+                host.setTransitionGain(1.0)
+            }
+        }
+    }
+
+    private func smoothSwitchToEpisode(_ next: CatalogItem) {
+        guard !isPerformingSmoothSkip else { return }
+        isPerformingSmoothSkip = true
+        Task {
+            defer { isPerformingSmoothSkip = false }
+            if !reduceMotion {
+                for g in [Float(0.65), 0.30, 0.04] {
+                    host.setTransitionGain(g)
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+            }
+            host.setTransitionGain(1.0)
+            switchToEpisode(next)
+        }
     }
 
     private func syncSubtitleTranslator() {
@@ -1337,8 +2068,17 @@ struct CinemaPlayerView: View {
         importedCues = []
         syncSubtitleTranslator()
         length = target.duration ?? 0
+        introSkipCancelledForEpisode = false
+        outroSkipCancelledForEpisode = false
+        introCountdownRemaining = nil
+        outroCountdownRemaining = nil
+        skipUndoContext = nil
+        hlsAdBlockedStats = (0, 0)
+        burnInAdDetector.resetForNewEpisode()
+        LocalHLSProxyServer.shared.resetStats()
+
+        let targetID = target.id
         if cues.isEmpty, let subRaw = target.subtitleURL, let subURL = MediaLocator.url(for: subRaw) {
-            let targetID = target.id
             Task {
                 if let decoded = await Self.fetchSubtitleText(from: subURL) {
                     let parsed = SubtitleParser.parse(decoded)
@@ -1351,9 +2091,23 @@ struct CinemaPlayerView: View {
         }
         Task {
             await AudioSessionCoordinator.shared.request(.videoExclusive)
-            guard let raw = target.streamURL, let preferred = MediaLocator.url(for: raw) else { return }
-            let mirrors = target.mirrors.compactMap(MediaLocator.url)
-            let playable = await StreamResolver.resolvePlayable(preferred: preferred, mirrors: mirrors)
+            let playable: URL
+            if let offline = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id) {
+                playable = offline
+            } else if let raw = target.streamURL, let preferred = MediaLocator.url(for: raw) {
+                let mirrors = target.mirrors.compactMap(MediaLocator.url)
+                playable = await StreamResolver.resolvePlayable(preferred: preferred, mirrors: mirrors)
+            } else {
+                return
+            }
+            guard activeItem.id == targetID else { return }
+
+            // Tier 1: Transparently route HLS .m3u8 playlists through our deterministic in-stream Ad Cleaner Proxy
+            var effectiveURL = playable
+            if app.cinemaHLSAdBlockEnabled && HLSAdCleaner.isHLSURL(playable) {
+                effectiveURL = await LocalHLSProxyServer.shared.proxiedURL(for: playable)
+            }
+            guard activeItem.id == targetID else { return }
 
             let preferVLC: Bool
             switch engineMode {
@@ -1362,13 +2116,15 @@ struct CinemaPlayerView: View {
             case .auto: preferVLC = CinemaFormatSupport.requiresExtendedDecoder(playable)
             }
 
-            host.load(url: playable, preferVLC: preferVLC)
+            host.load(url: effectiveURL, preferVLC: preferVLC)
             host.setVolume(Float(volume))
             host.setRate(playbackRate)
+            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
             restore(for: target)
             host.play()
             armHide()
             if !host.usingVLC {
+                await host.attachAudioMixIfPossible()
                 await readNaturalSize()
             }
         }
@@ -1450,18 +2206,36 @@ struct CinemaPlayerView: View {
 
     private func playbackTickLoop() async {
         var lastSave = Date.distantPast
+        let tickSeconds = 0.25
+
         while !Task.isCancelled {
             let now = Date()
-            if scrubLabel == nil {
+            if scrubLabel == nil && !isPerformingSmoothSkip {
                 let t = host.currentSeconds()
                 if t.isFinite && t >= 0 { seconds = t }
             }
             let total = host.durationSeconds()
             if total.isFinite && total > 0 { length = total }
 
+            // Sync Tier 1 HLS ad-block stats
+            let stats = LocalHLSProxyServer.shared.currentStats()
+            if stats.segments != hlsAdBlockedStats.segments {
+                hlsAdBlockedStats = stats
+            }
+
+            // Expire smooth skip Undo pill cleanly
+            if let undo = skipUndoContext, now >= undo.expiresAt {
+                skipUndoContext = nil
+            }
+
             // Automatic AVPlayer -> VLCKit fallback if AVPlayerItem fails on unsupported codec
             if engineMode == .auto, !host.usingVLC, host.player.currentItem?.status == .failed, let url = playURL {
-                host.load(url: url, preferVLC: true)
+                var fallbackURL = url
+                if app.cinemaHLSAdBlockEnabled && HLSAdCleaner.isHLSURL(url) {
+                    fallbackURL = await LocalHLSProxyServer.shared.proxiedURL(for: url)
+                }
+                host.load(url: fallbackURL, preferVLC: true)
+                host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                 host.seek(to: seconds)
                 host.play()
                 app.showHUD("Chuyển sang giải mã FFmpeg/VLCKit")
@@ -1472,24 +2246,101 @@ struct CinemaPlayerView: View {
                 let rem = deadline.timeIntervalSince(now)
                 if rem <= 0 {
                     host.pause()
+                    host.setSleepGain(1.0)
                     app.sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
                 } else if rem <= 60 {
                     if app.sleepTimer.fadeStarted == nil {
                         app.sleepTimer.fadeStarted = now
                     }
                     let gain = SleepFade.gain(now: now, fadeStarted: app.sleepTimer.fadeStarted)
-                    host.setVolume(Float(volume) * gain)
+                    host.setSleepGain(gain)
+                }
+            }
+
+            // Smooth Per-Series Intro Auto-Skip Countdown (only auto-counts when user saved series markers with autoSkipIntro enabled!)
+            if smartSkipEnabled,
+               !introSkipCancelledForEpisode,
+               !isPerformingSmoothSkip,
+               skipUndoContext == nil,
+               host.isPlaying,
+               let markers = activeSkipMarkers,
+               markers.hasIntroRange,
+               markers.autoSkipIntro,
+               let target = IntroOutroHint.introSkipTarget(current: seconds, duration: length, markers: markers) {
+                if let rem = introCountdownRemaining {
+                    let nextRem = rem - tickSeconds
+                    if nextRem <= 0 {
+                        introCountdownRemaining = nil
+                        performSmoothSkip(to: target, label: "Đã bỏ qua Intro", undoable: true)
+                    } else {
+                        introCountdownRemaining = nextRem
+                    }
+                } else {
+                    introCountdownRemaining = 3.0
+                }
+            } else if introCountdownRemaining != nil {
+                introCountdownRemaining = nil
+            }
+
+            // Smooth Outro Auto-Next Episode Countdown (5s countdown ring)
+            if smartSkipEnabled,
+               !outroSkipCancelledForEpisode,
+               !sleepEndOfEpisode,
+               !isPerformingSmoothSkip,
+               host.isPlaying,
+               let next = nextEpisode,
+               (activeSkipMarkers?.autoNextOnOutro ?? true),
+               IntroOutroHint.isInOutro(current: seconds, duration: length, markers: activeSkipMarkers) {
+                if let rem = outroCountdownRemaining {
+                    let nextRem = rem - tickSeconds
+                    if nextRem <= 0 {
+                        outroCountdownRemaining = nil
+                        smoothSwitchToEpisode(next)
+                    } else {
+                        outroCountdownRemaining = nextRem
+                    }
+                } else {
+                    outroCountdownRemaining = 5.0
+                }
+            } else if outroCountdownRemaining != nil {
+                outroCountdownRemaining = nil
+            }
+
+            // Tier 2: Safe Anti-Loop Burn-In Interstitial Ad Probe (Center-zone Vision OCR + Lookahead Circuit Breaker)
+            if app.cinemaBurnInAdDetectEnabled,
+               !host.usingVLC,
+               host.isPlaying,
+               !isPerformingSmoothSkip,
+               scrubLabel == nil {
+                let subtitleActive = activeCues.contains(where: { seconds >= $0.start && seconds <= $0.end })
+                let frameBox = host.ocrBox
+                burnInAdDetector.maybeProbe(
+                    currentSeconds: seconds,
+                    duration: length,
+                    hasActiveSubtitle: subtitleActive,
+                    customKeywords: app.cinemaCustomAdKeywords
+                ) { probeTime in
+                    await frameBox.generateFrame(at: probeTime)
+                }
+
+                if app.cinemaBurnInAutoSkip, let ad = burnInAdDetector.suggestion {
+                    burnInAdDetector.markSkippedNow()
+                    performSmoothSkip(
+                        to: ad.targetSeconds,
+                        label: "Đã vượt QC (~\(Int(ad.durationSeconds))s)",
+                        undoable: true
+                    )
                 }
             }
 
             // End-of-episode handling
-            if length > 2 && seconds >= length - 0.5 && host.isPlaying {
+            if length > 2 && seconds >= length - 0.5 && host.isPlaying && !isPerformingSmoothSkip {
                 if sleepEndOfEpisode {
                     host.pause()
                     sleepEndOfEpisode = false
                     app.showHUD("Đã dừng theo hẹn giờ hết tập")
                 } else if smartSkipEnabled, let next = nextEpisode {
-                    switchToEpisode(next)
+                    smoothSwitchToEpisode(next)
                 }
             }
 
@@ -1497,7 +2348,7 @@ struct CinemaPlayerView: View {
                 persist()
                 lastSave = now
             }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 250_000_000)
         }
     }
 
@@ -1653,18 +2504,52 @@ struct CinemaPlayerView: View {
     }
 }
 
-// MARK: - Hybrid VideoToolbox + VLCKit Playback Host
+// MARK: - Thread-Safe Off-Main-Thread OCR Frame Box
+
+final class CinemaOCRGeneratorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generator: AVAssetImageGenerator?
+
+    func set(_ gen: AVAssetImageGenerator?) {
+        lock.lock()
+        generator?.cancelAllCGImageGeneration()
+        generator = gen
+        lock.unlock()
+    }
+
+    func generateFrame(at seconds: Double) async -> CGImage? {
+        lock.lock()
+        let gen = generator
+        lock.unlock()
+        guard let gen else { return nil }
+        let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        return await withCheckedContinuation { cont in
+            gen.generateCGImageAsynchronously(for: time) { cgImage, _, _ in
+                cont.resume(returning: cgImage)
+            }
+        }
+    }
+}
+
+// MARK: - Hybrid VideoToolbox + VLCKit Playback Host (With Real-Time Cinema DSP)
 
 @MainActor
 @Observable
 final class CinemaPlaybackHost {
     let player = AVPlayer()
+    @ObservationIgnored let audioDSP = CinemaAudioDSPProcessor()
     var usingVLC = false
     var isPlaying = false
     private var desiredRate: Float = 1.0
+    private var baseVolume: Float = 0.85
+    private var sleepGain: Float = 1.0
+    private var transitionGain: Float = 1.0
+    private var currentAudioMode: CinemaAudioMode = .standard
+    private var currentVolumeBoost: Double = 1.0
     private(set) var pip: AVPictureInPictureController?
     private weak var boundLayer: AVPlayerLayer?
     private var imageGenerator: AVAssetImageGenerator?
+    @ObservationIgnored let ocrBox = CinemaOCRGeneratorBox()
     #if canImport(VLCKitSPM)
     let vlcPlayer = VLCMediaPlayer()
     #endif
@@ -1674,7 +2559,10 @@ final class CinemaPlaybackHost {
         #if canImport(VLCKitSPM)
         if preferVLC {
             usingVLC = true
+            imageGenerator = nil
+            ocrBox.set(nil)
             vlcPlayer.media = VLCMedia(url: url)
+            applyEffectiveVolume()
             return
         }
         #endif
@@ -1684,9 +2572,35 @@ final class CinemaPlaybackHost {
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 320, height: 180)
         imageGenerator = gen
+
+        let ocrGen = AVAssetImageGenerator(asset: asset)
+        ocrGen.appliesPreferredTrackTransform = true
+        ocrGen.maximumSize = CGSize(width: 640, height: 360)
+        ocrGen.requestedTimeToleranceBefore = CMTime(seconds: 1.5, preferredTimescale: 600)
+        ocrGen.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
+        ocrBox.set(ocrGen)
+
         let item = AVPlayerItem(asset: asset)
         player.replaceCurrentItem(with: item)
         player.actionAtItemEnd = .pause
+        applyEffectiveVolume()
+    }
+
+    func configureAudioDSP(mode: CinemaAudioMode, volumeBoost: Double) {
+        currentAudioMode = mode
+        currentVolumeBoost = min(max(volumeBoost, 1.0), 2.0)
+        audioDSP.update(mode: mode, volumeBoost: currentVolumeBoost)
+        CinemaAudioDSPProcessor.applyAudioSessionTuning(for: mode)
+        applyEffectiveVolume()
+    }
+
+    func attachAudioMixIfPossible() async {
+        guard !usingVLC, let currentItem = player.currentItem else { return }
+        let tracks = try? await currentItem.asset.loadTracks(withMediaType: .audio)
+        guard let track = tracks?.first, player.currentItem === currentItem else { return }
+        if let mix = audioDSP.makeAudioMix(for: track) {
+            currentItem.audioMix = mix
+        }
     }
 
     func play() {
@@ -1722,6 +2636,7 @@ final class CinemaPlaybackHost {
     func stopAll() {
         player.pause()
         pip?.stopPictureInPicture()
+        ocrBox.set(nil)
         #if canImport(VLCKitSPM)
         vlcPlayer.stop()
         #endif
@@ -1739,15 +2654,52 @@ final class CinemaPlaybackHost {
         player.seek(to: CMTime(seconds: safe, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
-    func setVolume(_ value: Float) {
-        let clamped = min(1, max(0, value))
+    func seekAsync(to seconds: Double) async {
+        let safe = seconds.isFinite ? max(0, seconds) : 0
         #if canImport(VLCKitSPM)
         if usingVLC {
-            vlcPlayer.audio?.volume = Int32(clamped * 100)
+            vlcPlayer.time = VLCTime(int: Int32(safe * 1000))
+            try? await Task.sleep(nanoseconds: 60_000_000)
             return
         }
         #endif
-        player.volume = clamped
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            player.seek(
+                to: CMTime(seconds: safe, preferredTimescale: 600),
+                toleranceBefore: .zero,
+                toleranceAfter: .zero
+            ) { _ in
+                cont.resume()
+            }
+        }
+    }
+
+    func setVolume(_ value: Float) {
+        baseVolume = min(1, max(0, value))
+        applyEffectiveVolume()
+    }
+
+    func setSleepGain(_ gain: Float) {
+        sleepGain = min(1, max(0, gain))
+        applyEffectiveVolume()
+    }
+
+    func setTransitionGain(_ gain: Float) {
+        transitionGain = min(1, max(0, gain))
+        applyEffectiveVolume()
+    }
+
+    private func applyEffectiveVolume() {
+        let effective = min(1, max(0, baseVolume * sleepGain * transitionGain))
+        #if canImport(VLCKitSPM)
+        if usingVLC {
+            // VLC supports software pre-amp gain up to 200% smoothly
+            let vlcVol = Int32(min(200, max(0, (effective * 100.0 * Float(currentVolumeBoost)).rounded())))
+            vlcPlayer.audio?.volume = vlcVol
+            return
+        }
+        #endif
+        player.volume = effective
     }
 
     func setRate(_ rate: Float) {
@@ -1793,6 +2745,10 @@ final class CinemaPlaybackHost {
         }
     }
 
+    nonisolated func generateOCRFrame(at seconds: Double) async -> CGImage? {
+        await ocrBox.generateFrame(at: seconds)
+    }
+
     func bind(layer: AVPlayerLayer) {
         boundLayer = layer
         layer.player = player
@@ -1808,13 +2764,12 @@ final class CinemaPlaybackHost {
     }
 }
 
-// MARK: - Video Surfaces & Live Window Volume Bridge
+// MARK: - Video Surfaces (True Full-Bleed Bounds Layout — Zero Right-Edge Black Gap!)
 
 struct CinemaVideoSurface: UIViewRepresentable {
     var host: CinemaPlaybackHost
     var aspectMode: CinemaAspectMode
     var videoSize: CGSize
-    var container: CGSize
 
     func makeUIView(context: Context) -> CinemaPlayerCanvas {
         let view = CinemaPlayerCanvas()
@@ -1825,25 +2780,18 @@ struct CinemaVideoSurface: UIViewRepresentable {
 
     func updateUIView(_ view: CinemaPlayerCanvas, context: Context) {
         host.bind(layer: view.playerLayer)
-        switch aspectMode {
-        case .fit:
-            view.playerLayer.videoGravity = .resizeAspect
-            view.targetFrame = AspectFitCalculator.fittedRect(video: videoSize, container: container)
-        case .smartCrop:
-            view.playerLayer.videoGravity = .resizeAspectFill
-            view.targetFrame = AspectFitCalculator.smartCropRect(video: videoSize, container: container)
-        case .fill:
-            view.playerLayer.videoGravity = .resizeAspectFill
-            view.targetFrame = CGRect(origin: .zero, size: container)
-        }
+        view.aspectMode = aspectMode
+        view.videoSize = videoSize
         view.setNeedsLayout()
     }
 }
 
-/// Hosts AVPlayerLayer as a child sublayer so smartCrop framing never mutates the backing UIView.layer frame.
+/// Hosts AVPlayerLayer as a child sublayer and computes exact frame directly from `self.bounds`
+/// so Portrait, Landscape, Notch/Dynamic Island, Fit, Smart Crop, and Full-Screen Fill align 100% edge-to-edge!
 final class CinemaPlayerCanvas: UIView {
     let playerLayer = AVPlayerLayer()
-    var targetFrame: CGRect = .zero
+    var aspectMode: CinemaAspectMode = .fit
+    var videoSize: CGSize = CGSize(width: 16, height: 9)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1863,7 +2811,17 @@ final class CinemaPlayerCanvas: UIView {
         super.layoutSubviews()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        playerLayer.frame = (targetFrame.width > 1 && targetFrame.height > 1) ? targetFrame : bounds
+        switch aspectMode {
+        case .fit:
+            playerLayer.videoGravity = .resizeAspect
+            playerLayer.frame = bounds
+        case .smartCrop:
+            playerLayer.videoGravity = .resizeAspectFill
+            playerLayer.frame = AspectFitCalculator.smartCropRect(video: videoSize, container: bounds.size)
+        case .fill:
+            playerLayer.videoGravity = .resizeAspectFill
+            playerLayer.frame = bounds
+        }
         CATransaction.commit()
     }
 }
@@ -1875,6 +2833,7 @@ struct CinemaVLCSurface: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
+        view.clipsToBounds = true
         view.backgroundColor = .black
         host.vlcPlayer.drawable = view
         return view

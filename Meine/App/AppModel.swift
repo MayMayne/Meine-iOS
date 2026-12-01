@@ -180,6 +180,30 @@ final class AppModel {
     var forceResumeOnPlayerOpen: Bool = false
     var activeAutomixNextIndex: Int? = nil
 
+    // Cinema per-series Intro/Outro skip markers, Audio Mode, and 2-tier In-Stream Ad Blocker preferences
+    var seriesSkipMarkers: [String: SeriesSkipMarkers] = [:]
+    var cinemaAudioMode: CinemaAudioMode = .standard
+    var cinemaVolumeBoost: Double = 1.0
+    var cinemaHLSAdBlockEnabled: Bool = true
+    var cinemaBurnInAdDetectEnabled: Bool = false
+    var cinemaBurnInAutoSkip: Bool = false
+    var cinemaCustomAdKeywords: [String] = []
+    var cinemaBannerMaskFraction: Double = 0.0
+
+    func skipMarkers(for seriesKey: String) -> SeriesSkipMarkers? {
+        seriesSkipMarkers[seriesKey]
+    }
+
+    func saveSkipMarkers(_ markers: SeriesSkipMarkers) {
+        seriesSkipMarkers[markers.seriesKey] = markers
+        persistSoon()
+    }
+
+    func clearSkipMarkers(for seriesKey: String) {
+        seriesSkipMarkers.removeValue(forKey: seriesKey)
+        persistSoon()
+    }
+
     private var didLoad = false
     private var didCheckETags = false
     private var privateVaultLoaded = false
@@ -1044,6 +1068,51 @@ final class AppModel {
         visibleCollections.filter { $0.kind == .music && $0.collectionKind == .playlist }
     }
 
+    var shortsPlaylists: [VaultCollection] {
+        visibleCollections.filter { $0.kind == .shorts && $0.collectionKind == .playlist }
+    }
+
+    func allShortsForContinuousFeed(sourceID: SourceID, startingWith item: CatalogItem) -> [CatalogItem] {
+        let catalog = sources.first(where: { $0.id == sourceID })?.catalog ?? [item]
+        return ShortsFeedBuilder.buildContinuousFeed(startingWith: item, in: catalog)
+    }
+
+    @discardableResult
+    func saveSeriesToPlaylist(
+        title: String,
+        kind: MediaKind,
+        sourceID: SourceID,
+        items: [CatalogItem]
+    ) -> VaultCollection {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = cleanTitle.isEmpty ? "Bộ sưu tập Shorts" : cleanTitle
+        let refs = items.map { mediaRef(sourceID: sourceID, item: $0) }
+        if let idx = publicCollections.firstIndex(where: {
+            $0.kind == kind && $0.collectionKind == .playlist && $0.title.caseInsensitiveCompare(finalTitle) == .orderedSame
+        }) {
+            var existing = publicCollections[idx].items
+            for ref in refs where !existing.contains(ref) {
+                existing.append(ref)
+            }
+            publicCollections[idx].items = existing
+            persistSoon()
+            showHUD("Đã cập nhật trọn bộ \(finalTitle) (\(existing.count) tập) trong Playlist")
+            return publicCollections[idx]
+        }
+        let col = VaultCollection(
+            title: finalTitle,
+            kind: kind,
+            collectionKind: .playlist,
+            items: refs,
+            childCollectionIDs: [],
+            isPrivate: false
+        )
+        publicCollections.insert(col, at: 0)
+        persistSoon()
+        showHUD("Đã lưu trọn bộ \(finalTitle) (\(refs.count) tập) vào Playlist")
+        return col
+    }
+
     func playlistItems(for col: VaultCollection) -> [(sourceID: SourceID, item: CatalogItem)] {
         col.items.compactMap { ref in
             guard let found = item(sourceID: ref.sourceID, itemID: ref.itemID.rawValue) else { return nil }
@@ -1402,8 +1471,17 @@ final class AppModel {
             if let metal = blob.metallicFinish { theme.metallicFinish = metal }
             if let hb = blob.homeBackdropMode { theme.homeBackdropMode = hb }
             if let hp = blob.homeEffectPalette { theme.homeEffectPalette = hp }
-            if let go = blob.glassOpacity { theme.glassOpacity = min(max(go, 0.15), 1.0) }
+            if let go = blob.glassOpacity { theme.glassOpacity = min(max(go, 0.0), 1.0) }
             if let gf = blob.glassFrost { theme.glassFrost = gf }
+            theme.glassTintHex = blob.glassTintHex
+            if let markers = blob.seriesSkipMarkers { seriesSkipMarkers = markers }
+            if let cam = blob.cinemaAudioMode { cinemaAudioMode = cam }
+            if let cvb = blob.cinemaVolumeBoost { cinemaVolumeBoost = min(max(cvb, 1.0), 2.0) }
+            if let hlsAd = blob.cinemaHLSAdBlockEnabled { cinemaHLSAdBlockEnabled = hlsAd }
+            if let biAd = blob.cinemaBurnInAdDetectEnabled { cinemaBurnInAdDetectEnabled = biAd }
+            if let biAuto = blob.cinemaBurnInAutoSkip { cinemaBurnInAutoSkip = biAuto }
+            if let kw = blob.cinemaCustomAdKeywords { cinemaCustomAdKeywords = kw }
+            if let mask = blob.cinemaBannerMaskFraction { cinemaBannerMaskFraction = min(max(mask, 0.0), 0.18) }
             cacheQuotaGB = blob.cacheQuotaGB
             allowBackgroundTranslate = blob.allowBackgroundTranslate
             if let providers = blob.aiProviders { aiProviders = providers }
@@ -1549,6 +1627,7 @@ final class AppModel {
             homeEffectPalette: theme.homeEffectPalette,
             glassOpacity: theme.glassOpacity,
             glassFrost: theme.glassFrost,
+            glassTintHex: theme.glassTintHex,
             customFontName: theme.customFontName,
             lyricFontName: theme.lyricFontName,
             cacheQuotaGB: cacheQuotaGB,
@@ -1572,7 +1651,15 @@ final class AppModel {
             audioBassBoost: audioBassBoost,
             audioAutomixEnabled: audioAutomixEnabled,
             audioAutomixDuration: audioAutomixDuration,
-            lyricTranslationLanguage: lyricTranslationLanguage
+            lyricTranslationLanguage: lyricTranslationLanguage,
+            seriesSkipMarkers: seriesSkipMarkers,
+            cinemaAudioMode: cinemaAudioMode,
+            cinemaVolumeBoost: cinemaVolumeBoost,
+            cinemaHLSAdBlockEnabled: cinemaHLSAdBlockEnabled,
+            cinemaBurnInAdDetectEnabled: cinemaBurnInAdDetectEnabled,
+            cinemaBurnInAutoSkip: cinemaBurnInAutoSkip,
+            cinemaCustomAdKeywords: cinemaCustomAdKeywords,
+            cinemaBannerMaskFraction: cinemaBannerMaskFraction
         )
         let dir = supportDir()
         if let data = try? JSONEncoder().encode(blob) {
@@ -1677,6 +1764,7 @@ struct LibraryBlob: Codable {
     var homeEffectPalette: AudioEffectPalette?
     var glassOpacity: Double?
     var glassFrost: GlassFrostLevel?
+    var glassTintHex: String?
     var customFontName: String?
     var lyricFontName: String?
     var cacheQuotaGB: Double
@@ -1701,6 +1789,14 @@ struct LibraryBlob: Codable {
     var audioAutomixEnabled: Bool?
     var audioAutomixDuration: Double?
     var lyricTranslationLanguage: LyricTranslationLanguage?
+    var seriesSkipMarkers: [String: SeriesSkipMarkers]?
+    var cinemaAudioMode: CinemaAudioMode?
+    var cinemaVolumeBoost: Double?
+    var cinemaHLSAdBlockEnabled: Bool?
+    var cinemaBurnInAdDetectEnabled: Bool?
+    var cinemaBurnInAutoSkip: Bool?
+    var cinemaCustomAdKeywords: [String]?
+    var cinemaBannerMaskFraction: Double?
 }
 
 @MainActor

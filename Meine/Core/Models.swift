@@ -421,6 +421,91 @@ struct StoryAIContext: Codable, Hashable, Sendable {
     }
 }
 
+/// Per-series custom Intro/Outro cut markers that automatically apply to every episode of the same show.
+struct SeriesSkipMarkers: Codable, Hashable, Sendable {
+    var seriesKey: String
+    var introStart: Double?
+    var introEnd: Double?
+    /// Seconds remaining before episode end when Outro begins (handles varying episode runtimes accurately!).
+    var outroOffsetFromEnd: Double?
+    var autoSkipIntro: Bool
+    var autoNextOnOutro: Bool
+
+    init(
+        seriesKey: String,
+        introStart: Double? = nil,
+        introEnd: Double? = nil,
+        outroOffsetFromEnd: Double? = nil,
+        autoSkipIntro: Bool = true,
+        autoNextOnOutro: Bool = true
+    ) {
+        self.seriesKey = seriesKey
+        self.introStart = introStart
+        self.introEnd = introEnd
+        self.outroOffsetFromEnd = outroOffsetFromEnd
+        self.autoSkipIntro = autoSkipIntro
+        self.autoNextOnOutro = autoNextOnOutro
+    }
+
+    var hasIntroRange: Bool {
+        guard let end = introEnd, end > 1 else { return false }
+        let start = max(0, introStart ?? 0)
+        return end > start + 1
+    }
+
+    var hasOutroMarker: Bool {
+        guard let offset = outroOffsetFromEnd else { return false }
+        return offset >= 5
+    }
+}
+
+/// Real-time cinema audio soundstage presets applied cleanly to video playback.
+enum CinemaAudioMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case standard
+    case dialogueBoost
+    case cinemaSurround
+    case actionBass
+    case nightMode
+
+    var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = (try? c.decode(String.self)) ?? ""
+        self = CinemaAudioMode(rawValue: raw) ?? .standard
+    }
+
+    var title: String {
+        switch self {
+        case .standard: return "Tiêu chuẩn"
+        case .dialogueBoost: return "Rõ thoại"
+        case .cinemaSurround: return "Rạp phim"
+        case .actionBass: return "Hành động"
+        case .nightMode: return "Ban đêm"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .standard: return "speaker.wave.2"
+        case .dialogueBoost: return "waveform.badge.mic"
+        case .cinemaSurround: return "theatermasks.fill"
+        case .actionBass: return "flame.fill"
+        case .nightMode: return "moon.stars.fill"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .standard: return "Âm thanh nguyên bản cân bằng theo bản phối gốc của phim."
+        case .dialogueBoost: return "Đẩy rõ dải giọng nói 1–4 kHz, giảm ù nền để nghe rõ lời nhân vật."
+        case .cinemaSurround: return "Âm trường rạp ấm sâu: tăng trầm 90 Hz và độ thoáng dải cao."
+        case .actionBass: return "Tăng lực dải siêu trầm cho cảnh hành động, cháy nổ giàu uy lực."
+        case .nightMode: return "Nén đỉnh tiếng nổ lớn và nâng thoại nhỏ để xem ban đêm êm tai."
+        }
+    }
+}
+
 struct PhoneticRule: Codable, Hashable, Sendable, Identifiable {
     var id: String { "\(source)->\(replacement)" }
     var source: String

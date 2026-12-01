@@ -1210,8 +1210,7 @@ struct AirPodsSpatialStageView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(stageInk.opacity(0.14), lineWidth: 0.7))
+            .liquidGlassCard(cornerRadius: 18, border: stageInk.opacity(0.18))
 
             Spacer(minLength: 4)
         }

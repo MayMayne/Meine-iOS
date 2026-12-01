@@ -219,4 +219,32 @@ enum IntroOutroHint {
         let remaining = duration - current
         return remaining <= duration * 0.08 || remaining <= 40
     }
+
+    /// Evaluates whether playback is currently inside the series' custom (or default) Intro range
+    /// and returns the exact target seek second to skip cleanly past the Intro.
+    static func introSkipTarget(current: Double, duration: Double, markers: SeriesSkipMarkers?) -> Double? {
+        if let markers, markers.hasIntroRange, let end = markers.introEnd {
+            let start = max(0, markers.introStart ?? 0)
+            let safeEnd = duration > 10 ? min(end, duration - 3) : end
+            if current >= start && current < safeEnd - 0.8 {
+                return safeEnd
+            }
+            return nil
+        }
+        // Fallback default hint (only on episodes >= 3 minutes long)
+        if duration >= 180, current > 1.5, current < 88.0 {
+            return 90.0
+        }
+        return nil
+    }
+
+    /// Evaluates whether playback has entered the series' custom (or default) Outro zone.
+    static func isInOutro(current: Double, duration: Double, markers: SeriesSkipMarkers?) -> Bool {
+        guard duration > 10, current >= 0, current < duration else { return false }
+        if let markers, markers.hasOutroMarker, let offsetFromEnd = markers.outroOffsetFromEnd {
+            let outroStart = max(0, duration - offsetFromEnd)
+            return current >= outroStart
+        }
+        return inCredits(current: current, duration: duration)
+    }
 }

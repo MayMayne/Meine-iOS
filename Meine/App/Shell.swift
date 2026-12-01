@@ -1422,8 +1422,9 @@ struct HomeView: View {
                         theme.homeBackdropMode = .metallicSilk
                         theme.metallicFinish = .pearlOpal
                         theme.background = .snowWhite
-                        theme.glassOpacity = 0.68
+                        theme.glassOpacity = 0.58
                         theme.glassFrost = .ultraThin
+                        theme.glassTintHex = nil
                     }
                     app.persistSoon()
                 }
@@ -1569,14 +1570,52 @@ struct HomeView: View {
 
             Divider()
 
-            // 2) UI Frosted Glass Opacity & Frost Strength
+            // 2) UI Frosted Glass Opacity, Frost Strength & Custom Glass Tint Color + Live Music Card Preview!
             VStack(alignment: .leading, spacing: 12) {
-                Text("Kính mờ UI")
+                Text("Kính mờ & Màu kính UI")
                     .font(.subheadline.weight(.semibold))
+
+                // Live Preview: shows a real mini music card over the current Home backdrop so changes are 100% immediate
+                ZStack {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: theme.isDarkCanvas
+                                    ? [Color(hex: theme.homeEffectPalette.primaryHex).opacity(0.65), Color(hex: "#090D16"), Color(hex: theme.homeEffectPalette.secondaryHex).opacity(0.55)]
+                                    : [Color(hex: "#93C5FD").opacity(0.65), Color(hex: "#FDE68A").opacity(0.55), Color(hex: "#C4B5FD").opacity(0.60)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(height: 86)
+
+                    HStack(spacing: 11) {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(LinearGradient(colors: [app.theme.filledAccentColor, app.theme.primaryColor], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .frame(width: 42, height: 42)
+                            .overlay(Image(systemName: "music.note").font(.subheadline.weight(.bold)).foregroundStyle(.white))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Thẻ nhạc · Xem trước")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(theme.inkColor)
+                            Text("Trong suốt \(Int((theme.clampedGlassOpacity * 100).rounded()))% · \(theme.glassFrost.title)")
+                                .font(.caption2)
+                                .foregroundStyle(theme.secondaryInkColor)
+                        }
+                        Spacer()
+                        Image(systemName: "play.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(theme.inkColor)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .liquidGlassCard(cornerRadius: 16, border: app.theme.hairlineBorderColor)
+                    .padding(.horizontal, 12)
+                }
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("Độ trong suốt")
+                        Text("Độ đục / Trong suốt kính")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -1586,7 +1625,7 @@ struct HomeView: View {
                     }
                     Slider(
                         value: $theme.glassOpacity,
-                        in: 0.15...1.0,
+                        in: 0.0...1.0,
                         onEditingChanged: { editing in
                             if !editing { app.persistSoon() }
                         }
@@ -1619,6 +1658,72 @@ struct HomeView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(on ? .isSelected : [])
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Màu kính UI")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        ColorPicker(
+                            "Tự chọn màu",
+                            selection: Binding(
+                                get: {
+                                    if let hex = theme.glassTintHex, !hex.isEmpty {
+                                        return Color(hex: hex)
+                                    }
+                                    return theme.isDarkCanvas ? Color(hex: "#0D121B") : Color.white
+                                },
+                                set: { newColor in
+                                    theme.glassTintHex = newColor.toHexString()
+                                    app.persistSoon()
+                                }
+                            ),
+                            supportsOpacity: false
+                        )
+                        .labelsHidden()
+                        .accessibilityLabel("Tự chọn màu kính UI tùy chỉnh")
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(GlassTintPreset.allCases) { preset in
+                                let selected = (preset.hex == nil && (theme.glassTintHex == nil || theme.glassTintHex?.isEmpty == true))
+                                    || (preset.hex != nil && theme.glassTintHex?.caseInsensitiveCompare(preset.hex!) == .orderedSame)
+                                Button {
+                                    HapticTap.selection()
+                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                        theme.glassTintHex = preset.hex
+                                    }
+                                    app.persistSoon()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(
+                                                preset == .auto
+                                                ? AnyShapeStyle(AngularGradient(colors: [.white, Color(hex: "#8ECAE6"), Color(hex: "#0F131C"), .white], center: .center))
+                                                : AnyShapeStyle(Color(hex: preset.swatchHex))
+                                            )
+                                            .frame(width: 16, height: 16)
+                                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.7))
+                                        Text(preset.title)
+                                            .font(.caption2.weight(selected ? .bold : .medium))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 44)
+                                    .background(
+                                        selected ? app.theme.filledAccentColor : Color.secondary.opacity(0.14),
+                                        in: Capsule()
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
                         }
                     }
                 }
@@ -2648,11 +2753,7 @@ struct PlayerHost: View {
     }
 
     private var shorts: [CatalogItem] {
-        if let series = item.seriesID {
-            let rows = app.itemsForSeries(series, sourceID: sourceID)
-            if !rows.isEmpty { return rows }
-        }
-        return [item]
+        app.allShortsForContinuousFeed(sourceID: sourceID, startingWith: item)
     }
 }
 
@@ -3130,11 +3231,54 @@ struct CollectionDetailView: View {
             app.visibleCollections.first(where: { $0.id == cid })
         }
         let musicResolved = col.kind == .music ? app.playlistItems(for: col) : []
+        let shortsResolved = col.kind == .shorts ? app.playlistItems(for: col) : []
         let allDownloaded = !musicResolved.isEmpty && musicResolved.allSatisfy {
+            app.downloads.isDownloaded(sourceID: $0.sourceID, itemID: $0.item.id)
+        }
+        let allShortsDownloaded = !shortsResolved.isEmpty && shortsResolved.allSatisfy {
             app.downloads.isDownloaded(sourceID: $0.sourceID, itemID: $0.item.id)
         }
 
         List {
+            if col.kind == .shorts, let firstShort = shortsResolved.first {
+                Section {
+                    HStack(spacing: 8) {
+                        NavigationLink {
+                            ShortsFeedView(
+                                sourceID: firstShort.sourceID,
+                                items: shortsResolved.map(\.item),
+                                startID: firstShort.item.id,
+                                initialLockedSeriesTitle: col.title
+                            )
+                            .onAppear { app.isInMediaPlayer = true }
+                            .onDisappear { app.isInMediaPlayer = false }
+                        } label: {
+                            Label("Xem trọn bộ (\(shortsResolved.count) tập)", systemImage: "play.rectangle.on.rectangle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentInkColor)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(app.theme.filledAccentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            HapticTap.light()
+                            app.downloads.downloadPlaylist(entries: shortsResolved) { app.showHUD($0) }
+                        } label: {
+                            Image(systemName: allShortsDownloaded ? "checkmark.circle.fill" : "arrow.down.circle")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(allShortsDownloaded ? Color(hex: "#4ADE80") : app.theme.filledAccentColor)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(allShortsDownloaded ? Color(hex: "#4ADE80") : app.theme.filledAccentColor)
+                        .accessibilityLabel(allShortsDownloaded ? "Đã tải trọn bộ Shorts" : "Tải trọn bộ Shorts offline")
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                }
+            }
+
             if col.kind == .music && !musicResolved.isEmpty {
                 Section {
                     HStack(spacing: 8) {

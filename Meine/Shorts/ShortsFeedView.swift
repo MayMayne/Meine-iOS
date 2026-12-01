@@ -6,13 +6,31 @@ struct ShortsFeedView: View {
     var sourceID: SourceID
     var items: [CatalogItem]
     var startID: String
+    var initialLockedSeriesTitle: String? = nil
 
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private enum ShortsModal: Identifiable {
+        case seriesPlaylist
+        case comments
+        case share(String)
+
+        var id: String {
+            switch self {
+            case .seriesPlaylist: return "seriesPlaylist"
+            case .comments: return "comments"
+            case .share(let t): return "share-\(t)"
+            }
+        }
+    }
+
+    @State private var feedItems: [CatalogItem]
+    @State private var lockedSeriesTitle: String?
     @State private var activeID: String?
+    @State private var autoScrollNext = false
     @State private var liked: Set<String> = []
     @State private var hearts: [String: Int] = [:]
     @State private var commentsByItem: [String: [String]] = [:]
@@ -25,9 +43,7 @@ struct ShortsFeedView: View {
     @State private var lastTapTime: Date = .distantPast
     @State private var lastHold2xEndedAt: Date = .distantPast
     @State private var singleTapTask: Task<Void, Never>?
-    @State private var shareTitle: String?
-    @State private var episodesOpen = false
-    @State private var commentsOpen = false
+    @State private var activeModal: ShortsModal?
     @State private var commentDraft = ""
     @State private var lastSaved = Date.distantPast
     @GestureState private var isHolding2x = false
@@ -35,8 +51,26 @@ struct ShortsFeedView: View {
 
     private let pool = ShortsPlayerPool.shared
 
+    init(
+        sourceID: SourceID,
+        items: [CatalogItem],
+        startID: String,
+        initialLockedSeriesTitle: String? = nil
+    ) {
+        self.sourceID = sourceID
+        self.items = items
+        self.startID = startID
+        self.initialLockedSeriesTitle = initialLockedSeriesTitle
+        self._feedItems = State(initialValue: items)
+        self._lockedSeriesTitle = State(initialValue: initialLockedSeriesTitle)
+    }
+
     private var isScrubbing: Bool {
         scrubGestureActive && scrubPreviewSeconds != nil
+    }
+
+    private var currentItem: CatalogItem? {
+        feedItems.first(where: { $0.id == activeID }) ?? feedItems.first
     }
 
     var body: some View {
@@ -50,12 +84,12 @@ struct ShortsFeedView: View {
 
             ZStack {
                 Color.black.ignoresSafeArea()
-                if items.isEmpty {
+                if feedItems.isEmpty {
                     emptyView
                 } else {
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(spacing: 0) {
-                            ForEach(items) { item in
+                            ForEach(feedItems) { item in
                                 shortCard(item, size: size, insets: insets, isLandscape: isLandscape)
                                     .frame(width: size.width, height: size.height)
                                     .id(item.id)
@@ -103,6 +137,9 @@ struct ShortsFeedView: View {
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(true)
         .onAppear(perform: boot)
+        .onChange(of: autoScrollNext) { _, enabled in
+            pool.autoLoop = !enabled
+        }
         .onChange(of: isHolding2x) { wasHolding, holding in
             if holding {
                 singleTapTask?.cancel()
@@ -131,6 +168,8 @@ struct ShortsFeedView: View {
         .onDisappear {
             singleTapTask?.cancel()
             scrubPreviewSeconds = nil
+            pool.onPlayToEnd = nil
+            pool.autoLoop = true
             pool.setRate(1.0)
             if let activeID { persist(activeID) }
             pool.pause()
@@ -144,37 +183,116 @@ struct ShortsFeedView: View {
             if let new, old != new { attach(new, resume: true) }
         }
         .task { await playbackClock() }
-        .sheet(isPresented: $episodesOpen) { episodeDrawerSheet }
-        .sheet(isPresented: $commentsOpen) { commentsSheet }
-        .sheet(item: shareBinding) { ticket in
-            ShareSheet(items: [ticket.title])
+        .sheet(item: $activeModal) { modal in
+            switch modal {
+            case .seriesPlaylist:
+                seriesPlaylistSheet
+            case .comments:
+                commentsSheet
+            case .share(let title):
+                ShareSheet(items: [title])
+            }
         }
     }
 
-    // MARK: - Top Floating Controls
+    // MARK: - Top Floating Controls (TikTok Feed Mode + Auto-Scroll + Series Playlist)
 
     private func topBar(safeTop: CGFloat, insets: EdgeInsets, isLandscape: Bool) -> some View {
-        VStack {
-            HStack(spacing: 8) {
-                IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
+        let currentIndex = feedItems.firstIndex(where: { $0.id == activeID }) ?? 0
+
+        return VStack {
+            HStack(spacing: 6) {
+                IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false) {
                     if let activeID { persist(activeID) }
                     dismiss()
                 }
-                Spacer()
-                if items.count > 1 {
-                    IconButton(systemName: "rectangle.grid.2x2", tooltip: "Chọn tập") {
-                        episodesOpen = true
+
+                Spacer(minLength: 4)
+
+                // Center TikTok Feed Pill: shows "Đề xuất" or active Series Playlist with 1-tap return!
+                if let lockedTitle = lockedSeriesTitle {
+                    HStack(spacing: 6) {
+                        Image(systemName: "rectangle.stack.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color(hex: "#7DD3FC"))
+                        Text(lockedTitle)
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                        if initialLockedSeriesTitle == nil && items.count > feedItems.count {
+                            Button {
+                                HapticTap.light()
+                                returnToContinuousFeed()
+                            } label: {
+                                Text("Đề xuất")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.white.opacity(0.90), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 34)
+                    .background(
+                        Capsule()
+                            .fill(Color(hex: "#0D1018").opacity(0.76))
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.8))
+                    )
+                } else if feedItems.count > 1 {
+                    HStack(spacing: 5) {
+                        Text("Đề xuất")
+                            .font(.caption.weight(.bold))
+                        Text("·")
+                            .opacity(0.55)
+                        Text("\(currentIndex + 1)/\(feedItems.count)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .opacity(0.85)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(Color(hex: "#0D1018").opacity(0.62))
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.7))
+                    )
                 }
-                IconButton(systemName: "eye.slash", tooltip: "Chế độ sạch (ẩn giao diện)") {
+
+                Spacer(minLength: 4)
+
+                IconButton(
+                    systemName: autoScrollNext ? "arrow.down.to.line.circle.fill" : "arrow.down.to.line.circle",
+                    tooltip: autoScrollNext ? "Tắt tự lướt video tiếp" : "Bật tự lướt video tiếp",
+                    isActive: autoScrollNext,
+                    hierarchical: false,
+                    activeColor: Color(hex: "#7DD3FC")
+                ) {
+                    autoScrollNext.toggle()
+                    app.showHUD(autoScrollNext ? "Tự lướt sang video tiếp theo khi hết" : "Lặp lại video hiện tại")
+                }
+
+                IconButton(
+                    systemName: "rectangle.stack.badge.play",
+                    tooltip: "Trọn bộ Series & Playlist",
+                    hierarchical: false,
+                    activeColor: Color(hex: "#7DD3FC")
+                ) {
+                    activeModal = .seriesPlaylist
+                }
+
+                IconButton(systemName: "eye.slash", tooltip: "Chế độ sạch (ẩn giao diện)", hierarchical: false) {
                     withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                         cleanMode = true
                     }
                 }
             }
             .foregroundStyle(.white)
-            .padding(.leading, max(insets.leading, isLandscape ? 24 : 14))
-            .padding(.trailing, max(insets.trailing, isLandscape ? 24 : 14))
+            .padding(.leading, max(insets.leading, isLandscape ? 24 : 12))
+            .padding(.trailing, max(insets.trailing, isLandscape ? 24 : 12))
             .padding(.top, max(safeTop, 10) + 4)
             Spacer()
         }
@@ -237,10 +355,10 @@ struct ShortsFeedView: View {
             // Subtle cinema vignette keeping bottom captions & right rail crisp on bright clips
             LinearGradient(
                 colors: [
-                    .black.opacity(cleanMode ? 0.0 : 0.30),
+                    .black.opacity(cleanMode ? 0.0 : 0.34),
                     .clear,
                     .clear,
-                    .black.opacity(cleanMode ? 0.0 : 0.72)
+                    .black.opacity(cleanMode ? 0.0 : 0.76)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -279,9 +397,10 @@ struct ShortsFeedView: View {
             if isCurrent && pausedIndicator {
                 Image(systemName: "play.fill")
                     .font(.system(size: 44, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.90))
+                    .foregroundStyle(.white.opacity(0.92))
                     .padding(22)
-                    .background(.ultraThinMaterial, in: Circle())
+                    .background(Color(hex: "#0D1018").opacity(0.72), in: Circle())
+                    .overlay(Circle().strokeBorder(.white.opacity(0.24), lineWidth: 0.9))
                     .transition(.scale(scale: 0.84).combined(with: .opacity))
                     .allowsHitTesting(false)
             } else if isCurrent && isBuffering && hasPlayableStream(item) {
@@ -290,11 +409,11 @@ struct ShortsFeedView: View {
                     .tint(.white)
                     .scaleEffect(1.15)
                     .padding(16)
-                    .background(.black.opacity(0.35), in: Circle())
+                    .background(.black.opacity(0.45), in: Circle())
                     .allowsHitTesting(false)
             }
 
-            // TikTok / Douyin bottom metadata + right rail + slim interactive scrub bar
+            // TikTok / Douyin bottom metadata + Series Playlist pill + right rail + slim interactive scrub bar
             if !cleanMode {
                 VStack(spacing: 0) {
                     Spacer()
@@ -403,46 +522,65 @@ struct ShortsFeedView: View {
     }
 
     private func bottomInfoBlock(_ item: CatalogItem, isLandscape: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let ep = item.episode, seriesItems.count > 1 {
-                let total = max(item.episodeTotal ?? seriesItems.count, ep)
+        let eps = seriesEpisodes(for: item)
+        let sTitle = ShortsFeedBuilder.seriesDisplayTitle(for: item, episodes: eps)
+        let epNumber = item.episode ?? ((eps.firstIndex(where: { $0.id == item.id }) ?? 0) + 1)
+        let totalEps = max(item.episodeTotal ?? eps.count, eps.count)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            if eps.count > 1 {
                 Button {
                     HapticTap.light()
-                    episodesOpen = true
+                    activeModal = .seriesPlaylist
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "rectangle.stack.fill").font(.caption2)
-                        Text("Tập \(ep)/\(total)").font(.caption.weight(.bold))
-                        Image(systemName: "chevron.up").font(.caption2)
+                    HStack(spacing: 6) {
+                        Image(systemName: "rectangle.stack.badge.play")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color(hex: "#7DD3FC"))
+                        Text("Trọn bộ: \(sTitle)")
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                        Text("· Tập \(epNumber)/\(totalEps)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.82))
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.76))
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial.opacity(0.82), in: Capsule())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        Capsule()
+                            .fill(Color(hex: "#0D1018").opacity(0.80))
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
+                    )
                 }
                 .buttonStyle(.plain)
                 .frame(minHeight: 44, alignment: .bottomLeading)
-                .accessibilityLabel("Chọn tập, đang xem tập \(ep) trên \(total)")
+                .accessibilityLabel("Mở danh sách trọn bộ \(sTitle), đang xem tập \(epNumber) trên \(totalEps)")
             }
 
             if let creator = item.artist, !creator.isEmpty {
                 Text(creator)
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+                    .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
                     .lineLimit(1)
             }
 
             Text(item.title)
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.96))
-                .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+                .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
                 .lineLimit(1)
 
             if !item.subtitle.isEmpty && !isLandscape {
                 Text(item.subtitle)
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.84))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
                     .lineLimit(2)
             }
 
@@ -466,8 +604,9 @@ struct ShortsFeedView: View {
         let commentCount = commentsByItem[item.id, default: []].count
         let saved = app.inVault(sourceID: sourceID, item: item)
         let dlStatus = app.downloads.status(sourceID: sourceID, itemID: item.id)
+        let eps = seriesEpisodes(for: item)
 
-        return VStack(spacing: isLandscape ? 8 : 13) {
+        return VStack(spacing: isLandscape ? 8 : 11) {
             if !isLandscape {
                 creatorAvatarBadge(item, saved: saved)
             }
@@ -498,7 +637,18 @@ struct ShortsFeedView: View {
                 badge: commentCount > 0 ? "\(commentCount)" : nil,
                 compact: isLandscape
             ) {
-                commentsOpen = true
+                activeModal = .comments
+            }
+
+            // TikTok Series Playlist Button (Watch Whole Series or Save to Playlist)
+            ShortsRailButton(
+                symbol: "rectangle.stack.badge.play",
+                tint: eps.count > 1 ? Color(hex: "#7DD3FC") : .white,
+                tooltip: eps.count > 1 ? "Trọn bộ Series (\(eps.count) tập)" : "Lưu vào Playlist",
+                badge: eps.count > 1 ? "\(eps.count) tập" : nil,
+                compact: isLandscape
+            ) {
+                activeModal = .seriesPlaylist
             }
 
             ShortsRailButton(
@@ -522,7 +672,7 @@ struct ShortsFeedView: View {
                     badge: nil,
                     compact: false
                 ) {
-                    shareTitle = item.title
+                    activeModal = .share(item.title)
                 }
 
                 ShortsSpinningDisc(
@@ -689,67 +839,252 @@ struct ShortsFeedView: View {
         .accessibilityLabel("Thanh tiến trình video ngắn")
     }
 
-    // MARK: - Episode Grid Sheet
+    // MARK: - TikTok Series Playlist & Full-Series Watch Drawer
 
-    private var episodeDrawerSheet: some View {
-        let series = seriesItems
+    private var seriesPlaylistSheet: some View {
+        let active = currentItem ?? items.first
+        let episodes = active.map { seriesEpisodes(for: $0) } ?? feedItems
+        let seriesTitle = active.map { ShortsFeedBuilder.seriesDisplayTitle(for: $0, episodes: episodes) } ?? "Danh sách phát"
+        let watchedCount = episodes.filter { isEpisodeCompleted($0) }.count
+        let existingPlaylists = app.shortsPlaylists
+
         return NavigationStack {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 56), spacing: 10)], spacing: 10) {
-                    ForEach(series) { row in
-                        let isCurrent = row.id == activeID
-                        let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: row))
-                        let completed: Bool = {
-                            if case .cinema(_, _, let done) = snap?.payload { return done }
-                            return false
-                        }()
-                        let inProgress = snap != nil && !completed
+                VStack(alignment: .leading, spacing: 18) {
+                    SheetFeedbackBanner()
 
-                        Button {
-                            HapticTap.selection()
-                            activeID = row.id
-                            episodesOpen = false
-                        } label: {
-                            ZStack(alignment: .topTrailing) {
-                                Text(episodeLabel(row))
-                                    .font(.callout.monospacedDigit().weight(.semibold))
-                                    .frame(maxWidth: .infinity, minHeight: 50)
-                                    .background(
-                                        isCurrent
-                                            ? app.theme.filledAccentColor
-                                            : (completed ? Color.white.opacity(0.14) : Color.white.opacity(0.07)),
-                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                            .strokeBorder(isCurrent ? Color.white.opacity(0.75) : Color.clear, lineWidth: 1.5)
-                                    )
-                                if completed {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color(hex: "#4ADE80"))
-                                        .padding(5)
-                                } else if inProgress {
-                                    Circle()
-                                        .fill(Color(hex: "#8ECAE6"))
-                                        .frame(width: 7, height: 7)
-                                        .padding(6)
+                    // Series Summary & Full-Series Playlist Actions
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .top, spacing: 12) {
+                            if let cover = active?.coverURL {
+                                CachedCoverImage(urlString: cover, fallbackSymbol: "play.rectangle.fill")
+                                    .frame(width: 58, height: 78)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(seriesTitle)
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                                Text("\(episodes.count) tập · Đã xem \(watchedCount)/\(episodes.count)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.72))
+                                if let creator = active?.artist, !creator.isEmpty {
+                                    Text(creator)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color(hex: "#7DD3FC"))
                                 }
                             }
+                            Spacer()
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(isCurrent ? app.theme.filledAccentInkColor : .white)
-                        .accessibilityLabel("Tập \(episodeLabel(row))")
+
+                        HStack(spacing: 8) {
+                            if episodes.count > 1 {
+                                Button {
+                                    HapticTap.medium()
+                                    focusSeriesFeed(episodes: episodes, title: seriesTitle, startAtID: active?.id ?? episodes[0].id)
+                                    activeModal = nil
+                                } label: {
+                                    Label(
+                                        lockedSeriesTitle == seriesTitle ? "Đang xem trọn bộ" : "Xem trọn bộ",
+                                        systemImage: "play.rectangle.on.rectangle.fill"
+                                    )
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(app.theme.filledAccentInkColor)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(app.theme.filledAccentColor)
+                            }
+
+                            Button {
+                                HapticTap.medium()
+                                _ = app.saveSeriesToPlaylist(
+                                    title: seriesTitle,
+                                    kind: .shorts,
+                                    sourceID: sourceID,
+                                    items: episodes
+                                )
+                            } label: {
+                                Label("Lưu trọn bộ Playlist", systemImage: "text.badge.plus")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(Color(hex: "#7DD3FC"))
+                        }
+
+                        if episodes.contains(where: { $0.streamURL != nil }) {
+                            Button {
+                                HapticTap.light()
+                                let entries = episodes.map { (sourceID: sourceID, item: $0) }
+                                app.downloads.downloadPlaylist(entries: entries) { app.showHUD($0) }
+                            } label: {
+                                Label("Tải trọn bộ \(episodes.count) tập xem offline", systemImage: "arrow.down.circle")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white.opacity(0.85))
+                        }
+                    }
+                    .padding(16)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                    // Episode Selector List (Shows Episode # + Title + Progress)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(episodes.count > 1 ? "Danh sách tập (\(episodes.count))" : "Video hiện tại")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+
+                        ForEach(Array(episodes.enumerated()), id: \.element.id) { idx, row in
+                            let isCurrent = row.id == activeID
+                            let completed = isEpisodeCompleted(row)
+                            let inProgress = app.progress(for: app.mediaRef(sourceID: sourceID, item: row)) != nil && !completed
+
+                            Button {
+                                HapticTap.selection()
+                                if episodes.count > 1 && lockedSeriesTitle != seriesTitle {
+                                    // Smoothly switch into watching this series starting at the tapped episode!
+                                    focusSeriesFeed(episodes: episodes, title: seriesTitle, startAtID: row.id)
+                                } else {
+                                    activeID = row.id
+                                }
+                                activeModal = nil
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Text("Tập \(row.episode ?? (idx + 1))")
+                                        .font(.caption.monospacedDigit().weight(.bold))
+                                        .foregroundStyle(isCurrent ? app.theme.filledAccentInkColor : .white)
+                                        .frame(width: 56, height: 38)
+                                        .background(
+                                            isCurrent ? app.theme.filledAccentColor : Color.white.opacity(0.10),
+                                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        )
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(row.title)
+                                            .font(.subheadline.weight(isCurrent ? .bold : .medium))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            if let dur = row.duration, dur > 0 {
+                                                Text(TimeCodes.format(dur))
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.white.opacity(0.65))
+                                            }
+                                            if isCurrent {
+                                                Text("Đang phát")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(Color(hex: "#7DD3FC"))
+                                            } else if completed {
+                                                Text("Đã xem")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(Color(hex: "#4ADE80"))
+                                            } else if inProgress {
+                                                Text("Đang xem dở")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(Color(hex: "#8ECAE6"))
+                                            }
+                                        }
+                                    }
+
+                                    Spacer()
+
+                                    if completed {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(Color(hex: "#4ADE80"))
+                                    } else if isCurrent {
+                                        Image(systemName: "waveform")
+                                            .foregroundStyle(Color(hex: "#7DD3FC"))
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .frame(minHeight: 54)
+                                .background(
+                                    isCurrent ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(isCurrent ? Color(hex: "#7DD3FC").opacity(0.55) : Color.clear, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // Existing Saved Shorts Playlists (1-tap add current video)
+                    if !existingPlaylists.isEmpty, let active {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Playlist Shorts đã lưu (\(existingPlaylists.count))")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.88))
+
+                            ForEach(existingPlaylists) { col in
+                                HStack(spacing: 10) {
+                                    Button {
+                                        HapticTap.selection()
+                                        let resolved = app.playlistItems(for: col).map(\.item)
+                                        if !resolved.isEmpty {
+                                            focusSeriesFeed(episodes: resolved, title: col.title, startAtID: resolved[0].id)
+                                            activeModal = nil
+                                        }
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "rectangle.stack.fill")
+                                                .foregroundStyle(Color(hex: "#7DD3FC"))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(col.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.white)
+                                                    .lineLimit(1)
+                                                Text("\(col.items.count) video · Chạm để xem trọn bộ")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.white.opacity(0.68))
+                                            }
+                                            Spacer()
+                                        }
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        HapticTap.light()
+                                        app.addItem(active, sourceID: sourceID, toCollectionID: col.id)
+                                    } label: {
+                                        Image(systemName: "plus.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(Color(hex: "#7DD3FC"))
+                                            .frame(width: 44, height: 44)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Thêm video này vào \(col.title)")
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                        }
                     }
                 }
                 .padding(20)
             }
             .background(Color(hex: "#0D1117").ignoresSafeArea())
-            .navigationTitle("Chọn tập (\(series.count))")
+            .navigationTitle("Trọn bộ & Playlist")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { episodesOpen = false }
+                    Button("Đóng") { activeModal = nil }
+                }
+                if lockedSeriesTitle != nil && initialLockedSeriesTitle == nil && items.count > feedItems.count {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Về Đề xuất") {
+                            returnToContinuousFeed()
+                            activeModal = nil
+                        }
+                    }
                 }
             }
         }
@@ -794,7 +1129,7 @@ struct ShortsFeedView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { commentsOpen = false }
+                    Button("Đóng") { activeModal = nil }
                 }
             }
         }
@@ -802,22 +1137,57 @@ struct ShortsFeedView: View {
         .presentationCornerRadius(28)
     }
 
-    // MARK: - Playback & Offline-First 2MB Preload Management
+    // MARK: - Continuous Feed, Series Switching & Offline-First 2MB Preload Management
 
-    private var seriesItems: [CatalogItem] {
-        guard let current = items.first(where: { $0.id == activeID }) ?? items.first,
-              let series = current.seriesID, !series.isEmpty else {
-            return items
-        }
-        let rows = app.itemsForSeries(series, sourceID: sourceID)
-        return rows.isEmpty ? items.filter { $0.seriesID == series } : rows
+    private func seriesEpisodes(for item: CatalogItem) -> [CatalogItem] {
+        let catalog = app.sources.first(where: { $0.id == sourceID })?.catalog ?? items
+        return ShortsFeedBuilder.seriesEpisodes(for: item, in: catalog)
     }
 
-    private var shareBinding: Binding<ShortsShareTicket?> {
-        Binding(
-            get: { shareTitle.map { ShortsShareTicket(title: $0) } },
-            set: { shareTitle = $0?.title }
-        )
+    private func isEpisodeCompleted(_ row: CatalogItem) -> Bool {
+        let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: row))
+        if case .cinema(_, _, let done) = snap?.payload { return done }
+        return false
+    }
+
+    private func focusSeriesFeed(episodes: [CatalogItem], title: String, startAtID: String) {
+        guard !episodes.isEmpty else { return }
+        if let activeID { persist(activeID) }
+        feedItems = episodes
+        lockedSeriesTitle = title
+        let target = episodes.contains(where: { $0.id == startAtID }) ? startAtID : episodes[0].id
+        activeID = target
+        attach(target, resume: false)
+        app.showHUD("Đang xem trọn bộ: \(title)")
+    }
+
+    private func returnToContinuousFeed() {
+        let current = activeID
+        feedItems = items
+        lockedSeriesTitle = nil
+        if let current, items.contains(where: { $0.id == current }) {
+            activeID = current
+        } else if let first = items.first {
+            activeID = first.id
+            attach(first.id, resume: true)
+        }
+        app.showHUD("Đã quay lại luồng lướt liên tục")
+    }
+
+    private func advanceToNextShort() {
+        guard let currentID = activeID,
+              let idx = feedItems.firstIndex(where: { $0.id == currentID }) else { return }
+        let nextIdx = idx + 1
+        guard feedItems.indices.contains(nextIdx) else {
+            // Reached end of feed -> replay cleanly
+            pool.seek(0)
+            pool.play()
+            return
+        }
+        let nextID = feedItems[nextIdx].id
+        withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.25)) {
+            activeID = nextID
+        }
     }
 
     private func resolvedPlayURL(for item: CatalogItem) -> URL? {
@@ -833,7 +1203,11 @@ struct ShortsFeedView: View {
     }
 
     private func boot() {
-        let target = items.contains(where: { $0.id == startID }) ? startID : (items.first?.id ?? "")
+        pool.autoLoop = !autoScrollNext
+        pool.onPlayToEnd = {
+            advanceToNextShort()
+        }
+        let target = feedItems.contains(where: { $0.id == startID }) ? startID : (feedItems.first?.id ?? "")
         activeID = target
         Task { await AudioSessionCoordinator.shared.request(.videoExclusive) }
         attach(target, resume: true)
@@ -841,7 +1215,7 @@ struct ShortsFeedView: View {
 
     private func attach(_ id: String, resume: Bool) {
         pausedIndicator = false
-        guard let item = items.first(where: { $0.id == id }) else {
+        guard let item = feedItems.first(where: { $0.id == id }) else {
             pool.attach(url: nil)
             return
         }
@@ -878,9 +1252,9 @@ struct ShortsFeedView: View {
     }
 
     private func preloadNeighbors(of id: String) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        for offset in [index + 1, index - 1] where items.indices.contains(offset) {
-            let neighbor = items[offset]
+        guard let index = feedItems.firstIndex(where: { $0.id == id }) else { return }
+        for offset in [index + 1, index - 1] where feedItems.indices.contains(offset) {
+            let neighbor = feedItems[offset]
             if app.downloads.isDownloaded(sourceID: sourceID, itemID: neighbor.id) { continue }
             guard let raw = neighbor.streamURL, let url = MediaLocator.url(for: raw) else { continue }
             let key = ShortsPreloader.cacheKey(neighbor.id)
@@ -904,7 +1278,7 @@ struct ShortsFeedView: View {
     }
 
     private func persist(_ id: String) {
-        guard let item = items.first(where: { $0.id == id }) else { return }
+        guard let item = feedItems.first(where: { $0.id == id }) else { return }
         let total = max(item.duration ?? lengthFallback, 0.01)
         let now = item.id == activeID ? seconds : savedSeconds(item)
         let completed = ResumePolicy.markCompleted(current: now, duration: total)
@@ -931,11 +1305,6 @@ struct ShortsFeedView: View {
         guard let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: item)),
               case .cinema(let current, _, _) = snap.payload else { return 0 }
         return Double(current.components.seconds) + Double(current.components.attoseconds) / 1e18
-    }
-
-    private func episodeLabel(_ item: CatalogItem) -> String {
-        if let ep = item.episode { return "\(ep)" }
-        return item.title
     }
 }
 
@@ -1102,11 +1471,6 @@ private struct ShortsRailButton: View {
                 .presentationBackground(.ultraThinMaterial)
         }
     }
-}
-
-private struct ShortsShareTicket: Identifiable {
-    var id: String { title }
-    var title: String
 }
 
 private struct ShortsVideoSurface: UIViewRepresentable {

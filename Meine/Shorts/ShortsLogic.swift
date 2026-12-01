@@ -14,6 +14,7 @@ final class ShortsPlayerPool {
     private var endObserver: NSObjectProtocol?
     private var preferredRate: Float = 1.0
     var autoLoop: Bool = true
+    var onPlayToEnd: (() -> Void)?
     var count: Int { 1 }
 
     init() {
@@ -25,13 +26,17 @@ final class ShortsPlayerPool {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            guard let self, self.autoLoop,
+            guard let self,
                   let finishedItem = note.object as? AVPlayerItem,
                   finishedItem === self.player.currentItem else { return }
-            self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-            self.player.play()
-            if abs(self.preferredRate - 1.0) > 0.01 {
-                self.player.rate = self.preferredRate
+            if self.autoLoop {
+                self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                self.player.play()
+                if abs(self.preferredRate - 1.0) > 0.01 {
+                    self.player.rate = self.preferredRate
+                }
+            } else {
+                self.onPlayToEnd?()
             }
         }
     }
@@ -353,4 +358,75 @@ final class ShortsCachingResourceLoader: NSObject, AVAssetResourceLoaderDelegate
 final class ShortsPlayerCanvas: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer { (layer as? AVPlayerLayer) ?? AVPlayerLayer() }
+}
+
+// MARK: - TikTok-Style Continuous Shorts Feed & Series Playlist Builder
+
+enum ShortsFeedBuilder {
+    /// Builds a continuous vertical swipe feed across ALL `.shorts` items in the source
+    /// (preserving order and guaranteeing `startingWith` is always present so users swipe continuously like TikTok).
+    static func buildContinuousFeed(startingWith item: CatalogItem, in catalog: [CatalogItem]) -> [CatalogItem] {
+        var seen: Set<String> = []
+        var shorts: [CatalogItem] = []
+        for entry in catalog where entry.kind == .shorts {
+            if seen.insert(entry.id).inserted {
+                shorts.append(entry)
+            }
+        }
+        if !seen.contains(item.id) {
+            shorts.insert(item, at: 0)
+        }
+        return shorts
+    }
+
+    /// Resolves all ordered episodes belonging to the same Shorts series (for the "Trọn bộ Series / Playlist" drawer).
+    static func seriesEpisodes(for item: CatalogItem, in catalog: [CatalogItem]) -> [CatalogItem] {
+        guard let sid = item.seriesID, !sid.isEmpty else {
+            return [item]
+        }
+        var seen: Set<String> = []
+        var rows: [CatalogItem] = []
+        for entry in catalog where entry.seriesID == sid && entry.kind == .shorts {
+            if seen.insert(entry.id).inserted {
+                rows.append(entry)
+            }
+        }
+        if !seen.contains(item.id) {
+            rows.append(item)
+        }
+        return rows.sorted { lhs, rhs in
+            let lEp = lhs.episode ?? Int.max
+            let rEp = rhs.episode ?? Int.max
+            if lEp != rEp { return lEp < rEp }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    /// Produces a clean display title for a Shorts series playlist.
+    static func seriesDisplayTitle(for item: CatalogItem, episodes: [CatalogItem]) -> String {
+        let stripPattern = #"\s*(?:[-–—·:|]\s*)?(?:tập|tap|ep\.?|episode|chương|chap|#)\s*\d+.*$"#
+        let cleaned = item.title
+            .replacingOccurrences(of: stripPattern, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if episodes.count > 1, let sid = item.seriesID, !sid.isEmpty {
+            // If episodes share a common stripped prefix, use it; otherwise derive a neat readable title from seriesID
+            let firstStripped = episodes.first?.title
+                .replacingOccurrences(of: stripPattern, with: "", options: [.regularExpression, .caseInsensitive])
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let secondStripped = episodes.dropFirst().first?.title
+                .replacingOccurrences(of: stripPattern, with: "", options: [.regularExpression, .caseInsensitive])
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !firstStripped.isEmpty && firstStripped.caseInsensitiveCompare(secondStripped) == .orderedSame {
+                return firstStripped
+            }
+            let readableID = sid
+                .replacingOccurrences(of: "-", with: " ")
+                .replacingOccurrences(of: "_", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !readableID.isEmpty {
+                return readableID.localizedCapitalized
+            }
+        }
+        return cleaned.isEmpty ? item.title : cleaned
+    }
 }

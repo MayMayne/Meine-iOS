@@ -325,6 +325,14 @@ actor MangaRingBufferCache {
         }
     }
 
+    /// Evicts all in-memory decoded images for chapters far from the active viewport while preserving archive/URL configuration.
+    func clearDecodedImages() {
+        decoded.removeAll()
+        croppedDecoded.removeAll()
+        for task in inFlight.values { task.cancel() }
+        inFlight.removeAll()
+    }
+
     private func storePrefetched(_ img: UIImage?, at index: Int, autoCrop: Bool) {
         inFlight[index] = nil
         guard let img else { return }
@@ -413,4 +421,60 @@ enum MangaAutoscrollStop: Int, CaseIterable, Identifiable {
 
     var id: Int { rawValue }
     var minutes: Int { rawValue }
+}
+
+// MARK: - Tachimanga Continuous Multi-Chapter Series Resolution
+
+struct MangaChapterPageID: Hashable, Sendable {
+    var chapterID: String
+    var pageIndex: Int
+}
+
+enum MangaSeriesResolver {
+    /// Resolves all ordered manga chapters belonging to the same series so the reader can stream
+    /// continuously from Chapter N into Chapter N+1 without exiting back to the catalog.
+    static func resolveChapters(for item: CatalogItem, in catalog: [CatalogItem]) -> [CatalogItem] {
+        let mangaOnly = catalog.filter { $0.kind == .manga }
+        if let sid = item.seriesID, !sid.isEmpty {
+            var matched = mangaOnly.filter { $0.seriesID == sid }
+            if !matched.contains(where: { $0.id == item.id }) {
+                matched.append(item)
+            }
+            return sortChapters(matched)
+        }
+        // Fallback: infer series prefix for ungrouped local folders (e.g. "Naruto - Chương 1", "Naruto - Chương 2")
+        if let prefix = inferredSeriesPrefix(from: item.title), prefix.count >= 3 {
+            var matched = mangaOnly.filter { inferredSeriesPrefix(from: $0.title) == prefix }
+            if !matched.contains(where: { $0.id == item.id }) {
+                matched.append(item)
+            }
+            if matched.count > 1 {
+                return sortChapters(matched)
+            }
+        }
+        return [item]
+    }
+
+    static func sortChapters(_ chapters: [CatalogItem]) -> [CatalogItem] {
+        chapters.sorted { lhs, rhs in
+            let lEp = lhs.episode ?? Int.max
+            let rEp = rhs.episode ?? Int.max
+            if lEp != rEp { return lEp < rEp }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    static func inferredSeriesPrefix(from title: String) -> String? {
+        let patterns = [
+            #"\s*[-–—·:|]\s*(?:chương|chuong|chap|chapter|tập|tap|ep\.?|episode|#)\s*\d+.*$"#,
+            #"\s+(?:chương|chuong|chap|chapter|tập|tap|ep\.?|episode|#)\s*\d+.*$"#
+        ]
+        for pattern in patterns {
+            if let range = title.range(of: pattern, options: [.regularExpression, .caseInsensitive]) {
+                let prefix = title[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !prefix.isEmpty { return prefix.lowercased() }
+            }
+        }
+        return nil
+    }
 }

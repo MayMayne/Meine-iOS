@@ -166,6 +166,49 @@ enum GlassFrostLevel: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum GlassTintPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case frostedWhite
+    case obsidian
+    case iceBlue
+    case cyberViolet
+    case champagneGold
+    case emeraldMist
+    case roseQuartz
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Tự động"
+        case .frostedWhite: return "Trắng Sương"
+        case .obsidian: return "Obsidian"
+        case .iceBlue: return "Xanh Băng"
+        case .cyberViolet: return "Tím Hollow"
+        case .champagneGold: return "Ánh Kim"
+        case .emeraldMist: return "Ngọc Lục"
+        case .roseQuartz: return "Hồng Khói"
+        }
+    }
+
+    var hex: String? {
+        switch self {
+        case .auto: return nil
+        case .frostedWhite: return "#FFFFFF"
+        case .obsidian: return "#0F131C"
+        case .iceBlue: return "#38BDF8"
+        case .cyberViolet: return "#8B5CF6"
+        case .champagneGold: return "#E5B96B"
+        case .emeraldMist: return "#10B981"
+        case .roseQuartz: return "#F472B6"
+        }
+    }
+
+    var swatchHex: String {
+        hex ?? "#8ECAE6"
+    }
+}
+
 enum HomeWallpaperStore {
     private static func folderURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -204,6 +247,7 @@ final class ThemeStore {
     var homeWallpaperImage: UIImage?
     var glassOpacity: Double
     var glassFrost: GlassFrostLevel
+    var glassTintHex: String?
     var fontScale: Double
     var customFontName: String
     var lyricFontName: String
@@ -213,8 +257,9 @@ final class ThemeStore {
         metallicFinish: MetallicFinish = .pearlOpal,
         homeBackdropMode: HomeBackdropMode = .metallicSilk,
         homeEffectPalette: AudioEffectPalette = .matrixEmerald,
-        glassOpacity: Double = 0.68,
+        glassOpacity: Double = 0.58,
         glassFrost: GlassFrostLevel = .ultraThin,
+        glassTintHex: String? = nil,
         fontScale: Double = 18,
         customFontName: String = "system-serif",
         lyricFontName: String = "system-sans"
@@ -223,14 +268,22 @@ final class ThemeStore {
         self.metallicFinish = metallicFinish
         self.homeBackdropMode = homeBackdropMode
         self.homeEffectPalette = homeEffectPalette
-        self.glassOpacity = min(max(glassOpacity, 0.15), 1.0)
+        self.glassOpacity = min(max(glassOpacity, 0.0), 1.0)
         self.glassFrost = glassFrost
+        self.glassTintHex = glassTintHex
         self.fontScale = fontScale
         self.customFontName = customFontName
         self.lyricFontName = lyricFontName
     }
 
-    var clampedGlassOpacity: Double { min(max(glassOpacity, 0.15), 1.0) }
+    var clampedGlassOpacity: Double { min(max(glassOpacity, 0.0), 1.0) }
+
+    func resolvedGlassTintColor(isDark: Bool) -> Color {
+        if let hex = glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty {
+            return Color(hex: hex)
+        }
+        return isDark ? Color(hex: "#0D121B") : Color.white
+    }
 
     var ink: ContrastInk {
         if homeBackdropMode.forcesDarkCanvas { return .light }
@@ -306,14 +359,17 @@ final class ThemeStore {
 
     var elevatedSurfaceColor: Color {
         let alpha = clampedGlassOpacity
+        if let hex = glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty {
+            return Color(hex: hex).opacity(0.06 + alpha * 0.54)
+        }
         if isDarkCanvas {
-            return Color.white.opacity(0.06 + alpha * 0.11)
+            return Color.white.opacity(0.03 + alpha * 0.24)
         }
         if metallicFinish != .none || homeBackdropMode == .metallicSilk {
-            return Color.white.opacity(0.28 + alpha * 0.44)
+            return Color.white.opacity(0.08 + alpha * 0.72)
         }
         let rgb = background.elevatedSurfaceRGB()
-        return Color(red: rgb.r, green: rgb.g, blue: rgb.b).opacity(0.45 + alpha * 0.55)
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b).opacity(0.10 + alpha * 0.85)
     }
 
     var inkColor: Color {
@@ -916,7 +972,7 @@ struct XyrisSectionHeader: View {
     }
 }
 
-/// Dynamic Liquid Glass card & capsule modifier honoring user-tuned Glass Opacity, Frost Level & local ColorScheme!
+/// Dynamic Liquid Glass card & capsule modifier honoring user-tuned Glass Opacity (0..100%), Frost Level, and Custom Glass Tint Color!
 private struct LiquidGlassCardModifier: ViewModifier {
     @Environment(AppModel.self) private var app: AppModel?
     @Environment(\.colorScheme) private var colorScheme
@@ -924,36 +980,49 @@ private struct LiquidGlassCardModifier: ViewModifier {
     var border: Color
 
     func body(content: Content) -> some View {
-        let opacity = app?.theme.clampedGlassOpacity ?? 0.68
+        let opacity = app?.theme.clampedGlassOpacity ?? 0.58
         let frost = app?.theme.glassFrost ?? .ultraThin
         let dark = colorScheme == .dark
-        let tintFill: Color = dark
-            ? Color.black.opacity(0.14 + opacity * 0.32)
-            : Color.white.opacity(0.16 + opacity * 0.50)
-        let topEdge: Color = dark
-            ? Color.white.opacity(0.08 + opacity * 0.14)
-            : Color.white.opacity(0.42 + opacity * 0.30)
+        let customHex = app?.theme.glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCustomTint = customHex?.isEmpty == false
+        let baseTint: Color = app?.theme.resolvedGlassTintColor(isDark: dark)
+            ?? (dark ? Color(hex: "#0D121B") : Color.white)
+
+        // Wide, unmistakable 0.0 -> 0.88 visual sweep so dragging Opacity from 0% to 100% changes cards dramatically
+        let fillAlpha: Double = {
+            if opacity <= 0.01 { return 0.0 }
+            if hasCustomTint {
+                return opacity * (dark ? 0.68 : 0.62)
+            }
+            return dark ? (opacity * 0.78) : (opacity * 0.86)
+        }()
+        let materialAlpha: Double = (frost.material != nil && opacity >= 0.08) ? min(1.0, opacity) : 0.0
+        let edgeHighlight: Color = hasCustomTint
+            ? baseTint.opacity(0.22 + opacity * 0.42)
+            : (dark ? Color.white.opacity(0.10 + opacity * 0.18) : Color.white.opacity(0.28 + opacity * 0.45))
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
         content
             .background {
                 ZStack {
-                    if let mat = frost.material {
+                    if let mat = frost.material, materialAlpha > 0.01 {
                         shape
                             .fill(mat)
-                            .opacity(min(1.0, 0.25 + opacity * 0.75))
+                            .opacity(materialAlpha)
                     }
-                    shape.fill(tintFill)
+                    if fillAlpha > 0.005 {
+                        shape.fill(baseTint.opacity(fillAlpha))
+                    }
                 }
             }
             .overlay(
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [topEdge, border.opacity(0.65), topEdge.opacity(0.35)],
+                        colors: [edgeHighlight, border.opacity(0.45 + opacity * 0.35), edgeHighlight.opacity(0.35)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.65
+                    lineWidth: hasCustomTint ? 0.9 : 0.7
                 )
             )
     }
@@ -965,35 +1034,47 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
     var border: Color
 
     func body(content: Content) -> some View {
-        let opacity = app?.theme.clampedGlassOpacity ?? 0.68
+        let opacity = app?.theme.clampedGlassOpacity ?? 0.58
         let frost = app?.theme.glassFrost ?? .ultraThin
         let dark = colorScheme == .dark
-        let tintFill: Color = dark
-            ? Color.black.opacity(0.18 + opacity * 0.34)
-            : Color.white.opacity(0.20 + opacity * 0.50)
-        let topEdge: Color = dark
-            ? Color.white.opacity(0.10 + opacity * 0.14)
-            : Color.white.opacity(0.45 + opacity * 0.30)
+        let customHex = app?.theme.glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCustomTint = customHex?.isEmpty == false
+        let baseTint: Color = app?.theme.resolvedGlassTintColor(isDark: dark)
+            ?? (dark ? Color(hex: "#0D121B") : Color.white)
+
+        let fillAlpha: Double = {
+            if opacity <= 0.01 { return 0.0 }
+            if hasCustomTint {
+                return opacity * (dark ? 0.70 : 0.64)
+            }
+            return dark ? (opacity * 0.80) : (opacity * 0.88)
+        }()
+        let materialAlpha: Double = (frost.material != nil && opacity >= 0.08) ? min(1.0, opacity) : 0.0
+        let edgeHighlight: Color = hasCustomTint
+            ? baseTint.opacity(0.24 + opacity * 0.42)
+            : (dark ? Color.white.opacity(0.12 + opacity * 0.18) : Color.white.opacity(0.30 + opacity * 0.45))
 
         content
             .background {
                 ZStack {
-                    if let mat = frost.material {
+                    if let mat = frost.material, materialAlpha > 0.01 {
                         Capsule()
                             .fill(mat)
-                            .opacity(min(1.0, 0.28 + opacity * 0.72))
+                            .opacity(materialAlpha)
                     }
-                    Capsule().fill(tintFill)
+                    if fillAlpha > 0.005 {
+                        Capsule().fill(baseTint.opacity(fillAlpha))
+                    }
                 }
             }
             .overlay(
                 Capsule().strokeBorder(
                     LinearGradient(
-                        colors: [topEdge, border.opacity(0.65), topEdge.opacity(0.35)],
+                        colors: [edgeHighlight, border.opacity(0.45 + opacity * 0.35), edgeHighlight.opacity(0.35)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.65
+                    lineWidth: hasCustomTint ? 0.9 : 0.7
                 )
             )
     }
@@ -1733,6 +1814,23 @@ extension Color {
         return RelativeLuminance.ink(luminance: lum) == .dark
             ? Color(red: 0x1E / 255.0, green: 0x1E / 255.0, blue: 0x1E / 255.0)
             : .white
+    }
+
+    func toHexString() -> String {
+        let ui = UIColor(self)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return String(
+                format: "#%02X%02X%02X",
+                Int((min(max(r, 0), 1) * 255).rounded()),
+                Int((min(max(g, 0), 1) * 255).rounded()),
+                Int((min(max(b, 0), 1) * 255).rounded())
+            )
+        }
+        return "#8ECAE6"
     }
 }
 

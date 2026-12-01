@@ -2183,17 +2183,7 @@ struct AudioPlayerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, isActive ? 16 : 10)
             .padding(.vertical, isActive ? 14 : 6)
-            .background {
-                if isActive {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .fill(stageInk.opacity(0.10))
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .strokeBorder(lyricHighlightAccent.opacity(0.42), lineWidth: 1.0)
-                        )
-                }
-            }
+            .modifier(ActiveLyricGlassCardModifier(active: isActive, accent: lyricHighlightAccent))
 
         case .standard, .fullScreenFlow, .centerSpotlight:
             VStack(alignment: centered ? .center : .leading, spacing: 6) {
@@ -6101,3 +6091,18 @@ final class AudioPlaybackEngine {
         }
     }
 }
+
+private struct ActiveLyricGlassCardModifier: ViewModifier {
+    var active: Bool
+    var accent: Color
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if active {
+            content.liquidGlassCard(cornerRadius: 20, border: accent.opacity(0.45))
+        } else {
+            content
+        }
+    }
+}
+

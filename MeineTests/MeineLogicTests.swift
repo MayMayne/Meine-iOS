@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Meine
 
@@ -1480,10 +1481,10 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertNotNil(GlassFrostLevel.ultraThin.material)
         XCTAssertNotNil(GlassFrostLevel.thick.material)
 
-        let theme = ThemeStore(background: .snowWhite, homeBackdropMode: .metallicSilk, glassOpacity: 0.01, glassFrost: .thin)
+        let theme = ThemeStore(background: .snowWhite, homeBackdropMode: .metallicSilk, glassOpacity: -0.2, glassFrost: .thin)
         XCTAssertFalse(theme.isDarkCanvas)
         XCTAssertEqual(theme.hsbInk, .dark)
-        XCTAssertEqual(theme.clampedGlassOpacity, 0.15, accuracy: 0.001, "Glass opacity must clamp to safe lower bound 0.15")
+        XCTAssertEqual(theme.clampedGlassOpacity, 0.0, accuracy: 0.001, "Glass opacity must support true 0% transparency and clamp negative values to 0.0")
         theme.glassOpacity = 2.0
         XCTAssertEqual(theme.clampedGlassOpacity, 1.0, accuracy: 0.001)
         theme.homeBackdropMode = .matrixRain
@@ -1922,6 +1923,329 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(resumedBody.contains("Đi thôi nào"), "Resumed batch must carry prior translated dialogue for context continuity")
         XCTAssertTrue(resumedBody.contains("Phim viễn tưởng tương lai"), "Resumed batch must preserve film synopsis")
         XCTAssertTrue(resumedBody.contains("Aria"), "Resumed batch must preserve character glossary")
+    }
+
+    // MARK: - Meine v2.9 Unit Tests
+
+    func testV29LiquidGlassFullTransparencyRangeAndCustomTintHex() {
+        XCTAssertEqual(GlassTintPreset.allCases.count, 8)
+        XCTAssertNil(GlassTintPreset.auto.hex)
+        XCTAssertEqual(GlassTintPreset.iceBlue.hex, "#38BDF8")
+        XCTAssertEqual(GlassTintPreset.obsidian.hex, "#0B0F1A")
+
+        let theme = ThemeStore(background: .snowWhite, glassOpacity: 0.0, glassFrost: .clear, glassTintHex: "#7C3AED")
+        XCTAssertEqual(theme.clampedGlassOpacity, 0.0, accuracy: 0.001)
+        XCTAssertEqual(theme.glassTintHex, "#7C3AED")
+        theme.glassOpacity = 0.65
+        XCTAssertEqual(theme.clampedGlassOpacity, 0.65, accuracy: 0.001)
+        theme.glassOpacity = 1.5
+        XCTAssertEqual(theme.clampedGlassOpacity, 1.0, accuracy: 0.001)
+
+        // Color.toHexString round-trip
+        let roundTripped = Color(hex: "#38BDF8").toHexString().uppercased()
+        XCTAssertEqual(roundTripped, "#38BDF8")
+    }
+
+    func testV29CinemaAudioDSPModesAndSoftLimitSafety() {
+        let sr = 48_000.0
+        let count = 4096
+
+        func makeSine(freq: Double, amp: Float) -> [Float] {
+            (0..<count).map { i in amp * Float(sin(2.0 * Double.pi * freq * Double(i) / sr)) }
+        }
+        func rms(_ buf: [Float]) -> Double {
+            let tail = buf.dropFirst(512)
+            let sum = tail.reduce(0.0) { $0 + Double($1) * Double($1) }
+            return sqrt(sum / Double(tail.count))
+        }
+
+        // 1) Standard @ 1.0x is bit-exact neutral bypass
+        let dsp = CinemaAudioDSPProcessor()
+        dsp.prepare(sampleRate: sr)
+        dsp.update(mode: .standard, volumeBoost: 1.0)
+        var stdL = makeSine(freq: 1000, amp: 0.25)
+        var stdR = stdL
+        let origRMS = rms(stdL)
+        stdL.withUnsafeMutableBufferPointer { l in
+            stdR.withUnsafeMutableBufferPointer { r in
+                dsp.processStereo(left: l.baseAddress!, right: r.baseAddress, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertEqual(rms(stdL), origRMS, accuracy: 1e-6)
+
+        // 2) Dialogue Boost lifts 2.3 kHz speech while cutting 90 Hz bass rumble
+        dsp.prepare(sampleRate: sr)
+        dsp.update(mode: .dialogueBoost, volumeBoost: 1.0)
+        var voiceL = makeSine(freq: 2300, amp: 0.15)
+        var voiceR = voiceL
+        voiceL.withUnsafeMutableBufferPointer { l in
+            voiceR.withUnsafeMutableBufferPointer { r in
+                dsp.processStereo(left: l.baseAddress!, right: r.baseAddress, frameCount: count, sampleRate: sr)
+            }
+        }
+        let voiceRMS = rms(voiceL)
+
+        dsp.prepare(sampleRate: sr)
+        var bassL = makeSine(freq: 90, amp: 0.15)
+        var bassR = bassL
+        bassL.withUnsafeMutableBufferPointer { l in
+            bassR.withUnsafeMutableBufferPointer { r in
+                dsp.processStereo(left: l.baseAddress!, right: r.baseAddress, frameCount: count, sampleRate: sr)
+            }
+        }
+        let dialogueBassRMS = rms(bassL)
+        XCTAssertGreaterThan(voiceRMS, dialogueBassRMS * 1.6, "Dialogue Boost must lift vocal band significantly over low rumble")
+
+        // 3) Action Bass boosts 85 Hz punch above original level
+        dsp.prepare(sampleRate: sr)
+        dsp.update(mode: .actionBass, volumeBoost: 1.0)
+        var actionL = makeSine(freq: 85, amp: 0.15)
+        var actionR = actionL
+        let baseActionRMS = rms(actionL)
+        actionL.withUnsafeMutableBufferPointer { l in
+            actionR.withUnsafeMutableBufferPointer { r in
+                dsp.processStereo(left: l.baseAddress!, right: r.baseAddress, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertGreaterThan(rms(actionL), baseActionRMS * 1.35, "Action Bass must noticeably boost sub-bass punch")
+
+        // 4) Night Mode lifts quiet 0.06 dialogue while compressing loud 0.85 explosions + 2.0x boost NEVER clips > 0.96
+        dsp.prepare(sampleRate: sr)
+        dsp.update(mode: .nightMode, volumeBoost: 1.0)
+        var quietL = makeSine(freq: 2000, amp: 0.06)
+        var quietR = quietL
+        let quietOrig = rms(quietL)
+        quietL.withUnsafeMutableBufferPointer { l in
+            quietR.withUnsafeMutableBufferPointer { r in
+                dsp.processStereo(left: l.baseAddress!, right: r.baseAddress, frameCount: count, sampleRate: sr)
+            }
+        }
+        XCTAssertGreaterThan(rms(quietL), quietOrig * 1.25, "Night mode must lift quiet dialogue")
+
+        dsp.prepare(sampleRate: sr)
+        dsp.update(mode: .actionBass, volumeBoost: 2.0)
+        var hotInterleaved = [Float](repeating: 0, count: count * 2)
+        for i in 0..<count {
+            let v = Float(sin(2.0 * Double.pi * 100.0 * Double(i) / sr)) * 0.92
+            hotInterleaved[i * 2] = v
+            hotInterleaved[i * 2 + 1] = v
+        }
+        hotInterleaved.withUnsafeMutableBufferPointer { buf in
+            dsp.processInterleaved(buffer: buf.baseAddress!, frameCount: count, channels: 2, sampleRate: sr)
+        }
+        let maxAbs = hotInterleaved.map { abs($0) }.max() ?? 0
+        XCTAssertTrue(hotInterleaved.allSatisfy { $0.isFinite })
+        XCTAssertLessThanOrEqual(maxAbs, 0.965, "Soft-limiter ceiling must prevent harsh digital clipping at 200% boost")
+    }
+
+    func testV29SeriesSkipMarkersAndIntroOutroHint() throws {
+        let markers = SeriesSkipMarkers(
+            seriesKey: "src::anime-01",
+            introStart: 12,
+            introEnd: 102,
+            outroOffsetFromEnd: 85,
+            autoSkipIntro: true,
+            autoNextOnOutro: true
+        )
+        let data = try JSONEncoder().encode(markers)
+        let decoded = try JSONDecoder().decode(SeriesSkipMarkers.self, from: data)
+        XCTAssertEqual(decoded, markers)
+        XCTAssertTrue(decoded.hasIntroRange)
+        XCTAssertTrue(decoded.hasOutroMarker)
+
+        // Intro detection inside custom window [12, 102)
+        XCTAssertNil(IntroOutroHint.introSkipTarget(current: 5, duration: 1440, markers: markers))
+        XCTAssertEqual(IntroOutroHint.introSkipTarget(current: 15, duration: 1440, markers: markers), 102)
+        XCTAssertNil(IntroOutroHint.introSkipTarget(current: 103, duration: 1440, markers: markers))
+
+        // Outro adapts seamlessly across different episode durations using outroOffsetFromEnd!
+        XCTAssertFalse(IntroOutroHint.isInOutro(current: 1300, duration: 1440, markers: markers))
+        XCTAssertTrue(IntroOutroHint.isInOutro(current: 1360, duration: 1440, markers: markers))
+        XCTAssertTrue(IntroOutroHint.isInOutro(current: 1120, duration: 1200, markers: markers))
+    }
+
+    func testV29HLSAdCleanerDiscontinuityCueOutMasterAndFingerprint() throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://cdn.moviehost.example/ep1/index.m3u8"))
+
+        // 1) Master playlist variant rewriting through local proxy
+        let master = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1920x1080
+        1080p/video.m3u8
+        """
+        XCTAssertTrue(HLSAdCleaner.isMasterPlaylist(master))
+        let rewrittenMaster = HLSAdCleaner.rewriteMasterPlaylist(master, baseURL: baseURL) { variant in
+            URL(string: "http://127.0.0.1:9999/proxy.m3u8?u=\(variant.lastPathComponent)")!
+        }
+        XCTAssertTrue(rewrittenMaster.contains("http://127.0.0.1:9999/proxy.m3u8?u=video.m3u8"))
+
+        // 2) Media playlist with a 15s discontinuity mid-roll ad from a divergent path + relative URI + key resolution
+        var movieSegs: [String] = []
+        for i in 1...25 {
+            movieSegs.append("#EXTINF:6.000,\nseg_\(i).ts")
+        }
+        let adBlock = """
+        #EXT-X-DISCONTINUITY
+        #EXTINF:5.120,
+        https://ad-cdn.other.example/promo/clip_0.ts
+        #EXTINF:5.120,
+        https://ad-cdn.other.example/promo/clip_1.ts
+        #EXTINF:4.760,
+        https://ad-cdn.other.example/promo/clip_2.ts
+        #EXT-X-DISCONTINUITY
+        """
+        let media = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:6
+        #EXT-X-KEY:METHOD=AES-128,URI="enc.key"
+        \(movieSegs.prefix(12).joined(separator: "\n"))
+        \(adBlock)
+        \(movieSegs.dropFirst(12).joined(separator: "\n"))
+        #EXT-X-ENDLIST
+        """
+
+        let cleaned = HLSAdCleaner.cleanMediaPlaylist(media, baseURL: baseURL)
+        XCTAssertEqual(cleaned.removedSegments, 3)
+        XCTAssertEqual(cleaned.removedSeconds, 15.0, accuracy: 0.05)
+        XCTAssertFalse(cleaned.cleanedPlaylist.contains("ad-cdn.other.example"))
+        XCTAssertTrue(cleaned.cleanedPlaylist.contains("https://cdn.moviehost.example/ep1/enc.key"))
+        XCTAssertTrue(cleaned.cleanedPlaylist.contains("https://cdn.moviehost.example/ep1/seg_1.ts"))
+        XCTAssertTrue(cleaned.cleanedPlaylist.contains("https://cdn.moviehost.example/ep1/seg_25.ts"))
+        XCTAssertTrue(cleaned.learnedSignatures.contains("5.12,5.12,4.76"), "Must learn ad duration cadence signature")
+
+        // 3) Episode 2 serves the SAME ad clip on the SAME host/directory -> learned signature STILL strips it cleanly!
+        let ep2Base = try XCTUnwrap(URL(string: "https://cdn.moviehost.example/ep2/index.m3u8"))
+        let ep2Media = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXTINF:6.000,
+        m1.ts
+        #EXTINF:6.000,
+        m2.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:5.120,
+        m_ad1.ts
+        #EXTINF:5.120,
+        m_ad2.ts
+        #EXTINF:4.760,
+        m_ad3.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:6.000,
+        m3.ts
+        #EXT-X-ENDLIST
+        """
+        let ep2Cleaned = HLSAdCleaner.cleanMediaPlaylist(ep2Media, baseURL: ep2Base, knownAdSignatures: Set(cleaned.learnedSignatures))
+        XCTAssertEqual(ep2Cleaned.removedSegments, 3)
+        XCTAssertFalse(ep2Cleaned.cleanedPlaylist.contains("m_ad1.ts"))
+        XCTAssertTrue(ep2Cleaned.cleanedPlaylist.contains("m3.ts"))
+
+        // 4) Clean normal movie with zero ads MUST NOT drop any segments (0 false positives)
+        let normalMedia = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n" + movieSegs.joined(separator: "\n") + "\n#EXT-X-ENDLIST\n"
+        let normalCleaned = HLSAdCleaner.cleanMediaPlaylist(normalMedia, baseURL: baseURL)
+        XCTAssertEqual(normalCleaned.removedSegments, 0)
+        XCTAssertEqual(normalCleaned.removedSeconds, 0, accuracy: 0.001)
+    }
+
+    func testV29BurnInAdRulesAntiLoopSafetyLocks() {
+        // Lock 1: Top and bottom 18% edge banners NEVER match (midY < 0.18 or midY > 0.82)
+        let topBanner = CGRect(x: 0.1, y: 0.86, width: 0.8, height: 0.10)   // midY = 0.91
+        let bottomBanner = CGRect(x: 0.1, y: 0.02, width: 0.8, height: 0.10) // midY = 0.07
+        let centerAd = CGRect(x: 0.2, y: 0.42, width: 0.6, height: 0.16)     // midY = 0.50
+
+        XCTAssertFalse(BurnInAdRules.isCenterZone(topBanner))
+        XCTAssertFalse(BurnInAdRules.isCenterZone(bottomBanner))
+        XCTAssertTrue(BurnInAdRules.isCenterZone(centerAd))
+
+        let bannerObs: [(text: String, box: CGRect)] = [
+            ("Nhà cái uy tín nhất 88.vip", topBanner),
+            ("Nạp đầu khuyến mãi tải app", bottomBanner)
+        ]
+        XCTAssertNil(
+            BurnInAdRules.matchCenterAdKeyword(observations: bannerObs, hasActiveSubtitle: false, ignoredWatermarks: [], customKeywords: []),
+            "Edge banners MUST NEVER trigger a burn-in ad skip"
+        )
+
+        // Lock 2: Active movie subtitle suppresses ad detection immediately
+        let centerObs: [(text: String, box: CGRect)] = [("Nhà cái uy tín nhất - Đăng ký ngay", centerAd)]
+        XCTAssertNil(
+            BurnInAdRules.matchCenterAdKeyword(observations: centerObs, hasActiveSubtitle: true, ignoredWatermarks: [], customKeywords: []),
+            "Active dialogue subtitle must suppress burn-in OCR trigger"
+        )
+
+        // Center-zone interstitial ad matches cleanly when no subtitle is active
+        let matched = BurnInAdRules.matchCenterAdKeyword(observations: centerObs, hasActiveSubtitle: false, ignoredWatermarks: [], customKeywords: [])
+        XCTAssertNotNil(matched)
+
+        // Lock 3: Anti-Loop Lookahead Circuit Breaker (+15s, +30s, +45s)
+        let persistentDecision = BurnInAdRules.decideLookahead(
+            matchedKeyword: "nhà cái",
+            currentTime: 300,
+            lookaheadHits: [(15, true), (30, true), (45, true)]
+        )
+        XCTAssertEqual(persistentDecision, .abortPersistentWatermark(keyword: "nhà cái"), "Persistent overlay across +15/+30/+45s MUST abort and blacklist watermark")
+
+        // Once ignoredWatermarks contains that keyword, future frames NEVER match it again!
+        XCTAssertNil(
+            BurnInAdRules.matchCenterAdKeyword(
+                observations: centerObs,
+                hasActiveSubtitle: false,
+                ignoredWatermarks: ["nhà cái", "uy tín nhất", "đăng ký ngay"],
+                customKeywords: []
+            )
+        )
+
+        // Genuine bounded interstitial ad (present at +15s, gone at +30s) returns exact skip target!
+        let validSkip = BurnInAdRules.decideLookahead(
+            matchedKeyword: "nhà cái",
+            currentTime: 300,
+            lookaheadHits: [(15, true), (30, false)]
+        )
+        XCTAssertEqual(validSkip, .skipAd(targetSeconds: 330, duration: 30, keyword: "nhà cái"))
+    }
+
+    @MainActor
+    func testV29TachimangaSeriesResolverAndShortsContinuousFeedPlaylist() {
+        // 1) Tachimanga MangaSeriesResolver resolves ordered chapters by seriesID AND by title prefix fallback
+        let sampleManga = SampleCatalog.sampleItems().filter { $0.kind == .manga }
+        let ch2 = sampleManga.first { $0.episode == 2 } ?? sampleManga[0]
+        let resolvedSeries = MangaSeriesResolver.resolveChapters(for: ch2, in: SampleCatalog.sampleItems())
+        XCTAssertEqual(resolvedSeries.count, 3, "Pepper & Carrot bundled episodes 1-3 must resolve as one continuous Tachimanga series")
+        XCTAssertEqual(resolvedSeries.compactMap(\.episode), [1, 2, 3])
+
+        let ungrouped = [
+            CatalogItem(id: "u3", title: "Doraemon - Chương 3", subtitle: "", kind: .manga, symbol: "book"),
+            CatalogItem(id: "u1", title: "Doraemon - Chương 1", subtitle: "", kind: .manga, symbol: "book"),
+            CatalogItem(id: "u2", title: "Doraemon - Chương 2", subtitle: "", kind: .manga, symbol: "book"),
+            CatalogItem(id: "other", title: "Conan - Chương 1", subtitle: "", kind: .manga, symbol: "book")
+        ]
+        let inferred = MangaSeriesResolver.resolveChapters(for: ungrouped[2], in: ungrouped)
+        XCTAssertEqual(inferred.map(\.id), ["u1", "u2", "u3"])
+
+        // 2) TikTok Continuous Shorts Feed spans ALL shorts across multiple series
+        let allItems = SampleCatalog.sampleItems()
+        let firstShort = allItems.first { $0.kind == .shorts }!
+        let continuousFeed = ShortsFeedBuilder.buildContinuousFeed(startingWith: firstShort, in: allItems)
+        XCTAssertEqual(continuousFeed.count, 5, "Continuous TikTok feed must include all 5 shorts across both series")
+
+        let series1 = ShortsFeedBuilder.seriesEpisodes(for: firstShort, in: allItems)
+        XCTAssertEqual(series1.count, 3)
+        XCTAssertEqual(series1.compactMap(\.episode), [1, 2, 3])
+        let sTitle = ShortsFeedBuilder.seriesDisplayTitle(for: firstShort, episodes: series1)
+        XCTAssertFalse(sTitle.isEmpty)
+
+        // 3) 1-tap Save Whole Shorts Series into Vault Playlist (idempotent create + update)
+        let app = AppModel()
+        let col1 = app.saveSeriesToPlaylist(title: sTitle, kind: .shorts, sourceID: SampleCatalog.sourceID, items: series1)
+        XCTAssertEqual(col1.kind, .shorts)
+        XCTAssertEqual(col1.collectionKind, .playlist)
+        XCTAssertEqual(col1.items.count, 3)
+        XCTAssertTrue(app.shortsPlaylists.contains(where: { $0.id == col1.id }))
+
+        // Calling again updates without creating duplicate playlists
+        let col2 = app.saveSeriesToPlaylist(title: sTitle, kind: .shorts, sourceID: SampleCatalog.sourceID, items: series1)
+        XCTAssertEqual(col1.id, col2.id)
+        XCTAssertEqual(col2.items.count, 3)
     }
 }
 

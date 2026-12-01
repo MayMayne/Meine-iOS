@@ -74,9 +74,9 @@ enum SampleCatalog {
                 tags: ["Shorts", "Thiên nhiên"],
                 duration: 15,
                 artist: "@nhietdoi.film",
-                seriesID: "meine-shorts-feed",
+                seriesID: "nhiet-doi-bien-xanh",
                 episode: 1,
-                episodeTotal: 5
+                episodeTotal: 3
             ),
             CatalogItem(
                 id: "short-turquoise-waves",
@@ -89,10 +89,10 @@ enum SampleCatalog {
                 badge: "9:16",
                 tags: ["Shorts", "Biển"],
                 duration: 15,
-                artist: "@ocean.drone",
-                seriesID: "meine-shorts-feed",
+                artist: "@nhietdoi.film",
+                seriesID: "nhiet-doi-bien-xanh",
                 episode: 2,
-                episodeTotal: 5
+                episodeTotal: 3
             ),
             CatalogItem(
                 id: "short-wooden-pier",
@@ -105,10 +105,10 @@ enum SampleCatalog {
                 badge: "9:16",
                 tags: ["Shorts", "Chill"],
                 duration: 14,
-                artist: "@slow.frame",
-                seriesID: "meine-shorts-feed",
+                artist: "@nhietdoi.film",
+                seriesID: "nhiet-doi-bien-xanh",
                 episode: 3,
-                episodeTotal: 5
+                episodeTotal: 3
             ),
             CatalogItem(
                 id: "short-mangrove-mountain",
@@ -122,9 +122,9 @@ enum SampleCatalog {
                 tags: ["Shorts", "Khám phá"],
                 duration: 15,
                 artist: "@viet.wander",
-                seriesID: "meine-shorts-feed",
-                episode: 4,
-                episodeTotal: 5
+                seriesID: "kham-pha-tu-nhien",
+                episode: 1,
+                episodeTotal: 2
             ),
             CatalogItem(
                 id: "short-underwater-light",
@@ -137,10 +137,10 @@ enum SampleCatalog {
                 badge: "9:16",
                 tags: ["Shorts", "Nghệ thuật"],
                 duration: 12,
-                artist: "@caustic.lab",
-                seriesID: "meine-shorts-feed",
-                episode: 5,
-                episodeTotal: 5
+                artist: "@viet.wander",
+                seriesID: "kham-pha-tu-nhien",
+                episode: 2,
+                episodeTotal: 2
             ),
 
             // MARK: - 2. Cinema (Verified Public Open-Movie HLS + MP4 Mirror + Vietnamese Subtitles)
