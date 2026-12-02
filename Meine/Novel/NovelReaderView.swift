@@ -1362,8 +1362,14 @@ struct NovelReaderView: View {
         var loaded: [TextChapter]
         if !item.chapters.isEmpty {
             loaded = item.chapters
-        } else if let path = item.localArchivePath, path.lowercased().hasSuffix(".epub") {
-            loaded = (try? EPUBTOCParser.lazyIndexChapters(at: URL(fileURLWithPath: path))) ?? []
+        } else if let path = item.localArchivePath {
+            let fileURL = URL(fileURLWithPath: path)
+            let ext = fileURL.pathExtension.lowercased()
+            if ext == "epub" {
+                loaded = (try? EPUBTOCParser.lazyIndexChapters(at: fileURL)) ?? []
+            } else {
+                loaded = DocumentTextExtractor.extractChapters(from: fileURL)
+            }
         } else if !item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             loaded = HeuristicChapterSplitter.split(item.subtitle)
         } else {

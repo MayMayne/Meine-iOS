@@ -968,7 +968,70 @@ enum SourceImporter {
         return (String(bytes: out, encoding: .utf8) ?? text).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Fast-path decoder directly from raw UTF-8 `Data` (skips String allocation & multi-pass sanitizer on valid JSON).
+    static func decode(data: Data) throws -> SourceManifest {
+        guard !data.isEmpty else {
+            throw SourceImportDiagnosticError(reason: "Nội dung nguồn đang trống.")
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        // Slice off UTF-8 BOM (EF BB BF) so BOM-prefixed JSON files still hit the zero-copy fast path
+        let jsonData: Data
+        if data.count >= 3, data[data.startIndex] == 0xEF, data[data.startIndex + 1] == 0xBB, data[data.startIndex + 2] == 0xBF {
+            jsonData = data.dropFirst(3)
+        } else {
+            jsonData = data
+        }
+
+        // Inspect first non-whitespace byte for direct zero-copy JSON decoding
+        let firstByte = jsonData.first(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D })
+        if firstByte == 0x7B { // '{'
+            if let manifest = try? decoder.decode(SourceManifest.self, from: jsonData),
+               !manifest.id.rawValue.isEmpty {
+                return manifest
+            }
+        } else if firstByte == 0x5B { // '['
+            if let items = try? decoder.decode([CatalogItem].self, from: jsonData), !items.isEmpty {
+                return SourceManifest(
+                    id: SourceID(rawValue: "custom.list.\(StableHash.sha256Hex(of: jsonData).prefix(12))"),
+                    name: "Nguồn JSON (\(items.count) mục)",
+                    version: "1.0",
+                    catalog: items
+                )
+            }
+        }
+
+        // Fall back to sanitized text / JSONC / YAML decoding with full Vietnamese error diagnostics
+        guard let text = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8) else {
+            throw SourceImportDiagnosticError(reason: "Nội dung nguồn không phải văn bản UTF-8 hợp lệ.")
+        }
+        return try decode(text)
+    }
+
     static func decode(_ text: String) throws -> SourceManifest {
+        // Zero-sanitize fast path when raw text is already clean JSON
+        if let rawData = text.data(using: .utf8), !rawData.isEmpty {
+            let firstByte = rawData.first(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D })
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if firstByte == 0x7B,
+               let manifest = try? decoder.decode(SourceManifest.self, from: rawData),
+               !manifest.id.rawValue.isEmpty {
+                return manifest
+            }
+            if firstByte == 0x5B,
+               let items = try? decoder.decode([CatalogItem].self, from: rawData),
+               !items.isEmpty {
+                return SourceManifest(
+                    id: SourceID(rawValue: "custom.list.\(StableHash.sha256Hex(of: rawData).prefix(12))"),
+                    name: "Nguồn JSON (\(items.count) mục)",
+                    version: "1.0",
+                    catalog: items
+                )
+            }
+        }
+
         let sanitized = sanitizeJSONInput(text)
         if !sanitized.hasPrefix("{") && !sanitized.hasPrefix("["),
            let converted = SimpleYAMLConverter.toJSONIfYAML(sanitized) {
@@ -1585,16 +1648,46 @@ enum MediaFolderGrouper {
     /// Repairs previously persisted Google Drive catalogs where `.lrc`/`.yrc`/`.krc`/`.qrc`/`.srt` files were erroneously stored as separate items,
     /// cleans HTML entities (`&amp;` -> `&`) and disc/track prefixes, and upgrades legacy `drive.google.com/uc` URLs.
     static func repairLegacyCatalog(_ catalog: [CatalogItem], sourceID: String) -> [CatalogItem] {
+        guard !catalog.isEmpty else { return catalog }
+
+        // O(N) fast-path check: skip heavy regex + ICU folding passes completely for clean modern catalogs!
+        let needsRepair = catalog.contains { item in
+            let badgeLower = (item.badge ?? "").lowercased()
+            if lyricSidecarExts.contains(badgeLower) || subtitleSidecarExts.contains(badgeLower) {
+                return true
+            }
+            if item.title.contains("&") || item.subtitle.contains("&") {
+                return true
+            }
+            if item.streamURL?.contains("drive.google.com/uc") == true
+                || item.lyricsURL?.contains("drive.google.com/uc") == true
+                || item.subtitleURL?.contains("drive.google.com/uc") == true
+                || item.coverURL?.contains("drive.google.com/uc") == true
+                || item.lyricOptions.contains(where: { $0.url?.contains("drive.google.com/uc") == true }) {
+                return true
+            }
+            if item.kind == .music {
+                if item.seriesID == nil
+                    || item.subtitle.contains("Google Drive Public")
+                    || (item.artist == nil && (item.title.contains(" - ") || item.title.contains(" – ") || item.title.contains(" — "))) {
+                    return true
+                }
+            }
+            return false
+        }
+        guard needsRepair else { return catalog }
+
         var lyricByKey: [String: (url: String, ext: String)] = [:]
         var subByKey: [String: (url: String, ext: String)] = [:]
         var primaries: [CatalogItem] = []
+        primaries.reserveCapacity(catalog.count)
 
         for item in catalog {
             let badgeLower = (item.badge ?? "").lowercased()
-            let decodedTitle = decodeHTMLEntities(item.title)
-            let fakeFilename = decodedTitle + "." + (badgeLower.isEmpty ? "bin" : badgeLower)
-            let keys = matchKeys(for: fakeFilename)
             if lyricSidecarExts.contains(badgeLower), let url = item.streamURL {
+                let decodedTitle = decodeHTMLEntities(item.title)
+                let fakeFilename = decodedTitle + "." + (badgeLower.isEmpty ? "bin" : badgeLower)
+                let keys = matchKeys(for: fakeFilename)
                 let upgraded = upgradeDriveURL(url)
                 for k in keys.strict + keys.fuzzy {
                     if let prev = lyricByKey[k], lyricFormatPriority(prev.ext) > lyricFormatPriority(badgeLower) { continue }
@@ -1603,6 +1696,9 @@ enum MediaFolderGrouper {
                 continue
             }
             if subtitleSidecarExts.contains(badgeLower), let url = item.streamURL {
+                let decodedTitle = decodeHTMLEntities(item.title)
+                let fakeFilename = decodedTitle + "." + (badgeLower.isEmpty ? "bin" : badgeLower)
+                let keys = matchKeys(for: fakeFilename)
                 let upgraded = upgradeDriveURL(url)
                 for k in keys.strict + keys.fuzzy {
                     subByKey[k] = (upgraded, badgeLower)
@@ -1878,29 +1974,30 @@ enum DrivePublicResolver {
             }
         }
 
-        // Pass 1: embeddedfolderview (fast lightweight HTML list)
-        if let embedURL = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)#list") {
+        // Run Pass 1 (embeddedfolderview) and Pass 2 (standard folder page `_DRIVE_ivd`) concurrently
+        async let pass1HTML: String? = {
+            guard let embedURL = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)#list") else { return nil }
             var req = URLRequest(url: embedURL)
             req.timeoutInterval = 18
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            if let (data, response) = try? await URLSession.shared.data(for: req),
-               (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
-               let html = String(data: data, encoding: .utf8) {
-                merge(parseEmbeddedFolderHTML(html))
-            }
-        }
+            guard let (data, response) = try? await URLSession.shared.data(for: req),
+                  (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }()
 
-        // Pass 2: Standard folder page `_DRIVE_ivd` supplement (recovers full filenames & >50-item listings!)
-        if let pageURL = URL(string: "https://drive.google.com/drive/folders/\(folderID)") {
+        async let pass2HTML: String? = {
+            guard let pageURL = URL(string: "https://drive.google.com/drive/folders/\(folderID)") else { return nil }
             var req = URLRequest(url: pageURL)
             req.timeoutInterval = 18
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            if let (data, response) = try? await URLSession.shared.data(for: req),
-               (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
-               let html = String(data: data, encoding: .utf8) {
-                merge(parseDriveFolderPageHTML(html))
-            }
-        }
+            guard let (data, response) = try? await URLSession.shared.data(for: req),
+                  (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }()
+
+        let (html1, html2) = await (pass1HTML, pass2HTML)
+        if let html1 { merge(parseEmbeddedFolderHTML(html1)) }
+        if let html2 { merge(parseDriveFolderPageHTML(html2)) }
 
         return (Array(filesByID.values), subfolders)
     }
@@ -2501,90 +2598,104 @@ enum ScraperUpstream {
 /// Executes meta-source upstream pipelines (Dynamic REST API, Live API Search, Web Scraper, Google Drive Public) on demand.
 enum UpstreamRunner {
     static func hydrate(_ source: SourceManifest) async -> SourceManifest {
-        var updated = source
-        var existingIDs = Set(updated.catalog.map(\.id))
+        struct UpstreamResult: Sendable {
+            let index: Int
+            let driveFolderID: String?
+            let items: [CatalogItem]
+        }
 
-        for upstream in source.upstreams {
-            switch upstream.kind {
-            case .googleDrivePublic:
-                if let rawFolder = upstream.config["folderID"]?.string ?? upstream.config["url"]?.string {
-                    let id = DrivePublicResolver.folderID(from: rawFolder) ?? rawFolder
-                    let driveItems = await DrivePublicResolver.fetchPublicFolderItems(folderID: id)
-                    if !driveItems.isEmpty {
-                        let folderPrefix = "gdrive-folder-\(id)"
-                        let musicSeries = "\(folderPrefix)-music"
-                        updated.catalog.removeAll { item in
-                            item.seriesID == folderPrefix
-                                || item.seriesID == musicSeries
-                                || (item.seriesID == nil && item.id.hasPrefix("gdrive-"))
+        let results: [UpstreamResult] = await withTaskGroup(of: UpstreamResult.self) { group in
+            for (idx, upstream) in source.upstreams.enumerated() {
+                group.addTask {
+                    switch upstream.kind {
+                    case .googleDrivePublic:
+                        if let rawFolder = upstream.config["folderID"]?.string ?? upstream.config["url"]?.string {
+                            let id = DrivePublicResolver.folderID(from: rawFolder) ?? rawFolder
+                            let driveItems = await DrivePublicResolver.fetchPublicFolderItems(folderID: id)
+                            return UpstreamResult(index: idx, driveFolderID: id, items: driveItems)
                         }
-                        existingIDs = Set(updated.catalog.map(\.id))
-                        for item in driveItems where existingIDs.insert(item.id).inserted {
-                            updated.catalog.append(item)
+                        return UpstreamResult(index: idx, driveFolderID: nil, items: [])
+                    case .scraper:
+                        guard let urlString = upstream.config["url"]?.string ?? upstream.config["listURL"]?.string,
+                              let url = DynamicAPIMapper.expandURLTemplate(urlString, page: 1),
+                              let pattern = upstream.config["itemPattern"]?.string ?? upstream.config["pattern"]?.string else {
+                            return UpstreamResult(index: idx, driveFolderID: nil, items: [])
                         }
-                    }
-                }
-            case .scraper:
-                if let urlString = upstream.config["url"]?.string ?? upstream.config["listURL"]?.string,
-                   let url = DynamicAPIMapper.expandURLTemplate(urlString, page: 1),
-                   let pattern = upstream.config["itemPattern"]?.string ?? upstream.config["pattern"]?.string {
-                    var req = URLRequest(url: url)
-                    req.timeoutInterval = 18
-                    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                    if let (data, _) = try? await URLSession.shared.data(for: req),
-                       let html = String(data: data, encoding: .utf8) {
+                        var req = URLRequest(url: url)
+                        req.timeoutInterval = 18
+                        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                        guard let (data, _) = try? await URLSession.shared.data(for: req),
+                              let html = String(data: data, encoding: .utf8) else {
+                            return UpstreamResult(index: idx, driveFolderID: nil, items: [])
+                        }
                         let hrefGroup = upstream.config["hrefGroup"]?.int ?? 1
                         let titleGroup = upstream.config["titleGroup"]?.int ?? 2
                         let rule = ScrapeRule(itemPattern: pattern, titleGroup: titleGroup, hrefGroup: hrefGroup)
                         let kind = (upstream.config["kind"]?.string ?? upstream.config["defaultKind"]?.string)
                             .flatMap(MediaKind.parseFlexible) ?? .cinema
-                        for (idx, row) in ScraperUpstream.extract(html: html, rule: rule).enumerated() {
-                            let id = "\(upstream.id)-\(idx)"
-                            guard existingIDs.insert(id).inserted else { continue }
+                        let scraped = ScraperUpstream.extract(html: html, rule: rule).enumerated().map { rIdx, row in
                             let resolvedHref = URL(string: row.href, relativeTo: url)?.absoluteString ?? row.href
-                            updated.catalog.append(CatalogItem(
-                                id: id,
+                            return CatalogItem(
+                                id: "\(upstream.id)-\(rIdx)",
                                 title: row.title,
                                 subtitle: url.host ?? "Web Upstream",
                                 kind: kind,
                                 symbol: kind.symbol,
                                 streamURL: resolvedHref
-                            ))
+                            )
                         }
+                        return UpstreamResult(index: idx, driveFolderID: nil, items: scraped)
+                    case .rest, .graphql:
+                        let cfg = DynamicAPIConfig.parse(from: upstream.config)
+                        guard let listTpl = cfg.listURL, !listTpl.isEmpty,
+                              let url = DynamicAPIMapper.expandURLTemplate(listTpl, page: 1) else {
+                            return UpstreamResult(index: idx, driveFolderID: nil, items: [])
+                        }
+                        let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, page: 1)
+                        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200) else {
+                            return UpstreamResult(index: idx, driveFolderID: nil, items: [])
+                        }
+                        if cfg.mapping.isEmpty && cfg.itemsPath.isEmpty,
+                           let direct = try? JSONDecoder().decode([CatalogItem].self, from: data),
+                           !direct.isEmpty {
+                            return UpstreamResult(index: idx, driveFolderID: nil, items: direct)
+                        } else if let json = JSONValue.decodeFast(from: data) {
+                            let mapped = DynamicAPIMapper.mapResponse(
+                                json,
+                                config: cfg,
+                                isSearch: false,
+                                sourceIDPrefix: upstream.id,
+                                originURL: url
+                            )
+                            return UpstreamResult(index: idx, driveFolderID: nil, items: mapped)
+                        }
+                        return UpstreamResult(index: idx, driveFolderID: nil, items: [])
+                    default:
+                        return UpstreamResult(index: idx, driveFolderID: nil, items: [])
                     }
                 }
-            case .rest, .graphql:
-                let cfg = DynamicAPIConfig.parse(from: upstream.config)
-                guard let listTpl = cfg.listURL, !listTpl.isEmpty,
-                      let url = DynamicAPIMapper.expandURLTemplate(listTpl, page: 1) else {
-                    continue
+            }
+            var collected: [UpstreamResult] = []
+            for await res in group { collected.append(res) }
+            return collected.sorted { $0.index < $1.index }
+        }
+
+        var updated = source
+        var existingIDs = Set(updated.catalog.map(\.id))
+        for res in results where !res.items.isEmpty {
+            if let folderID = res.driveFolderID {
+                let folderPrefix = "gdrive-folder-\(folderID)"
+                let musicSeries = "\(folderPrefix)-music"
+                updated.catalog.removeAll { item in
+                    item.seriesID == folderPrefix
+                        || item.seriesID == musicSeries
+                        || (item.seriesID == nil && item.id.hasPrefix("gdrive-"))
                 }
-                let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, page: 1)
-                guard let (data, resp) = try? await URLSession.shared.data(for: req),
-                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200) else {
-                    continue
-                }
-                // First try native `[CatalogItem]` when no explicit dynamic mapping / wrapper is specified
-                if cfg.mapping.isEmpty && cfg.itemsPath.isEmpty,
-                   let direct = try? JSONDecoder().decode([CatalogItem].self, from: data),
-                   !direct.isEmpty {
-                    for item in direct where existingIDs.insert(item.id).inserted {
-                        updated.catalog.append(item)
-                    }
-                } else if let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
-                    let mapped = DynamicAPIMapper.mapResponse(
-                        json,
-                        config: cfg,
-                        isSearch: false,
-                        sourceIDPrefix: upstream.id,
-                        originURL: url
-                    )
-                    for item in mapped where existingIDs.insert(item.id).inserted {
-                        updated.catalog.append(item)
-                    }
-                }
-            default:
-                break
+                existingIDs = Set(updated.catalog.map(\.id))
+            }
+            for item in res.items where existingIDs.insert(item.id).inserted {
+                updated.catalog.append(item)
             }
         }
         return updated
@@ -2615,7 +2726,7 @@ enum UpstreamRunner {
                         lastError = "\(source.name): HTTP \(code)"
                         continue
                     }
-                    if let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
+                    if let json = JSONValue.decodeFast(from: data) {
                         let mapped = DynamicAPIMapper.mapResponse(
                             json,
                             config: cfg,
@@ -2698,7 +2809,7 @@ enum UpstreamRunner {
             guard (200..<300).contains(code) else {
                 return DynamicAPITestResult(statusCode: code, items: [], detectedTopKeys: [], detectedItemKeys: [], errorMessage: "Máy chủ phản hồi mã HTTP \(code).")
             }
-            guard let json = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+            guard let json = JSONValue.decodeFast(from: data) else {
                 return DynamicAPITestResult(statusCode: code, items: [], detectedTopKeys: [], detectedItemKeys: [], errorMessage: "Phản hồi không phải JSON hợp lệ.")
             }
             let topKeys = json.object.map { Array($0.keys).sorted() } ?? []
@@ -2758,7 +2869,7 @@ enum UpstreamRunner {
         let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, page: 1)
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
-              let root = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+              let root = JSONValue.decodeFast(from: data) else {
             return nil
         }
 

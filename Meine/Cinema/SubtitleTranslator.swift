@@ -615,7 +615,19 @@ final class MovieSubtitleTranslator {
     var totalBatchCount = 0
     var totalCueCount = 0
     var statusMessage: String?
-    var lastError: String?
+    var lastError: String? {
+        didSet {
+            errorDismissTask?.cancel()
+            guard let msg = lastError else { return }
+            errorDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if self.lastError == msg {
+                    self.lastError = nil
+                }
+            }
+        }
+    }
 
     private let store: SubtitleTranslationStore
     private let client: AIGatewayClient
@@ -624,6 +636,7 @@ final class MovieSubtitleTranslator {
     private var movieTitle: String = ""
     private var subtitleFingerprint: String = ""
     private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var errorDismissTask: Task<Void, Never>?
     private var runGeneration: Int = 0
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
 

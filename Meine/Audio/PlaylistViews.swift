@@ -122,18 +122,20 @@ struct MusicPlaylistShelfView: View {
                     .font(.title3.weight(.bold))
                     .foregroundStyle(app.theme.inkColor)
                 Spacer()
-                Button {
-                    HapticTap.light()
-                    onCreateTap()
-                } label: {
-                    Label("Tạo", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(app.theme.filledAccentInkColor)
-                        .padding(.horizontal, 13)
-                        .frame(minHeight: 44)
-                        .background(app.theme.filledAccentColor, in: Capsule())
+                if !playlists.isEmpty {
+                    Button {
+                        HapticTap.light()
+                        onCreateTap()
+                    } label: {
+                        Label("Tạo", systemImage: "plus")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentInkColor)
+                            .padding(.horizontal, 13)
+                            .frame(minHeight: 44)
+                            .background(app.theme.filledAccentColor, in: Capsule())
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                 }
-                .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
             }
 
             if playlists.isEmpty {

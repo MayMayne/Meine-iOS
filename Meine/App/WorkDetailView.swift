@@ -25,7 +25,7 @@ struct WorkDetailView: View {
 
     private var baseWork: CatalogWork? {
         guard let src = source else { return nil }
-        if let found = CatalogWorkGrouper.work(forWorkID: workID, in: src.catalog, sourceID: sourceID) {
+        if let found = app.work(forWorkID: workID, in: src) {
             return found
         }
         if let transient = app.item(sourceID: sourceID, itemID: workID) {
@@ -135,6 +135,7 @@ struct WorkDetailView: View {
 
     @ViewBuilder
     private func heroHeader(_ work: CatalogWork) -> some View {
+        let backdropDuplicatesCover = work.backdropURL == nil || work.backdropURL == work.coverURL
         ZStack(alignment: .bottomLeading) {
             CachedCoverImage(
                 urlString: work.backdropURL ?? work.coverURL,
@@ -142,6 +143,8 @@ struct WorkDetailView: View {
             )
             .frame(height: 360)
             .frame(maxWidth: .infinity)
+            .scaleEffect(backdropDuplicatesCover ? 1.12 : 1.0)
+            .blur(radius: backdropDuplicatesCover ? 18 : 0)
             .clipped()
             .overlay(
                 LinearGradient(
@@ -419,7 +422,7 @@ struct WorkDetailView: View {
                     .buttonStyle(.plain)
                 }
             }
-        } else {
+        } else if work.episodes.count > 1 {
             let seasons = Array(Set(work.episodes.compactMap(\.season))).sorted()
             let activeSeason = selectedSeason ?? seasons.first
             let filteredEpisodes: [CatalogItem] = {
@@ -430,7 +433,7 @@ struct WorkDetailView: View {
             }()
             let sectionTitle = (work.kind == .manga || work.kind == .novel)
                 ? "Chương (\(work.episodes.count))"
-                : (work.episodes.count > 1 ? "Tập phim (\(work.episodes.count))" : "Phát phim")
+                : "Tập phim (\(work.episodes.count))"
 
             VStack(alignment: .leading, spacing: 10) {
                 sectionBar(title: sectionTitle)

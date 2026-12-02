@@ -23,13 +23,11 @@ enum SampleCatalog {
             home: .vStack(
                 children: [
                     .segmentedPills(categories: ["Tất cả", "Shorts", "Phim", "Phim ngắn", "Truyện tranh", "Truyện chữ", "Nhạc"]),
-                    .hero(itemIDs: ["film-bbb", "shortfilm-sintel", "manga-pc-01", "film-tos"], aspectRatio: 1.72),
-                    .sectionHeader(indexLabel: nil, title: "Phim & Phim ngắn", subtitle: nil),
+                    .hero(itemIDs: ["film-bbb", "film-tos"], aspectRatio: 1.72),
+                    .sectionHeader(indexLabel: nil, title: "Phim ngắn", subtitle: nil),
                     .grid(
                         columns: 2,
                         children: [
-                            .mediaCard(itemID: "film-bbb"),
-                            .mediaCard(itemID: "film-tos"),
                             .mediaCard(itemID: "shortfilm-sintel"),
                             .mediaCard(itemID: "shortfilm-coast")
                         ]

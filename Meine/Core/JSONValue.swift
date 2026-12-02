@@ -105,4 +105,43 @@ enum JSONValue: Codable, Sendable, Equatable {
         if case .object(let object) = self { return object[key] }
         return nil
     }
+
+    subscript(index: Int) -> JSONValue? {
+        if case .array(let values) = self, values.indices.contains(index) { return values[index] }
+        return nil
+    }
+
+    /// Zero-throw fast decoder backed by `JSONSerialization` + `CFGetTypeID`.
+    /// Eliminates ~2–4 thrown `DecodingError`s per JSON node compared to `JSONDecoder().decode(JSONValue.self, from:)`.
+    static func decodeFast(from data: Data) -> JSONValue? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return nil
+        }
+        return fromFoundation(obj)
+    }
+
+    static func fromFoundation(_ raw: Any) -> JSONValue {
+        switch raw {
+        case is NSNull:
+            return .null
+        case let s as String:
+            return .string(s)
+        case let n as NSNumber:
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return .bool(n.boolValue)
+            }
+            return .number(n.doubleValue)
+        case let arr as [Any]:
+            return .array(arr.map(fromFoundation))
+        case let dict as [String: Any]:
+            var out: [String: JSONValue] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                out[k] = fromFoundation(v)
+            }
+            return .object(out)
+        default:
+            return .null
+        }
+    }
 }

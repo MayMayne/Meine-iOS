@@ -550,5 +550,143 @@ static inline float meineHash21(float2 p) {
     return half4(half3(clamp(base, 0.015, 0.96)), 1.0h);
 }
 
+/// Frutiger Aero Sunlit Aqua Caustics & Drifting Glass Bubbles Shader (2007 glossy eco-sky atmosphere).
+[[ stitchable ]] half4 meineAeroCaustics(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 skyTop,
+    half4 aquaMid,
+    half4 emeraldGlow
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+    float t = time * 0.22;
+
+    float3 col = mix(float3(skyTop.rgb), float3(aquaMid.rgb), smoothstep(0.0, 0.72, uv.y));
+    float emeraldMask = smoothstep(0.42, 1.0, uv.y) * (0.4 + 0.6 * smoothstep(0.0, 0.85, uv.x));
+    col = mix(col, float3(emeraldGlow.rgb), emeraldMask * 0.34);
+
+    float2 p = float2(uv.x * aspect, uv.y) * 3.8;
+    float c1 = sin(p.x * 1.4 + t + cos(p.y * 1.3 - t * 0.8));
+    float c2 = cos(p.x * 1.9 - p.y * 1.6 + t * 0.65);
+    float caustic = pow(clamp(0.5 + 0.5 * (c1 * c2), 0.0, 1.0), 4.0);
+    col += float3(0.85, 0.97, 1.0) * caustic * 0.16;
+
+    float arch = smoothstep(0.58, 0.0, uv.y + 0.08 * sin(uv.x * 3.5 + t * 0.7));
+    col += float3(1.0, 1.0, 1.0) * arch * 0.14;
+
+    for (int i = 0; i < 3; i++) {
+        float fi = float(i);
+        float bx = fract(0.22 + fi * 0.31 + 0.04 * sin(t * 0.7 + fi * 2.1));
+        float by = fract(0.82 - fi * 0.28 - t * (0.045 + fi * 0.015));
+        float2 d = float2((uv.x - bx) * aspect, uv.y - by);
+        float r = 0.085 + fi * 0.025;
+        float dist = length(d);
+        float rim = smoothstep(r * 0.72, r, dist) * (1.0 - smoothstep(r, r + 0.012, dist));
+        float spec = exp(-length(d - float2(-r * 0.32, -r * 0.32)) * 28.0);
+        col += float3(0.95, 1.0, 1.0) * (rim * 0.36 + spec * 0.45);
+    }
+
+    return half4(half3(clamp(col, 0.0, 1.0)), 1.0h);
+}
+
+/// Neo-Brutal Warm Archival Poster Paper + Subtle Animated Bauhaus Halftone Wave Shader.
+[[ stitchable ]] half4 meineBrutalHalftone(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 paperBase,
+    half4 inkDot,
+    half4 accentPop
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+
+    float3 col = float3(paperBase.rgb);
+    float2 gridPos = fract(position / 18.0) - 0.5;
+    float wave = 0.5 + 0.5 * sin(uv.x * 4.2 + uv.y * 3.1 - time * 0.45);
+    float radius = mix(0.06, 0.145, wave * smoothstep(0.15, 0.95, uv.y));
+    float dotMask = 1.0 - smoothstep(radius - 0.03, radius + 0.03, length(gridPos));
+
+    col = mix(col, float3(inkDot.rgb), dotMask * 0.065);
+
+    float cornerBand = smoothstep(0.76, 0.78, uv.x - uv.y * 0.42);
+    col = mix(col, float3(accentPop.rgb), cornerBand * 0.075);
+
+    return half4(half3(clamp(col, 0.0, 1.0)), 1.0h);
+}
+
+/// Art Deco Deep Emerald-Obsidian + Breathing Golden Geometric Sunburst Rays Shader.
+[[ stitchable ]] half4 meineDecoSunburst(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 emeraldDark,
+    half4 goldWarm,
+    half4 goldBright
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+    float2 origin = float2(0.5, 0.16);
+    float2 d = float2((uv.x - origin.x) * aspect, uv.y - origin.y);
+    float dist = length(d);
+    float angle = atan2(d.y, d.x);
+
+    float3 col = mix(float3(emeraldDark.rgb) * 1.35, float3(emeraldDark.rgb) * 0.65, uv.y);
+
+    float rays = pow(max(cos(angle * 18.0 + sin(time * 0.18) * 0.15), 0.0), 6.0);
+    float rayEnvelope = exp(-dist * 1.45) * (0.65 + 0.35 * sin(time * 0.4));
+    col += float3(goldWarm.rgb) * rays * rayEnvelope * 0.22;
+
+    float ringCoord = fract(dist * 5.2 - time * 0.025);
+    float ringLine = 1.0 - smoothstep(0.0, 0.032, min(ringCoord, 1.0 - ringCoord));
+    col += float3(goldBright.rgb) * ringLine * exp(-dist * 1.8) * 0.11;
+
+    float centerHalo = exp(-dist * 3.0);
+    col += float3(goldWarm.rgb) * centerHalo * 0.14;
+
+    return half4(half3(clamp(col, 0.008, 0.96)), 1.0h);
+}
+
+/// 1980s Warm Amber-Phosphor CRT Tube Shader (aperture grille, curved glass vignette & rolling sync sweep).
+[[ stitchable ]] half4 meineAmberCRT(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 tubeBlack,
+    half4 phosphorAmber,
+    half4 phosphorHot
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float2 centered = (uv - 0.5) * 2.0;
+
+    float3 col = float3(tubeBlack.rgb);
+
+    float centerBloom = exp(-dot(centered, centered) * 0.85);
+    col += float3(phosphorAmber.rgb) * centerBloom * 0.095;
+
+    float scanline = 0.88 + 0.12 * sin(position.y * 2.1);
+    float grille = 0.95 + 0.05 * sin(position.x * 1.5);
+    col *= scanline * grille;
+
+    float sweepY = fract(time * 0.11);
+    float sweepDist = abs(uv.y - sweepY);
+    float sweep = exp(-sweepDist * 42.0) * 0.11 + exp(-sweepDist * 10.0) * 0.03;
+    col += float3(phosphorHot.rgb) * sweep;
+
+    float vig = 1.0 - smoothstep(0.55, 1.35, length(centered));
+    col *= (0.58 + 0.42 * vig);
+
+    return half4(half3(clamp(col, 0.006, 0.95)), 1.0h);
+}
+
 
 

@@ -482,8 +482,7 @@ struct SourceImportSheet: View {
 
     @State private var selectedTab: CreatorTab = .localTemplate
     @State private var activePicker: ActivePicker?
-    @State private var showFolderImporter = false
-    @State private var folderImportForTemplate = true
+    @State private var showRawMarkdown = false
 
     // Pillar 1: Local Source Template Creator
     @State private var selectedTemplate: LocalSourceTemplate = .musicLossless
@@ -552,19 +551,24 @@ struct SourceImportSheet: View {
                             .foregroundStyle(.primary)
                         Spacer()
                         Button {
-                            self.inlineError = nil
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeOut(duration: 0.2)) {
+                                self.inlineError = nil
+                            }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
                                 .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Đóng thông báo lỗi")
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(app.theme.warningColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                     .padding(.horizontal, 16)
                     .padding(.bottom, 6)
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
 
                 SheetFeedbackBanner()
@@ -619,13 +623,25 @@ struct SourceImportSheet: View {
                 }
             }
         }
-        .fileImporter(
-            isPresented: $showFolderImporter,
-            allowedContentTypes: [.folder]
-        ) { result in
-            switch result {
-            case .success(let folderURL):
-                if folderImportForTemplate {
+        .task(id: inlineError) {
+            guard inlineError != nil else { return }
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeOut(duration: 0.22)) {
+                inlineError = nil
+            }
+        }
+        .onAppear { app.isSourceImportSheetPresented = true }
+        .onDisappear { app.isSourceImportSheetPresented = false }
+    }
+
+    private func presentLocalFolderPicker(forTemplate: Bool) {
+        activePicker = nil
+        app.isPresentingSystemPicker = true
+        UIKitFolderPickerPresenter.shared.presentFolderPicker(
+            onPick: { folderURL in
+                app.isPresentingSystemPicker = false
+                if forTemplate {
                     var design = selectedTemplate.makeDesignTheme(customTagline: localSourceTagline)
                     design.accentHex = localAccentHex
                     let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -638,13 +654,12 @@ struct SourceImportSheet: View {
                 } else {
                     app.importLocalFolder(folderURL)
                 }
-                Task { @MainActor in dismiss() }
-            case .failure(let error):
-                inlineError = "Không mở được thư mục: \(error.localizedDescription)"
+                dismiss()
+            },
+            onCancel: {
+                app.isPresentingSystemPicker = false
             }
-        }
-        .onAppear { app.isSourceImportSheetPresented = true }
-        .onDisappear { app.isSourceImportSheetPresented = false }
+        )
     }
 
     // MARK: - Pillar 1: Personal Local Source Creator with Fixed Templates
@@ -652,7 +667,7 @@ struct SourceImportSheet: View {
     private var localTemplateCreatorBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text("Nguồn Local cá nhân")
+                Text("Thư mục trên máy")
                     .font(.system(.title3, design: .serif).weight(.semibold))
                     .foregroundStyle(app.theme.inkColor)
                     .progressiveReveal(index: 0)
@@ -804,9 +819,7 @@ struct SourceImportSheet: View {
 
                 Button {
                     HapticTap.medium()
-                    folderImportForTemplate = true
-                    activePicker = nil
-                    showFolderImporter = true
+                    presentLocalFolderPicker(forTemplate: true)
                 } label: {
                     Label("Chọn thư mục & Tạo nguồn", systemImage: "folder.badge.plus")
                 }
@@ -909,24 +922,28 @@ struct SourceImportSheet: View {
                     code: nil
                 )
 
-                // Raw Markdown Preview block for developers
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Label(MeineSourceMarkdownGuide.fileName, systemImage: "doc.plaintext")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        Spacer()
-                        Button("Sao chép") {
-                            UIPasteboard.general.string = MeineSourceMarkdownGuide.fullMarkdown
-                            app.showHUD("Đã sao chép Markdown")
+                // Collapsed raw Markdown source (avoids duplicating the 3 summary cards above)
+                DisclosureGroup(isExpanded: $showRawMarkdown) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Spacer()
+                            Button("Sao chép toàn văn") {
+                                UIPasteboard.general.string = MeineSourceMarkdownGuide.fullMarkdown
+                                app.showHUD("Đã sao chép Markdown")
+                            }
+                            .buttonStyle(MeineButtonStyle(.subtle, fullWidth: false, compact: true))
                         }
-                        .buttonStyle(MeineButtonStyle(.subtle, fullWidth: false, compact: true))
+                        Text(MeineSourceMarkdownGuide.fullMarkdown)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(app.theme.inkColor.opacity(0.86))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Text(MeineSourceMarkdownGuide.fullMarkdown)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(app.theme.inkColor.opacity(0.86))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 8)
+                } label: {
+                    Label("Xem mã nguồn \(MeineSourceMarkdownGuide.fileName)", systemImage: "doc.plaintext")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(app.theme.filledAccentColor)
                 }
                 .padding(14)
                 .liquidGlassCard(cornerRadius: 18, border: app.theme.hairlineBorderColor)
@@ -996,7 +1013,7 @@ struct SourceImportSheet: View {
     private var dynamicAPIBuilderBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Map API Động")
+                Text("Nguồn API trực tuyến")
                     .font(.system(.title3, design: .serif).weight(.semibold))
                     .foregroundStyle(app.theme.inkColor)
 
@@ -1018,17 +1035,17 @@ struct SourceImportSheet: View {
                             HapticTap.selection()
                             applyFilmRESTTemplatePreset()
                         } label: {
-                            Label("Mẫu Phim REST", systemImage: "film.stack")
+                            Label("Mẫu nguồn phim", systemImage: "film.stack")
                         }
                         .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                     }
                 }
                 .padding(14)
-                .liquidGlassCard(cornerRadius: 18, border: app.theme.hairlineBorderColor)
+                .liquidGlassCard(cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
                 // Basic Info & Endpoints
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("1. Thông tin nguồn & Endpoint")
+                    Text("1. Địa chỉ nguồn")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
 
@@ -1443,7 +1460,10 @@ struct SourceImportSheet: View {
                                 }
                             }
                         ),
-                        placeholder: "{ \"id\": \"...\", \"name\": \"...\", \"catalog\": [...] }"
+                        placeholder: "{ \"id\": \"...\", \"name\": \"...\", \"catalog\": [...] }",
+                        onLargePaste: { largeText in
+                            applyLargePastedPayload(largeText)
+                        }
                     )
                     .frame(height: 164)
                     .background(app.theme.surfaceCardFill, in: app.theme.controlShape())
@@ -1469,19 +1489,10 @@ struct SourceImportSheet: View {
                 .padding(14)
                 .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
 
-                // 4) Local File, Personal Folder & QR
+                // 4) Local File & QR (Personal folder creation lives in Tab 1 "Local")
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Tệp, Thư mục & QR")
+                    Text("Tệp & Mã QR")
                         .font(.subheadline.weight(.semibold))
-                    Button {
-                        HapticTap.light()
-                        folderImportForTemplate = false
-                        activePicker = nil
-                        showFolderImporter = true
-                    } label: {
-                        Label("Chọn thư mục máy", systemImage: "folder.badge.plus")
-                    }
-                    .buttonStyle(MeineButtonStyle(.secondary))
 
                     HStack(spacing: 10) {
                         Button {
@@ -1532,15 +1543,13 @@ struct SourceImportSheet: View {
             let (data, response) = try await URLSession.shared.data(from: url)
             let http = response as? HTTPURLResponse
             let code = http?.statusCode ?? 200
-            guard (200..<300).contains(code), let text = String(data: data, encoding: .utf8) else {
+            guard (200..<300).contains(code) else {
                 inlineError = "Không tải được nguồn (HTTP \(code))."
                 return
             }
             let etag = http?.value(forHTTPHeaderField: "ETag")
             var manifest = try await Task.detached(priority: .userInitiated) {
-                var decoded = try SourceImporter.decode(text)
-                decoded.catalog = MediaFolderGrouper.repairLegacyCatalog(decoded.catalog, sourceID: decoded.id.rawValue)
-                return decoded
+                try SourceImporter.decode(data: data)
             }.value
             if manifest.updateURL == nil { manifest.updateURL = url }
             manifest.etag = etag
@@ -1596,9 +1605,7 @@ struct SourceImportSheet: View {
             defer { busy = false }
             do {
                 let manifest = try await Task.detached(priority: .userInitiated) {
-                    var decoded = try SourceImporter.decode(payload)
-                    decoded.catalog = MediaFolderGrouper.repairLegacyCatalog(decoded.catalog, sourceID: decoded.id.rawValue)
-                    return decoded
+                    try SourceImporter.decode(payload)
                 }.value
                 app.importManifest(manifest)
                 dismiss()
@@ -1619,12 +1626,7 @@ struct SourceImportSheet: View {
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                     let data = try Data(contentsOf: url)
-                    guard let text = TextEncodingDecoder.decode(data) else {
-                        throw SourceImportDiagnosticError(reason: "Không giải mã được văn bản từ tệp \(url.lastPathComponent).")
-                    }
-                    var decoded = try SourceImporter.decode(text)
-                    decoded.catalog = MediaFolderGrouper.repairLegacyCatalog(decoded.catalog, sourceID: decoded.id.rawValue)
-                    return decoded
+                    return try SourceImporter.decode(data: data)
                 }.value
                 app.importManifest(manifest)
                 dismiss()
@@ -1632,6 +1634,14 @@ struct SourceImportSheet: View {
                 inlineError = error.localizedDescription
             }
         }
+    }
+
+    private func applyLargePastedPayload(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        rawLargeJSONPayload = text
+        let kb = max(1, text.utf8.count / 1024)
+        let preview = String(trimmed.prefix(1_200))
+        jsonText = "// Đã dán trọn vẹn \(kb) KB dữ liệu nguồn — nhấn \"Nạp nguồn\" để xử lý ngay.\n\n\(preview)\n…"
     }
 
     private func paste() {
@@ -1651,10 +1661,7 @@ struct SourceImportSheet: View {
         }
         // Protect UI responsiveness for massive (>64 KB) manifests while preserving 100% of pasted bytes
         if text.utf8.count > 65_536 {
-            rawLargeJSONPayload = text
-            let kb = max(1, text.utf8.count / 1024)
-            let preview = String(trimmed.prefix(1_200))
-            jsonText = "// Đã dán trọn vẹn \(kb) KB dữ liệu nguồn — nhấn \"Nạp nguồn\" để xử lý ngay.\n\n\(preview)\n…"
+            applyLargePastedPayload(text)
         } else {
             rawLargeJSONPayload = nil
             jsonText = text
@@ -1662,16 +1669,30 @@ struct SourceImportSheet: View {
     }
 }
 
-/// TextKit 1 fixed-height scrollable code editor immune to SwiftUI Form/TextEditor multi-KB paste freezes.
+/// TextKit 1 fixed-height scrollable code editor immune to SwiftUI Form/TextEditor AND direct context-menu multi-KB paste freezes.
+private final class LargePasteGuardedTextView: UITextView {
+    var onLargePaste: ((String) -> Void)?
+
+    override func paste(_ sender: Any?) {
+        if let pasted = UIPasteboard.general.string, pasted.utf8.count > 65_536 {
+            onLargePaste?(pasted)
+            return
+        }
+        super.paste(sender)
+    }
+}
+
 private struct FastCodeTextView: UIViewRepresentable {
     @Binding var text: String
     var placeholder: String = ""
+    var onLargePaste: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
-    func makeUIView(context: Context) -> UITextView {
-        let tv = UITextView(usingTextLayoutManager: false)
+    func makeUIView(context: Context) -> LargePasteGuardedTextView {
+        let tv = LargePasteGuardedTextView(usingTextLayoutManager: false)
         tv.delegate = context.coordinator
+        tv.onLargePaste = onLargePaste
         tv.isScrollEnabled = true
         tv.isEditable = true
         tv.backgroundColor = .clear
@@ -1690,8 +1711,9 @@ private struct FastCodeTextView: UIViewRepresentable {
         return tv
     }
 
-    func updateUIView(_ uiView: UITextView, context: Context) {
+    func updateUIView(_ uiView: LargePasteGuardedTextView, context: Context) {
         context.coordinator.parent = self
+        uiView.onLargePaste = onLargePaste
         if uiView.text != text && !context.coordinator.isEditingInternal {
             uiView.text = text
         }

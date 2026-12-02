@@ -275,11 +275,14 @@ enum LocalFolderScanner {
         "jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "gif", "bmp", "tiff", "tif", "jp2"
     ]
     static let novelExts: Set<String> = [
-        "epub", "txt", "md", "markdown", "docx", "fb2", "rtf", "html", "htm", "xhtml", "csv", "log"
+        "epub", "txt", "md", "markdown", "docx", "fb2", "rtf", "html", "htm", "xhtml"
     ]
     static let subtitleExts: Set<String> = [
         "srt", "ass", "ssa", "vtt", "sbv", "smi", "sami", "sub", "ttml", "dfxp"
     ]
+
+    private static let seRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"[Ss](\d{1,2})[Ee](\d{1,3})"#)
+    private static let yrRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\((\d{4})\)"#)
 
     struct ParsedFilename: Equatable, Sendable {
         var title: String
@@ -296,13 +299,13 @@ enum LocalFolderScanner {
         var year: Int?
         var clean = base
 
-        if let seRegex = try? NSRegularExpression(pattern: #"[Ss](\d{1,2})[Ee](\d{1,3})"#),
+        if let seRegex,
            let m = seRegex.firstMatch(in: base, range: NSRange(location: 0, length: (base as NSString).length)) {
             let ns = base as NSString
             season = Int(ns.substring(with: m.range(at: 1)))
             episode = Int(ns.substring(with: m.range(at: 2)))
         }
-        if let yrRegex = try? NSRegularExpression(pattern: #"\((\d{4})\)"#),
+        if let yrRegex,
            let m = yrRegex.firstMatch(in: base, range: NSRange(location: 0, length: (base as NSString).length)) {
             let ns = base as NSString
             year = Int(ns.substring(with: m.range(at: 1)))
@@ -310,6 +313,17 @@ enum LocalFolderScanner {
         }
         clean = clean.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         return ParsedFilename(title: clean.isEmpty ? base : clean, year: year, season: season, episode: episode)
+    }
+
+    /// Resolves iCloud evicted placeholder files (`.MySong.flac.icloud`) back to their real filename/URL.
+    private static func resolveICloudPlaceholder(_ url: URL) -> (logicalURL: URL, isEvictedICloud: Bool) {
+        let name = url.lastPathComponent
+        guard name.hasPrefix("."), name.lowercased().hasSuffix(".icloud"), name.count > 8 else {
+            return (url, false)
+        }
+        let trimmed = String(name.dropFirst().dropLast(".icloud".count))
+        guard !trimmed.isEmpty else { return (url, false) }
+        return (url.deletingLastPathComponent().appendingPathComponent(trimmed), true)
     }
 
     /// Scans a single local file (e.g. opened from Files / Share Sheet) into a playable `CatalogItem`.
@@ -403,6 +417,7 @@ enum LocalFolderScanner {
                     kind: .novel,
                     symbol: "doc.text",
                     badge: "PDF",
+                    localArchivePath: fileURL.path,
                     chapters: chapters
                 )
             }
@@ -430,7 +445,7 @@ enum LocalFolderScanner {
                 kind: .novel,
                 symbol: "text.book.closed",
                 badge: ext.uppercased(),
-                localArchivePath: ext == "epub" ? fileURL.path : nil,
+                localArchivePath: fileURL.path,
                 chapters: chapters
             )
         }
@@ -451,91 +466,321 @@ enum LocalFolderScanner {
         return nil
     }
 
+    private struct FolderSidecarIndex {
+        var coverByDir: [String: URL] = [:]
+        var posterByDir: [String: URL] = [:]
+        var lyricsByDir: [String: [(url: URL, ext: String, baseLower: String, strict: Set<String>, fuzzy: Set<String>)]] = [:]
+        var subsByDir: [String: [(url: URL, ext: String, normStem: String)]] = [:]
+
+        static func dirKey(_ dir: URL) -> String {
+            dir.standardizedFileURL.path.precomposedStringWithCanonicalMapping.lowercased()
+        }
+
+        mutating func indexSidecar(_ fileURL: URL) {
+            let ext = fileURL.pathExtension.lowercased()
+            let parent = fileURL.deletingLastPathComponent()
+            let key = Self.dirKey(parent)
+            let nameLower = fileURL.lastPathComponent.lowercased()
+
+            if ["cover.jpg", "cover.png", "cover.webp", "folder.jpg", "folder.png", "artwork.jpg", "artwork.png"].contains(nameLower) {
+                if coverByDir[key] == nil { coverByDir[key] = fileURL }
+                if posterByDir[key] == nil { posterByDir[key] = fileURL }
+                return
+            }
+            if ["poster.jpg", "poster.png", "poster.webp"].contains(nameLower) {
+                posterByDir[key] = fileURL
+                return
+            }
+
+            if LocalFolderScanner.allLyricSidecarExts.contains(ext) {
+                let baseLower = fileURL.deletingPathExtension().lastPathComponent
+                    .precomposedStringWithCanonicalMapping.lowercased()
+                let keys = MediaFolderGrouper.matchKeys(for: fileURL.lastPathComponent)
+                let entry = (fileURL, ext, baseLower, Set(keys.strict), Set(keys.fuzzy))
+                lyricsByDir[key, default: []].append(entry)
+                // Also surface `./Lyrics/` or `./LRC/` sidecars to the parent album folder
+                let parentName = parent.lastPathComponent.lowercased()
+                if parentName == "lyrics" || parentName == "lrc" {
+                    let grandKey = Self.dirKey(parent.deletingLastPathComponent())
+                    lyricsByDir[grandKey, default: []].append(entry)
+                }
+            }
+
+            if LocalFolderScanner.subtitleExts.contains(ext) {
+                let stem = MediaFolderGrouper.normalizedStem(fileURL.lastPathComponent)
+                subsByDir[key, default: []].append((fileURL, ext, stem))
+            }
+        }
+
+        func matchedLyrics(for audioURL: URL) -> [LyricTrackOption] {
+            let key = Self.dirKey(audioURL.deletingLastPathComponent())
+            guard let candidates = lyricsByDir[key], !candidates.isEmpty else { return [] }
+            let exactBaseLower = audioURL.deletingPathExtension().lastPathComponent
+                .precomposedStringWithCanonicalMapping.lowercased()
+            let wanted = MediaFolderGrouper.matchKeys(for: audioURL.lastPathComponent)
+            let wantedStrict = Set(wanted.strict)
+            let wantedFuzzy = Set(wanted.fuzzy)
+
+            var seenPaths = Set<String>()
+            var found: [(Int, LyricTrackOption)] = []
+            for c in candidates {
+                let matches = c.baseLower == exactBaseLower
+                    || c.strict.contains(where: { wantedStrict.contains($0) })
+                    || c.fuzzy.contains(where: { wantedFuzzy.contains($0) })
+                guard matches else { continue }
+                let pathKey = c.url.standardizedFileURL.path.precomposedStringWithCanonicalMapping.lowercased()
+                guard seenPaths.insert(pathKey).inserted else { continue }
+                let fmt = LyricParser.formatFromFilename(c.url.lastPathComponent) ?? .lrc
+                let prio = MediaFolderGrouper.lyricFormatPriority(c.ext)
+                let nameNoExt = c.url.deletingPathExtension().lastPathComponent.lowercased()
+                let suffixTag = (nameNoExt.hasSuffix(".vi") || nameNoExt.hasSuffix(".vie")) ? " (VI)"
+                    : (nameNoExt.hasSuffix(".en") || nameNoExt.hasSuffix(".eng")) ? " (EN)" : ""
+                let opt = LyricTrackOption(
+                    id: "local:\(LocalFolderScanner.stableID(c.url))",
+                    label: "\(fmt.badge)\(suffixTag) · Cùng thư mục",
+                    formatRaw: fmt.rawValue,
+                    url: c.url.absoluteString,
+                    inlineText: nil,
+                    isEmbedded: false
+                )
+                found.append((prio, opt))
+            }
+            return found
+                .sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1.label < $1.1.label }
+                .map(\.1)
+        }
+
+        func matchedSubtitleURL(for videoURL: URL) -> URL? {
+            let key = Self.dirKey(videoURL.deletingLastPathComponent())
+            guard let candidates = subsByDir[key], !candidates.isEmpty else { return nil }
+            let wantedStem = MediaFolderGrouper.normalizedStem(videoURL.lastPathComponent)
+            return candidates.first(where: { $0.normStem == wantedStem })?.url
+        }
+    }
+
+    /// Fast, non-blocking folder scanner safe for On My iPhone, iCloud Drive, and external FileProviders.
+    /// Pre-indexes all directories once (O(N)) and defers heavy book/PDF extraction until open time.
     static func scanFolder(_ folderURL: URL) -> SourceManifest {
         let accessing = folderURL.startAccessingSecurityScopedResource()
         defer { if accessing { folderURL.stopAccessingSecurityScopedResource() } }
 
         let fm = FileManager.default
+        let rootName = folderURL.lastPathComponent
+        var rawFiles: [(url: URL, isEvictedICloud: Bool)] = []
+        var seenFilePaths = Set<String>()
+
+        func recordFile(_ url: URL) {
+            let resolved = resolveICloudPlaceholder(url)
+            let name = resolved.logicalURL.lastPathComponent
+            if name.hasPrefix(".") { return }
+            let pathKey = resolved.logicalURL.standardizedFileURL.path.precomposedStringWithCanonicalMapping.lowercased()
+            guard seenFilePaths.insert(pathKey).inserted else { return }
+            rawFiles.append((resolved.logicalURL, resolved.isEvictedICloud))
+        }
+
+        func collectRecursively(from dir: URL, depth: Int) {
+            guard depth <= 6 else { return }
+            guard let entries = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                options: []
+            ) else { return }
+            for entry in entries {
+                let name = entry.lastPathComponent
+                if name.hasPrefix("."), !name.lowercased().hasSuffix(".icloud") { continue }
+                if let isDir = try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
+                    if !name.hasSuffix(".app"), !name.hasSuffix(".bundle") {
+                        collectRecursively(from: entry, depth: depth + 1)
+                    }
+                } else {
+                    recordFile(entry)
+                }
+            }
+        }
+
+        func enumerateDirectory(_ targetURL: URL) {
+            if let enumerator = fm.enumerator(
+                at: targetURL,
+                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                options: [.skipsPackageDescendants],
+                errorHandler: { _, _ in true }
+            ) {
+                for case let fileURL as URL in enumerator {
+                    let name = fileURL.lastPathComponent
+                    if name.hasPrefix("."), !name.lowercased().hasSuffix(".icloud") {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
+                        continue
+                    }
+                    recordFile(fileURL)
+                }
+            }
+            if rawFiles.isEmpty {
+                collectRecursively(from: targetURL, depth: 0)
+            }
+        }
+
+        // Enumerate directly FIRST to avoid blocking on iCloud/FileProvider full-tree materialization!
+        enumerateDirectory(folderURL)
+
+        // Only use NSFileCoordinator (.withoutChanges — never blocking downloads) as fallback if direct enumeration found nothing.
+        if rawFiles.isEmpty {
+            var coordError: NSError?
+            NSFileCoordinator(filePresenter: nil).coordinate(
+                readingItemAt: folderURL,
+                options: [.withoutChanges],
+                error: &coordError
+            ) { coordinatedURL in
+                enumerateDirectory(coordinatedURL)
+            }
+        }
+
+        // Pass 1 (O(N)): Index all sibling covers, posters, lyrics, and subtitles once.
+        var sidecarIndex = FolderSidecarIndex()
+        for entry in rawFiles {
+            sidecarIndex.indexSidecar(entry.url)
+        }
+
+        // Pass 2 (O(N)): Build lightweight CatalogItems with O(1) sidecar matching & deferred heavy parsing.
         var items: [CatalogItem] = []
+        items.reserveCapacity(rawFiles.count)
         var imageBuckets: [URL: [URL]] = [:]
 
-        func processURL(_ fileURL: URL, rootName: String) {
-            if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
-                return
-            }
+        for entry in rawFiles {
+            let fileURL = entry.url
             let ext = fileURL.pathExtension.lowercased()
             let parent = fileURL.deletingLastPathComponent()
             let stem = fileURL.deletingPathExtension().lastPathComponent
+            let parsed = parseFilename(fileURL.lastPathComponent)
+            let dirKey = FolderSidecarIndex.dirKey(parent)
 
             if imageExts.contains(ext) {
                 let lowerName = stem.lowercased()
                 if lowerName != "poster" && lowerName != "cover" && lowerName != "folder" && lowerName != "artwork" {
                     imageBuckets[parent, default: []].append(fileURL)
                 }
-                return
+                continue
             }
 
-            if let scanned = scanSingleFile(fileURL, rootFolderName: rootName) {
-                items.append(scanned)
+            if videoExts.contains(ext) {
+                let subURL = sidecarIndex.matchedSubtitleURL(for: fileURL)
+                let poster = sidecarIndex.posterByDir[dirKey]
+                let seriesName = parsed.season != nil ? parent.deletingLastPathComponent().lastPathComponent : nil
+                let baseSub = parsed.year.map { "\($0) · Cục bộ" }
+                    ?? (parsed.season.map { "Mùa \($0) · Tập \(parsed.episode ?? 1)" } ?? "Video cục bộ")
+                items.append(CatalogItem(
+                    id: "local-vid-\(stableID(fileURL))",
+                    title: parsed.title,
+                    subtitle: entry.isEvictedICloud ? "\(baseSub) · iCloud" : baseSub,
+                    kind: .cinema,
+                    symbol: "film",
+                    streamURL: fileURL.absoluteString,
+                    coverURL: poster?.absoluteString,
+                    badge: ext.uppercased(),
+                    subtitleURL: subURL?.absoluteString,
+                    seriesID: seriesName,
+                    episode: parsed.episode
+                ))
+                continue
             }
-        }
 
-        func enumerateDirectory(_ targetURL: URL) {
-            let rootName = targetURL.lastPathComponent
-            var visitedCount = 0
-            if let enumerator = fm.enumerator(
-                at: targetURL,
-                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants],
-                errorHandler: { _, _ in true }
-            ) {
-                for case let fileURL as URL in enumerator {
-                    visitedCount += 1
-                    processURL(fileURL, rootName: rootName)
+            if audioExts.contains(ext) {
+                let allSidecars = sidecarIndex.matchedLyrics(for: fileURL)
+                let primarySidecar = allSidecars.first
+                let cover = sidecarIndex.coverByDir[dirKey]
+                let album = parent.lastPathComponent
+                let parentArtist = parent.deletingLastPathComponent().lastPathComponent
+                let split = MediaFolderGrouper.splitArtistAndTitle(parsed.title)
+                let resolvedArtist = split.artist ?? (parentArtist == rootName ? nil : parentArtist)
+                var tags = [MediaKind.music.accessibilityName]
+                for sc in allSidecars {
+                    let tag = sc.formatRaw.uppercased()
+                    if !tag.isEmpty && !tags.contains(tag) { tags.append(tag) }
                 }
+                items.append(CatalogItem(
+                    id: "local-aud-\(stableID(fileURL))",
+                    title: split.title,
+                    subtitle: resolvedArtist ?? album,
+                    kind: .music,
+                    symbol: "music.note",
+                    streamURL: fileURL.absoluteString,
+                    coverURL: cover?.absoluteString,
+                    badge: ext.uppercased(),
+                    tags: tags,
+                    lyricsURL: primarySidecar?.url,
+                    lyricOptions: allSidecars,
+                    artist: resolvedArtist,
+                    album: album == rootName ? nil : album,
+                    seriesID: "album-\(stableID(parent))"
+                ))
+                continue
             }
-            // Fallback for FileProvider / iCloud folders where enumerator may yield 0 entries directly
-            if visitedCount == 0,
-               let direct = try? fm.contentsOfDirectory(
-                at: targetURL,
-                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-                options: [.skipsHiddenFiles]
-               ) {
-                for entry in direct {
-                    if let isDir = try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
-                        if let children = try? fm.contentsOfDirectory(
-                            at: entry,
-                            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-                            options: [.skipsHiddenFiles]
-                        ) {
-                            for child in children {
-                                processURL(child, rootName: rootName)
-                            }
-                        }
-                    } else {
-                        processURL(entry, rootName: rootName)
-                    }
+
+            if ext == "pdf" {
+                let isComic = !entry.isEvictedICloud && DocumentTextExtractor.isImageHeavyPDF(at: fileURL)
+                if isComic {
+                    let pageCount = CGPDFDocument(fileURL as CFURL)?.numberOfPages ?? 0
+                    items.append(CatalogItem(
+                        id: "local-pdf-\(stableID(fileURL))",
+                        title: parsed.title,
+                        subtitle: pageCount > 0 ? "\(pageCount) trang · PDF truyện tranh" : "PDF truyện tranh",
+                        kind: .manga,
+                        symbol: "doc.richtext",
+                        badge: "PDF",
+                        localArchivePath: fileURL.path,
+                        seriesID: parent.lastPathComponent
+                    ))
+                } else {
+                    items.append(CatalogItem(
+                        id: "local-pdfnov-\(stableID(fileURL))",
+                        title: parsed.title,
+                        subtitle: entry.isEvictedICloud ? "PDF sách chữ · iCloud" : "PDF sách chữ · Nạp khi mở",
+                        kind: .novel,
+                        symbol: "doc.text",
+                        badge: "PDF",
+                        localArchivePath: fileURL.path
+                    ))
                 }
+                continue
+            }
+
+            if comicArchiveExts.contains(ext) {
+                items.append(CatalogItem(
+                    id: "local-cbz-\(stableID(fileURL))",
+                    title: parsed.title,
+                    subtitle: "Kho nén \(ext.uppercased()) · Stream không giải nén",
+                    kind: .manga,
+                    symbol: "book.pages",
+                    badge: ext.uppercased(),
+                    localArchivePath: fileURL.path,
+                    seriesID: parent.lastPathComponent
+                ))
+                continue
+            }
+
+            if novelExts.contains(ext) {
+                items.append(CatalogItem(
+                    id: "local-nov-\(stableID(fileURL))",
+                    title: parsed.title,
+                    subtitle: entry.isEvictedICloud ? "\(ext.uppercased()) · iCloud" : "Sách \(ext.uppercased()) · Nạp khi mở",
+                    kind: .novel,
+                    symbol: "text.book.closed",
+                    badge: ext.uppercased(),
+                    localArchivePath: fileURL.path
+                ))
+                continue
             }
         }
 
-        var coordError: NSError?
-        var ranCoordinated = false
-        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: folderURL, options: [], error: &coordError) { coordinatedURL in
-            ranCoordinated = true
-            enumerateDirectory(coordinatedURL)
-        }
-        if !ranCoordinated || (items.isEmpty && imageBuckets.isEmpty && coordError != nil) {
-            enumerateDirectory(folderURL)
-        }
-
-        // Group image folders with >= 2 images into Manga entries
-        for (dir, urls) in imageBuckets where urls.count >= 2 {
+        // Group image folders (>= 1 image) into Manga entries
+        for (dir, urls) in imageBuckets where !urls.isEmpty {
             let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
             items.append(CatalogItem(
                 id: "local-imgdir-\(stableID(dir))",
                 title: dir.lastPathComponent,
-                subtitle: "\(sorted.count) trang · Thư mục ảnh",
+                subtitle: sorted.count == 1 ? "1 ảnh · Thư mục ảnh" : "\(sorted.count) trang · Thư mục ảnh",
                 kind: .manga,
                 symbol: "book.pages",
                 coverURL: sorted.first?.absoluteString,
@@ -549,7 +794,7 @@ enum LocalFolderScanner {
         return SourceManifest(
             id: sourceID,
             name: folderURL.lastPathComponent,
-            version: "local-3",
+            version: "local-4",
             updateURL: nil,
             passwordProtected: false,
             upstreams: [UpstreamDescriptor(id: "local-folder", kind: .local, config: .object(["path": .string(folderURL.path)]))],

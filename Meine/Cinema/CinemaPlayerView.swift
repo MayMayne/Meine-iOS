@@ -1721,14 +1721,28 @@ struct CinemaPlayerView: View {
                             }
 
                             if let err = subtitleTranslator.lastError, !err.isEmpty {
-                                HStack(alignment: .top, spacing: 8) {
+                                HStack(alignment: .center, spacing: 8) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .foregroundStyle(app.theme.warningColor)
                                     Text(err)
                                         .font(.caption)
                                         .foregroundStyle(app.theme.inkColor)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        subtitleTranslator.lastError = nil
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.subheadline)
+                                            .foregroundStyle(app.theme.secondaryInkColor)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Đóng thông báo lỗi")
                                 }
-                                .padding(10)
+                                .padding(.leading, 12)
+                                .padding(.trailing, 2)
+                                .padding(.vertical, 2)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(app.theme.warningColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                             }

@@ -448,8 +448,24 @@ struct AudioMixStudioSheet: View {
                                 .foregroundStyle(app.theme.successColor)
                             Text(statusBanner)
                                 .font(.caption.weight(.medium))
+                            Spacer(minLength: 4)
+                            Button {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    self.statusBanner = nil
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Đóng thông báo")
                         }
-                        .padding(12)
+                        .padding(.leading, 12)
+                        .padding(.trailing, 2)
+                        .padding(.vertical, 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(app.theme.successColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                     }
@@ -523,6 +539,14 @@ struct AudioMixStudioSheet: View {
         }
         .presentationDetents([.large])
         .task { await prepareLocalAudio() }
+        .task(id: statusBanner) {
+            guard statusBanner != nil else { return }
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                statusBanner = nil
+            }
+        }
         .onDisappear {
             engine.setLoopRegion(start: 0, end: 0, enabled: false)
         }

@@ -151,6 +151,9 @@ final class AppModel {
     var isAudioPlayerVisible = false
     var presentMiniPlayer = false
     var isSourceImportSheetPresented = false
+    var isSearchingSource = false
+    var isPresentingSystemPicker = false
+    var hydratingSourceIDs: Set<String> = []
     var activeAudioSourceID: SourceID?
     var activeAudioItem: CatalogItem?
     var activeAudioQueue: [CatalogItem] = []
@@ -194,22 +197,44 @@ final class AppModel {
     var forceResumeOnPlayerOpen: Bool = false
     var activeAutomixNextIndex: Int? = nil
 
-    // Persistence dirty flags & debounced background save handle (non-observed)
+    // Persistence dirty flags, auto-dismiss tasks & debounced background save handle (non-observed)
     @ObservationIgnored private var passwordsDirty = false
     @ObservationIgnored private var bookmarksDirty = false
     @ObservationIgnored private var pinDirty = false
     @ObservationIgnored private var translatedChaptersDirty = false
+    @ObservationIgnored private var dirtySourceIDs: Set<String> = []
+    @ObservationIgnored private var removedSourceIDs: Set<String> = []
+    @ObservationIgnored private var lastPersistedSourceSig: [String: String] = [:]
     @ObservationIgnored private var persistDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var hudDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var errorDismissTask: Task<Void, Never>?
 
-    // O(1) Memoized CatalogWorkGrouper lookup cache (eliminates O(N^2) grouping inside SwiftUI body)
+    // O(1) Memoized CatalogWorkGrouper, item-by-ID & pre-folded search index caches
+    struct SourceSearchEntry: Sendable {
+        let sourceID: SourceID
+        let work: CatalogWork
+        let foldedHaystack: String
+    }
+
     @ObservationIgnored private var workGroupCache: [String: (sig: String, works: [CatalogWork], byID: [String: CatalogWork])] = [:]
+    @ObservationIgnored private var itemLookupCache: [String: (sig: String, byID: [String: CatalogItem])] = [:]
+    @ObservationIgnored private var searchIndexCache: [String: (sig: String, entries: [SourceSearchEntry])] = [:]
 
     private func workCacheSignature(for source: SourceManifest) -> String {
         let count = source.catalog.count
         let first = source.catalog.first?.id ?? ""
         let last = source.catalog.last?.id ?? ""
         let mid = count > 2 ? source.catalog[count / 2].id : ""
-        return "\(count)|\(first)|\(mid)|\(last)"
+        let firstCover = source.catalog.first?.coverURL ?? ""
+        return "\(count)|\(first)|\(mid)|\(last)|\(firstCover.count)"
+    }
+
+    private func invalidateSourceCaches(for sourceID: SourceID) {
+        let key = sourceID.rawValue
+        workGroupCache.removeValue(forKey: key)
+        itemLookupCache.removeValue(forKey: key)
+        searchIndexCache.removeValue(forKey: key)
+        dirtySourceIDs.insert(key)
     }
 
     func groupedWorks(for source: SourceManifest) -> [CatalogWork] {
@@ -236,6 +261,20 @@ final class AppModel {
     func work(forWorkID workID: String, in source: SourceManifest) -> CatalogWork? {
         _ = groupedWorks(for: source)
         return workGroupCache[source.id.rawValue]?.byID[workID]
+    }
+
+    func itemByID(for source: SourceManifest) -> [String: CatalogItem] {
+        let key = source.id.rawValue
+        let sig = workCacheSignature(for: source)
+        if let hit = itemLookupCache[key], hit.sig == sig {
+            return hit.byID
+        }
+        var map: [String: CatalogItem] = Dictionary(minimumCapacity: source.catalog.count)
+        for item in source.catalog {
+            map[item.id] = item
+        }
+        itemLookupCache[key] = (sig, map)
+        return map
     }
 
     // Cinema per-series Intro/Outro skip markers, Audio Mode, and 2-tier In-Stream Ad Blocker preferences
@@ -266,7 +305,7 @@ final class AppModel {
     var cinemaCustomColorPresets: [CinemaColorPreset] = []
     var cinemaGlobalColorPresetID: String = CinemaColorPreset.originalID
     var cinemaSeriesColorPresetMap: [String: String] = [:]
-    var transientSearchItems: [String: CatalogItem] = [:]
+    @ObservationIgnored var transientSearchItems: [String: CatalogItem] = [:]
 
     var allCinemaColorPresets: [CinemaColorPreset] {
         CinemaColorPreset.builtInPresets + cinemaCustomColorPresets
@@ -606,26 +645,44 @@ final class AppModel {
         persistSoon()
     }
 
-    func showHUD(_ message: String) {
-        withAnimation(MeineMotion.quickState) {
+    func showHUD(_ message: String, duration: TimeInterval = 2.5) {
+        let clamped = min(max(duration, 1.5), 5.0)
+        let anim = UIAccessibility.isReduceMotionEnabled ? MeineMotion.reducedFade : MeineMotion.quickState
+        hudDismissTask?.cancel()
+        withAnimation(anim) {
             hudMessage = message
         }
-        Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if hudMessage == message {
-                withAnimation(MeineMotion.quickState) {
-                    hudMessage = nil
+        hudDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            if self.hudMessage == message {
+                let dismissAnim = UIAccessibility.isReduceMotionEnabled ? MeineMotion.reducedFade : MeineMotion.quickState
+                withAnimation(dismissAnim) {
+                    self.hudMessage = nil
                 }
             }
         }
     }
 
-    /// Surfaces a persistent, user-dismissible error banner visible inside BOTH open drawers/sheets and the root shell.
-    /// Enforces strict Error Transparency (Section 9.1): critical API errors never vanish after 2s or hide behind sheets.
-    func showError(_ message: String) {
+    /// Surfaces a high-visibility error banner across open drawers/sheets and the root shell,
+    /// automatically dismissing after 2–5 seconds (default 4.0s) while remaining immediately dismissible.
+    func showError(_ message: String, duration: TimeInterval = 4.0) {
+        let clamped = min(max(duration, 2.0), 5.0)
+        let anim = UIAccessibility.isReduceMotionEnabled ? MeineMotion.reducedFade : MeineMotion.quickState
         HapticTap.warning()
-        withAnimation(MeineMotion.quickState) {
+        errorDismissTask?.cancel()
+        withAnimation(anim) {
             persistentErrorBanner = message
+        }
+        errorDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            if self.persistentErrorBanner == message {
+                let dismissAnim = UIAccessibility.isReduceMotionEnabled ? MeineMotion.reducedFade : MeineMotion.quickState
+                withAnimation(dismissAnim) {
+                    self.persistentErrorBanner = nil
+                }
+            }
         }
     }
 
@@ -715,7 +772,8 @@ final class AppModel {
     }
 
     func item(sourceID: SourceID, itemID: String) -> CatalogItem? {
-        if let found = sources.first(where: { $0.id == sourceID })?.catalog.first(where: { $0.id == itemID }) {
+        if let source = sources.first(where: { $0.id == sourceID }),
+           let found = itemByID(for: source)[itemID] {
             return found
         }
         return transientSearchItems["\(sourceID.rawValue)::\(itemID)"]
@@ -738,7 +796,8 @@ final class AppModel {
         var cleanManifest = manifest
         cleanManifest.catalog = MediaFolderGrouper.repairLegacyCatalog(manifest.catalog, sourceID: manifest.id.rawValue)
 
-        workGroupCache.removeValue(forKey: cleanManifest.id.rawValue)
+        invalidateSourceCaches(for: cleanManifest.id)
+        removedSourceIDs.remove(cleanManifest.id.rawValue)
         if let index = sources.firstIndex(where: { $0.id == cleanManifest.id }) {
             var merged = cleanManifest
             merged.passwordProtected = sources[index].passwordProtected || cleanManifest.passwordProtected
@@ -754,8 +813,8 @@ final class AppModel {
         persistSoon()
         showHUD("Đã nạp nguồn \(cleanManifest.name)")
 
-        // Hydrate any dynamic upstreams (Google Drive Public, REST, Scraper) in background
-        if !cleanManifest.upstreams.isEmpty {
+        // Hydrate ONLY dynamic remote upstreams (Google Drive Public, REST, Scraper, GraphQL) — never `.local` folders!
+        if cleanManifest.hasDynamicUpstream {
             Task {
                 await rehydrateSource(cleanManifest.id)
             }
@@ -766,7 +825,10 @@ final class AppModel {
 
     func rehydrateSource(_ sourceID: SourceID) async {
         guard let current = sources.first(where: { $0.id == sourceID }),
-              !current.upstreams.isEmpty else { return }
+              current.hasDynamicUpstream else { return }
+        hydratingSourceIDs.insert(sourceID.rawValue)
+        defer { hydratingSourceIDs.remove(sourceID.rawValue) }
+
         let hydrated = await UpstreamRunner.hydrate(current)
         if !hydrated.catalog.isEmpty,
            let idx = sources.firstIndex(where: { $0.id == hydrated.id }) {
@@ -774,6 +836,7 @@ final class AppModel {
             updated.design = sources[idx].design ?? hydrated.design
             updated.passwordProtected = sources[idx].passwordProtected
             updated.catalog = preserveHarvestedMetadata(incoming: updated.catalog, existing: sources[idx].catalog)
+            invalidateSourceCaches(for: sourceID)
             sources[idx] = updated
             persistSoon()
             harvestMetadataForSource(sourceID)
@@ -800,13 +863,18 @@ final class AppModel {
     func sanitizeStaleCacheCovers() {
         var changed = false
         for sIdx in sources.indices {
+            var sourceChanged = false
             for iIdx in sources[sIdx].catalog.indices {
                 if let cover = sources[sIdx].catalog[iIdx].coverURL,
                    cover.contains("meine-artwork-cache"),
                    !AudioMetadataHarvester.artworkFileExists(for: cover) {
                     sources[sIdx].catalog[iIdx].coverURL = nil
+                    sourceChanged = true
                     changed = true
                 }
+            }
+            if sourceChanged {
+                invalidateSourceCaches(for: sources[sIdx].id)
             }
         }
         if let active = activeAudioItem,
@@ -828,7 +896,7 @@ final class AppModel {
     }
 
     /// Harvests embedded MP4/ID3 artwork, title, artist, album, duration, and lyrics for a source's music tracks
-    /// using bounded concurrency (3 parallel Byte-Range reads) so covers and metadata appear right on the source cover page.
+    /// using bounded concurrency (3 parallel Byte-Range reads) and batched UI updates (every 6 items + final flush).
     func harvestMetadataForSource(_ sourceID: SourceID, limit: Int = 24) {
         guard let src = sources.first(where: { $0.id == sourceID }) else { return }
         let targets = src.catalog
@@ -844,6 +912,9 @@ final class AppModel {
         metadataHarvestTasks[sourceID.rawValue] = Task(priority: .utility) { [weak self] in
             let maxConcurrent = 3
             var cursor = 0
+            var pendingBatch: [(String, HarvestedAudioMetadata)] = []
+            pendingBatch.reserveCapacity(6)
+
             await withTaskGroup(of: (String, HarvestedAudioMetadata?).self) { group in
                 while cursor < min(maxConcurrent, snapshot.count) {
                     let item = snapshot[cursor]
@@ -856,8 +927,13 @@ final class AppModel {
                 for await (itemID, meta) in group {
                     if Task.isCancelled { break }
                     if let meta {
-                        await MainActor.run { [weak self] in
-                            self?.applyHarvestedMetadata(meta, sourceID: sourceID, itemID: itemID)
+                        pendingBatch.append((itemID, meta))
+                        if pendingBatch.count >= 6 {
+                            let batch = pendingBatch
+                            pendingBatch.removeAll(keepingCapacity: true)
+                            await MainActor.run { [weak self] in
+                                self?.applyHarvestedMetadataBatch(batch, sourceID: sourceID)
+                            }
                         }
                     }
                     if cursor < snapshot.count {
@@ -868,6 +944,12 @@ final class AppModel {
                             return (nextItem.id, meta)
                         }
                     }
+                }
+            }
+            if !Task.isCancelled && !pendingBatch.isEmpty {
+                let batch = pendingBatch
+                await MainActor.run { [weak self] in
+                    self?.applyHarvestedMetadataBatch(batch, sourceID: sourceID)
                 }
             }
         }
@@ -881,73 +963,88 @@ final class AppModel {
         let coverMissing = item.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: item.coverURL)
         guard coverMissing || item.duration == nil else { return }
         if let meta = await AudioMetadataHarvester.shared.harvest(item: item) {
-            applyHarvestedMetadata(meta, sourceID: sourceID, itemID: itemID)
+            applyHarvestedMetadataBatch([(itemID, meta)], sourceID: sourceID)
         }
     }
 
-    private func applyHarvestedMetadata(_ meta: HarvestedAudioMetadata, sourceID: SourceID, itemID: String) {
-        guard let sIdx = sources.firstIndex(where: { $0.id == sourceID }),
-              let iIdx = sources[sIdx].catalog.firstIndex(where: { $0.id == itemID }) else { return }
-        var item = sources[sIdx].catalog[iIdx]
-        var changed = false
+    private func applyHarvestedMetadataBatch(_ batch: [(String, HarvestedAudioMetadata)], sourceID: SourceID) {
+        guard !batch.isEmpty,
+              let sIdx = sources.firstIndex(where: { $0.id == sourceID }) else { return }
+        var catalog = sources[sIdx].catalog
+        var indexByID: [String: Int] = Dictionary(minimumCapacity: catalog.count)
+        for idx in catalog.indices {
+            indexByID[catalog[idx].id] = idx
+        }
+        var anyChanged = false
 
-        if let cover = meta.coverURL, !cover.isEmpty, item.coverURL != cover {
-            item.coverURL = cover
-            changed = true
-        }
-        if let dur = meta.duration, dur > 1, item.duration == nil {
-            item.duration = dur
-            changed = true
-        }
-        if let rawTitle = meta.title {
-            let clean = MediaFolderGrouper.decodeHTMLEntities(rawTitle)
-            if !clean.isEmpty, clean != item.title {
-                item.title = clean
+        for (itemID, meta) in batch {
+            guard let iIdx = indexByID[itemID] else { continue }
+            var item = catalog[iIdx]
+            var changed = false
+
+            if let cover = meta.coverURL, !cover.isEmpty, item.coverURL != cover {
+                item.coverURL = cover
                 changed = true
             }
-        }
-        if let rawArtist = meta.artist {
-            let clean = MediaFolderGrouper.decodeHTMLEntities(rawArtist)
-            if !clean.isEmpty, (item.artist == nil || item.artist?.contains("&amp;") == true) {
-                item.artist = clean
+            if let dur = meta.duration, dur > 1, item.duration == nil {
+                item.duration = dur
                 changed = true
             }
-        }
-        if let rawAlbum = meta.album {
-            let clean = MediaFolderGrouper.decodeHTMLEntities(rawAlbum)
-            if !clean.isEmpty, item.album == nil {
-                item.album = clean
+            if let rawTitle = meta.title {
+                let clean = MediaFolderGrouper.decodeHTMLEntities(rawTitle)
+                if !clean.isEmpty, clean != item.title {
+                    item.title = clean
+                    changed = true
+                }
+            }
+            if let rawArtist = meta.artist {
+                let clean = MediaFolderGrouper.decodeHTMLEntities(rawArtist)
+                if !clean.isEmpty, (item.artist == nil || item.artist?.contains("&amp;") == true) {
+                    item.artist = clean
+                    changed = true
+                }
+            }
+            if let rawAlbum = meta.album {
+                let clean = MediaFolderGrouper.decodeHTMLEntities(rawAlbum)
+                if !clean.isEmpty, item.album == nil {
+                    item.album = clean
+                    changed = true
+                }
+            }
+            let composedSub: String? = {
+                switch (item.artist, item.album) {
+                case let (a?, al?) where !a.isEmpty && !al.isEmpty && a.lowercased() != al.lowercased():
+                    return "\(a) · \(al)"
+                case let (a?, _) where !a.isEmpty:
+                    return a
+                case let (_, al?) where !al.isEmpty:
+                    return al
+                default:
+                    return nil
+                }
+            }()
+            if let composedSub, composedSub != item.subtitle {
+                item.subtitle = composedSub
                 changed = true
             }
-        }
-        let composedSub: String? = {
-            switch (item.artist, item.album) {
-            case let (a?, al?) where !a.isEmpty && !al.isEmpty && a.lowercased() != al.lowercased():
-                return "\(a) · \(al)"
-            case let (a?, _) where !a.isEmpty:
-                return a
-            case let (_, al?) where !al.isEmpty:
-                return al
-            default:
-                return nil
+            if meta.hasEmbeddedLyrics {
+                let lyricTags: Set<String> = ["LRC", "ELRC", "TTML", "YRC", "KRC", "QRC", "LYRIC"]
+                if !item.tags.contains(where: { lyricTags.contains($0.uppercased()) }) {
+                    item.tags.append("LYRIC")
+                    changed = true
+                }
             }
-        }()
-        if let composedSub, composedSub != item.subtitle {
-            item.subtitle = composedSub
-            changed = true
-        }
-        if meta.hasEmbeddedLyrics {
-            let lyricTags: Set<String> = ["LRC", "ELRC", "TTML", "YRC", "KRC", "QRC", "LYRIC"]
-            if !item.tags.contains(where: { lyricTags.contains($0.uppercased()) }) {
-                item.tags.append("LYRIC")
-                changed = true
+            if changed {
+                catalog[iIdx] = item
+                anyChanged = true
+                if activeAudioSourceID == sourceID && activeAudioItem?.id == itemID {
+                    activeAudioItem = item
+                }
             }
         }
-        guard changed else { return }
-        sources[sIdx].catalog[iIdx] = item
-        if activeAudioSourceID == sourceID && activeAudioItem?.id == itemID {
-            activeAudioItem = item
-        }
+        guard anyChanged else { return }
+        sources[sIdx].catalog = catalog
+        invalidateSourceCaches(for: sourceID)
         scheduleDebouncedPersist()
     }
 
@@ -968,21 +1065,26 @@ final class AppModel {
         filterKind: MediaKind? = nil
     ) {
         let accessed = folderURL.startAccessingSecurityScopedResource()
-        let bookmarkData = (try? folderURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
-            ?? (try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
-        let displayName = (customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? customName!.trimmingCharacters(in: .whitespacesAndNewlines)
-            : folderURL.lastPathComponent
+        let trimmedCustom = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayName = trimmedCustom.isEmpty ? folderURL.lastPathComponent : trimmedCustom
 
         Task {
             activeBackgroundStatus = "Đang quét thư mục \(displayName)…"
             defer { activeBackgroundStatus = nil }
 
-            var manifest = await Task.detached(priority: .userInitiated) {
-                LocalFolderScanner.scanFolder(folderURL)
+            // Perform bookmark creation (full security-scoped options: [] first!) AND folder enumeration completely off MainActor.
+            let scanResult: (manifest: SourceManifest, bookmarkData: Data?) = await Task.detached(priority: .userInitiated) {
+                let bookmark = (try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+                    ?? (try? folderURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+                let scanned = LocalFolderScanner.scanFolder(folderURL)
+                return (scanned, bookmark)
             }.value
-            if let customName, !customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                manifest.name = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            var manifest = scanResult.manifest
+            let bookmarkData = scanResult.bookmarkData
+
+            if !trimmedCustom.isEmpty {
+                manifest.name = trimmedCustom
             }
             if let templateDesign {
                 manifest.design = templateDesign
@@ -995,7 +1097,7 @@ final class AppModel {
             }
             guard !manifest.catalog.isEmpty else {
                 if accessed { folderURL.stopAccessingSecurityScopedResource() }
-                showError("Không tìm thấy tệp phim, nhạc, truyện hoặc sách hỗ trợ trong thư mục \"\(manifest.name)\" (hoặc chưa có quyền truy cập thư mục).")
+                showError("Không tìm thấy tệp phim, nhạc, truyện hoặc sách trong thư mục \"\(manifest.name)\".")
                 return
             }
             if let bookmarkData {
@@ -1045,6 +1147,8 @@ final class AppModel {
             album: "Meine Studio",
             seriesID: "meine-studio-mixes"
         )
+        invalidateSourceCaches(for: studioSourceID)
+        removedSourceIDs.remove(studioSourceID.rawValue)
         if let idx = sources.firstIndex(where: { $0.id == studioSourceID }) {
             sources[idx].catalog.insert(item, at: 0)
         } else {
@@ -1085,11 +1189,12 @@ final class AppModel {
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
                 let ext = url.pathExtension.lowercased()
-                if ext == "json", let data = try? Data(contentsOf: url), let text = TextEncodingDecoder.decode(data) {
-                    if let manifest = try? SourceImporter.decode(text) {
+                if ext == "json", let data = try? Data(contentsOf: url) {
+                    if let manifest = try? SourceImporter.decode(data: data) {
                         return .manifest(manifest)
                     }
-                    if text.contains("\"items\"") || text.contains("\"collection\"") {
+                    if let text = TextEncodingDecoder.decode(data),
+                       (text.contains("\"items\"") || text.contains("\"collection\"")) {
                         return .playlistText(text)
                     }
                 }
@@ -1128,6 +1233,8 @@ final class AppModel {
                 }
             case .mediaItem(let item):
                 let inboxSourceID = SourceID(rawValue: "local.meine.inbox")
+                invalidateSourceCaches(for: inboxSourceID)
+                removedSourceIDs.remove(inboxSourceID.rawValue)
                 if let idx = sources.firstIndex(where: { $0.id == inboxSourceID }) {
                     sources[idx].catalog.removeAll { $0.id == item.id }
                     sources[idx].catalog.insert(item, at: 0)
@@ -1166,17 +1273,24 @@ final class AppModel {
         Task {
             var refreshedAny = false
             for bookmark in bookmarks {
-                var stale = false
-                guard let url = try? URL(resolvingBookmarkData: bookmark.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
-                    continue
-                }
-                let accessed = url.startAccessingSecurityScopedResource()
-                var manifest = await Task.detached(priority: .utility) {
-                    LocalFolderScanner.scanFolder(url)
+                let resolved: (url: URL, accessed: Bool, manifest: SourceManifest, freshBookmark: Data?)? = await Task.detached(priority: .utility) {
+                    var stale = false
+                    guard let url = try? URL(resolvingBookmarkData: bookmark.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+                        return nil
+                    }
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    let manifest = LocalFolderScanner.scanFolder(url)
+                    var fresh: Data? = nil
+                    if stale {
+                        fresh = (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+                            ?? (try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+                    }
+                    return (url, accessed, manifest, fresh)
                 }.value
-                if stale,
-                   let fresh = (try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
-                    ?? (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)),
+
+                guard let resolved else { continue }
+                var manifest = resolved.manifest
+                if let fresh = resolved.freshBookmark,
                    let bIdx = localBookmarks.firstIndex(where: { $0.id == bookmark.id }) {
                     localBookmarks[bIdx].bookmarkData = fresh
                     localBookmarks[bIdx].sourceIDRaw = manifest.id.rawValue
@@ -1190,20 +1304,24 @@ final class AppModel {
                 if !bookmark.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     manifest.name = bookmark.name
                 }
-                if accessed {
-                    if let prev = activeScopedURLs[manifest.id.rawValue], prev != url {
+                if resolved.accessed {
+                    if let prev = activeScopedURLs[manifest.id.rawValue], prev != resolved.url {
                         prev.stopAccessingSecurityScopedResource()
                     }
-                    activeScopedURLs[manifest.id.rawValue] = url
+                    activeScopedURLs[manifest.id.rawValue] = resolved.url
                 }
                 if let idx = sources.firstIndex(where: { $0.id == manifest.id }) {
                     var merged = manifest
                     merged.name = sources[idx].name
                     merged.passwordProtected = sources[idx].passwordProtected
                     if merged.design == nil { merged.design = sources[idx].design }
+                    invalidateSourceCaches(for: manifest.id)
                     sources[idx] = merged
+                    refreshedAny = true
                 } else if !manifest.catalog.isEmpty {
+                    invalidateSourceCaches(for: manifest.id)
                     sources.append(manifest)
+                    refreshedAny = true
                 }
             }
             if refreshedAny { persistSoon() }
@@ -1224,6 +1342,7 @@ final class AppModel {
                let idx = sources.firstIndex(where: { $0.id == source.id }) {
                 if fresh.design == nil { fresh.design = sources[idx].design }
                 fresh.catalog = MediaFolderGrouper.repairLegacyCatalog(fresh.catalog, sourceID: fresh.id.rawValue)
+                invalidateSourceCaches(for: fresh.id)
                 sources[idx] = fresh
                 updatedCount += 1
             }
@@ -1247,6 +1366,11 @@ final class AppModel {
             bookmarksDirty = true
         }
         workGroupCache.removeValue(forKey: id.rawValue)
+        itemLookupCache.removeValue(forKey: id.rawValue)
+        searchIndexCache.removeValue(forKey: id.rawValue)
+        dirtySourceIDs.remove(id.rawValue)
+        lastPersistedSourceSig.removeValue(forKey: id.rawValue)
+        removedSourceIDs.insert(id.rawValue)
         sources.removeAll { $0.id == id }
         unlocked.remove(id.rawValue)
         persistSoon()
@@ -1567,6 +1691,26 @@ final class AppModel {
 
     // MARK: - Search (Per-Source or Scoped Merged Sources)
 
+    private static nonisolated func buildSearchEntries(sourceID: SourceID, sourceName: String, works: [CatalogWork]) -> [SourceSearchEntry] {
+        let locale = Locale(identifier: "vi")
+        let foldedSource = sourceName.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: locale)
+        var entries: [SourceSearchEntry] = []
+        entries.reserveCapacity(works.count)
+        for work in works {
+            let item = work.primaryItem
+            var parts = "\(work.title) \(work.subtitle) \(item.artist ?? "") \(item.album ?? "") \(item.badge ?? "") \(item.tags.joined(separator: " ")) \(foldedSource)"
+            if work.episodes.count > 1 {
+                for ep in work.episodes.prefix(24) {
+                    parts.append(" ")
+                    parts.append(ep.title)
+                }
+            }
+            let folded = parts.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: locale)
+            entries.append(SourceSearchEntry(sourceID: sourceID, work: work, foldedHaystack: folded))
+        }
+        return entries
+    }
+
     func search(_ query: String, scopeSourceIDs: Set<String>? = nil) -> [(SourceID, CatalogItem)] {
         let needle = query.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
         guard !needle.isEmpty else { return [] }
@@ -1585,6 +1729,72 @@ final class AppModel {
             }
         }
         return rows
+    }
+
+    /// High-speed off-MainActor work search backed by per-source pre-folded search indexes.
+    func fastSearchWorks(
+        query: String,
+        scopeSourceIDs: Set<String>? = nil,
+        limit: Int = 80
+    ) async -> [(SourceID, CatalogWork)] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let pool: [SourceManifest]
+        if let scope = scopeSourceIDs, !scope.isEmpty {
+            pool = visibleSources.filter { scope.contains($0.id.rawValue) }
+        } else {
+            pool = visibleSources
+        }
+        guard !pool.isEmpty else { return [] }
+
+        // Gather already-indexed sources and build any uncached source indexes off-MainActor.
+        var readyEntries: [SourceSearchEntry] = []
+        var missingSpecs: [(key: String, sig: String, sourceID: SourceID, sourceName: String, works: [CatalogWork])] = []
+
+        for source in pool {
+            let key = source.id.rawValue
+            let sig = workCacheSignature(for: source)
+            if let hit = searchIndexCache[key], hit.sig == sig {
+                readyEntries.append(contentsOf: hit.entries)
+            } else {
+                let works = groupedWorks(for: source)
+                missingSpecs.append((key, sig, source.id, source.name, works))
+            }
+        }
+
+        let builtAndFiltered: (built: [(key: String, sig: String, entries: [SourceSearchEntry])], hits: [(SourceID, CatalogWork)]) = await Task.detached(priority: .userInitiated) {
+            var built: [(key: String, sig: String, entries: [SourceSearchEntry])] = []
+            var allEntries = readyEntries
+            for spec in missingSpecs {
+                let entries = AppModel.buildSearchEntries(sourceID: spec.sourceID, sourceName: spec.sourceName, works: spec.works)
+                built.append((spec.key, spec.sig, entries))
+                allEntries.append(contentsOf: entries)
+            }
+            let needle = trimmed.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
+            guard !needle.isEmpty else { return (built, []) }
+            let tokens = needle.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            var matched: [(SourceID, CatalogWork)] = []
+            matched.reserveCapacity(min(limit, 32))
+            for entry in allEntries {
+                var ok = true
+                for token in tokens {
+                    if !entry.foldedHaystack.contains(token) {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    matched.append((entry.sourceID, entry.work))
+                    if matched.count >= limit { break }
+                }
+            }
+            return (built, matched)
+        }.value
+
+        for item in builtAndFiltered.built {
+            searchIndexCache[item.key] = (item.sig, item.entries)
+        }
+        return builtAndFiltered.hits
     }
 
     func liveSearchableSources(scopeSourceIDs: Set<String>? = nil) -> [SourceManifest] {
@@ -1700,10 +1910,7 @@ final class AppModel {
         } else {
             resolvedModel = instance.effectiveTextModel
         }
-        let useResponses = !forSpeech && (
-            (instance.vendor == .openAI && instance.authMode == .oauthPKCE)
-            || (instance.vendor == .xAI && (instance.authMode == .oauthDeviceCode || instance.authMode == .oauthPKCE))
-        )
+        let useResponses = !forSpeech && (instance.vendor == .openAI && instance.authMode == .oauthPKCE)
         return AIGatewayConfig(
             provider: resolvedKind,
             baseURL: instance.baseURL,
@@ -1716,7 +1923,9 @@ final class AppModel {
             azureHeaderMode: instance.azureHeaderMode,
             customUserAgent: instance.customUserAgent,
             useResponsesAPI: useResponses,
-            cloudProjectID: instance.cloudProjectID
+            cloudProjectID: instance.cloudProjectID,
+            chatgptAccountID: instance.oauthAccountID,
+            copilotHeaders: instance.vendor == .githubCopilot
         )
     }
 
@@ -1773,6 +1982,9 @@ final class AppModel {
                     AIProviderSecretVault.save(refreshed.secret, instanceID: targetID)
                     if let idx = self.aiProviders.firstIndex(where: { $0.id == targetID }) {
                         self.aiProviders[idx].tokenExpiresAt = refreshed.expiresAt
+                        if let nextBase = refreshed.resolvedBaseURL, !nextBase.isEmpty {
+                            self.aiProviders[idx].baseURL = nextBase
+                        }
                         self.persistSoon()
                         if self.activeAIProviderID == targetID {
                             self.aiConfig = self.gatewayConfig(for: self.aiProviders[idx], forSpeech: false)
@@ -1812,18 +2024,37 @@ final class AppModel {
         if let data = try? Data(contentsOf: dir.appendingPathComponent("library.json")),
            let blob = try? JSONDecoder().decode(LibraryBlob.self, from: data) {
             if !blob.sources.isEmpty {
+                let sourcesDir = dir.appendingPathComponent("sources", isDirectory: true)
+                let decoder = JSONDecoder()
+                let isSplit = blob.splitSourceCatalogs == true
                 var migratedSources = blob.sources
-                // Keep bundled sample upgraded to v2.7 real playable catalog
+
+                if isSplit {
+                    for idx in migratedSources.indices {
+                        let sid = migratedSources[idx].id.rawValue
+                        let catURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: sid)).json")
+                        if let catData = try? Data(contentsOf: catURL),
+                           let items = try? decoder.decode([CatalogItem].self, from: catData) {
+                            migratedSources[idx].catalog = items
+                            lastPersistedSourceSig[sid] = workCacheSignature(for: migratedSources[idx])
+                        }
+                    }
+                } else {
+                    // Migrate legacy monolithic library.json catalogs cleanly into split per-source files on next save
+                    for idx in migratedSources.indices {
+                        let repaired = MediaFolderGrouper.repairLegacyCatalog(
+                            migratedSources[idx].catalog,
+                            sourceID: migratedSources[idx].id.rawValue
+                        )
+                        migratedSources[idx].catalog = repaired
+                        dirtySourceIDs.insert(migratedSources[idx].id.rawValue)
+                    }
+                }
+
+                // Keep bundled sample upgraded to current playable catalog version
                 if let demoIdx = migratedSources.firstIndex(where: { $0.id.rawValue == "meine.demo" && $0.version != SampleCatalog.currentVersion }) {
                     migratedSources[demoIdx] = SampleCatalog.bundledManifest()
-                }
-                // Automatically repair legacy Google Drive catalogs (pair stray LRC/SRT items + upgrade fast usercontent URLs)
-                for idx in migratedSources.indices {
-                    let repaired = MediaFolderGrouper.repairLegacyCatalog(
-                        migratedSources[idx].catalog,
-                        sourceID: migratedSources[idx].id.rawValue
-                    )
-                    migratedSources[idx].catalog = repaired
+                    dirtySourceIDs.insert("meine.demo")
                 }
                 sources = migratedSources
             }
@@ -2017,8 +2248,26 @@ final class AppModel {
     }
 
     private func makePersistenceSnapshotAndClearDirtyFlags() -> PersistenceSnapshot {
+        // Split heavy per-source catalogs out of library.json so progress/settings saves stay tiny (~15 KB).
+        var stubSources: [SourceManifest] = []
+        stubSources.reserveCapacity(sources.count)
+        var dirtyCatalogs: [String: [CatalogItem]] = [:]
+
+        for src in sources {
+            let sid = src.id.rawValue
+            let sig = workCacheSignature(for: src)
+            if dirtySourceIDs.contains(sid) || lastPersistedSourceSig[sid] != sig {
+                dirtyCatalogs[sid] = src.catalog
+                lastPersistedSourceSig[sid] = sig
+            }
+            var stub = src
+            stub.catalog = []
+            stubSources.append(stub)
+        }
+
         let blob = LibraryBlob(
-            sources: sources,
+            sources: stubSources,
+            splitSourceCatalogs: true,
             progress: Array(progressByKey.values),
             vault: vault,
             publicCollections: publicCollections,
@@ -2094,15 +2343,20 @@ final class AppModel {
         let passwordsSnapshot: [String: PasswordHash]? = passwordsDirty ? passwords : nil
         let pinSnapshot: PasswordHash? = pinDirty ? privateVaultPINHash : nil
         let bookmarksSnapshot: [LocalFolderBookmark]? = bookmarksDirty ? localBookmarks : nil
+        let removedSnapshot = Array(removedSourceIDs)
 
         translatedChaptersDirty = false
         passwordsDirty = false
         pinDirty = false
         bookmarksDirty = false
+        dirtySourceIDs.removeAll()
+        removedSourceIDs.removeAll()
 
         return PersistenceSnapshot(
             dir: dir,
             blob: blob,
+            dirtySourceCatalogs: dirtyCatalogs,
+            removedSourceIDs: removedSnapshot,
             translatedChapters: translatedSnapshot,
             privateCollections: privateSnapshot,
             passwords: passwordsSnapshot,
@@ -2166,7 +2420,19 @@ final class AppModel {
                 }
             }
         } else {
+            let oldIDs = Set(sources.map(\.id.rawValue))
+            let newIDs = Set(payload.sources.map(\.id.rawValue))
+            for removed in oldIDs.subtracting(newIDs) {
+                removedSourceIDs.insert(removed)
+            }
+            workGroupCache.removeAll()
+            itemLookupCache.removeAll()
+            searchIndexCache.removeAll()
+            lastPersistedSourceSig.removeAll()
             sources = payload.sources
+            for src in sources {
+                dirtySourceIDs.insert(src.id.rawValue)
+            }
             progressByKey = Dictionary(uniqueKeysWithValues: payload.progress.map { (progressKey($0.ref), $0) })
             contexts = Dictionary(uniqueKeysWithValues: payload.contexts.map { ($0.storyID, $0) })
             vault = payload.vault ?? []
@@ -2195,6 +2461,8 @@ final class AppModel {
 private struct PersistenceSnapshot: Sendable {
     var dir: URL
     var blob: LibraryBlob
+    var dirtySourceCatalogs: [String: [CatalogItem]]
+    var removedSourceIDs: [String]
     var translatedChapters: [String: String]?
     var privateCollections: [VaultCollection]?
     var passwords: [String: PasswordHash]?
@@ -2207,6 +2475,23 @@ private actor PersistenceActor {
 
     func write(_ snap: PersistenceSnapshot) {
         let encoder = JSONEncoder()
+        let sourcesDir = snap.dir.appendingPathComponent("sources", isDirectory: true)
+
+        // Crash-safe ordering: persist dirty split source catalog files BEFORE updating library.json stub manifest.
+        if !snap.dirtySourceCatalogs.isEmpty || !snap.removedSourceIDs.isEmpty {
+            try? FileManager.default.createDirectory(at: sourcesDir, withIntermediateDirectories: true)
+            for (sourceID, items) in snap.dirtySourceCatalogs {
+                if let catData = try? encoder.encode(items) {
+                    let fileURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: sourceID)).json")
+                    try? catData.write(to: fileURL, options: .atomic)
+                }
+            }
+            for removedID in snap.removedSourceIDs {
+                let fileURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: removedID)).json")
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
+
         if let data = try? encoder.encode(snap.blob) {
             try? data.write(to: snap.dir.appendingPathComponent("library.json"), options: .atomic)
         }
@@ -2233,6 +2518,7 @@ private actor PersistenceActor {
 
 struct LibraryBlob: Codable, Sendable {
     var sources: [SourceManifest]
+    var splitSourceCatalogs: Bool?
     var progress: [ProgressSnapshot]
     var vault: [VaultRecord]
     var publicCollections: [VaultCollection]?

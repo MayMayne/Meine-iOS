@@ -94,7 +94,6 @@ private enum SourceManagerSheet: String, Identifiable {
 struct SourceManagerView: View {
     @Environment(AppModel.self) private var app
     @State private var activeSheet: SourceManagerSheet?
-    @State private var showFolderImporter = false
     @State private var passwordTarget: SourceID?
     @State private var passwordModeUnlock = false
     @State private var passwordDraft = ""
@@ -114,7 +113,16 @@ struct SourceManagerView: View {
                 }
                 Button {
                     activeSheet = nil
-                    showFolderImporter = true
+                    app.isPresentingSystemPicker = true
+                    UIKitFolderPickerPresenter.shared.presentFolderPicker(
+                        onPick: { folderURL in
+                            app.isPresentingSystemPicker = false
+                            app.importLocalFolder(folderURL)
+                        },
+                        onCancel: {
+                            app.isPresentingSystemPicker = false
+                        }
+                    )
                 } label: {
                     Label("Thêm thư mục từ máy", systemImage: "folder.badge.plus")
                 }
@@ -229,20 +237,7 @@ struct SourceManagerView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background {
-            MetallicCanvasBackground(animated: false)
-                .fileImporter(
-                    isPresented: $showFolderImporter,
-                    allowedContentTypes: [.folder]
-                ) { result in
-                    switch result {
-                    case .success(let folderURL):
-                        app.importLocalFolder(folderURL)
-                    case .failure(let error):
-                        app.showError("Không mở được thư mục: \(error.localizedDescription)")
-                    }
-                }
-        }
+        .background(MetallicCanvasBackground(animated: false))
         .navigationTitle("Nguồn")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

@@ -141,6 +141,8 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
     var customUserAgent: String?
     var useResponsesAPI: Bool
     var cloudProjectID: String?
+    var chatgptAccountID: String?
+    var copilotHeaders: Bool
 
     init(
         provider: ProviderKind,
@@ -154,7 +156,9 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         azureHeaderMode: Bool = false,
         customUserAgent: String? = nil,
         useResponsesAPI: Bool = false,
-        cloudProjectID: String? = nil
+        cloudProjectID: String? = nil,
+        chatgptAccountID: String? = nil,
+        copilotHeaders: Bool = false
     ) {
         self.provider = provider
         self.baseURL = baseURL
@@ -168,12 +172,14 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         self.customUserAgent = customUserAgent
         self.useResponsesAPI = useResponsesAPI
         self.cloudProjectID = cloudProjectID
+        self.chatgptAccountID = chatgptAccountID
+        self.copilotHeaders = copilotHeaders
     }
 
     private enum CodingKeys: String, CodingKey {
         case provider, baseURL, model, apiKey, deepLApiKey, ttsVoiceID
         case useBearerAuth, appendV1Suffix, azureHeaderMode, customUserAgent
-        case useResponsesAPI, cloudProjectID
+        case useResponsesAPI, cloudProjectID, chatgptAccountID, copilotHeaders
     }
 
     init(from decoder: Decoder) throws {
@@ -190,6 +196,8 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         customUserAgent = try c.decodeIfPresent(String.self, forKey: .customUserAgent)
         useResponsesAPI = try c.decodeIfPresent(Bool.self, forKey: .useResponsesAPI) ?? false
         cloudProjectID = try c.decodeIfPresent(String.self, forKey: .cloudProjectID)
+        chatgptAccountID = try c.decodeIfPresent(String.self, forKey: .chatgptAccountID)
+        copilotHeaders = try c.decodeIfPresent(Bool.self, forKey: .copilotHeaders) ?? false
     }
 
     static let empty = AIGatewayConfig(
@@ -628,6 +636,7 @@ actor AIGatewayClient {
             if !cfg.apiKey.isEmpty {
                 if cfg.useBearerAuth {
                     request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+                    request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
                 } else {
                     request.setValue(cfg.apiKey, forHTTPHeaderField: "x-api-key")
                 }
@@ -648,8 +657,18 @@ actor AIGatewayClient {
                     request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
                 }
             }
+            if cfg.copilotHeaders || (url.host ?? "").lowercased().contains("githubcopilot.com") {
+                request.setValue("vscode/1.99.0", forHTTPHeaderField: "Editor-Version")
+                request.setValue("copilot-chat/0.26.7", forHTTPHeaderField: "Editor-Plugin-Version")
+                request.setValue("vscode-chat", forHTTPHeaderField: "Copilot-Integration-Id")
+                request.setValue("GitHubCopilotChat/0.26.7", forHTTPHeaderField: "User-Agent")
+            }
             if cfg.useResponsesAPI {
                 request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                if let acct = cfg.chatgptAccountID?.trimmingCharacters(in: .whitespacesAndNewlines), !acct.isEmpty {
+                    request.setValue(acct, forHTTPHeaderField: "ChatGPT-Account-Id")
+                    request.setValue("responses=experimental", forHTTPHeaderField: "OpenAI-Beta")
+                }
                 payload = AIRequestBuilder.responsesBody(
                     segments: segments,
                     context: context,
@@ -972,7 +991,11 @@ actor AIGatewayClient {
             }
         default:
             if cfg.useResponsesAPI {
-                if !path.hasSuffix("/responses") {
+                if (components.host ?? "").lowercased().contains("chatgpt.com") {
+                    if !path.hasSuffix("/responses") {
+                        path = path.isEmpty ? "/backend-api/codex/responses" : (path + "/responses")
+                    }
+                } else if !path.hasSuffix("/responses") {
                     if cfg.appendV1Suffix && !path.hasSuffix("/v1") {
                         path += "/v1/responses"
                     } else {
@@ -1240,12 +1263,5 @@ enum BackgroundTranslateScheduler {
         } else {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: taskIdentifier)
         }
-    }
-}
-
-private extension JSONValue {
-    subscript(index: Int) -> JSONValue? {
-        if case .array(let values) = self, values.indices.contains(index) { return values[index] }
-        return nil
     }
 }

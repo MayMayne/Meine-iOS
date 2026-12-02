@@ -3095,8 +3095,8 @@ final class MeineLogicTests: XCTestCase {
 
     @MainActor
     func testV40AppUIStyleTemplatesAndSemanticTokens() throws {
-        // 1) All 6 iconic full-app UI paradigms + safe fallback & legacy softNordic -> minimalInk decode migration
-        XCTAssertEqual(AppUIStyleTemplate.allCases.count, 6)
+        // 1) All 10 iconic full-app UI paradigms + safe fallback & legacy softNordic -> minimalInk decode migration
+        XCTAssertEqual(AppUIStyleTemplate.allCases.count, 10)
         let fallback = try JSONDecoder().decode(AppUIStyleTemplate.self, from: Data(#""futureTemplate""#.utf8))
         XCTAssertEqual(fallback, .liquidGlass)
         let migrated = try JSONDecoder().decode(AppUIStyleTemplate.self, from: Data(#""softNordic""#.utf8))
@@ -3387,12 +3387,15 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(oidc?.tokenEndpoint, "https://auth.x.ai/oauth2/token")
         XCTAssertEqual(oidc?.deviceAuthorizationEndpoint, "https://auth.x.ai/oauth2/device/code")
 
-        // 5) Vendor metadata, Antigravity support & backward-compatible AIProviderInstance decode
+        // 5) Vendor metadata: direct OAuth (xAI, OpenAI, Claude, GitHub Copilot, OpenRouter) — zero OpenRouter hijacking!
         XCTAssertTrue(AIProviderVendor.openAI.supportsZeroConfigOAuth)
+        XCTAssertTrue(AIProviderVendor.xAI.supportsZeroConfigOAuth)
+        XCTAssertTrue(AIProviderVendor.anthropic.supportsZeroConfigOAuth)
+        XCTAssertTrue(AIProviderVendor.githubCopilot.supportsZeroConfigOAuth)
         XCTAssertTrue(AIProviderVendor.openRouter.supportsZeroConfigOAuth)
-        XCTAssertTrue(AIProviderVendor.anthropic.suggestsOpenRouterOAuthBridge)
-        XCTAssertTrue(AIProviderVendor.xAI.suggestsOpenRouterOAuthBridge)
-        XCTAssertTrue(AIProviderVendor.antigravity.suggestsOpenRouterOAuthBridge)
+        XCTAssertFalse(AIProviderVendor.anthropic.suggestsOpenRouterOAuthBridge)
+        XCTAssertFalse(AIProviderVendor.xAI.suggestsOpenRouterOAuthBridge)
+        XCTAssertFalse(AIProviderVendor.antigravity.suggestsOpenRouterOAuthBridge)
         XCTAssertEqual(AIProviderVendor.antigravity.gatewayKind, .antigravity)
 
         let chatGPTInstance = AIProviderInstance(vendor: .openAI)
@@ -3622,6 +3625,147 @@ final class MeineLogicTests: XCTestCase {
         let roundTrip = try JSONDecoder().decode(LocalFolderBookmark.self, from: JSONEncoder().encode(modern))
         XCTAssertEqual(roundTrip.sourceIDRaw, "local-folder-abc")
         XCTAssertEqual(roundTrip.name, "Phim")
+    }
+
+    func testV51DirectProviderOAuthURLsLoopbackCORSAndChatGPTAccountID() throws {
+        // 1) Direct xAI (Grok) OAuth URL + Hex PKCE pair
+        let hexPair = PKCEHelper.generateHexPair()
+        XCTAssertEqual(hexPair.verifier.count, 64)
+        XCTAssertFalse(hexPair.challenge.contains("+"))
+        XCTAssertFalse(hexPair.challenge.contains("/"))
+        XCTAssertFalse(hexPair.challenge.contains("="))
+
+        let xaiURL = try XCTUnwrap(AIProviderOAuthSession.buildXAIAuthorizeURL(
+            state: "st_xai_1",
+            nonce: "nn_xai_1",
+            codeChallenge: hexPair.challenge
+        ))
+        let xaiComps = try XCTUnwrap(URLComponents(url: xaiURL, resolvingAgainstBaseURL: false))
+        let xaiQ = Dictionary(uniqueKeysWithValues: (xaiComps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(xaiComps.host, "auth.x.ai")
+        XCTAssertEqual(xaiQ["client_id"], AIProviderOAuthSession.xaiClientID)
+        XCTAssertEqual(xaiQ["redirect_uri"], "http://127.0.0.1:56121/callback")
+        XCTAssertEqual(xaiQ["code_challenge_method"], "S256")
+        XCTAssertEqual(xaiQ["plan"], "generic")
+
+        // 2) Direct OpenAI Codex OAuth URL
+        let codexURL = try XCTUnwrap(AIProviderOAuthSession.buildCodexAuthorizeURL(
+            state: "st_codex_1",
+            codeChallenge: hexPair.challenge
+        ))
+        let codexComps = try XCTUnwrap(URLComponents(url: codexURL, resolvingAgainstBaseURL: false))
+        let codexQ = Dictionary(uniqueKeysWithValues: (codexComps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(codexComps.host, "auth.openai.com")
+        XCTAssertEqual(codexQ["client_id"], AIProviderOAuthSession.codexClientID)
+        XCTAssertEqual(codexQ["redirect_uri"], "http://localhost:1455/auth/callback")
+        XCTAssertEqual(codexQ["codex_cli_simplified_flow"], "true")
+
+        // 3) Direct Anthropic Claude OAuth URL
+        let claudeURL = try XCTUnwrap(AIProviderOAuthSession.buildClaudeAuthorizeURL(
+            state: "st_claude_1",
+            codeChallenge: hexPair.challenge
+        ))
+        let claudeComps = try XCTUnwrap(URLComponents(url: claudeURL, resolvingAgainstBaseURL: false))
+        let claudeQ = Dictionary(uniqueKeysWithValues: (claudeComps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(claudeComps.host, "claude.ai")
+        XCTAssertEqual(claudeQ["client_id"], AIProviderOAuthSession.claudeClientID)
+        XCTAssertEqual(claudeQ["code"], "true")
+        XCTAssertEqual(claudeQ["redirect_uri"], "http://localhost:54545/callback")
+
+        // 4) Direct loopback callback parsing (SFSafariViewController mode)
+        let directReq = "GET /callback?code=xai_code_777&state=st_xai_1 HTTP/1.1\r\nHost: 127.0.0.1:56121\r\n\r\n"
+        let parsedCB = try XCTUnwrap(LocalLoopbackOAuthServer.parseDirectCallback(from: directReq, expectedPath: "/callback"))
+        XCTAssertEqual(parsedCB.code, "xai_code_777")
+        XCTAssertEqual(parsedCB.state, "st_xai_1")
+        XCTAssertNil(LocalLoopbackOAuthServer.parseDirectCallback(from: "GET /favicon.ico HTTP/1.1\r\n\r\n", expectedPath: "/callback"))
+
+        // 5) ChatGPT Account ID JWT extraction & Keychain secret oauthClientSecret round-trip
+        let codexPayload = Data(##"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_meine_987"},"email":"user@meine.app"}"##.utf8)
+        let fakeCodexJWT = "eyJhbGciOiJSUzI1NiJ9.\(PKCEHelper.base64URL(codexPayload)).sig"
+        XCTAssertEqual(OAuthJWTHelper.extractChatGPTAccountID(from: fakeCodexJWT), "acct_meine_987")
+
+        let secret = AIProviderSecret(apiKey: "", accessToken: "tok", refreshToken: "ref", idToken: "", oauthClientSecret: "gocspx-secret-123")
+        let decodedSecret = try JSONDecoder().decode(AIProviderSecret.self, from: JSONEncoder().encode(secret))
+        XCTAssertEqual(decodedSecret.oauthClientSecret, "gocspx-secret-123")
+
+        // 6) Default auth modes match direct OAuth (zero OpenRouter hijack)
+        XCTAssertEqual(AIProviderInstance(vendor: .xAI).authMode, .oauthPKCE)
+        XCTAssertEqual(AIProviderInstance(vendor: .anthropic).authMode, .oauthPKCE)
+        XCTAssertEqual(AIProviderInstance(vendor: .openAI).authMode, .oauthPKCE)
+        XCTAssertEqual(AIProviderInstance(vendor: .githubCopilot).authMode, .oauthDeviceCode)
+        XCTAssertEqual(AIProviderInstance(vendor: .openRouter).authMode, .oauthPKCE)
+    }
+
+    @MainActor
+    func testV51TenIconicUIStylesFastJSONAndZeroCopySourceDecode() throws {
+        // 1) All 10 iconic styles: 4 Light + 6 Dark with unique titles & non-empty SteppedDecoRectangle geometry
+        let lightTemplates = AppUIStyleTemplate.allCases.filter { !$0.forcesDarkCanvas }
+        let darkTemplates = AppUIStyleTemplate.allCases.filter { $0.forcesDarkCanvas }
+        XCTAssertEqual(lightTemplates.count, 4)
+        XCTAssertEqual(darkTemplates.count, 6)
+        XCTAssertEqual(Set(AppUIStyleTemplate.allCases.map(\.title)).count, 10)
+
+        let theme = ThemeStore()
+        for tpl in [AppUIStyleTemplate.frutigerAero, .neoBrutal, .artDeco, .retroCRT] {
+            theme.applyUITemplate(tpl)
+            XCTAssertEqual(theme.uiTemplate, tpl)
+            XCTAssertEqual(theme.isDarkCanvas, tpl.forcesDarkCanvas)
+        }
+        let decoPath = SteppedDecoRectangle(step: 8).path(in: CGRect(x: 0, y: 0, width: 120, height: 60))
+        XCTAssertFalse(decoPath.isEmpty)
+
+        // 2) Zero-throw JSONValue.decodeFast matches structured payloads
+        let sampleJSON = Data(#"{"ok":true,"count":42,"ratio":3.5,"nilVal":null,"nested":{"tags":["a","b"]}}"#.utf8)
+        let fast = try XCTUnwrap(JSONValue.decodeFast(from: sampleJSON))
+        XCTAssertEqual(fast["ok"]?.bool, true)
+        XCTAssertEqual(fast["count"]?.int, 42)
+        XCTAssertEqual(fast["nested"]?["tags"]?[1]?.string, "b")
+
+        // 3) Zero-copy SourceImporter.decode(data:) decodes UTF-8 JSON manifest directly
+        let manifestJSON = Data(#"{"id":"v51.fast","name":"Fast Source","version":"1.0","catalog":[{"id":"m1","title":"Song One","subtitle":"Artist","kind":"music","symbol":"music.note"}]}"#.utf8)
+        let decoded = try SourceImporter.decode(data: manifestJSON)
+        XCTAssertEqual(decoded.id.rawValue, "v51.fast")
+        XCTAssertEqual(decoded.catalog.count, 1)
+        XCTAssertEqual(decoded.catalog.first?.title, "Song One")
+    }
+
+    @MainActor
+    func testV51LocalFolderScannerICloudPlaceholderAndO1SearchDownloads() async throws {
+        // 1) LocalFolderScanner recognizes real media + .icloud placeholders, pairs .lrc + cover.jpg, and skips .csv/.log
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-v51-scan-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        try Data([0xFF, 0xFB, 0x90, 0x00]).write(to: tmpDir.appendingPathComponent("01 - Midnight Rain.mp3"))
+        try Data("[00:01.00]Hello".utf8).write(to: tmpDir.appendingPathComponent("01 - Midnight Rain.lrc"))
+        try Data([0xFF, 0xD8, 0xFF, 0xE0]).write(to: tmpDir.appendingPathComponent("cover.jpg"))
+        try Data("bplist".utf8).write(to: tmpDir.appendingPathComponent(".02 - Cloud Song.flac.icloud"))
+        try Data("col1,col2\n1,2".utf8).write(to: tmpDir.appendingPathComponent("notes.csv"))
+        try Data("debug log".utf8).write(to: tmpDir.appendingPathComponent("trace.log"))
+
+        let manifest = LocalFolderScanner.scanFolder(tmpDir)
+        XCTAssertEqual(manifest.catalog.count, 2, "Should find local mp3 + evicted iCloud flac, ignoring csv/log")
+        let mp3 = manifest.catalog.first(where: { $0.title.contains("Midnight Rain") })
+        XCTAssertNotNil(mp3)
+        XCTAssertNotNil(mp3?.lyricsURL, "FolderSidecarIndex should pair matching .lrc sidecar")
+        XCTAssertNotNil(mp3?.coverURL, "FolderSidecarIndex should pair folder cover.jpg")
+        let icloudTrack = manifest.catalog.first(where: { $0.title.contains("Cloud Song") })
+        XCTAssertNotNil(icloudTrack, "Must recognize evicted .name.flac.icloud placeholder")
+        XCTAssertEqual(icloudTrack?.badge, "FLAC")
+        XCTAssertFalse(manifest.hasDynamicUpstream, "Local folder manifest must NOT trigger remote upstream hydration")
+
+        // 2) O(1) OfflineDownloadManager & fastSearchWorks + auto-dismiss showError
+        let app = AppModel()
+        app.importManifest(manifest)
+        let hits = await app.fastSearchWorks(query: "midnight", scopeSourceIDs: Set([manifest.id.rawValue]))
+        XCTAssertEqual(hits.count, 1)
+        XCTAssertEqual(hits.first?.1.title, mp3?.title)
+
+        XCTAssertEqual(app.downloads.status(sourceID: manifest.id, itemID: "missing-id"), .idle)
+        XCTAssertFalse(app.downloads.isDownloaded(sourceID: manifest.id, itemID: "missing-id"))
+
+        app.showError("Lỗi thử nghiệm tự tắt", duration: 2.0)
+        XCTAssertEqual(app.persistentErrorBanner, "Lỗi thử nghiệm tự tắt")
     }
 }
 

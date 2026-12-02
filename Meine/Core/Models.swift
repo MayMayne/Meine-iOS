@@ -364,11 +364,14 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         case duration, artist, album, seriesID, seriesTitle, season, episode, episodeTotal, detailURL
     }
 
+    private static let fallbackSlugRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"[^a-z0-9]+"#)
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
 
         func decodeFlexibleString(_ keys: [CodingKeys]) -> String? {
             for k in keys {
+                guard c.contains(k) else { continue }
                 if let s = try? c.decodeIfPresent(String.self, forKey: k), !s.isEmpty { return s }
                 if let i = try? c.decodeIfPresent(Int.self, forKey: k) { return String(i) }
                 if let d = try? c.decodeIfPresent(Double.self, forKey: k) { return String(d) }
@@ -377,6 +380,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         }
 
         func decodeFlexibleDouble(_ key: CodingKeys) -> Double? {
+            guard c.contains(key) else { return nil }
             if let d = try? c.decodeIfPresent(Double.self, forKey: key) { return d }
             if let i = try? c.decodeIfPresent(Int.self, forKey: key) { return Double(i) }
             if let s = try? c.decodeIfPresent(String.self, forKey: key) { return Double(s.trimmingCharacters(in: .whitespaces)) }
@@ -384,6 +388,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         }
 
         func decodeFlexibleInt(_ key: CodingKeys) -> Int? {
+            guard c.contains(key) else { return nil }
             if let i = try? c.decodeIfPresent(Int.self, forKey: key) { return i }
             if let d = try? c.decodeIfPresent(Double.self, forKey: key) { return Int(d) }
             if let s = try? c.decodeIfPresent(String.self, forKey: key) { return Int(s.trimmingCharacters(in: .whitespaces)) }
@@ -392,6 +397,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
 
         func decodeStringList(_ keys: [CodingKeys]) -> [String] {
             for k in keys {
+                guard c.contains(k) else { continue }
                 if let arr = try? c.decodeIfPresent([String].self, forKey: k), !arr.isEmpty {
                     return arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 }
@@ -424,19 +430,19 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         genres = decodeStringList([.genres])
         rating = decodeFlexibleDouble(.rating)
         badge = decodeFlexibleString([.badge])
-        tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
-        mirrors = (try? c.decodeIfPresent([String].self, forKey: .mirrors)) ?? []
-        localArchivePath = try? c.decodeIfPresent(String.self, forKey: .localArchivePath)
-        chapters = (try? c.decodeIfPresent([TextChapter].self, forKey: .chapters)) ?? []
-        pageURLs = (try? c.decodeIfPresent([String].self, forKey: .pageURLs)) ?? []
-        lyrics = try? c.decodeIfPresent(String.self, forKey: .lyrics)
-        lyricsURL = try? c.decodeIfPresent(String.self, forKey: .lyricsURL)
-        lyricOptions = (try? c.decodeIfPresent([LyricTrackOption].self, forKey: .lyricOptions)) ?? []
-        subtitles = try? c.decodeIfPresent(String.self, forKey: .subtitles)
-        subtitleURL = try? c.decodeIfPresent(String.self, forKey: .subtitleURL)
+        tags = c.contains(.tags) ? ((try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []) : []
+        mirrors = c.contains(.mirrors) ? ((try? c.decodeIfPresent([String].self, forKey: .mirrors)) ?? []) : []
+        localArchivePath = c.contains(.localArchivePath) ? (try? c.decodeIfPresent(String.self, forKey: .localArchivePath)) : nil
+        chapters = c.contains(.chapters) ? ((try? c.decodeIfPresent([TextChapter].self, forKey: .chapters)) ?? []) : []
+        pageURLs = c.contains(.pageURLs) ? ((try? c.decodeIfPresent([String].self, forKey: .pageURLs)) ?? []) : []
+        lyrics = c.contains(.lyrics) ? (try? c.decodeIfPresent(String.self, forKey: .lyrics)) : nil
+        lyricsURL = c.contains(.lyricsURL) ? (try? c.decodeIfPresent(String.self, forKey: .lyricsURL)) : nil
+        lyricOptions = c.contains(.lyricOptions) ? ((try? c.decodeIfPresent([LyricTrackOption].self, forKey: .lyricOptions)) ?? []) : []
+        subtitles = c.contains(.subtitles) ? (try? c.decodeIfPresent(String.self, forKey: .subtitles)) : nil
+        subtitleURL = c.contains(.subtitleURL) ? (try? c.decodeIfPresent(String.self, forKey: .subtitleURL)) : nil
         duration = decodeFlexibleDouble(.duration)
-        artist = try? c.decodeIfPresent(String.self, forKey: .artist)
-        album = try? c.decodeIfPresent(String.self, forKey: .album)
+        artist = c.contains(.artist) ? (try? c.decodeIfPresent(String.self, forKey: .artist)) : nil
+        album = c.contains(.album) ? (try? c.decodeIfPresent(String.self, forKey: .album)) : nil
         seriesID = decodeFlexibleString([.seriesID])
         seriesTitle = decodeFlexibleString([.seriesTitle])
         season = decodeFlexibleInt(.season)
@@ -444,7 +450,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         episodeTotal = decodeFlexibleInt(.episodeTotal)
         detailURL = decodeFlexibleString([.detailURL])
 
-        if let explicitKind = try? c.decodeIfPresent(MediaKind.self, forKey: .kind) {
+        if c.contains(.kind), let explicitKind = try? c.decodeIfPresent(MediaKind.self, forKey: .kind) {
             kind = explicitKind
         } else if let rawType = decodeFlexibleString([.type]), let parsed = MediaKind.parseFlexible(rawType) {
             kind = parsed
@@ -461,7 +467,13 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         if let rawID, !rawID.isEmpty {
             id = rawID
         } else {
-            let slug = decodedTitle.lowercased().replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+            let lower = decodedTitle.lowercased()
+            let slug: String
+            if let rx = Self.fallbackSlugRegex {
+                slug = rx.stringByReplacingMatches(in: lower, range: NSRange(location: 0, length: (lower as NSString).length), withTemplate: "-")
+            } else {
+                slug = lower
+            }
             var h: UInt64 = 14695981039346656037
             for b in (decodedTitle + "|" + (streamURL ?? "")).utf8 {
                 h ^= UInt64(b)

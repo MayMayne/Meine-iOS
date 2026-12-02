@@ -223,7 +223,9 @@ struct AudioPlayerView: View {
                                         .lineLimit(2)
                                     Spacer()
                                     Button {
-                                        self.lyricTranslationError = nil
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            self.lyricTranslationError = nil
+                                        }
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .foregroundStyle(stageSecondaryInk)
@@ -238,6 +240,13 @@ struct AudioPlayerView: View {
                                 .padding(.vertical, 2)
                                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .padding(.bottom, 6)
+                                .task(id: lyricTranslationError) {
+                                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    withAnimation(.easeOut(duration: 0.22)) {
+                                        self.lyricTranslationError = nil
+                                    }
+                                }
                             }
 
                             if effectStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
@@ -3152,10 +3161,6 @@ struct AudioPlayerView: View {
                         .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(13, scaledSize * 0.72), fallbackDesign: .default).weight(isActive ? .semibold : .regular))
                         .foregroundStyle(isActive ? lyricHighlightAccent : stageSecondaryInk.opacity(0.84))
                         .fixedSize(horizontal: false, vertical: true)
-                } else if isActive && lyricsFull && !fullScreenFlow {
-                    Text("Chạm \"Dịch AI\" bên dưới để hiện song ngữ \(app.lyricTranslationLanguage.title)")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(stageSecondaryInk.opacity(0.72))
                 }
             }
             .multilineTextAlignment(.leading)
@@ -3525,7 +3530,12 @@ struct AudioPlayerView: View {
     private var transport: some View {
         let orbShape = app.theme.uiTemplate.playOrbShape()
         let pillShape = app.theme.uiTemplate.pillShape()
-        let needsAccentRim = app.theme.uiTemplate == .cyberpunk || app.theme.uiTemplate == .y3kChrome || app.theme.uiTemplate == .hiFiStudio
+        let needsAccentRim = app.theme.uiTemplate == .cyberpunk
+            || app.theme.uiTemplate == .y3kChrome
+            || app.theme.uiTemplate == .hiFiStudio
+            || app.theme.uiTemplate == .artDeco
+            || app.theme.uiTemplate == .retroCRT
+            || app.theme.uiTemplate == .neoBrutal
 
         return VStack(spacing: 6) {
             if let left = sleepLeftText {

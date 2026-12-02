@@ -99,7 +99,11 @@ enum SourcePasswordHasher {
 enum StableHash {
     /// Deterministic SHA-256 hex digest (safe for persistent disk cache filenames across launches, unlike Swift's per-process randomized `String.hashValue`).
     static func sha256Hex(of input: String) -> String {
-        let digest = SHA256.hash(data: Data(input.utf8))
+        sha256Hex(of: Data(input.utf8))
+    }
+
+    static func sha256Hex(of data: Data) -> String {
+        let digest = SHA256.hash(data: data)
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 }

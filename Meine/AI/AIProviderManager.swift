@@ -162,25 +162,18 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var isTTSOnly: Bool { gatewayKind.isTTSOnly }
 
-    /// Providers whose official public OAuth flow requires zero manual Client ID setup by the user.
+    /// Providers with built-in direct OAuth 2.0 PKCE / Device Flow requiring zero manual Client ID setup.
     var supportsZeroConfigOAuth: Bool {
         switch self {
-        case .openAI, .openRouter, .githubCopilot:
+        case .openAI, .xAI, .anthropic, .githubCopilot, .openRouter:
             return true
         default:
             return false
         }
     }
 
-    /// Providers whose direct OAuth app requires a developer-registered Client ID — offer OpenRouter 1-tap OAuth bridge alongside direct OAuth.
-    var suggestsOpenRouterOAuthBridge: Bool {
-        switch self {
-        case .anthropic, .xAI, .antigravity, .gemini:
-            return true
-        default:
-            return false
-        }
-    }
+    /// Direct OAuth is used for every provider; never hijacks users into OpenRouter.
+    var suggestsOpenRouterOAuthBridge: Bool { false }
 
     var defaultBaseURL: String {
         switch self {
@@ -210,7 +203,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
     var builtInModels: [String] {
         switch self {
         case .openAI:
-            return ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "o4-mini", "gpt-4o-mini-tts", "tts-1", "tts-1-hd"]
+            return ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "o4-mini", "gpt-5-mini", "gpt-4o-mini-tts", "tts-1", "tts-1-hd"]
         case .anthropic:
             return ["claude-sonnet-4-20250514", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"]
         case .gemini:
@@ -226,7 +219,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .groq:
             return ["llama-3.3-70b-versatile", "qwen-qwq-32b", "deepseek-r1-distill-llama-70b", "playai-tts"]
         case .xAI:
-            return ["grok-4.6", "grok-3-mini", "grok-3", "grok-tts"]
+            return ["grok-3-mini", "grok-3", "grok-4", "grok-tts"]
         case .kimiCode:
             return ["moonshot-v1-8k", "kimi-k2-0711-preview"]
         case .githubCopilot:
@@ -250,14 +243,14 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var supportedAuthModes: [AIAuthMode] {
         switch self {
-        case .openAI, .openRouter:
+        case .openAI, .openRouter, .anthropic:
             return [.oauthPKCE, .apiKey, .manualBearer]
+        case .xAI:
+            return [.oauthPKCE, .oauthDeviceCode, .apiKey, .manualBearer]
         case .antigravity:
             return [.oauthPKCE, .manualBearer, .apiKey]
-        case .xAI:
-            return [.oauthDeviceCode, .oauthPKCE, .apiKey, .manualBearer]
-        case .anthropic, .gemini:
-            return [.oauthPKCE, .apiKey, .manualBearer]
+        case .gemini:
+            return [.apiKey, .oauthPKCE, .manualBearer]
         case .kimiCode, .githubCopilot:
             return [.oauthDeviceCode, .apiKey, .manualBearer]
         case .ollamaLocal, .localTTS:
@@ -284,11 +277,11 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .openAI:
             return OAuthEndpointPreset(
-                authorizeURL: AIProviderOAuthSession.chatGPTAuthorizeURL,
-                tokenURL: AIProviderOAuthSession.chatGPTTokenURL,
+                authorizeURL: AIProviderOAuthSession.codexAuthorizeURL,
+                tokenURL: AIProviderOAuthSession.codexTokenURL,
                 deviceAuthURL: nil,
-                defaultClientID: "",
-                defaultScope: AIProviderOAuthSession.chatGPTScopes,
+                defaultClientID: AIProviderOAuthSession.codexClientID,
+                defaultScope: AIProviderOAuthSession.codexScopes,
                 isOpenRouterCodeExchange: false
             )
         case .openRouter:
@@ -302,20 +295,20 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
             )
         case .anthropic:
             return OAuthEndpointPreset(
-                authorizeURL: "https://auth.claude.com/oauth/authorize",
-                tokenURL: "https://auth.claude.com/v1/oauth/token",
+                authorizeURL: AIProviderOAuthSession.claudeAuthorizeURL,
+                tokenURL: AIProviderOAuthSession.claudeTokenURL,
                 deviceAuthURL: nil,
-                defaultClientID: "",
-                defaultScope: "user:profile user:inference",
+                defaultClientID: AIProviderOAuthSession.claudeClientID,
+                defaultScope: AIProviderOAuthSession.claudeScopes,
                 isOpenRouterCodeExchange: false
             )
         case .xAI:
             return OAuthEndpointPreset(
-                authorizeURL: "https://auth.x.ai/oauth2/authorize",
-                tokenURL: "https://auth.x.ai/oauth2/token",
+                authorizeURL: AIProviderOAuthSession.xaiAuthorizeURL,
+                tokenURL: AIProviderOAuthSession.xaiTokenURL,
                 deviceAuthURL: "https://auth.x.ai/oauth2/device/code",
-                defaultClientID: "",
-                defaultScope: "openid profile email offline_access",
+                defaultClientID: AIProviderOAuthSession.xaiClientID,
+                defaultScope: AIProviderOAuthSession.xaiScopes,
                 isOpenRouterCodeExchange: false
             )
         case .antigravity:
@@ -390,14 +383,14 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var webLoginButtonTitle: String {
         switch self {
-        case .openAI: return "Đăng nhập ChatGPT"
-        case .openRouter: return "Đăng nhập OpenRouter"
-        case .anthropic: return "Đăng nhập Claude"
-        case .xAI: return "Đăng nhập Grok (xAI)"
-        case .antigravity: return "Đăng nhập Antigravity"
-        case .githubCopilot: return "Đăng nhập GitHub"
-        case .gemini: return "Đăng nhập Google AI Studio"
-        default: return "Đăng nhập trên Web / App"
+        case .openAI: return "Đăng nhập với OpenAI (ChatGPT)"
+        case .openRouter: return "Đăng nhập với OpenRouter"
+        case .anthropic: return "Đăng nhập với Claude"
+        case .xAI: return "Đăng nhập với xAI (Grok)"
+        case .antigravity: return "Đăng nhập Google OAuth"
+        case .githubCopilot: return "Đăng nhập với GitHub Copilot"
+        case .gemini: return "Mở Google AI Studio"
+        default: return "Đăng nhập OAuth"
         }
     }
 
@@ -405,21 +398,19 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
     var oauthHonestNote: String? {
         switch self {
         case .openAI:
-            return "Đăng nhập 1 chạm trực tiếp bằng tài khoản ChatGPT, tự làm mới phiên."
-        case .openRouter:
-            return "Đăng nhập 1 chạm tự động nhận khóa, dùng được cả Claude, Grok và Gemini."
-        case .anthropic:
-            return "Hỗ trợ đăng nhập Claude khi có Client ID riêng, hoặc dùng OAuth 1 chạm qua OpenRouter."
+            return "Đăng nhập OAuth trực tiếp bằng tài khoản ChatGPT (PKCE loopback) hoặc nhập OpenAI API Key thủ công."
         case .xAI:
-            return "Hỗ trợ đăng nhập Grok khi có Client ID riêng, hoặc dùng OAuth 1 chạm qua OpenRouter."
-        case .antigravity:
-            return "Đăng nhập Google với Client ID riêng, hoặc dùng OAuth 1 chạm qua OpenRouter."
-        case .gemini:
-            return "Dùng Google Client ID riêng hoặc mở AI Studio — sao chép Key rồi quay lại, Meine tự lưu."
+            return "Đăng nhập OAuth trực tiếp trên accounts.x.ai (SuperGrok / X Premium) hoặc nhập xAI API Key."
+        case .anthropic:
+            return "Đăng nhập OAuth trực tiếp trên claude.ai (PKCE loopback) hoặc dùng Anthropic API Key."
+        case .openRouter:
+            return "Đăng nhập OAuth trực tiếp với OpenRouter (PKCE)."
+        case .antigravity, .gemini:
+            return "Google hạn chế OAuth bên thứ 3 không có Client Secret. Nhập Google Cloud OAuth Client ID + Secret bên dưới hoặc dùng Gemini API Key từ AI Studio."
         case .githubCopilot:
-            return "Tự chép mã thiết bị và mở trang xác thực GitHub."
+            return "Đăng nhập thiết bị trực tiếp với GitHub và tự đổi phiên Copilot."
         case .kimiCode:
-            return "Tự chép mã thiết bị và mở trang xác thực Kimi."
+            return "Đăng nhập thiết bị với Kimi hoặc dùng Moonshot API Key."
         default:
             return nil
         }
@@ -448,6 +439,7 @@ struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
     var oauthScope: String
     var oauthIssuedClientID: String?
     var oauthHostID: String?
+    var oauthAccountID: String?
     var cloudProjectID: String?
     var oauthGrantedScopes: [String]?
     var accountLabel: String?
@@ -459,7 +451,7 @@ struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
         case selectedModel, selectedSpeechModel, discoveredModels, customModels
         case azureHeaderMode, customUserAgent, ttsVoiceID
         case oauthAuthorizeURL, oauthTokenURL, oauthDeviceURL, oauthClientID, oauthScope
-        case oauthIssuedClientID, oauthHostID, cloudProjectID, oauthGrantedScopes
+        case oauthIssuedClientID, oauthHostID, oauthAccountID, cloudProjectID, oauthGrantedScopes
         case accountLabel, tokenExpiresAt, createdAt
     }
 
@@ -485,6 +477,7 @@ struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
         oauthScope: String? = nil,
         oauthIssuedClientID: String? = nil,
         oauthHostID: String? = nil,
+        oauthAccountID: String? = nil,
         cloudProjectID: String? = nil,
         oauthGrantedScopes: [String]? = nil,
         accountLabel: String? = nil,
@@ -517,6 +510,7 @@ struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
         self.oauthScope = oauthScope ?? preset?.defaultScope ?? ""
         self.oauthIssuedClientID = oauthIssuedClientID
         self.oauthHostID = oauthHostID
+        self.oauthAccountID = oauthAccountID
         self.cloudProjectID = cloudProjectID
         self.oauthGrantedScopes = oauthGrantedScopes
         self.accountLabel = accountLabel
@@ -542,13 +536,18 @@ struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
         self.azureHeaderMode = try c.decodeIfPresent(Bool.self, forKey: .azureHeaderMode) ?? false
         self.customUserAgent = try c.decodeIfPresent(String.self, forKey: .customUserAgent)
         self.ttsVoiceID = try c.decodeIfPresent(String.self, forKey: .ttsVoiceID) ?? (AIVoicePreset.presets(for: vendor).first?.id ?? "alloy")
-        self.oauthAuthorizeURL = try c.decodeIfPresent(String.self, forKey: .oauthAuthorizeURL) ?? preset?.authorizeURL ?? ""
-        self.oauthTokenURL = try c.decodeIfPresent(String.self, forKey: .oauthTokenURL) ?? preset?.tokenURL ?? ""
+        let decodedAuthURL = try c.decodeIfPresent(String.self, forKey: .oauthAuthorizeURL) ?? ""
+        let decodedTokenURL = try c.decodeIfPresent(String.self, forKey: .oauthTokenURL) ?? ""
+        let decodedClientID = try c.decodeIfPresent(String.self, forKey: .oauthClientID) ?? ""
+        let decodedScope = try c.decodeIfPresent(String.self, forKey: .oauthScope) ?? ""
+        self.oauthAuthorizeURL = decodedAuthURL.isEmpty ? (preset?.authorizeURL ?? "") : decodedAuthURL
+        self.oauthTokenURL = decodedTokenURL.isEmpty ? (preset?.tokenURL ?? "") : decodedTokenURL
         self.oauthDeviceURL = try c.decodeIfPresent(String.self, forKey: .oauthDeviceURL) ?? preset?.deviceAuthURL ?? ""
-        self.oauthClientID = try c.decodeIfPresent(String.self, forKey: .oauthClientID) ?? preset?.defaultClientID ?? ""
-        self.oauthScope = try c.decodeIfPresent(String.self, forKey: .oauthScope) ?? preset?.defaultScope ?? ""
+        self.oauthClientID = decodedClientID.isEmpty ? (preset?.defaultClientID ?? "") : decodedClientID
+        self.oauthScope = decodedScope.isEmpty ? (preset?.defaultScope ?? "") : decodedScope
         self.oauthIssuedClientID = try c.decodeIfPresent(String.self, forKey: .oauthIssuedClientID)
         self.oauthHostID = try c.decodeIfPresent(String.self, forKey: .oauthHostID)
+        self.oauthAccountID = try c.decodeIfPresent(String.self, forKey: .oauthAccountID)
         self.cloudProjectID = try c.decodeIfPresent(String.self, forKey: .cloudProjectID)
         self.oauthGrantedScopes = try c.decodeIfPresent([String].self, forKey: .oauthGrantedScopes)
         self.accountLabel = try c.decodeIfPresent(String.self, forKey: .accountLabel)
@@ -597,7 +596,7 @@ struct AIProviderInstance: Identifiable, Codable, Hashable, Sendable {
         let client = oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
         switch authMode {
         case .oauthPKCE:
-            return vendor == .openAI || vendor == .openRouter || (!oauthAuthorizeURL.isEmpty && !client.isEmpty)
+            return vendor == .openAI || vendor == .xAI || vendor == .anthropic || vendor == .openRouter || (!oauthAuthorizeURL.isEmpty && !client.isEmpty)
         case .oauthDeviceCode:
             return !oauthDeviceURL.isEmpty && !client.isEmpty
         default:
@@ -660,16 +659,24 @@ struct AIProviderSecret: Codable, Equatable, Sendable {
     var accessToken: String
     var refreshToken: String
     var idToken: String
+    var oauthClientSecret: String
 
-    init(apiKey: String = "", accessToken: String = "", refreshToken: String = "", idToken: String = "") {
+    init(
+        apiKey: String = "",
+        accessToken: String = "",
+        refreshToken: String = "",
+        idToken: String = "",
+        oauthClientSecret: String = ""
+    ) {
         self.apiKey = apiKey
         self.accessToken = accessToken
         self.refreshToken = refreshToken
         self.idToken = idToken
+        self.oauthClientSecret = oauthClientSecret
     }
 
     private enum CodingKeys: String, CodingKey {
-        case apiKey, accessToken, refreshToken, idToken
+        case apiKey, accessToken, refreshToken, idToken, oauthClientSecret
     }
 
     init(from decoder: Decoder) throws {
@@ -678,6 +685,7 @@ struct AIProviderSecret: Codable, Equatable, Sendable {
         accessToken = try c.decodeIfPresent(String.self, forKey: .accessToken) ?? ""
         refreshToken = try c.decodeIfPresent(String.self, forKey: .refreshToken) ?? ""
         idToken = try c.decodeIfPresent(String.self, forKey: .idToken) ?? ""
+        oauthClientSecret = try c.decodeIfPresent(String.self, forKey: .oauthClientSecret) ?? ""
     }
 
     func effectiveCredential(for authMode: AIAuthMode) -> String {
@@ -744,6 +752,15 @@ enum PKCEHelper {
         return (verifier, challenge)
     }
 
+    /// 64-char hex PKCE verifier + base64url(SHA256) challenge (required by xAI auth.x.ai).
+    static func generateHexPair() -> (verifier: String, challenge: String) {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let verifier = bytes.map { String(format: "%02x", $0) }.joined()
+        let challenge = s256Challenge(for: verifier)
+        return (verifier, challenge)
+    }
+
     static func s256Challenge(for verifier: String) -> String {
         let digest = SHA256.hash(data: Data(verifier.utf8))
         return base64URL(Data(digest))
@@ -781,6 +798,19 @@ enum OAuthJWTHelper {
         if let email = payload["email"] as? String, !email.isEmpty { return email }
         if let name = payload["name"] as? String, !name.isEmpty { return name }
         if let preferred = payload["preferred_username"] as? String, !preferred.isEmpty { return preferred }
+        if let profile = payload["https://api.openai.com/profile"] as? [String: Any],
+           let email = profile["email"] as? String, !email.isEmpty {
+            return email
+        }
+        return nil
+    }
+
+    static func extractChatGPTAccountID(from jwt: String) -> String? {
+        guard let payload = decodePayload(from: jwt) else { return nil }
+        if let auth = payload["https://api.openai.com/auth"] as? [String: Any],
+           let acct = auth["chatgpt_account_id"] as? String, !acct.isEmpty {
+            return acct
+        }
         return nil
     }
 }
@@ -818,21 +848,39 @@ enum OIDCDiscoveryClient {
     }
 }
 
-/// Lightweight in-process `127.0.0.1` loopback HTTP listener (`Network.NWListener`) that captures
-/// OAuth loopback redirects (`http://127.0.0.1:<port>/auth/callback`) inside iOS and immediately
-/// bounces them via `HTTP 302 -> meine://oauth/callback?<query>` so `ASWebAuthenticationSession`
-/// dismisses automatically with zero copy-paste!
+struct LoopbackOAuthCallback: Equatable, Sendable {
+    var code: String?
+    var state: String?
+    var clientID: String?
+    var error: String?
+    var errorDescription: String?
+}
+
+/// Lightweight in-process `127.0.0.1` loopback HTTP listener (`Network.NWListener`) supporting:
+/// 1) Direct RFC 8252 capture for `SFSafariViewController` (`waitForCallback` + CORS `OPTIONS` preflight for `accounts.x.ai`/`auth.x.ai`),
+/// 2) Legacy `HTTP 302 -> meine://oauth/callback` bridge for `ASWebAuthenticationSession` (OpenRouter / custom schemes).
 final class LocalLoopbackOAuthServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.meine.oauth.loopback")
     private let lock = NSLock()
     private var listener: NWListener?
     private let expectedPath: String
     private let callbackScheme: String
+    private let directCaptureMode: Bool
+    private let corsAllowedHosts: Set<String>
+    private var callbackContinuation: CheckedContinuation<LoopbackOAuthCallback, Error>?
+    private var bufferedCallback: LoopbackOAuthCallback?
     private(set) var boundPort: UInt16 = 0
 
-    init(expectedPath: String = "/auth/callback", callbackScheme: String = "meine") {
+    init(
+        expectedPath: String = "/auth/callback",
+        callbackScheme: String = "meine",
+        directCaptureMode: Bool = false,
+        corsAllowedHosts: Set<String> = []
+    ) {
         self.expectedPath = expectedPath
         self.callbackScheme = callbackScheme
+        self.directCaptureMode = directCaptureMode
+        self.corsAllowedHosts = corsAllowedHosts
     }
 
     deinit {
@@ -856,11 +904,108 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
         return query.isEmpty ? "\(callbackScheme)://oauth/callback" : "\(callbackScheme)://oauth/callback?\(query)"
     }
 
-    func start(preferredPort: UInt16? = nil) async throws -> UInt16 {
-        if let preferredPort, let port = try? await startOn(port: NWEndpoint.Port(rawValue: preferredPort)) {
-            return port
+    static func parseDirectCallback(from rawHTTPRequest: String, expectedPath: String) -> LoopbackOAuthCallback? {
+        guard let firstLine = rawHTTPRequest.components(separatedBy: "\r\n").first ?? rawHTTPRequest.components(separatedBy: "\n").first else {
+            return nil
+        }
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2, parts[0].uppercased() == "GET" else { return nil }
+        let target = String(parts[1])
+        guard let comps = URLComponents(string: "http://127.0.0.1\(target)") else { return nil }
+        let normalizedTarget = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let normalizedExpected = expectedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard normalizedTarget == normalizedExpected else { return nil }
+        let items = comps.queryItems ?? []
+        return LoopbackOAuthCallback(
+            code: items.first(where: { $0.name == "code" })?.value,
+            state: items.first(where: { $0.name == "state" })?.value,
+            clientID: items.first(where: { $0.name == "client_id" })?.value,
+            error: items.first(where: { $0.name == "error" })?.value,
+            errorDescription: items.first(where: { $0.name == "error_description" })?.value
+        )
+    }
+
+    static func corsOriginHeader(from rawHTTPRequest: String, allowedHosts: Set<String>) -> String? {
+        guard !allowedHosts.isEmpty else { return nil }
+        for line in rawHTTPRequest.components(separatedBy: "\r\n") {
+            let lower = line.lowercased()
+            if lower.hasPrefix("origin:") {
+                let rawOrigin = line.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let originURL = URL(string: rawOrigin),
+                   originURL.scheme?.lowercased() == "https",
+                   let host = originURL.host?.lowercased(),
+                   allowedHosts.contains(host) {
+                    return rawOrigin
+                }
+            }
+        }
+        return nil
+    }
+
+    func start(preferredPort: UInt16? = nil, allowFallbackPort: Bool = true) async throws -> UInt16 {
+        if let preferredPort {
+            do {
+                return try await startOn(port: NWEndpoint.Port(rawValue: preferredPort))
+            } catch {
+                if !allowFallbackPort {
+                    throw AIGatewayError.transport("Cổng OAuth nội bộ (\(preferredPort)) đang bận — vui lòng thử lại sau vài giây.")
+                }
+            }
         }
         return try await startOn(port: .any)
+    }
+
+    func waitForCallback(timeout: TimeInterval = 300) async throws -> LoopbackOAuthCallback {
+        lock.lock()
+        if let already = bufferedCallback {
+            bufferedCallback = nil
+            lock.unlock()
+            return already
+        }
+        lock.unlock()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if let already = bufferedCallback {
+                    bufferedCallback = nil
+                    lock.unlock()
+                    cont.resume(returning: already)
+                    return
+                }
+                callbackContinuation = cont
+                lock.unlock()
+
+                queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    self?.failPendingCallback(with: AIGatewayError.transport("Quá thời gian chờ đăng nhập OAuth. Vui lòng thử lại."))
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.failPendingCallback(with: CancellationError())
+        }
+    }
+
+    func cancelWaiting(reason: String = "Đã hủy phiên đăng nhập OAuth.") {
+        failPendingCallback(with: AIGatewayError.transport(reason))
+    }
+
+    private func deliverCallback(_ result: LoopbackOAuthCallback) {
+        lock.lock()
+        let cont = callbackContinuation
+        callbackContinuation = nil
+        if cont == nil {
+            bufferedCallback = result
+        }
+        lock.unlock()
+        cont?.resume(returning: result)
+    }
+
+    private func failPendingCallback(with error: Error) {
+        lock.lock()
+        let cont = callbackContinuation
+        callbackContinuation = nil
+        lock.unlock()
+        cont?.resume(throwing: error)
     }
 
     private final class OncePortContinuation: @unchecked Sendable {
@@ -886,8 +1031,6 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
         params.requiredInterfaceType = .loopback
         let nwListener = try NWListener(using: params, on: port ?? .any)
 
-        // Retain nwListener strongly before starting so Release (-Osize) ARC cannot
-        // release it while startOn suspends waiting for `.ready`.
         lock.lock()
         let previous = listener
         listener = nwListener
@@ -945,11 +1088,52 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
     private func handle(connection: NWConnection) {
         let expected = expectedPath
         let scheme = callbackScheme
+        let direct = directCaptureMode
+        let allowedCORS = corsAllowedHosts
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
             let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let firstLine = raw.components(separatedBy: "\r\n").first ?? ""
+
+            // Handle CORS OPTIONS preflight (required by accounts.x.ai / auth.x.ai)
+            if firstLine.uppercased().hasPrefix("OPTIONS ") {
+                var headers = "HTTP/1.1 204 No Content\r\n"
+                if let origin = Self.corsOriginHeader(from: raw, allowedHosts: allowedCORS) {
+                    headers += "Access-Control-Allow-Origin: \(origin)\r\n"
+                    headers += "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+                    headers += "Access-Control-Allow-Headers: *\r\n"
+                    headers += "Access-Control-Allow-Private-Network: true\r\n"
+                }
+                headers += "Connection: close\r\nContent-Length: 0\r\n\r\n"
+                connection.send(content: Data(headers.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
             let response: String
-            if let bounce = Self.bridgeRedirectURL(from: raw, expectedPath: expected, callbackScheme: scheme) {
+            if direct, let cb = Self.parseDirectCallback(from: raw, expectedPath: expected) {
+                let ok = cb.code?.isEmpty == false && cb.error == nil
+                let html = """
+                <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+                <style>body{background:#090b10;color:#f4f7fb;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:24px;}
+                .card{background:#141926;border:1px solid rgba(255,255,255,.12);border-radius:20px;padding:28px 24px;max-width:340px;}
+                h2{margin:0 0 8px;font-size:18px;}p{margin:0;opacity:.72;font-size:14px;}</style></head>
+                <body><div class="card"><h2>\(ok ? "Đăng nhập thành công" : "Đăng nhập bị từ chối")</h2>
+                <p>\(ok ? "Đang quay lại ứng dụng Meine…" : "Bạn có thể đóng cửa sổ này và thử lại.")</p></div></body></html>
+                """
+                let bodyData = Data(html.utf8)
+                var extraCORS = ""
+                if let origin = Self.corsOriginHeader(from: raw, allowedHosts: allowedCORS) {
+                    extraCORS = "Access-Control-Allow-Origin: \(origin)\r\n"
+                }
+                response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\(extraCORS)Cache-Control: no-store\r\nConnection: close\r\nContent-Length: \(bodyData.count)\r\n\r\n\(html)"
+                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                    self?.deliverCallback(cb)
+                })
+                return
+            } else if !direct, let bounce = Self.bridgeRedirectURL(from: raw, expectedPath: expected, callbackScheme: scheme) {
                 response = "HTTP/1.1 302 Found\r\nLocation: \(bounce)\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
             } else {
                 response = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
@@ -964,10 +1148,13 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
         lock.lock()
         let active = listener
         listener = nil
+        let pending = callbackContinuation
+        callbackContinuation = nil
         lock.unlock()
         active?.stateUpdateHandler = nil
         active?.newConnectionHandler = nil
         active?.cancel()
+        pending?.resume(throwing: CancellationError())
     }
 }
 
@@ -1083,23 +1270,53 @@ struct OAuthSignInResult: Equatable, Sendable {
     var expiresAt: Date?
     var issuedClientID: String?
     var accountLabel: String?
+    var accountID: String?
     var grantedScopes: [String]?
     var cloudProjectID: String?
+    var resolvedBaseURL: String?
 }
 
 @MainActor
-final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationContextProviding {
+final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationContextProviding, SFSafariViewControllerDelegate {
     static let shared = AIProviderOAuthSession()
     nonisolated static let callbackScheme = "meine"
     nonisolated static let callbackURL = "meine://oauth/callback"
+
+    // Legacy OSS ChatGPT constants (preserved for unit test compatibility)
     nonisolated static let chatGPTDynamicClientID = "dynamic_agent_client"
     nonisolated static let chatGPTAuthorizeURL = "https://auth.openai.com/api/accounts/authorize"
     nonisolated static let chatGPTTokenURL = "https://auth.openai.com/api/accounts/oauth/token"
     nonisolated static let chatGPTResource = "https://api.openai.com/v1"
     nonisolated static let chatGPTScopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 
+    // Direct OpenAI ChatGPT / Codex OAuth 2.0 PKCE constants
+    nonisolated static let codexAuthorizeURL = "https://auth.openai.com/oauth/authorize"
+    nonisolated static let codexTokenURL = "https://auth.openai.com/oauth/token"
+    nonisolated static let codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+    nonisolated static let codexCallbackPort: UInt16 = 1455
+    nonisolated static let codexScopes = "openid profile email offline_access"
+
+    // Direct xAI (Grok Build / SuperGrok) OIDC + PKCE constants
+    nonisolated static let xaiIssuer = "https://auth.x.ai"
+    nonisolated static let xaiAuthorizeURL = "https://auth.x.ai/oauth2/authorize"
+    nonisolated static let xaiTokenURL = "https://auth.x.ai/oauth2/token"
+    nonisolated static let xaiClientID = "b1a00492-073a-47ea-816f-4c329264a828"
+    nonisolated static let xaiCallbackPort: UInt16 = 56121
+    nonisolated static let xaiScopes = "openid profile email offline_access grok-cli:access api:access"
+    nonisolated static let xaiTrustedHosts: Set<String> = ["auth.x.ai", "accounts.x.ai"]
+
+    // Direct Anthropic Claude OAuth 2.0 PKCE constants
+    nonisolated static let claudeAuthorizeURL = "https://claude.ai/oauth/authorize"
+    nonisolated static let claudeTokenURL = "https://claude.ai/v1/oauth/token"
+    nonisolated static let claudeClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+    nonisolated static let claudeCallbackPort: UInt16 = 54545
+    nonisolated static let claudeScopes = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers"
+
     private var activeSession: ASWebAuthenticationSession?
-    private var inFlightRefreshes: [String: Task<(secret: AIProviderSecret, expiresAt: Date?)?, Error>] = [:]
+    private var activeLoopbackServer: LocalLoopbackOAuthServer?
+    private weak var activeSafariVC: SFSafariViewController?
+    private var isAuthenticating = false
+    private var inFlightRefreshes: [String: Task<(secret: AIProviderSecret, expiresAt: Date?, resolvedBaseURL: String?)?, Error>] = [:]
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -1121,7 +1338,6 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         var isGoogle: Bool
     }
 
-    /// Computes the exact OAuth callback scheme & redirect URI.
     nonisolated static func resolvedRedirect(authURL: String, clientID: String) -> ResolvedOAuthRedirect {
         let cleanAuth = authURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanClient = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1144,7 +1360,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         )
     }
 
-    /// Builds the official OpenAI "Sign in with ChatGPT" OSS dynamic-client authorization URL (PKCE S256 + 127.0.0.1 loopback).
+    /// Builds legacy OSS ChatGPT dynamic-client URL (retained for backward-compatible unit tests).
     nonisolated static func buildChatGPTAuthorizeURL(
         issuedClientID: String?,
         hostID: String,
@@ -1183,74 +1399,236 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         return comps.url
     }
 
-    func signInPKCE(for instance: AIProviderInstance) async throws -> OAuthSignInResult {
-        if instance.vendor == .openAI {
-            return try await signInChatGPT(for: instance)
-        }
-        if instance.vendor == .openRouter || instance.oauthAuthorizeURL.contains("openrouter.ai") {
-            return try await signInOpenRouter(for: instance)
-        }
-        return try await signInStandardPKCE(for: instance)
+    nonisolated static func buildXAIAuthorizeURL(
+        endpoint: String = xaiAuthorizeURL,
+        clientID: String = xaiClientID,
+        redirectURI: String = "http://127.0.0.1:\(xaiCallbackPort)/callback",
+        state: String,
+        nonce: String,
+        codeChallenge: String
+    ) -> URL? {
+        guard var comps = URLComponents(string: endpoint) else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "scope", value: xaiScopes),
+            URLQueryItem(name: "code_challenge", value: codeChallenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "nonce", value: nonce),
+            URLQueryItem(name: "plan", value: "generic"),
+            URLQueryItem(name: "referrer", value: "meine")
+        ]
+        return comps.url
     }
 
-    /// Official OpenAI Sign in with ChatGPT (OSS dynamic_agent_client + 127.0.0.1 loopback -> meine:// bridge).
-    private func signInChatGPT(for instance: AIProviderInstance) async throws -> OAuthSignInResult {
-        let server = LocalLoopbackOAuthServer(expectedPath: "/auth/callback", callbackScheme: Self.callbackScheme)
-        let port = try await server.start(preferredPort: 1455)
-        defer { server.stop() }
+    nonisolated static func buildCodexAuthorizeURL(
+        clientID: String = codexClientID,
+        redirectURI: String = "http://localhost:\(codexCallbackPort)/auth/callback",
+        state: String,
+        codeChallenge: String
+    ) -> URL? {
+        guard var comps = URLComponents(string: codexAuthorizeURL) else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "scope", value: codexScopes),
+            URLQueryItem(name: "code_challenge", value: codeChallenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "id_token_add_organizations", value: "true"),
+            URLQueryItem(name: "codex_cli_simplified_flow", value: "true"),
+            URLQueryItem(name: "originator", value: "codex_cli_rs")
+        ]
+        return comps.url
+    }
 
-        let redirectURI = "http://127.0.0.1:\(port)/auth/callback"
-        let (verifier, challenge) = PKCEHelper.generatePair()
-        let expectedState = String(PKCEHelper.generatePair().verifier.prefix(24))
-        let nonce = String(PKCEHelper.generatePair().verifier.prefix(24))
-        let hostID = (instance.oauthHostID?.isEmpty == false)
-            ? instance.oauthHostID!
-            : "urn:uuid:\(UUID().uuidString.lowercased())"
-        let existingSecret = AIProviderSecretVault.load(instanceID: instance.id)
-        let savedIssuedID = instance.oauthIssuedClientID?.trimmingCharacters(in: .whitespacesAndNewlines)
+    nonisolated static func buildClaudeAuthorizeURL(
+        clientID: String = claudeClientID,
+        redirectURI: String = "http://localhost:\(claudeCallbackPort)/callback",
+        state: String,
+        codeChallenge: String
+    ) -> URL? {
+        guard var comps = URLComponents(string: claudeAuthorizeURL) else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "code", value: "true"),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "scope", value: claudeScopes),
+            URLQueryItem(name: "code_challenge", value: codeChallenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: state)
+        ]
+        return comps.url
+    }
 
-        guard let authURL = Self.buildChatGPTAuthorizeURL(
-            issuedClientID: savedIssuedID,
-            hostID: hostID,
+    func signInPKCE(for instance: AIProviderInstance) async throws -> OAuthSignInResult {
+        guard !isAuthenticating else {
+            throw AIGatewayError.transport("Một phiên đăng nhập OAuth khác đang mở.")
+        }
+        isAuthenticating = true
+        defer {
+            isAuthenticating = false
+            cleanupActiveSafariAndServer()
+        }
+
+        switch instance.vendor {
+        case .xAI:
+            return try await signInXAI(for: instance)
+        case .openAI:
+            return try await signInOpenAICodex(for: instance)
+        case .anthropic:
+            return try await signInClaude(for: instance)
+        case .openRouter:
+            return try await signInOpenRouter(for: instance)
+        default:
+            if instance.oauthAuthorizeURL.contains("openrouter.ai") {
+                return try await signInOpenRouter(for: instance)
+            }
+            return try await signInStandardPKCE(for: instance)
+        }
+    }
+
+    /// Direct xAI (Grok Build / SuperGrok) OIDC + PKCE loopback login (`accounts.x.ai` -> `http://127.0.0.1:56121/callback`).
+    private func signInXAI(for instance: AIProviderInstance) async throws -> OAuthSignInResult {
+        var authEndpoint = Self.xaiAuthorizeURL
+        var tokenEndpoint = Self.xaiTokenURL
+        if let doc = try? await OIDCDiscoveryClient.fetch(issuer: Self.xaiIssuer) {
+            if let a = doc.authorizationEndpoint, let host = URL(string: a)?.host?.lowercased(), Self.xaiTrustedHosts.contains(host) {
+                authEndpoint = a
+            }
+            if let t = doc.tokenEndpoint, let host = URL(string: t)?.host?.lowercased(), Self.xaiTrustedHosts.contains(host) {
+                tokenEndpoint = t
+            }
+        }
+
+        let server = LocalLoopbackOAuthServer(
+            expectedPath: "/callback",
+            directCaptureMode: true,
+            corsAllowedHosts: Self.xaiTrustedHosts
+        )
+        activeLoopbackServer = server
+        let port = try await server.start(preferredPort: Self.xaiCallbackPort, allowFallbackPort: false)
+
+        let redirectURI = "http://127.0.0.1:\(port)/callback"
+        let (verifier, challenge) = PKCEHelper.generateHexPair()
+        let expectedState = PKCEHelper.generatePair().verifier
+        let nonce = PKCEHelper.generatePair().verifier
+        let clientID = instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Self.xaiClientID
+            : instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard let authURL = Self.buildXAIAuthorizeURL(
+            endpoint: authEndpoint,
+            clientID: clientID,
             redirectURI: redirectURI,
             state: expectedState,
             nonce: nonce,
-            codeChallenge: challenge,
-            idTokenHint: existingSecret.idToken.isEmpty ? nil : existingSecret.idToken,
-            loginHint: instance.accountLabel
+            codeChallenge: challenge
         ) else {
-            throw AIGatewayError.transport("Không tạo được đường dẫn đăng nhập ChatGPT.")
+            throw AIGatewayError.transport("Không tạo được liên kết đăng nhập xAI.")
         }
 
-        let callback = try await runWebAuthSession(url: authURL, callbackScheme: Self.callbackScheme)
-        let queryItems = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        try presentSafariController(url: authURL)
+        let cb = try await server.waitForCallback(timeout: 300)
+        dismissActiveSafari()
 
-        let returnedState = queryItems.first(where: { $0.name == "state" })?.value
-        guard returnedState == expectedState else {
-            throw AIGatewayError.transport("Phiên đăng nhập ChatGPT không hợp lệ, vui lòng thử lại.")
+        if let err = cb.error, !err.isEmpty {
+            throw AIGatewayError.transport("xAI từ chối cấp quyền: \(cb.errorDescription ?? err)")
         }
-        if let err = queryItems.first(where: { $0.name == "error" })?.value, !err.isEmpty {
-            let desc = queryItems.first(where: { $0.name == "error_description" })?.value ?? err
-            throw AIGatewayError.transport("ChatGPT từ chối cấp quyền: \(desc)")
+        guard cb.state == expectedState else {
+            throw AIGatewayError.transport("Phiên đăng nhập xAI không khớp state, vui lòng thử lại.")
         }
-        guard let code = queryItems.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
+        guard let code = cb.code, !code.isEmpty else {
+            throw AIGatewayError.transport("Không nhận được mã ủy quyền từ xAI.")
+        }
+
+        guard let tokenURL = URL(string: tokenEndpoint) else {
+            throw AIGatewayError.transport("Token URL của xAI không hợp lệ.")
+        }
+        var req = URLRequest(url: tokenURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var form = URLComponents()
+        form.queryItems = [
+            URLQueryItem(name: "grant_type", value: "authorization_code"),
+            URLQueryItem(name: "code", value: code),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "code_verifier", value: verifier),
+            URLQueryItem(name: "code_challenge", value: challenge)
+        ]
+        req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(httpCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let access = obj["access_token"] as? String, !access.isEmpty else {
+            let errBody = String(data: data, encoding: .utf8)?.prefix(180) ?? ""
+            throw AIGatewayError.transport("Đổi mã xAI thất bại (HTTP \(httpCode))\(errBody.isEmpty ? "" : ": \(errBody)").")
+        }
+
+        let refresh = (obj["refresh_token"] as? String) ?? ""
+        let idToken = (obj["id_token"] as? String) ?? ""
+        let expiresSec = (obj["expires_in"] as? Double) ?? (obj["expires_in"] as? Int).map(Double.init)
+        let exp = expiresSec.map { Date().addingTimeInterval($0) }
+        let email = OAuthJWTHelper.extractAccountLabel(from: idToken.isEmpty ? access : idToken)
+
+        return OAuthSignInResult(
+            secret: AIProviderSecret(accessToken: access, refreshToken: refresh, idToken: idToken),
+            expiresAt: exp,
+            issuedClientID: clientID,
+            accountLabel: email ?? "xAI OAuth",
+            resolvedBaseURL: "https://api.x.ai"
+        )
+    }
+
+    /// Direct OpenAI ChatGPT / Codex OAuth 2.0 PKCE loopback login (`auth.openai.com` -> `http://localhost:1455/auth/callback`).
+    private func signInOpenAICodex(for instance: AIProviderInstance) async throws -> OAuthSignInResult {
+        let server = LocalLoopbackOAuthServer(
+            expectedPath: "/auth/callback",
+            directCaptureMode: true
+        )
+        activeLoopbackServer = server
+        let port = try await server.start(preferredPort: Self.codexCallbackPort, allowFallbackPort: false)
+
+        let redirectURI = "http://localhost:\(port)/auth/callback"
+        let (verifier, challenge) = PKCEHelper.generatePair()
+        let expectedState = PKCEHelper.generatePair().verifier
+        let clientID = instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Self.codexClientID
+            : instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard let authURL = Self.buildCodexAuthorizeURL(
+            clientID: clientID,
+            redirectURI: redirectURI,
+            state: expectedState,
+            codeChallenge: challenge
+        ) else {
+            throw AIGatewayError.transport("Không tạo được liên kết đăng nhập ChatGPT.")
+        }
+
+        try presentSafariController(url: authURL)
+        let cb = try await server.waitForCallback(timeout: 300)
+        dismissActiveSafari()
+
+        if let err = cb.error, !err.isEmpty {
+            throw AIGatewayError.transport("OpenAI từ chối cấp quyền: \(cb.errorDescription ?? err)")
+        }
+        guard cb.state == expectedState else {
+            throw AIGatewayError.transport("Phiên đăng nhập ChatGPT không khớp state, vui lòng thử lại.")
+        }
+        guard let code = cb.code, !code.isEmpty else {
             throw AIGatewayError.transport("Không nhận được mã ủy quyền từ ChatGPT.")
         }
 
-        let returnedClientID = queryItems.first(where: { $0.name == "client_id" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveClientID: String
-        if let saved = savedIssuedID, !saved.isEmpty {
-            if let returned = returnedClientID, !returned.isEmpty, returned != saved {
-                throw AIGatewayError.transport("Client ID trả về không khớp phiên đăng ký trước.")
-            }
-            effectiveClientID = saved
-        } else if let returned = returnedClientID, !returned.isEmpty, returned != Self.chatGPTDynamicClientID {
-            effectiveClientID = returned
-        } else {
-            throw AIGatewayError.transport("Đăng ký ChatGPT chưa trả về client_id hợp lệ.")
-        }
-
-        guard let tokenURL = URL(string: Self.chatGPTTokenURL) else {
+        guard let tokenURL = URL(string: Self.codexTokenURL) else {
             throw AIGatewayError.transport("Token URL của OpenAI không hợp lệ.")
         }
         var req = URLRequest(url: tokenURL)
@@ -1263,9 +1641,8 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
             URLQueryItem(name: "grant_type", value: "authorization_code"),
             URLQueryItem(name: "code", value: code),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
-            URLQueryItem(name: "client_id", value: effectiveClientID),
-            URLQueryItem(name: "code_verifier", value: verifier),
-            URLQueryItem(name: "resource", value: Self.chatGPTResource)
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "code_verifier", value: verifier)
         ]
         req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
 
@@ -1274,38 +1651,113 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         guard (200..<300).contains(httpCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let access = obj["access_token"] as? String, !access.isEmpty else {
-            throw AIGatewayError.transport("Đổi mã ChatGPT thất bại (HTTP \(httpCode)).")
+            throw AIGatewayError.transport("Đổi mã OpenAI thất bại (HTTP \(httpCode)).")
         }
 
         let refresh = (obj["refresh_token"] as? String) ?? ""
         let idToken = (obj["id_token"] as? String) ?? ""
-        if !idToken.isEmpty,
-           let payload = OAuthJWTHelper.decodePayload(from: idToken),
-           let returnedNonce = payload["nonce"] as? String,
-           !returnedNonce.isEmpty,
-           returnedNonce != nonce {
-            throw AIGatewayError.transport("Phiên xác thực ChatGPT không khớp nonce, vui lòng đăng nhập lại.")
-        }
         let expiresSec = (obj["expires_in"] as? Double) ?? (obj["expires_in"] as? Int).map(Double.init)
         let exp = expiresSec.map { Date().addingTimeInterval($0) }
-        let scopeRaw = (obj["scope"] as? String) ?? ""
-        let scopes = scopeRaw.split(separator: " ").map(String.init)
         let account = OAuthJWTHelper.extractAccountLabel(from: idToken.isEmpty ? access : idToken)
+        let accountID = OAuthJWTHelper.extractChatGPTAccountID(from: idToken)
+            ?? OAuthJWTHelper.extractChatGPTAccountID(from: access)
 
         return OAuthSignInResult(
             secret: AIProviderSecret(accessToken: access, refreshToken: refresh, idToken: idToken),
             expiresAt: exp,
-            issuedClientID: effectiveClientID,
-            accountLabel: account,
-            grantedScopes: scopes.isEmpty ? nil : scopes
+            issuedClientID: clientID,
+            accountLabel: account ?? "ChatGPT OAuth",
+            accountID: accountID,
+            resolvedBaseURL: accountID != nil ? "https://chatgpt.com/backend-api/codex" : "https://api.openai.com"
+        )
+    }
+
+    /// Direct Anthropic Claude OAuth 2.0 PKCE loopback login (`claude.ai/oauth/authorize` -> `http://localhost:54545/callback`).
+    private func signInClaude(for instance: AIProviderInstance) async throws -> OAuthSignInResult {
+        let server = LocalLoopbackOAuthServer(
+            expectedPath: "/callback",
+            directCaptureMode: true
+        )
+        activeLoopbackServer = server
+        let port = try await server.start(preferredPort: Self.claudeCallbackPort, allowFallbackPort: false)
+
+        let redirectURI = "http://localhost:\(port)/callback"
+        let (verifier, challenge) = PKCEHelper.generatePair()
+        let expectedState = PKCEHelper.generatePair().verifier
+        let clientID = instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Self.claudeClientID
+            : instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard let authURL = Self.buildClaudeAuthorizeURL(
+            clientID: clientID,
+            redirectURI: redirectURI,
+            state: expectedState,
+            codeChallenge: challenge
+        ) else {
+            throw AIGatewayError.transport("Không tạo được liên kết đăng nhập Claude.")
+        }
+
+        try presentSafariController(url: authURL)
+        let cb = try await server.waitForCallback(timeout: 300)
+        dismissActiveSafari()
+
+        if let err = cb.error, !err.isEmpty {
+            throw AIGatewayError.transport("Claude từ chối cấp quyền: \(cb.errorDescription ?? err)")
+        }
+        guard cb.state == expectedState else {
+            throw AIGatewayError.transport("Phiên đăng nhập Claude không khớp state, vui lòng thử lại.")
+        }
+        guard let code = cb.code, !code.isEmpty else {
+            throw AIGatewayError.transport("Không nhận được mã ủy quyền từ Claude.")
+        }
+
+        let tokenURLStr = instance.oauthTokenURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Self.claudeTokenURL
+            : instance.oauthTokenURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let tokenURL = URL(string: tokenURLStr) else {
+            throw AIGatewayError.transport("Token URL của Claude không hợp lệ.")
+        }
+        var req = URLRequest(url: tokenURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode([
+            "grant_type": "authorization_code",
+            "code": code,
+            "state": expectedState,
+            "client_id": clientID,
+            "redirect_uri": redirectURI,
+            "code_verifier": verifier
+        ])
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(httpCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let access = obj["access_token"] as? String, !access.isEmpty else {
+            throw AIGatewayError.transport("Đổi mã Claude thất bại (HTTP \(httpCode)).")
+        }
+
+        let refresh = (obj["refresh_token"] as? String) ?? ""
+        let expiresSec = (obj["expires_in"] as? Double) ?? (obj["expires_in"] as? Int).map(Double.init)
+        let exp = expiresSec.map { Date().addingTimeInterval($0) }
+        let acctObj = obj["account"] as? [String: Any]
+        let email = (acctObj?["email_address"] as? String) ?? OAuthJWTHelper.extractAccountLabel(from: access)
+
+        return OAuthSignInResult(
+            secret: AIProviderSecret(accessToken: access, refreshToken: refresh),
+            expiresAt: exp,
+            issuedClientID: clientID,
+            accountLabel: email ?? "Claude OAuth"
         )
     }
 
     /// Official OpenRouter zero-config OAuth PKCE using local loopback callback + CSRF state.
     private func signInOpenRouter(for instance: AIProviderInstance) async throws -> OAuthSignInResult {
         let server = LocalLoopbackOAuthServer(expectedPath: "/callback", callbackScheme: Self.callbackScheme)
+        activeLoopbackServer = server
         let port = try await server.start(preferredPort: nil)
-        defer { server.stop() }
 
         let loopbackURL = "http://localhost:\(port)/callback"
         let (verifier, challenge) = PKCEHelper.generatePair()
@@ -1365,36 +1817,28 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         )
     }
 
-    /// Standard RFC 7636 PKCE OAuth for Google Antigravity, Google Gemini, Claude Platform, Grok, and Custom OAuth apps.
+    /// Standard RFC 7636 PKCE + Loopback (`SFSafariViewController`) for Google Cloud (Gemini/Antigravity) and Custom OAuth 2.0 apps.
     private func signInStandardPKCE(for instance: AIProviderInstance) async throws -> OAuthSignInResult {
         let authBase = instance.oauthAuthorizeURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokenBase = instance.oauthTokenURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanClientID = instance.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedSecret = AIProviderSecretVault.load(instanceID: instance.id)
+        let cleanClientSecret = savedSecret.oauthClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+
         guard var comps = URLComponents(string: authBase), !authBase.isEmpty, !tokenBase.isEmpty else {
             throw AIGatewayError.transport("Thiếu Authorize URL hoặc Token URL cho OAuth.")
         }
         guard !cleanClientID.isEmpty else {
-            throw AIGatewayError.transport("Nhập OAuth Client ID trong phần Cấu hình OAuth & nâng cao, hoặc dùng OAuth 1 chạm qua OpenRouter.")
+            throw AIGatewayError.transport("Vui lòng nhập OAuth Client ID (và Client Secret nếu dùng Google Cloud) trước khi đăng nhập OAuth.")
         }
 
-        let resolved = Self.resolvedRedirect(authURL: authBase, clientID: cleanClientID)
-        let useLoopback = !resolved.isGoogle || instance.vendor == .antigravity
-        var server: LocalLoopbackOAuthServer?
-        let redirectURI: String
-        let activeScheme: String
-
-        if useLoopback {
-            let path = instance.vendor == .antigravity ? "/oauth-callback" : "/callback"
-            let s = LocalLoopbackOAuthServer(expectedPath: path, callbackScheme: Self.callbackScheme)
-            let port = try await s.start(preferredPort: instance.vendor == .antigravity ? 51121 : nil)
-            server = s
-            redirectURI = "http://127.0.0.1:\(port)\(path)"
-            activeScheme = Self.callbackScheme
-        } else {
-            redirectURI = resolved.redirectURI
-            activeScheme = resolved.callbackScheme
-        }
-        defer { server?.stop() }
+        let isGoogle = authBase.lowercased().contains("accounts.google.com")
+        let path = isGoogle ? "/oauth2callback" : "/callback"
+        let preferredPort: UInt16? = instance.vendor == .antigravity ? 8086 : (instance.vendor == .gemini ? 8085 : nil)
+        let server = LocalLoopbackOAuthServer(expectedPath: path, directCaptureMode: true)
+        activeLoopbackServer = server
+        let port = try await server.start(preferredPort: preferredPort, allowFallbackPort: true)
+        let redirectURI = "http://localhost:\(port)\(path)"
 
         let (verifier, challenge) = PKCEHelper.generatePair()
         let expectedState = String(PKCEHelper.generatePair().verifier.prefix(24))
@@ -1408,7 +1852,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
             URLQueryItem(name: "code_challenge", value: challenge),
             URLQueryItem(name: "code_challenge_method", value: "S256")
         ]
-        if resolved.isGoogle {
+        if isGoogle {
             items.append(URLQueryItem(name: "access_type", value: "offline"))
             items.append(URLQueryItem(name: "prompt", value: "consent"))
         }
@@ -1417,15 +1861,18 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
             throw AIGatewayError.transport("Không tạo được đường dẫn xác thực OAuth.")
         }
 
-        let callback = try await runWebAuthSession(url: authURL, callbackScheme: activeScheme)
-        let queryItems = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        let returnedState = queryItems.first(where: { $0.name == "state" })?.value
-        guard returnedState == expectedState else {
+        try presentSafariController(url: authURL)
+        let cb = try await server.waitForCallback(timeout: 300)
+        dismissActiveSafari()
+
+        if let err = cb.error, !err.isEmpty {
+            throw AIGatewayError.transport(cb.errorDescription ?? err)
+        }
+        guard cb.state == expectedState else {
             throw AIGatewayError.transport("Phiên đăng nhập không hợp lệ, vui lòng thử lại.")
         }
-        guard let code = queryItems.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
-            let errMsg = queryItems.first(where: { $0.name == "error_description" || $0.name == "error" })?.value
-            throw AIGatewayError.transport(errMsg ?? "Không nhận được mã ủy quyền OAuth.")
+        guard let code = cb.code, !code.isEmpty else {
+            throw AIGatewayError.transport("Không nhận được mã ủy quyền OAuth.")
         }
 
         guard let tokenURL = URL(string: tokenBase) else {
@@ -1437,13 +1884,17 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         var form = URLComponents()
-        form.queryItems = [
+        var formItems = [
             URLQueryItem(name: "grant_type", value: "authorization_code"),
             URLQueryItem(name: "code", value: code),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
             URLQueryItem(name: "client_id", value: cleanClientID),
             URLQueryItem(name: "code_verifier", value: verifier)
         ]
+        if !cleanClientSecret.isEmpty {
+            formItems.append(URLQueryItem(name: "client_secret", value: cleanClientSecret))
+        }
+        form.queryItems = formItems
         req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
 
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -1461,7 +1912,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         var email = OAuthJWTHelper.extractAccountLabel(from: idToken)
         var projectID = instance.cloudProjectID
 
-        if instance.vendor == .antigravity || resolved.isGoogle {
+        if instance.vendor == .antigravity || isGoogle {
             if email == nil {
                 email = await fetchGoogleEmail(accessToken: access)
             }
@@ -1471,15 +1922,53 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         }
 
         return OAuthSignInResult(
-            secret: AIProviderSecret(accessToken: access, refreshToken: refresh, idToken: idToken),
+            secret: AIProviderSecret(
+                apiKey: savedSecret.apiKey,
+                accessToken: access,
+                refreshToken: refresh,
+                idToken: idToken,
+                oauthClientSecret: cleanClientSecret
+            ),
             expiresAt: exp,
+            issuedClientID: cleanClientID,
             accountLabel: email,
             cloudProjectID: projectID
         )
     }
 
-    /// Deduplicated OAuth token refresh per `instance.id` (prevents rotating refresh_token races) with transparent revocation errors.
-    func refreshTokenIfNeeded(for instance: AIProviderInstance, secret: AIProviderSecret) async throws -> (secret: AIProviderSecret, expiresAt: Date?)? {
+    /// Layer-2 GitHub Copilot token exchange: turns a GitHub OAuth `gho_...` token into a short-lived Copilot API session token.
+    nonisolated static func exchangeGitHubCopilotSessionToken(githubToken: String) async throws -> (sessionToken: String, expiresAt: Date?, apiBaseURL: String?) {
+        guard let url = URL(string: "https://api.github.com/copilot_internal/v2/token") else {
+            throw AIGatewayError.transport("URL đổi phiên Copilot không hợp lệ.")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 20
+        req.setValue("token \(githubToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("vscode/1.99.0", forHTTPHeaderField: "Editor-Version")
+        req.setValue("copilot-chat/0.26.7", forHTTPHeaderField: "Editor-Plugin-Version")
+        req.setValue("GitHubCopilotChat/0.26.7", forHTTPHeaderField: "User-Agent")
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = obj["token"] as? String, !token.isEmpty else {
+            if code == 401 || code == 403 {
+                throw AIGatewayError.httpError(code, "Tài khoản GitHub chưa kích hoạt gói Copilot hoặc phiên đã hết hạn.")
+            }
+            throw AIGatewayError.transport("Không lấy được phiên GitHub Copilot (HTTP \(code)).")
+        }
+        let expUnix = (obj["expires_at"] as? Double) ?? (obj["expires_at"] as? Int).map(Double.init)
+        let expDate = expUnix.map { Date(timeIntervalSince1970: $0) } ?? Date().addingTimeInterval(25 * 60)
+        let endpoints = obj["endpoints"] as? [String: Any]
+        let apiBase = endpoints?["api"] as? String
+        return (token, expDate, apiBase)
+    }
+
+    /// Deduplicated single-flight OAuth token refresh per `instance.id` (prevents rotating refresh_token races).
+    func refreshTokenIfNeeded(for instance: AIProviderInstance, secret: AIProviderSecret) async throws -> (secret: AIProviderSecret, expiresAt: Date?, resolvedBaseURL: String?)? {
         guard instance.authMode == .oauthPKCE || instance.authMode == .oauthDeviceCode else { return nil }
         guard let exp = instance.tokenExpiresAt, exp.timeIntervalSinceNow < 300 else { return nil }
         let refresh = secret.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1489,9 +1978,27 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
             return try await existing.value
         }
 
-        let task = Task<(secret: AIProviderSecret, expiresAt: Date?)?, Error> {
-            let tokenURLStr = instance.vendor == .openAI ? Self.chatGPTTokenURL : instance.oauthTokenURL
-            guard let tokenURL = URL(string: tokenURLStr.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        let task = Task<(secret: AIProviderSecret, expiresAt: Date?, resolvedBaseURL: String?)?, Error> {
+            // GitHub Copilot 2-layer refresh: exchange stored GitHub gho_ token for a fresh Copilot session token
+            if instance.vendor == .githubCopilot {
+                let exchanged = try await Self.exchangeGitHubCopilotSessionToken(githubToken: refresh)
+                var updated = secret
+                updated.accessToken = exchanged.sessionToken
+                return (updated, exchanged.expiresAt, exchanged.apiBaseURL)
+            }
+
+            let defaultTokURL: String = {
+                switch instance.vendor {
+                case .openAI: return Self.codexTokenURL
+                case .xAI: return Self.xaiTokenURL
+                case .anthropic: return Self.claudeTokenURL
+                default: return instance.oauthTokenURL
+                }
+            }()
+            let tokenURLStr = instance.oauthTokenURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? defaultTokURL
+                : instance.oauthTokenURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let tokenURL = URL(string: tokenURLStr) else { return nil }
             let clientID = (instance.oauthIssuedClientID?.isEmpty == false ? instance.oauthIssuedClientID! : instance.oauthClientID)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clientID.isEmpty else { return nil }
@@ -1500,18 +2007,29 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
             req.httpMethod = "POST"
             req.timeoutInterval = 20
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-            var form = URLComponents()
-            var items = [
-                URLQueryItem(name: "grant_type", value: "refresh_token"),
-                URLQueryItem(name: "refresh_token", value: refresh),
-                URLQueryItem(name: "client_id", value: clientID)
-            ]
-            if instance.vendor == .openAI {
-                items.append(URLQueryItem(name: "resource", value: Self.chatGPTResource))
+
+            if instance.vendor == .anthropic {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try JSONEncoder().encode([
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh,
+                    "client_id": clientID
+                ])
+            } else {
+                req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                var form = URLComponents()
+                var items = [
+                    URLQueryItem(name: "grant_type", value: "refresh_token"),
+                    URLQueryItem(name: "refresh_token", value: refresh),
+                    URLQueryItem(name: "client_id", value: clientID)
+                ]
+                let clientSecret = secret.oauthClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clientSecret.isEmpty {
+                    items.append(URLQueryItem(name: "client_secret", value: clientSecret))
+                }
+                form.queryItems = items
+                req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
             }
-            form.queryItems = items
-            req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
 
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -1532,12 +2050,51 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
                 updated.idToken = newID
             }
             let sec = (obj["expires_in"] as? Double) ?? (obj["expires_in"] as? Int).map(Double.init)
-            return (updated, sec.map { Date().addingTimeInterval($0) })
+            return (updated, sec.map { Date().addingTimeInterval($0) }, nil)
         }
 
         inFlightRefreshes[instance.id] = task
         defer { inFlightRefreshes[instance.id] = nil }
         return try await task.value
+    }
+
+    private func presentSafariController(url: URL) throws {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            throw AIGatewayError.transport("URL đăng nhập OAuth phải bắt đầu bằng http:// hoặc https://.")
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWin = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
+        guard var top = keyWin?.rootViewController else {
+            throw AIGatewayError.transport("Không mở được cửa sổ trình duyệt đăng nhập.")
+        }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        let safari = SFSafariViewController(url: url)
+        safari.delegate = self
+        safari.dismissButtonStyle = .cancel
+        safari.modalPresentationStyle = .pageSheet
+        activeSafariVC = safari
+        top.present(safari, animated: true)
+    }
+
+    private func dismissActiveSafari() {
+        let vc = activeSafariVC
+        activeSafariVC = nil
+        vc?.dismiss(animated: true)
+    }
+
+    private func cleanupActiveSafariAndServer() {
+        activeLoopbackServer?.stop()
+        activeLoopbackServer = nil
+        dismissActiveSafari()
+    }
+
+    nonisolated func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+        Task { @MainActor [weak self] in
+            self?.activeSafariVC = nil
+            self?.activeLoopbackServer?.cancelWaiting(reason: "Đã hủy đăng nhập OAuth.")
+        }
     }
 
     private func runWebAuthSession(url: URL, callbackScheme: String) async throws -> URL {
@@ -1592,7 +2149,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
     }
 }
 
-// MARK: - Live Model Discovery (/v1/models, OpenAI SIWC, Antigravity, Anthropic, Gemini)
+// MARK: - Live Model Discovery (/v1/models, OpenAI Codex, xAI, Antigravity, Anthropic, Gemini, Copilot)
 
 enum AIModelDiscovery {
     static func fetchModels(for instance: AIProviderInstance, secret: AIProviderSecret) async throws -> [String] {
@@ -1602,6 +2159,9 @@ enum AIModelDiscovery {
         let credential = secret.effectiveCredential(for: instance.authMode)
         if instance.vendor == .antigravity && base.lowercased().contains("cloudcode-pa.googleapis.com") {
             return try await fetchAntigravityModels(base: base, accessToken: credential, projectID: instance.cloudProjectID ?? "default")
+        }
+        if instance.vendor == .openAI && base.lowercased().contains("chatgpt.com") {
+            return instance.vendor.builtInModels
         }
 
         let endpointString: String
@@ -1635,12 +2195,18 @@ enum AIModelDiscovery {
                     req.setValue(credential, forHTTPHeaderField: "x-api-key")
                 } else {
                     req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+                    req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
                 }
                 req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             case .gemini, .antigravity:
                 if instance.authMode != .apiKey {
                     req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
                 }
+            case .githubCopilot:
+                req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+                req.setValue("vscode/1.99.0", forHTTPHeaderField: "Editor-Version")
+                req.setValue("copilot-chat/0.26.7", forHTTPHeaderField: "Editor-Plugin-Version")
+                req.setValue("vscode-chat", forHTTPHeaderField: "Copilot-Integration-Id")
             default:
                 if instance.azureHeaderMode {
                     req.setValue(credential, forHTTPHeaderField: "api-key")
@@ -1891,7 +2457,7 @@ struct AddAIProviderSheet: View {
     var onAdded: ((AIProviderInstance) -> Void)? = nil
 
     private var oauthAccountVendors: [AIProviderVendor] {
-        [.openAI, .openRouter, .xAI, .anthropic, .antigravity, .githubCopilot]
+        [.openAI, .xAI, .anthropic, .githubCopilot, .openRouter, .antigravity]
     }
 
     private var cloudVendors: [AIProviderVendor] {
@@ -2011,6 +2577,7 @@ struct AIProviderDetailView: View {
     @State private var draft = AIProviderInstance(vendor: .openAI)
     @State private var apiKeyDraft = ""
     @State private var bearerDraft = ""
+    @State private var oauthClientSecretDraft = ""
     @State private var customModelDraft = ""
     @State private var oauthBusy = false
     @State private var activeSheet: ProviderEditorSheet?
@@ -2033,7 +2600,7 @@ struct AIProviderDetailView: View {
 
     var body: some View {
         Form {
-            // 1. Account & Real OAuth Sign-In
+            // 1. Account & Direct Provider OAuth Sign-In (Open Minis-style)
             Section {
                 if isConfigured {
                     let secret = AIProviderSecretVault.load(instanceID: draft.id)
@@ -2094,25 +2661,10 @@ struct AIProviderDetailView: View {
                             awaitingExternalPortalReturn = true
                             openURL(portalURL)
                         } label: {
-                            Label("Mở bằng Safari / App ngoài", systemImage: "arrow.up.right.square")
+                            Label("Mở trang quản lý bằng Safari ngoài", systemImage: "arrow.up.right.square")
                         }
                         .buttonStyle(MeineButtonStyle(.secondary))
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    }
-
-                    // For providers whose official API OAuth requires a registered Client ID (Grok / Claude / Antigravity / Gemini),
-                    // offer an instant 1-tap OpenRouter OAuth bridge (zero Client ID needed) that unlocks the same models immediately.
-                    if draft.vendor.suggestsOpenRouterOAuthBridge && !draft.canAutoLaunchWebOAuth && !isConfigured {
-                        Button {
-                            HapticTap.light()
-                            switchToOpenRouterOneTapOAuth()
-                        } label: {
-                            Label("OAuth 1 chạm qua OpenRouter", systemImage: "arrow.triangle.branch")
-                        }
-                        .buttonStyle(MeineButtonStyle(.subtle))
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 6, trailing: 0))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                     }
@@ -2224,7 +2776,7 @@ struct AIProviderDetailView: View {
 
             // 3. Collapsed Manual / Advanced OAuth & API Config
             Section {
-                DisclosureGroup("Cấu hình OAuth & nâng cao", isExpanded: $showManualConfig) {
+                DisclosureGroup("Hoặc cấu hình thủ công & nâng cao", isExpanded: $showManualConfig) {
                     TextField("Tên hiển thị", text: $draft.label)
                     Toggle("Kích hoạt", isOn: $draft.isEnabled)
                         .tint(app.theme.filledAccentColor)
@@ -2255,7 +2807,7 @@ struct AIProviderDetailView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     case .oauthPKCE:
-                        if draft.vendor != .openRouter && draft.vendor != .openAI {
+                        if !draft.vendor.supportsZeroConfigOAuth {
                             TextField("Authorize URL", text: $draft.oauthAuthorizeURL)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
@@ -2263,6 +2815,10 @@ struct AIProviderDetailView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                             TextField("OAuth Client ID", text: $draft.oauthClientID)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            SecureField("OAuth Client Secret (tùy chọn)", text: $oauthClientSecretDraft)
+                                .textContentType(.oneTimeCode)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                             TextField("Scopes", text: $draft.oauthScope)
@@ -2347,9 +2903,28 @@ struct AIProviderDetailView: View {
                 .disabled(testing)
 
                 if let statusBanner {
-                    Text(statusBanner)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(statusError ? app.theme.warningColor : app.theme.successColor)
+                    HStack(spacing: 8) {
+                        Image(systemName: statusError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(statusError ? app.theme.warningColor : app.theme.successColor)
+                        Text(statusBanner)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(statusError ? app.theme.warningColor : app.theme.successColor)
+                        Spacer(minLength: 4)
+                        Button {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                self.statusBanner = nil
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Đóng thông báo")
+                    }
                 }
 
                 Button("Xóa nhà cung cấp", role: .destructive) {
@@ -2375,11 +2950,20 @@ struct AIProviderDetailView: View {
                 let secret = AIProviderSecretVault.load(instanceID: existing.id)
                 apiKeyDraft = secret.apiKey
                 bearerDraft = secret.accessToken
-                showManualConfig = !existing.hasInstantWebLogin
-                if autoStartOAuth && !didTriggerAutoOAuth && secret.effectiveCredential(for: existing.authMode).isEmpty {
+                oauthClientSecretDraft = secret.oauthClientSecret
+                showManualConfig = !existing.canAutoLaunchWebOAuth
+                if autoStartOAuth && !didTriggerAutoOAuth && existing.canAutoLaunchWebOAuth && secret.effectiveCredential(for: existing.authMode).isEmpty {
                     didTriggerAutoOAuth = true
                     launchPrimaryWebLogin()
                 }
+            }
+        }
+        .task(id: statusBanner) {
+            guard statusBanner != nil else { return }
+            try? await Task.sleep(nanoseconds: 3_800_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                statusBanner = nil
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -2393,12 +2977,17 @@ struct AIProviderDetailView: View {
         }) { sheet in
             switch sheet {
             case .deviceLogin:
-                DeviceCodeLoginSheet(instance: draft) { secret, expiresAt in
+                DeviceCodeLoginSheet(instance: draft) { secret, expiresAt, resolvedBaseURL in
                     AIProviderSecretVault.save(secret, instanceID: draft.id)
                     bearerDraft = secret.accessToken
                     draft.tokenExpiresAt = expiresAt
+                    if let nextBase = resolvedBaseURL, !nextBase.isEmpty {
+                        draft.baseURL = nextBase
+                    }
                     if let email = OAuthJWTHelper.extractAccountLabel(from: secret.idToken.isEmpty ? secret.accessToken : secret.idToken) {
                         draft.accountLabel = email
+                    } else if draft.vendor == .githubCopilot {
+                        draft.accountLabel = "GitHub Copilot"
                     }
                     saveChanges()
                     statusError = false
@@ -2418,39 +3007,22 @@ struct AIProviderDetailView: View {
             Task { await runPKCELogin() }
         } else if draft.authMode == .oauthDeviceCode && draft.canAutoLaunchWebOAuth {
             activeSheet = .deviceLogin
-        } else if draft.vendor == .openAI {
-            draft.authMode = .oauthPKCE
-            saveChanges()
-            Task { await runPKCELogin() }
+        } else if draft.vendor.supportsZeroConfigOAuth {
+            if draft.vendor == .githubCopilot {
+                draft.authMode = .oauthDeviceCode
+                saveChanges()
+                activeSheet = .deviceLogin
+            } else {
+                draft.authMode = .oauthPKCE
+                saveChanges()
+                Task { await runPKCELogin() }
+            }
         } else if let portalURL = draft.vendor.webLoginPortalURL,
                   let safeItem = SafariURLItem(validatedURL: portalURL) {
-            if draft.authMode != .apiKey && draft.authMode != .manualBearer {
-                draft.authMode = .apiKey
-                saveChanges()
-            }
             activeSheet = .safariPortal(safeItem)
         } else {
             showManualConfig = true
         }
-    }
-
-    private func switchToOpenRouterOneTapOAuth() {
-        let preferredModel: String
-        switch draft.vendor {
-        case .anthropic: preferredModel = "anthropic/claude-sonnet-4"
-        case .xAI: preferredModel = "x-ai/grok-3-mini"
-        case .gemini, .antigravity: preferredModel = "google/gemini-2.5-flash"
-        default: preferredModel = "openrouter/auto"
-        }
-        draft.vendor = .openRouter
-        draft.authMode = .oauthPKCE
-        draft.baseURL = AIProviderVendor.openRouter.defaultBaseURL
-        draft.oauthAuthorizeURL = AIProviderVendor.openRouter.oauthPreset?.authorizeURL ?? "https://openrouter.ai/auth"
-        draft.oauthTokenURL = AIProviderVendor.openRouter.oauthPreset?.tokenURL ?? "https://openrouter.ai/api/v1/auth/keys"
-        draft.selectedModel = preferredModel
-        draft.label = "OpenRouter (\(preferredModel.split(separator: "/").last.map(String.init) ?? "OAuth"))"
-        saveChanges()
-        Task { await runPKCELogin() }
     }
 
     private func discoverXAIEndpoints() async {
@@ -2470,10 +3042,12 @@ struct AIProviderDetailView: View {
 
     private func signOutAccount() {
         HapticTap.light()
-        AIProviderSecretVault.save(AIProviderSecret(), instanceID: draft.id)
+        let preservedClientSecret = oauthClientSecretDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        AIProviderSecretVault.save(AIProviderSecret(oauthClientSecret: preservedClientSecret), instanceID: draft.id)
         apiKeyDraft = ""
         bearerDraft = ""
         draft.accountLabel = nil
+        draft.oauthAccountID = nil
         draft.tokenExpiresAt = nil
         draft.oauthGrantedScopes = nil
         saveChanges()
@@ -2531,6 +3105,7 @@ struct AIProviderDetailView: View {
         } else if draft.authMode == .manualBearer {
             existingSecret.accessToken = bearerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        existingSecret.oauthClientSecret = oauthClientSecretDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         AIProviderSecretVault.save(existingSecret, instanceID: draft.id)
         app.upsertAIProvider(draft, setActiveIfFirst: true)
     }
@@ -2548,6 +3123,7 @@ struct AIProviderDetailView: View {
             AIProviderSecretVault.save(result.secret, instanceID: draft.id)
             apiKeyDraft = result.secret.apiKey
             bearerDraft = result.secret.accessToken
+            oauthClientSecretDraft = result.secret.oauthClientSecret
             draft.tokenExpiresAt = result.expiresAt
             if let issued = result.issuedClientID, !issued.isEmpty {
                 draft.oauthIssuedClientID = issued
@@ -2555,11 +3131,17 @@ struct AIProviderDetailView: View {
             if let email = result.accountLabel, !email.isEmpty {
                 draft.accountLabel = email
             }
+            if let acctID = result.accountID, !acctID.isEmpty {
+                draft.oauthAccountID = acctID
+            }
             if let scopes = result.grantedScopes, !scopes.isEmpty {
                 draft.oauthGrantedScopes = scopes
             }
             if let proj = result.cloudProjectID, !proj.isEmpty {
                 draft.cloudProjectID = proj
+            }
+            if let resolvedBase = result.resolvedBaseURL, !resolvedBase.isEmpty {
+                draft.baseURL = resolvedBase
             }
             saveChanges()
             HapticTap.success()
@@ -2585,6 +3167,9 @@ struct AIProviderDetailView: View {
                 secret = refreshed.secret
                 AIProviderSecretVault.save(secret, instanceID: draft.id)
                 draft.tokenExpiresAt = refreshed.expiresAt
+                if let nextBase = refreshed.resolvedBaseURL, !nextBase.isEmpty {
+                    draft.baseURL = nextBase
+                }
                 saveChanges()
             }
             let models = try await AIModelDiscovery.fetchModels(for: draft, secret: secret)
@@ -2616,6 +3201,9 @@ struct AIProviderDetailView: View {
         if let refreshed = try? await AIProviderOAuthSession.shared.refreshTokenIfNeeded(for: draft, secret: currentSecret) {
             AIProviderSecretVault.save(refreshed.secret, instanceID: draft.id)
             draft.tokenExpiresAt = refreshed.expiresAt
+            if let nextBase = refreshed.resolvedBaseURL, !nextBase.isEmpty {
+                draft.baseURL = nextBase
+            }
             saveChanges()
         }
         let testConfig = app.gatewayConfig(for: draft, forSpeech: !draft.hasTextCapability && draft.hasSpeechCapability)
@@ -2627,18 +3215,16 @@ struct AIProviderDetailView: View {
         } catch let err as AIGatewayError {
             statusBanner = err.hudText
             statusError = true
-            app.showError(err.hudText)
         } catch {
             statusBanner = error.localizedDescription
             statusError = true
-            app.showError(error.localizedDescription)
         }
     }
 }
 
 private struct DeviceCodeLoginSheet: View {
     var instance: AIProviderInstance
-    var onSuccess: (AIProviderSecret, Date?) -> Void
+    var onSuccess: (AIProviderSecret, Date?, String?) -> Void
 
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
@@ -2715,6 +3301,14 @@ private struct DeviceCodeLoginSheet: View {
                         Text(errorText)
                             .font(.subheadline)
                             .multilineTextAlignment(.center)
+                        Button {
+                            self.errorText = nil
+                            self.didAutoOpenBrowser = false
+                            Task { await startDeviceFlow() }
+                        } label: {
+                            Label("Thử lại", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary))
                     } else {
                         ProgressView(statusText)
                     }
@@ -2773,9 +3367,17 @@ private struct DeviceCodeLoginSheet: View {
                         guard !Task.isCancelled else { return }
                         switch outcome {
                         case .success(let token, let refresh, let expiresIn):
+                            if instance.vendor == .githubCopilot {
+                                statusText = "Đang kích hoạt phiên Copilot…"
+                                let copilot = try await AIProviderOAuthSession.exchangeGitHubCopilotSessionToken(githubToken: token)
+                                let secret = AIProviderSecret(accessToken: copilot.sessionToken, refreshToken: token)
+                                onSuccess(secret, copilot.expiresAt, copilot.apiBaseURL)
+                                dismiss()
+                                return
+                            }
                             let secret = AIProviderSecret(accessToken: token, refreshToken: refresh ?? "")
                             let exp = expiresIn.map { Date().addingTimeInterval($0) }
-                            onSuccess(secret, exp)
+                            onSuccess(secret, exp, nil)
                             dismiss()
                             return
                         case .pending:
@@ -2788,6 +3390,11 @@ private struct DeviceCodeLoginSheet: View {
                             auth = nil
                             return
                         }
+                    } catch let err as AIGatewayError {
+                        safariItem = nil
+                        errorText = err.hudText
+                        auth = nil
+                        return
                     } catch {
                         safariItem = nil
                         errorText = error.localizedDescription

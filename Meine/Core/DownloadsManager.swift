@@ -175,7 +175,15 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
 @MainActor
 @Observable
 final class OfflineDownloadManager {
-    private(set) var records: [DownloadedMediaRecord] = []
+    private(set) var records: [DownloadedMediaRecord] = [] {
+        didSet {
+            var map: [String: DownloadedMediaRecord] = [:]
+            map.reserveCapacity(records.count)
+            for rec in records { map[rec.key] = rec }
+            recordByKey = map
+        }
+    }
+    @ObservationIgnored private var recordByKey: [String: DownloadedMediaRecord] = [:]
     private(set) var activeJobs: [String: ActiveDownloadJob] = [:]
     private(set) var failedMessages: [String: String] = [:]
 
@@ -237,7 +245,7 @@ final class OfflineDownloadManager {
         if let job = activeJobs[key] {
             return .downloading(job.progress)
         }
-        if record(forKey: key) != nil {
+        if recordByKey[key] != nil {
             return .completed
         }
         if let err = failedMessages[key] {
@@ -247,16 +255,17 @@ final class OfflineDownloadManager {
     }
 
     func isDownloaded(sourceID: SourceID, itemID: String) -> Bool {
-        localMediaURL(sourceID: sourceID, itemID: itemID) != nil
+        let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
+        return recordByKey[key] != nil
     }
 
     func record(forKey key: String) -> DownloadedMediaRecord? {
-        records.first { $0.key == key }
+        recordByKey[key]
     }
 
     func localMediaURL(sourceID: SourceID, itemID: String) -> URL? {
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
-        guard let rec = record(forKey: key) else { return nil }
+        guard let rec = recordByKey[key] else { return nil }
         let url = filesDirectory.appendingPathComponent(rec.localMediaFile)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         return url
@@ -264,7 +273,7 @@ final class OfflineDownloadManager {
 
     func localLyricData(sourceID: SourceID, itemID: String) -> (data: Data, ext: String)? {
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
-        guard let rec = record(forKey: key), let file = rec.localLyricFile else { return nil }
+        guard let rec = recordByKey[key], let file = rec.localLyricFile else { return nil }
         let url = filesDirectory.appendingPathComponent(file)
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
         return (data, rec.localLyricExt ?? "lrc")
@@ -272,10 +281,8 @@ final class OfflineDownloadManager {
 
     func localCoverURL(sourceID: SourceID, itemID: String) -> URL? {
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
-        guard let rec = record(forKey: key), let file = rec.localCoverFile else { return nil }
-        let url = filesDirectory.appendingPathComponent(file)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return url
+        guard let rec = recordByKey[key], let file = rec.localCoverFile else { return nil }
+        return filesDirectory.appendingPathComponent(file)
     }
 
     func isDownloadable(_ item: CatalogItem) -> Bool {
