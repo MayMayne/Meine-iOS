@@ -3332,7 +3332,7 @@ final class CinemaPlaybackHost {
             ocrBox.set(nil)
             let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: url)
             let media = VLCMedia(url: vlcResolved.url)
-            for opt in vlcResolved.options { media.addOption(opt) }
+            for opt in vlcResolved.options { media?.addOption(opt) }
             vlcPlayer.media = media
             applyEffectiveVolume()
             applyVLCModeEQ()

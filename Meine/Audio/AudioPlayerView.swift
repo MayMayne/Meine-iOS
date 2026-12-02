@@ -7939,7 +7939,7 @@ final class AudioPlaybackEngine {
         let vp = VLCMediaPlayer()
         let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: url)
         let media = VLCMedia(url: vlcResolved.url)
-        for opt in vlcResolved.options { media.addOption(opt) }
+        for opt in vlcResolved.options { media?.addOption(opt) }
         vp.media = media
         applyVLCEQ(to: vp, bands: bands, bass: bass)
         vp.play()
