@@ -614,9 +614,14 @@ final class OfflineDownloadManager {
     }
 
     private func persistIndex() {
-        try? FileManager.default.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(records) {
-            try? data.write(to: indexURL, options: .atomic)
+        let snapshot = records
+        let dir = filesDirectory
+        let targetURL = indexURL
+        Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
         }
     }
 

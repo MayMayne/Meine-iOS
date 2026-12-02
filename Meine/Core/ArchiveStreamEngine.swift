@@ -459,28 +459,74 @@ enum LocalFolderScanner {
         var items: [CatalogItem] = []
         var imageBuckets: [URL: [URL]] = [:]
 
-        if let enumerator = fm.enumerator(
-            at: folderURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) {
-            for case let fileURL as URL in enumerator {
-                let ext = fileURL.pathExtension.lowercased()
-                let parent = fileURL.deletingLastPathComponent()
-                let stem = fileURL.deletingPathExtension().lastPathComponent
+        func processURL(_ fileURL: URL, rootName: String) {
+            if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
+                return
+            }
+            let ext = fileURL.pathExtension.lowercased()
+            let parent = fileURL.deletingLastPathComponent()
+            let stem = fileURL.deletingPathExtension().lastPathComponent
 
-                if imageExts.contains(ext) {
-                    let lowerName = stem.lowercased()
-                    if lowerName != "poster" && lowerName != "cover" && lowerName != "folder" && lowerName != "artwork" {
-                        imageBuckets[parent, default: []].append(fileURL)
-                    }
-                    continue
+            if imageExts.contains(ext) {
+                let lowerName = stem.lowercased()
+                if lowerName != "poster" && lowerName != "cover" && lowerName != "folder" && lowerName != "artwork" {
+                    imageBuckets[parent, default: []].append(fileURL)
                 }
+                return
+            }
 
-                if let scanned = scanSingleFile(fileURL, rootFolderName: folderURL.lastPathComponent) {
-                    items.append(scanned)
+            if let scanned = scanSingleFile(fileURL, rootFolderName: rootName) {
+                items.append(scanned)
+            }
+        }
+
+        func enumerateDirectory(_ targetURL: URL) {
+            let rootName = targetURL.lastPathComponent
+            var visitedCount = 0
+            if let enumerator = fm.enumerator(
+                at: targetURL,
+                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                errorHandler: { _, _ in true }
+            ) {
+                for case let fileURL as URL in enumerator {
+                    visitedCount += 1
+                    processURL(fileURL, rootName: rootName)
                 }
             }
+            // Fallback for FileProvider / iCloud folders where enumerator may yield 0 entries directly
+            if visitedCount == 0,
+               let direct = try? fm.contentsOfDirectory(
+                at: targetURL,
+                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles]
+               ) {
+                for entry in direct {
+                    if let isDir = try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
+                        if let children = try? fm.contentsOfDirectory(
+                            at: entry,
+                            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                            options: [.skipsHiddenFiles]
+                        ) {
+                            for child in children {
+                                processURL(child, rootName: rootName)
+                            }
+                        }
+                    } else {
+                        processURL(entry, rootName: rootName)
+                    }
+                }
+            }
+        }
+
+        var coordError: NSError?
+        var ranCoordinated = false
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: folderURL, options: [], error: &coordError) { coordinatedURL in
+            ranCoordinated = true
+            enumerateDirectory(coordinatedURL)
+        }
+        if !ranCoordinated || (items.isEmpty && imageBuckets.isEmpty && coordError != nil) {
+            enumerateDirectory(folderURL)
         }
 
         // Group image folders with >= 2 images into Manga entries

@@ -3095,23 +3095,34 @@ final class MeineLogicTests: XCTestCase {
 
     @MainActor
     func testV40AppUIStyleTemplatesAndSemanticTokens() throws {
-        // 1) All 5 cohesive full-app UI templates + safe fallback decoding
-        XCTAssertEqual(AppUIStyleTemplate.allCases.count, 5)
+        // 1) All 6 iconic full-app UI paradigms + safe fallback & legacy softNordic -> minimalInk decode migration
+        XCTAssertEqual(AppUIStyleTemplate.allCases.count, 6)
         let fallback = try JSONDecoder().decode(AppUIStyleTemplate.self, from: Data(#""futureTemplate""#.utf8))
         XCTAssertEqual(fallback, .liquidGlass)
+        let migrated = try JSONDecoder().decode(AppUIStyleTemplate.self, from: Data(#""softNordic""#.utf8))
+        XCTAssertEqual(migrated, .minimalInk)
 
-        // 2) Applying each template synchronizes theme polarity, corner radii, and accent hexes cleanly
+        // 2) Applying each paradigm synchronizes theme polarity, corner radii, tagline, and accent hexes cleanly
         let theme = ThemeStore()
         for tpl in AppUIStyleTemplate.allCases {
             theme.applyUITemplate(tpl)
             XCTAssertEqual(theme.uiTemplate, tpl)
             XCTAssertEqual(theme.controlCornerRadius, tpl.controlCornerRadius)
             XCTAssertEqual(theme.cardCornerRadius, tpl.cardCornerRadius)
+            XCTAssertFalse(tpl.tagline.isEmpty)
             XCTAssertFalse(theme.lightFilledAccentHex.isEmpty)
             XCTAssertFalse(theme.darkFilledAccentHex.isEmpty)
         }
 
-        // 3) Cinema OLED & Hi-Fi Studio force dark polarity for cohesive deep surfaces
+        // 3) Cyberpunk, Y3K Chrome, Cinema OLED & Hi-Fi Studio force dark polarity; Minimal Ink stays editorial light
+        theme.applyUITemplate(.cyberpunk)
+        XCTAssertTrue(theme.isDarkCanvas)
+        XCTAssertTrue(AppUIStyleTemplate.cyberpunk.forcesDarkCanvas)
+
+        theme.applyUITemplate(.y3kChrome)
+        XCTAssertTrue(theme.isDarkCanvas)
+        XCTAssertTrue(AppUIStyleTemplate.y3kChrome.forcesDarkCanvas)
+
         theme.applyUITemplate(.cinemaOLED)
         XCTAssertTrue(theme.isDarkCanvas)
         XCTAssertEqual(theme.background.brightness, 0.04, accuracy: 0.05)
@@ -3119,7 +3130,7 @@ final class MeineLogicTests: XCTestCase {
         theme.applyUITemplate(.hiFiStudio)
         XCTAssertTrue(theme.isDarkCanvas)
 
-        theme.applyUITemplate(.softNordic)
+        theme.applyUITemplate(.minimalInk)
         XCTAssertFalse(theme.isDarkCanvas)
     }
 
@@ -3535,6 +3546,82 @@ final class MeineLogicTests: XCTestCase {
             isLightBackdrop: true
         )
         XCTAssertLessThan(goldOnLight.relativeLuminance, 0.36)
+    }
+
+    // MARK: - Meine v5.0 Unit Tests (Iconic Paradigms, Photo Blur Persistence, Stable SHA-256, UTF-8 Sanitizer)
+
+    @MainActor
+    func testV50IconicThemesBlurPipelineAndStableHash() throws {
+        // 1) Concrete InsettableShape geometry generates valid non-empty paths across all 6 paradigms
+        let rect = CGRect(x: 0, y: 0, width: 200, height: 64)
+        for tpl in AppUIStyleTemplate.allCases {
+            XCTAssertFalse(tpl.cardShape().path(in: rect).isEmpty)
+            XCTAssertFalse(tpl.controlShape().path(in: rect).isEmpty)
+            XCTAssertFalse(tpl.pillShape().path(in: rect).isEmpty)
+            XCTAssertFalse(tpl.playOrbShape().path(in: CGRect(x: 0, y: 0, width: 64, height: 64)).isEmpty)
+        }
+        let chamfer = ChamferedRectangle(cut: 10).inset(by: 2)
+        XCTAssertFalse(chamfer.path(in: rect).isEmpty)
+
+        // 2) Global & Audio/Lyrics blur clamping and LibraryBlob Codable persistence
+        let theme = ThemeStore()
+        theme.homeWallpaperBlur = 45.0
+        XCTAssertEqual(theme.clampedHomeWallpaperBlur, 32.0, accuracy: 0.001)
+        theme.homeWallpaperBlur = -6.0
+        XCTAssertEqual(theme.clampedHomeWallpaperBlur, 0.0, accuracy: 0.001)
+        theme.homeWallpaperBlur = 14.0
+        XCTAssertEqual(theme.clampedHomeWallpaperBlur, 14.0, accuracy: 0.001)
+
+        let blob = LibraryBlob(
+            sources: [],
+            progress: [],
+            vault: [],
+            contexts: [],
+            presets: [],
+            background: theme.background,
+            homeWallpaperBlur: theme.clampedHomeWallpaperBlur,
+            cacheQuotaGB: 2.0,
+            allowBackgroundTranslate: false,
+            audioLyricFontScale: 1.15,
+            audioArtworkBackdropBlur: 16.0,
+            audioLyricsBackdropBlur: 24.0,
+            audioLyricsBlurMatchesPlayer: false
+        )
+        let encoded = try JSONEncoder().encode(blob)
+        let decoded = try JSONDecoder().decode(LibraryBlob.self, from: encoded)
+        XCTAssertEqual(decoded.homeWallpaperBlur, 14.0)
+        XCTAssertEqual(decoded.audioArtworkBackdropBlur, 16.0)
+        XCTAssertEqual(decoded.audioLyricsBackdropBlur, 24.0)
+        XCTAssertEqual(decoded.audioLyricsBlurMatchesPlayer, false)
+        XCTAssertEqual(decoded.audioLyricFontScale, 1.15)
+
+        // 3) Deterministic SHA-256 disk cache key (replaces salted Swift hashValue)
+        let h1 = StableHash.sha256Hex(of: "https://cdn.example.com/covers/track-01.jpg")
+        let h2 = StableHash.sha256Hex(of: "https://cdn.example.com/covers/track-01.jpg")
+        let h3 = StableHash.sha256Hex(of: "https://cdn.example.com/covers/track-02.jpg")
+        XCTAssertEqual(h1, h2)
+        XCTAssertNotEqual(h1, h3)
+        XCTAssertEqual(h1.count, 64)
+    }
+
+    func testV50SourceSanitizerUTF8AndBookmarkModel() throws {
+        // 1) UTF-8 byte-level sanitizer repairs smart quotes, trailing commas, NBSP, and BOM cleanly without stalling
+        let dirty = "\u{FEFF}```json\n{\n  \u{201C}name\u{201D}:\u{00A0}\u{201C}Nguồn Test\u{201D},\n  \"items\": [1, 2, ],\n}\n```"
+        let clean = SourceImporter.sanitizeJSONInput(dirty)
+        let parsed = try JSONSerialization.jsonObject(with: Data(clean.utf8)) as? [String: Any]
+        XCTAssertEqual(parsed?["name"] as? String, "Nguồn Test")
+        XCTAssertEqual((parsed?["items"] as? [Int])?.count, 2)
+
+        // 2) LocalFolderBookmark supports optional sourceIDRaw while preserving backward-compatible decoding
+        let legacyJSON = #"{"id":"bm-1","name":"Nhạc","bookmarkData":"AQID","addedAt":0}"#
+        let legacy = try JSONDecoder().decode(LocalFolderBookmark.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.sourceIDRaw)
+        XCTAssertEqual(legacy.name, "Nhạc")
+
+        let modern = LocalFolderBookmark(id: "bm-2", name: "Phim", bookmarkData: Data([1, 2, 3]), addedAt: Date(), filterKindRaw: nil, sourceIDRaw: "local-folder-abc")
+        let roundTrip = try JSONDecoder().decode(LocalFolderBookmark.self, from: JSONEncoder().encode(modern))
+        XCTAssertEqual(roundTrip.sourceIDRaw, "local-folder-abc")
+        XCTAssertEqual(roundTrip.name, "Phim")
     }
 }
 

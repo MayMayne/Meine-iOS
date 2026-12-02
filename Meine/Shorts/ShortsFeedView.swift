@@ -204,13 +204,21 @@ struct ShortsFeedView: View {
 
     private func topBar(safeTop: CGFloat, insets: EdgeInsets, isLandscape: Bool) -> some View {
         let currentIndex = feedItems.firstIndex(where: { $0.id == activeID }) ?? 0
+        let feedAccent = Color(hex: app.theme.darkFilledAccentHex)
+        let pillShape = app.theme.uiTemplate.pillShape()
 
         return VStack {
-            HStack(spacing: 6) {
-                IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false) {
+            HStack(spacing: 8) {
+                IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: feedAccent) {
                     if let activeID { persist(activeID) }
                     dismiss()
                 }
+                .background(
+                    Circle()
+                        .fill(Color(hex: "#0D1018").opacity(0.66))
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.7))
+                )
 
                 Spacer(minLength: 4)
 
@@ -219,7 +227,7 @@ struct ShortsFeedView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "rectangle.stack.fill")
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color(hex: "#7DD3FC"))
+                            .foregroundStyle(feedAccent)
                         Text(lockedTitle)
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
@@ -232,7 +240,7 @@ struct ShortsFeedView: View {
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(.black)
                                     .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
+                                    .padding(.vertical, 6)
                                     .background(Color.white.opacity(0.92), in: Capsule())
                                     .frame(minHeight: 44)
                                     .contentShape(Rectangle())
@@ -246,10 +254,10 @@ struct ShortsFeedView: View {
                     .padding(.trailing, initialLockedSeriesTitle == nil ? 6 : 12)
                     .frame(minHeight: 44)
                     .background(
-                        Capsule()
+                        pillShape
                             .fill(Color(hex: "#0D1018").opacity(0.76))
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.8))
+                            .background(.ultraThinMaterial, in: pillShape)
+                            .overlay(pillShape.strokeBorder(.white.opacity(0.20), lineWidth: 0.8))
                     )
                 } else if feedItems.count > 1 {
                     HStack(spacing: 5) {
@@ -265,9 +273,10 @@ struct ShortsFeedView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(
-                        Capsule()
-                            .fill(Color(hex: "#0D1018").opacity(0.62))
-                            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.7))
+                        pillShape
+                            .fill(Color(hex: "#0D1018").opacity(0.64))
+                            .background(.ultraThinMaterial, in: pillShape)
+                            .overlay(pillShape.strokeBorder(.white.opacity(0.18), lineWidth: 0.7))
                     )
                 }
 
@@ -278,26 +287,29 @@ struct ShortsFeedView: View {
                     tooltip: autoScrollNext ? "Tắt tự lướt video tiếp" : "Bật tự lướt video tiếp",
                     isActive: autoScrollNext,
                     hierarchical: false,
-                    activeColor: Color(hex: "#7DD3FC")
+                    activeColor: feedAccent
                 ) {
                     autoScrollNext.toggle()
                     app.showHUD(autoScrollNext ? "Tự lướt sang video tiếp theo khi hết" : "Lặp lại video hiện tại")
                 }
+                .background(
+                    Circle()
+                        .fill(Color(hex: "#0D1018").opacity(0.66))
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.7))
+                )
 
-                IconButton(
-                    systemName: "rectangle.stack.badge.play",
-                    tooltip: "Trọn bộ Series & Playlist",
-                    hierarchical: false,
-                    activeColor: Color(hex: "#7DD3FC")
-                ) {
-                    activeModal = .seriesPlaylist
-                }
-
-                IconButton(systemName: "eye.slash", tooltip: "Chế độ sạch (ẩn giao diện)", hierarchical: false) {
+                IconButton(systemName: "eye.slash", tooltip: "Chế độ sạch (ẩn giao diện)", hierarchical: false, activeColor: feedAccent) {
                     withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                         cleanMode = true
                     }
                 }
+                .background(
+                    Circle()
+                        .fill(Color(hex: "#0D1018").opacity(0.66))
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.7))
+                )
             }
             .foregroundStyle(.white)
             .padding(.leading, max(insets.leading, isLandscape ? 24 : 12))
@@ -532,6 +544,8 @@ struct ShortsFeedView: View {
 
     private func bottomInfoBlock(_ item: CatalogItem, isLandscape: Bool) -> some View {
         let eps = seriesEpisodes(for: item)
+        let feedAccent = Color(hex: app.theme.darkFilledAccentHex)
+        let pillShape = app.theme.uiTemplate.pillShape()
         let sTitle = ShortsFeedBuilder.seriesDisplayTitle(for: item, episodes: eps)
         let epNumber = item.episode ?? ((eps.firstIndex(where: { $0.id == item.id }) ?? 0) + 1)
         let totalEps = max(item.episodeTotal ?? eps.count, eps.count)
@@ -545,7 +559,7 @@ struct ShortsFeedView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "rectangle.stack.badge.play")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(Color(hex: "#7DD3FC"))
+                            .foregroundStyle(feedAccent)
                         Text("Trọn bộ: \(sTitle)")
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
@@ -560,14 +574,15 @@ struct ShortsFeedView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
                     .background(
-                        Capsule()
+                        pillShape
                             .fill(Color(hex: "#0D1018").opacity(0.80))
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
+                            .background(.ultraThinMaterial, in: pillShape)
+                            .overlay(pillShape.strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
                     )
+                    .frame(minHeight: 44, alignment: .bottomLeading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .frame(minHeight: 44, alignment: .bottomLeading)
                 .accessibilityLabel("Mở danh sách trọn bộ \(sTitle), đang xem tập \(epNumber) trên \(totalEps)")
             }
 
@@ -614,10 +629,11 @@ struct ShortsFeedView: View {
         let saved = app.inVault(sourceID: sourceID, item: item)
         let dlStatus = app.downloads.status(sourceID: sourceID, itemID: item.id)
         let eps = seriesEpisodes(for: item)
+        let feedAccent = Color(hex: app.theme.darkFilledAccentHex)
 
         return VStack(spacing: isLandscape ? 8 : 11) {
             if !isLandscape {
-                creatorAvatarBadge(item, saved: saved)
+                creatorAvatarBadge(item, episodeCount: eps.count, accent: feedAccent)
             }
 
             ShortsRailButton(
@@ -652,7 +668,7 @@ struct ShortsFeedView: View {
             // TikTok Series Playlist Button (Watch Whole Series or Save to Playlist)
             ShortsRailButton(
                 symbol: "rectangle.stack.badge.play",
-                tint: eps.count > 1 ? Color(hex: "#7DD3FC") : .white,
+                tint: eps.count > 1 ? feedAccent : .white,
                 tooltip: eps.count > 1 ? "Trọn bộ Series (\(eps.count) tập)" : "Lưu vào Playlist",
                 badge: eps.count > 1 ? "\(eps.count) tập" : nil,
                 compact: isLandscape
@@ -662,7 +678,7 @@ struct ShortsFeedView: View {
 
             ShortsRailButton(
                 symbol: saved ? "bookmark.fill" : "bookmark",
-                tint: saved ? Color(hex: "#FFD166") : .white,
+                tint: saved ? feedAccent : .white,
                 tooltip: saved ? "Đã lưu" : "Lưu",
                 badge: nil,
                 compact: isLandscape
@@ -693,11 +709,11 @@ struct ShortsFeedView: View {
         }
     }
 
-    private func creatorAvatarBadge(_ item: CatalogItem, saved: Bool) -> some View {
+    private func creatorAvatarBadge(_ item: CatalogItem, episodeCount: Int, accent: Color) -> some View {
         let initial = String((item.artist ?? item.title).trimmingCharacters(in: CharacterSet(charactersIn: "@ ")).prefix(1)).uppercased()
         return Button {
             HapticTap.light()
-            app.toggleVault(sourceID: sourceID, item: item)
+            activeModal = .seriesPlaylist
         } label: {
             ZStack(alignment: .bottom) {
                 ZStack {
@@ -721,17 +737,19 @@ struct ShortsFeedView: View {
                 .frame(width: 44, height: 44)
                 .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
 
-                Image(systemName: saved ? "checkmark" : "plus")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 18, height: 18)
-                    .background(saved ? Color.green : Color(hex: "#FF3B6B"), in: Circle())
-                    .offset(y: 7)
+                if episodeCount > 1 {
+                    Image(systemName: "rectangle.stack.fill")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(.black)
+                        .frame(width: 18, height: 18)
+                        .background(accent, in: Circle())
+                        .offset(y: 7)
+                }
             }
             .padding(.bottom, 6)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(saved ? "Đã theo dõi và lưu video" : "Lưu video này")
+        .accessibilityLabel(episodeCount > 1 ? "Mở trọn bộ \(episodeCount) tập" : "Mở danh sách phát")
     }
 
     private func downloadRailButton(item: CatalogItem, status: DownloadItemStatus, compact: Bool) -> some View {
@@ -1356,24 +1374,27 @@ private struct ShortsHeartBurstView: View {
 // MARK: - Spinning Mini Audio Disc (Retains Exact Angle on Pause)
 
 private struct ShortsSpinningDisc: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var coverURL: String?
     var spinning: Bool
     @State private var pausedAngle: Double = 0
     @State private var spinStartDate: Date? = nil
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !spinning)) { ctx in
+        let shouldSpin = spinning && !reduceMotion && scenePhase == .active
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldSpin)) { ctx in
             let currentAngle: Double = {
-                guard spinning, let start = spinStartDate else { return pausedAngle }
+                guard shouldSpin, let start = spinStartDate else { return pausedAngle }
                 return pausedAngle + ctx.date.timeIntervalSince(start) * 45.0
             }()
             discBody
                 .rotationEffect(.degrees(currentAngle))
         }
         .onAppear {
-            if spinning { spinStartDate = Date() }
+            if shouldSpin { spinStartDate = Date() }
         }
-        .onChange(of: spinning) { _, nowSpinning in
+        .onChange(of: shouldSpin) { _, nowSpinning in
             if nowSpinning {
                 spinStartDate = Date()
             } else if let start = spinStartDate {

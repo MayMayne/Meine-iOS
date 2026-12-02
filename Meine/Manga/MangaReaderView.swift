@@ -127,18 +127,30 @@ struct MangaReaderView: View {
                     )
 
                 if fastScrollActive {
+                    let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
+                    let pillShape = app.theme.uiTemplate.pillShape()
                     VStack {
                         Spacer()
                         Button {
                             fastScrollActive = false
                         } label: {
-                            Label("Đang cuộn nhanh · Chạm để dừng", systemImage: "bolt.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentInkColor)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .frame(minHeight: 44)
-                                .background(app.theme.filledAccentColor, in: Capsule())
+                            HStack(spacing: 6) {
+                                Image(systemName: "bolt.fill")
+                                    .foregroundStyle(activeCyan)
+                                Text("Đang cuộn nhanh · Chạm để dừng")
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(
+                                pillShape
+                                    .fill(Color(hex: "#0D1018").opacity(0.84))
+                                    .background(.ultraThinMaterial, in: pillShape)
+                                    .overlay(pillShape.strokeBorder(activeCyan.opacity(0.55), lineWidth: 0.9))
+                            )
                         }
                         .buttonStyle(.plain)
                         .padding(.bottom, max(insets.bottom, 20) + 64)
@@ -646,7 +658,7 @@ struct MangaReaderView: View {
         case .webtoon: return "Webtoon"
         case .singleVertical: return "Cuộn dọc"
         case .singleHorizontalLTR: return "Trái → Phải"
-        case .singleHorizontalRTL: return "Manga RTL"
+        case .singleHorizontalRTL: return "Phải → Trái"
         case .dualPage: return "Trang đôi"
         }
     }
@@ -734,41 +746,29 @@ struct MangaReaderView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Chương hiện tại: \(activeItem.title), trang \(min(shownPage + 1, pageCount)) trên \(pageCount)")
 
-                    if seriesChapters.count > 1 {
-                        IconButton(
-                            systemName: "list.bullet.rectangle",
-                            tooltip: "Danh sách chương (\(seriesChapters.count))",
-                            hierarchical: false,
-                            activeColor: activeCyan
-                        ) {
-                            activeModal = .chapters
+                    // 1-Tap Orientation Lock Cycle (Sensor -> Portrait -> Landscape) promoted directly to HUD
+                    IconButton(
+                        systemName: orientation.symbol,
+                        tooltip: "Khóa hướng: \(orientation.accessibilityName)",
+                        isActive: orientation != .sensor,
+                        hierarchical: false,
+                        activeColor: activeCyan
+                    ) {
+                        HapticTap.selection()
+                        let all = MangaOrientationLock.allCases
+                        if let idx = all.firstIndex(of: orientation) {
+                            orientation = all[(idx + 1) % all.count]
                         }
-                    }
-
-                    IconButton(
-                        systemName: "rectangle.split.2x1",
-                        tooltip: "Chế độ đọc & Màu HSB",
-                        hierarchical: false,
-                        activeColor: activeCyan
-                    ) {
-                        activeModal = .mode
-                    }
-                    IconButton(
-                        systemName: "hand.tap",
-                        tooltip: "Bản đồ vùng chạm",
-                        hierarchical: false,
-                        activeColor: activeCyan
-                    ) {
-                        activeModal = .zone
+                        app.showHUD("Hướng đọc: \(orientation.accessibilityName)")
                     }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(
-                    Capsule()
+                    app.theme.uiTemplate.pillShape()
                         .fill(hudSurface)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(hudStroke, lineWidth: 0.9))
+                        .background(.ultraThinMaterial, in: app.theme.uiTemplate.pillShape())
+                        .overlay(app.theme.uiTemplate.pillShape().strokeBorder(hudStroke, lineWidth: 0.9))
                 )
                 .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
                 .padding(.horizontal, 14)
@@ -894,9 +894,9 @@ struct MangaReaderView: View {
                             .padding(.horizontal, 12)
                             .frame(minHeight: 36)
                             .background(
-                                Capsule()
+                                app.theme.uiTemplate.pillShape()
                                     .fill(Color.white.opacity(0.14))
-                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.7))
+                                    .overlay(app.theme.uiTemplate.pillShape().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.7))
                             )
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
@@ -928,11 +928,11 @@ struct MangaReaderView: View {
                     .padding(.top, (pageCount > 1 || seriesChapters.count > 1) ? 0 : 4)
                 }
                 .background(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    app.theme.uiTemplate.cardShape()
                         .fill(hudSurface)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .background(.ultraThinMaterial, in: app.theme.uiTemplate.cardShape())
                         .overlay(
-                            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            app.theme.uiTemplate.cardShape()
                                 .strokeBorder(hudStroke, lineWidth: 0.9)
                         )
                 )
@@ -947,18 +947,26 @@ struct MangaReaderView: View {
     }
 
     private func timerBadge(minutes: Int, safeTop: CGFloat) -> some View {
-        VStack {
+        let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
+        return VStack {
             HStack {
                 Spacer()
                 HStack(spacing: 5) {
                     Image(systemName: "timer")
-                    Text(TimeCodes.format(Double(remainingSeconds))).monospacedDigit()
+                        .foregroundStyle(activeCyan)
+                    Text(TimeCodes.format(Double(remainingSeconds)))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
                 }
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(app.theme.filledAccentInkColor)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(app.theme.filledAccentColor, in: Capsule())
+                .background(
+                    app.theme.uiTemplate.pillShape()
+                        .fill(Color(hex: "#0D1018").opacity(0.84))
+                        .background(.ultraThinMaterial, in: app.theme.uiTemplate.pillShape())
+                        .overlay(app.theme.uiTemplate.pillShape().strokeBorder(activeCyan.opacity(0.55), lineWidth: 0.9))
+                )
                 .padding(.trailing, 20)
                 .padding(.top, max(safeTop, 12) + (chromeVisible ? 64 : 8))
                 .accessibilityLabel("Tự dừng sau \(TimeCodes.format(Double(remainingSeconds))), hẹn \(minutes) phút")
@@ -1149,6 +1157,14 @@ struct MangaReaderView: View {
                     }
                 }
             }
+
+            Button {
+                HapticTap.light()
+                activeModal = .zone
+            } label: {
+                Label("Bản đồ vùng chạm", systemImage: "hand.tap")
+            }
+            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
             Divider()
 

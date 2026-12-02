@@ -9,7 +9,7 @@ struct SleepTimerState: Equatable {
     var fadeStarted: Date?
 }
 
-struct VaultRecord: Codable, Hashable, Identifiable {
+struct VaultRecord: Codable, Hashable, Identifiable, Sendable {
     var id: String { "\(sourceID.rawValue)/\(itemID)" }
     var sourceID: SourceID
     var itemID: String
@@ -18,7 +18,7 @@ struct VaultRecord: Codable, Hashable, Identifiable {
     var symbol: String
 }
 
-struct AIPresetTemplate: Codable, Hashable, Identifiable {
+struct AIPresetTemplate: Codable, Hashable, Identifiable, Sendable {
     var id: String
     var name: String
     var symbol: String
@@ -150,6 +150,7 @@ final class AppModel {
     var isInMediaPlayer = false
     var isAudioPlayerVisible = false
     var presentMiniPlayer = false
+    var isSourceImportSheetPresented = false
     var activeAudioSourceID: SourceID?
     var activeAudioItem: CatalogItem?
     var activeAudioQueue: [CatalogItem] = []
@@ -172,8 +173,12 @@ final class AppModel {
     var audioLandscapeTemplate: AudioLandscapeTemplate = .splitStudio
     var audioBackdropMode: AudioBackdropMode = .blurredArtwork
     var audioCustomBackdropBlur: Double = 4.0
+    var audioArtworkBackdropBlur: Double = 24.0
+    var audioLyricsBackdropBlur: Double = 16.0
+    var audioLyricsBlurMatchesPlayer: Bool = false
     var audioCustomBackdropGlobal: Bool = false
     var audioLyricDisplayStyle: LyricDisplayStyle = .standard
+    var audioLyricFontScale: Double = 1.0
     var audioLyricEffectColorMode: LyricEffectColorMode = .artworkAuto
     var audioLyricEffectColorHex: String = "#7DD3FC"
     var audioEffectPalette: AudioEffectPalette = .albumAuto
@@ -188,6 +193,50 @@ final class AppModel {
     var pendingPlaylistEntries: [AudioQueueEntry]? = nil
     var forceResumeOnPlayerOpen: Bool = false
     var activeAutomixNextIndex: Int? = nil
+
+    // Persistence dirty flags & debounced background save handle (non-observed)
+    @ObservationIgnored private var passwordsDirty = false
+    @ObservationIgnored private var bookmarksDirty = false
+    @ObservationIgnored private var pinDirty = false
+    @ObservationIgnored private var translatedChaptersDirty = false
+    @ObservationIgnored private var persistDebounceTask: Task<Void, Never>?
+
+    // O(1) Memoized CatalogWorkGrouper lookup cache (eliminates O(N^2) grouping inside SwiftUI body)
+    @ObservationIgnored private var workGroupCache: [String: (sig: String, works: [CatalogWork], byID: [String: CatalogWork])] = [:]
+
+    private func workCacheSignature(for source: SourceManifest) -> String {
+        let count = source.catalog.count
+        let first = source.catalog.first?.id ?? ""
+        let last = source.catalog.last?.id ?? ""
+        let mid = count > 2 ? source.catalog[count / 2].id : ""
+        return "\(count)|\(first)|\(mid)|\(last)"
+    }
+
+    func groupedWorks(for source: SourceManifest) -> [CatalogWork] {
+        let key = source.id.rawValue
+        let sig = workCacheSignature(for: source)
+        if let hit = workGroupCache[key], hit.sig == sig {
+            return hit.works
+        }
+        let works = CatalogWorkGrouper.group(items: source.catalog, sourceID: source.id)
+        var lookup: [String: CatalogWork] = Dictionary(minimumCapacity: works.count * 2)
+        for work in works {
+            lookup[work.id] = work
+            if let sid = work.primaryItem.seriesID, !sid.isEmpty, lookup[sid] == nil {
+                lookup[sid] = work
+            }
+            for ep in work.episodes where lookup[ep.id] == nil {
+                lookup[ep.id] = work
+            }
+        }
+        workGroupCache[key] = (sig, works, lookup)
+        return works
+    }
+
+    func work(forWorkID workID: String, in source: SourceManifest) -> CatalogWork? {
+        _ = groupedWorks(for: source)
+        return workGroupCache[source.id.rawValue]?.byID[workID]
+    }
 
     // Cinema per-series Intro/Outro skip markers, Audio Mode, and 2-tier In-Stream Ad Blocker preferences
     var seriesSkipMarkers: [String: SeriesSkipMarkers] = [:]
@@ -288,7 +337,6 @@ final class AppModel {
     private var backgroundAutomixTask: Task<Void, Never>?
     private var backgroundAutomixArmedTrackID: String?
     private var metadataHarvestTasks: [String: Task<Void, Never>] = [:]
-    private var persistDebounceTask: Task<Void, Never>?
 
     func tickBackgroundAudio(now: Date) {
         guard let currentTrack = activeAudioItem, audioEngine.playing else { return }
@@ -584,6 +632,7 @@ final class AppModel {
     func markChapterTranslated(chapterID: String, cacheKey: String, text: String) {
         translatedChapters[cacheKey] = text
         translatedChapterIDs.insert(chapterID)
+        translatedChaptersDirty = true
     }
 
     func enqueueBackgroundTranslations(_ jobs: [PendingTranslationJob]) {
@@ -689,6 +738,7 @@ final class AppModel {
         var cleanManifest = manifest
         cleanManifest.catalog = MediaFolderGrouper.repairLegacyCatalog(manifest.catalog, sourceID: manifest.id.rawValue)
 
+        workGroupCache.removeValue(forKey: cleanManifest.id.rawValue)
         if let index = sources.firstIndex(where: { $0.id == cleanManifest.id }) {
             var merged = cleanManifest
             merged.passwordProtected = sources[index].passwordProtected || cleanManifest.passwordProtected
@@ -902,12 +952,7 @@ final class AppModel {
     }
 
     func scheduleDebouncedPersist() {
-        persistDebounceTask?.cancel()
-        persistDebounceTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 850_000_000)
-            guard !Task.isCancelled else { return }
-            self?.persistSoon()
-        }
+        persistSoon(immediate: false)
     }
 
     func updateSourceDesign(_ design: SourceDesignTheme?, for sourceID: SourceID) {
@@ -923,23 +968,21 @@ final class AppModel {
         filterKind: MediaKind? = nil
     ) {
         let accessed = folderURL.startAccessingSecurityScopedResource()
-        if let bookmark = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-            let record = LocalFolderBookmark(
-                id: UUID().uuidString,
-                name: customName ?? folderURL.lastPathComponent,
-                bookmarkData: bookmark,
-                addedAt: Date(),
-                filterKindRaw: filterKind?.rawValue
-            )
-            localBookmarks.removeAll { $0.name == record.name }
-            localBookmarks.append(record)
-        }
+        let bookmarkData = (try? folderURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+            ?? (try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+        let displayName = (customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? customName!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : folderURL.lastPathComponent
+
         Task {
+            activeBackgroundStatus = "Đang quét thư mục \(displayName)…"
+            defer { activeBackgroundStatus = nil }
+
             var manifest = await Task.detached(priority: .userInitiated) {
                 LocalFolderScanner.scanFolder(folderURL)
             }.value
-            if let customName, !customName.isEmpty {
-                manifest.name = customName
+            if let customName, !customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                manifest.name = customName.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             if let templateDesign {
                 manifest.design = templateDesign
@@ -949,6 +992,24 @@ final class AppModel {
                 if !filtered.isEmpty {
                     manifest.catalog = filtered
                 }
+            }
+            guard !manifest.catalog.isEmpty else {
+                if accessed { folderURL.stopAccessingSecurityScopedResource() }
+                showError("Không tìm thấy tệp phim, nhạc, truyện hoặc sách hỗ trợ trong thư mục \"\(manifest.name)\" (hoặc chưa có quyền truy cập thư mục).")
+                return
+            }
+            if let bookmarkData {
+                let record = LocalFolderBookmark(
+                    id: UUID().uuidString,
+                    name: manifest.name,
+                    bookmarkData: bookmarkData,
+                    addedAt: Date(),
+                    filterKindRaw: filterKind?.rawValue,
+                    sourceIDRaw: manifest.id.rawValue
+                )
+                localBookmarks.removeAll { $0.sourceIDRaw == manifest.id.rawValue || $0.name == record.name }
+                localBookmarks.append(record)
+                bookmarksDirty = true
             }
             if accessed {
                 if let prev = activeScopedURLs[manifest.id.rawValue], prev != folderURL {
@@ -1103,6 +1164,7 @@ final class AppModel {
         let bookmarks = localBookmarks
         guard !bookmarks.isEmpty else { return }
         Task {
+            var refreshedAny = false
             for bookmark in bookmarks {
                 var stale = false
                 guard let url = try? URL(resolvingBookmarkData: bookmark.bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
@@ -1112,6 +1174,15 @@ final class AppModel {
                 var manifest = await Task.detached(priority: .utility) {
                     LocalFolderScanner.scanFolder(url)
                 }.value
+                if stale,
+                   let fresh = (try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+                    ?? (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)),
+                   let bIdx = localBookmarks.firstIndex(where: { $0.id == bookmark.id }) {
+                    localBookmarks[bIdx].bookmarkData = fresh
+                    localBookmarks[bIdx].sourceIDRaw = manifest.id.rawValue
+                    bookmarksDirty = true
+                    refreshedAny = true
+                }
                 if let rawKind = bookmark.filterKindRaw, let kind = MediaKind(rawValue: rawKind) {
                     let filtered = manifest.catalog.filter { $0.kind == kind }
                     if !filtered.isEmpty { manifest.catalog = filtered }
@@ -1131,10 +1202,11 @@ final class AppModel {
                     merged.passwordProtected = sources[idx].passwordProtected
                     if merged.design == nil { merged.design = sources[idx].design }
                     sources[idx] = merged
-                } else {
+                } else if !manifest.catalog.isEmpty {
                     sources.append(manifest)
                 }
             }
+            if refreshedAny { persistSoon() }
         }
     }
 
@@ -1166,6 +1238,15 @@ final class AppModel {
         if let scoped = activeScopedURLs.removeValue(forKey: id.rawValue) {
             scoped.stopAccessingSecurityScopedResource()
         }
+        let removedNames = Set(sources.filter { $0.id == id }.map(\.name))
+        let beforeBM = localBookmarks.count
+        localBookmarks.removeAll { bm in
+            bm.sourceIDRaw == id.rawValue || (bm.sourceIDRaw == nil && removedNames.contains(bm.name))
+        }
+        if localBookmarks.count != beforeBM {
+            bookmarksDirty = true
+        }
+        workGroupCache.removeValue(forKey: id.rawValue)
         sources.removeAll { $0.id == id }
         unlocked.remove(id.rawValue)
         persistSoon()
@@ -1173,6 +1254,7 @@ final class AppModel {
 
     func setPassword(_ password: String, sourceID: SourceID) {
         passwords[sourceID.rawValue] = SourcePasswordHasher.make(password: password)
+        passwordsDirty = true
         if let index = sources.firstIndex(where: { $0.id == sourceID }) {
             sources[index].passwordProtected = true
         }
@@ -1416,6 +1498,7 @@ final class AppModel {
     func setPrivateVaultPIN(_ pin: String) {
         _ = ensureSealedPrivateCollectionsLoaded()
         privateVaultPINHash = SourcePasswordHasher.make(password: pin)
+        pinDirty = true
         privateVaultUnlocked = true
         persistSoon()
         showHUD("Đã thiết lập mã PIN Kho Riêng Tư")
@@ -1748,7 +1831,15 @@ final class AppModel {
             vault = blob.vault
             publicCollections = blob.publicCollections ?? []
             contexts = Dictionary(uniqueKeysWithValues: blob.contexts.map { ($0.storyID, $0) })
-            translatedChapters = blob.translatedChapters ?? [:]
+            if let translatedData = try? Data(contentsOf: dir.appendingPathComponent("translated_chapters.json")),
+               let splitTranslated = try? JSONDecoder().decode([String: String].self, from: translatedData) {
+                translatedChapters = splitTranslated
+            } else {
+                translatedChapters = blob.translatedChapters ?? [:]
+                if !translatedChapters.isEmpty {
+                    translatedChaptersDirty = true
+                }
+            }
             translatedChapterIDs = Set(blob.translatedChapterIDs ?? [])
             pendingBackgroundTranslations = blob.pendingBackgroundTranslations ?? []
             if !blob.presets.isEmpty {
@@ -1770,6 +1861,7 @@ final class AppModel {
             if let tpl = blob.themeUITemplate { theme.uiTemplate = tpl }
             if let hb = blob.homeBackdropMode { theme.homeBackdropMode = hb }
             if let hp = blob.homeEffectPalette { theme.homeEffectPalette = hp }
+            if let hwBlur = blob.homeWallpaperBlur { theme.homeWallpaperBlur = min(max(hwBlur, 0.0), 32.0) }
             if let go = blob.glassOpacity { theme.glassOpacity = min(max(go, 0.0), 1.0) }
             if let gf = blob.glassFrost { theme.glassFrost = gf }
             theme.glassTintHex = blob.glassTintHex
@@ -1799,9 +1891,13 @@ final class AppModel {
             if let tpl = blob.audioPlayerTemplate { audioPlayerTemplate = tpl }
             if let lTpl = blob.audioLandscapeTemplate { audioLandscapeTemplate = lTpl }
             if let bg = blob.audioBackdropMode { audioBackdropMode = bg }
-            if let cBlur = blob.audioCustomBackdropBlur { audioCustomBackdropBlur = min(max(cBlur, 0.0), 30.0) }
+            if let cBlur = blob.audioCustomBackdropBlur { audioCustomBackdropBlur = min(max(cBlur, 0.0), 32.0) }
+            if let aBlur = blob.audioArtworkBackdropBlur { audioArtworkBackdropBlur = min(max(aBlur, 0.0), 32.0) }
+            if let lBlur = blob.audioLyricsBackdropBlur { audioLyricsBackdropBlur = min(max(lBlur, 0.0), 32.0) }
+            if let lSync = blob.audioLyricsBlurMatchesPlayer { audioLyricsBlurMatchesPlayer = lSync }
             if let cGlob = blob.audioCustomBackdropGlobal { audioCustomBackdropGlobal = cGlob }
             if let lds = blob.audioLyricDisplayStyle { audioLyricDisplayStyle = lds }
+            if let lfs = blob.audioLyricFontScale { audioLyricFontScale = min(max(lfs, 0.85), 1.35) }
             if let lcm = blob.audioLyricEffectColorMode { audioLyricEffectColorMode = lcm }
             if let lch = blob.audioLyricEffectColorHex { audioLyricEffectColorHex = LyricEffectColorMode.normalizeHex(lch) }
             if let nAmb = blob.novelAmbientSound { novelAmbientSound = nAmb }
@@ -1920,14 +2016,14 @@ final class AppModel {
         return true
     }
 
-    func persistSoon() {
+    private func makePersistenceSnapshotAndClearDirtyFlags() -> PersistenceSnapshot {
         let blob = LibraryBlob(
             sources: sources,
             progress: Array(progressByKey.values),
             vault: vault,
             publicCollections: publicCollections,
             contexts: Array(contexts.values),
-            translatedChapters: translatedChapters,
+            translatedChapters: nil, // stored separately in translated_chapters.json for fast library saves
             translatedChapterIDs: Array(translatedChapterIDs),
             pendingBackgroundTranslations: pendingBackgroundTranslations,
             presets: presets,
@@ -1938,6 +2034,7 @@ final class AppModel {
             themeUITemplate: theme.uiTemplate,
             homeBackdropMode: theme.homeBackdropMode,
             homeEffectPalette: theme.homeEffectPalette,
+            homeWallpaperBlur: theme.clampedHomeWallpaperBlur,
             glassOpacity: theme.glassOpacity,
             glassFrost: theme.glassFrost,
             glassTintHex: theme.glassTintHex,
@@ -1958,6 +2055,7 @@ final class AppModel {
             audioPlayerTemplate: audioPlayerTemplate,
             audioBackdropMode: audioBackdropMode,
             audioLyricDisplayStyle: audioLyricDisplayStyle,
+            audioLyricFontScale: audioLyricFontScale,
             audioEffectPalette: audioEffectPalette,
             audioLyricOffset: audioLyricOffset,
             audioBands: audioBands,
@@ -1978,6 +2076,9 @@ final class AppModel {
             cinemaSeriesColorPresetMap: cinemaSeriesColorPresetMap,
             audioLandscapeTemplate: audioLandscapeTemplate,
             audioCustomBackdropBlur: audioCustomBackdropBlur,
+            audioArtworkBackdropBlur: audioArtworkBackdropBlur,
+            audioLyricsBackdropBlur: audioLyricsBackdropBlur,
+            audioLyricsBlurMatchesPlayer: audioLyricsBlurMatchesPlayer,
             audioCustomBackdropGlobal: audioCustomBackdropGlobal,
             novelAmbientSound: novelAmbientSound,
             novelAmbientVolume: novelAmbientVolume,
@@ -1986,24 +2087,44 @@ final class AppModel {
             audioLyricEffectColorMode: audioLyricEffectColorMode,
             audioLyricEffectColorHex: audioLyricEffectColorHex
         )
+
         let dir = supportDir()
-        if let data = try? JSONEncoder().encode(blob) {
-            try? data.write(to: dir.appendingPathComponent("library.json"), options: .atomic)
-        }
-        if privateVaultLoaded {
-            if let plain = try? JSONEncoder().encode(privateCollections),
-               let sealed = try? VaultCrypto.seal(plaintext: plain, key: VaultCrypto.devicePrivateVaultKey()) {
-                try? sealed.write(to: dir.appendingPathComponent("private_vault.sealed"), options: .atomic)
+        let translatedSnapshot: [String: String]? = translatedChaptersDirty ? translatedChapters : nil
+        let privateSnapshot: [VaultCollection]? = privateVaultLoaded ? privateCollections : nil
+        let passwordsSnapshot: [String: PasswordHash]? = passwordsDirty ? passwords : nil
+        let pinSnapshot: PasswordHash? = pinDirty ? privateVaultPINHash : nil
+        let bookmarksSnapshot: [LocalFolderBookmark]? = bookmarksDirty ? localBookmarks : nil
+
+        translatedChaptersDirty = false
+        passwordsDirty = false
+        pinDirty = false
+        bookmarksDirty = false
+
+        return PersistenceSnapshot(
+            dir: dir,
+            blob: blob,
+            translatedChapters: translatedSnapshot,
+            privateCollections: privateSnapshot,
+            passwords: passwordsSnapshot,
+            pinHash: pinSnapshot,
+            localBookmarks: bookmarksSnapshot
+        )
+    }
+
+    func persistSoon(immediate: Bool = false) {
+        persistDebounceTask?.cancel()
+        if immediate {
+            let payload = makePersistenceSnapshotAndClearDirtyFlags()
+            persistDebounceTask = Task.detached(priority: .utility) {
+                await PersistenceActor.shared.write(payload)
             }
-        }
-        if let data = try? JSONEncoder().encode(passwords) {
-            KeychainStore.set(data, account: "source.passwords")
-        }
-        if let hash = privateVaultPINHash, let data = try? JSONEncoder().encode(hash) {
-            KeychainStore.set(data, account: "vault.pin")
-        }
-        if let data = try? JSONEncoder().encode(localBookmarks) {
-            KeychainStore.set(data, account: "local.bookmarks")
+        } else {
+            persistDebounceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let payload = self.makePersistenceSnapshotAndClearDirtyFlags()
+                await PersistenceActor.shared.write(payload)
+            }
         }
     }
 
@@ -2059,7 +2180,7 @@ final class AppModel {
             aiConfig.apiKey = payload.apiKeyNote
             applyAIConfig()
         }
-        persistSoon()
+        persistSoon(immediate: true)
     }
 
     private func supportDir() -> URL {
@@ -2071,7 +2192,46 @@ final class AppModel {
     }
 }
 
-struct LibraryBlob: Codable {
+private struct PersistenceSnapshot: Sendable {
+    var dir: URL
+    var blob: LibraryBlob
+    var translatedChapters: [String: String]?
+    var privateCollections: [VaultCollection]?
+    var passwords: [String: PasswordHash]?
+    var pinHash: PasswordHash?
+    var localBookmarks: [LocalFolderBookmark]?
+}
+
+private actor PersistenceActor {
+    static let shared = PersistenceActor()
+
+    func write(_ snap: PersistenceSnapshot) {
+        let encoder = JSONEncoder()
+        if let data = try? encoder.encode(snap.blob) {
+            try? data.write(to: snap.dir.appendingPathComponent("library.json"), options: .atomic)
+        }
+        if let translated = snap.translatedChapters,
+           let tData = try? encoder.encode(translated) {
+            try? tData.write(to: snap.dir.appendingPathComponent("translated_chapters.json"), options: .atomic)
+        }
+        if let priv = snap.privateCollections,
+           let plain = try? encoder.encode(priv),
+           let sealed = try? VaultCrypto.seal(plaintext: plain, key: VaultCrypto.devicePrivateVaultKey()) {
+            try? sealed.write(to: snap.dir.appendingPathComponent("private_vault.sealed"), options: .atomic)
+        }
+        if let passwords = snap.passwords, let data = try? encoder.encode(passwords) {
+            KeychainStore.set(data, account: "source.passwords")
+        }
+        if let pin = snap.pinHash, let data = try? encoder.encode(pin) {
+            KeychainStore.set(data, account: "vault.pin")
+        }
+        if let bookmarks = snap.localBookmarks, let data = try? encoder.encode(bookmarks) {
+            KeychainStore.set(data, account: "local.bookmarks")
+        }
+    }
+}
+
+struct LibraryBlob: Codable, Sendable {
     var sources: [SourceManifest]
     var progress: [ProgressSnapshot]
     var vault: [VaultRecord]
@@ -2088,6 +2248,7 @@ struct LibraryBlob: Codable {
     var themeUITemplate: AppUIStyleTemplate?
     var homeBackdropMode: HomeBackdropMode?
     var homeEffectPalette: AudioEffectPalette?
+    var homeWallpaperBlur: Double?
     var glassOpacity: Double?
     var glassFrost: GlassFrostLevel?
     var glassTintHex: String?
@@ -2108,6 +2269,7 @@ struct LibraryBlob: Codable {
     var audioPlayerTemplate: AudioPlayerTemplate?
     var audioBackdropMode: AudioBackdropMode?
     var audioLyricDisplayStyle: LyricDisplayStyle?
+    var audioLyricFontScale: Double?
     var audioEffectPalette: AudioEffectPalette?
     var audioLyricOffset: Double?
     var audioBands: [Float]?
@@ -2128,6 +2290,9 @@ struct LibraryBlob: Codable {
     var cinemaSeriesColorPresetMap: [String: String]?
     var audioLandscapeTemplate: AudioLandscapeTemplate?
     var audioCustomBackdropBlur: Double?
+    var audioArtworkBackdropBlur: Double?
+    var audioLyricsBackdropBlur: Double?
+    var audioLyricsBlurMatchesPlayer: Bool?
     var audioCustomBackdropGlobal: Bool?
     var novelAmbientSound: NovelAmbientSound?
     var novelAmbientVolume: Double?

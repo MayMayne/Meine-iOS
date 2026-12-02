@@ -469,16 +469,12 @@ struct SourceImportSheet: View {
     private enum ActivePicker: Identifiable {
         case qr
         case jsonFile
-        case localFolder
-        case quickFolder
         case shareGuide(URL)
 
         var id: String {
             switch self {
             case .qr: return "qr"
             case .jsonFile: return "jsonFile"
-            case .localFolder: return "localFolder"
-            case .quickFolder: return "quickFolder"
             case .shareGuide: return "shareGuide"
             }
         }
@@ -486,6 +482,8 @@ struct SourceImportSheet: View {
 
     @State private var selectedTab: CreatorTab = .localTemplate
     @State private var activePicker: ActivePicker?
+    @State private var showFolderImporter = false
+    @State private var folderImportForTemplate = true
 
     // Pillar 1: Local Source Template Creator
     @State private var selectedTemplate: LocalSourceTemplate = .musicLossless
@@ -519,6 +517,7 @@ struct SourceImportSheet: View {
     // Pillar 4: Quick Import
     @State private var urlText = ""
     @State private var jsonText = ""
+    @State private var rawLargeJSONPayload: String? = nil
     @State private var driveFolderLink = ""
     @State private var driveSourceName = ""
     @State private var busy = false
@@ -613,44 +612,39 @@ struct SourceImportSheet: View {
                     }
                 case .jsonFile:
                     DocumentPicker(contentTypes: [.item, .json, .plainText, .data]) { url in
-                        let accessed = url.startAccessingSecurityScopedResource()
-                        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                        do {
-                            let data = try Data(contentsOf: url)
-                            guard let text = TextEncodingDecoder.decode(data) else {
-                                inlineError = "Không giải mã được văn bản từ tệp \(url.lastPathComponent)."
-                                return
-                            }
-                            let manifest = try SourceImporter.decode(text)
-                            app.importManifest(manifest)
-                            dismiss()
-                        } catch {
-                            inlineError = error.localizedDescription
-                        }
-                    }
-                case .localFolder:
-                    FolderPicker { folderURL in
-                        var design = selectedTemplate.makeDesignTheme(customTagline: localSourceTagline)
-                        design.accentHex = localAccentHex
-                        let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        app.importLocalFolder(
-                            folderURL,
-                            customName: cleanName.isEmpty ? nil : cleanName,
-                            templateDesign: design,
-                            filterKind: restrictToTemplateKind ? selectedTemplate.preferredMediaKind : nil
-                        )
-                        dismiss()
-                    }
-                case .quickFolder:
-                    FolderPicker { folderURL in
-                        app.importLocalFolder(folderURL)
-                        dismiss()
+                        importSourceFile(url)
                     }
                 case .shareGuide(let fileURL):
                     ShareSheet(items: [fileURL])
                 }
             }
         }
+        .fileImporter(
+            isPresented: $showFolderImporter,
+            allowedContentTypes: [.folder]
+        ) { result in
+            switch result {
+            case .success(let folderURL):
+                if folderImportForTemplate {
+                    var design = selectedTemplate.makeDesignTheme(customTagline: localSourceTagline)
+                    design.accentHex = localAccentHex
+                    let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    app.importLocalFolder(
+                        folderURL,
+                        customName: cleanName.isEmpty ? nil : cleanName,
+                        templateDesign: design,
+                        filterKind: restrictToTemplateKind ? selectedTemplate.preferredMediaKind : nil
+                    )
+                } else {
+                    app.importLocalFolder(folderURL)
+                }
+                Task { @MainActor in dismiss() }
+            case .failure(let error):
+                inlineError = "Không mở được thư mục: \(error.localizedDescription)"
+            }
+        }
+        .onAppear { app.isSourceImportSheetPresented = true }
+        .onDisappear { app.isSourceImportSheetPresented = false }
     }
 
     // MARK: - Pillar 1: Personal Local Source Creator with Fixed Templates
@@ -810,7 +804,9 @@ struct SourceImportSheet: View {
 
                 Button {
                     HapticTap.medium()
-                    activePicker = .localFolder
+                    folderImportForTemplate = true
+                    activePicker = nil
+                    showFolderImporter = true
                 } label: {
                     Label("Chọn thư mục & Tạo nguồn", systemImage: "folder.badge.plus")
                 }
@@ -1381,46 +1377,136 @@ struct SourceImportSheet: View {
     // MARK: - Tab 4: Quick Import Existing Source (URL / Drive / JSON / QR / File)
 
     private var quickImportBody: some View {
-        Form {
-            Section("Nạp qua URL") {
-                TextField("https://…/source.json", text: $urlText)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button(busy ? "Đang tải…" : "Tải & Nạp nguồn") { Task { await loadURL() } }
-                    .disabled(busy || urlText.isEmpty)
-            }
-
-            Section("Google Drive") {
-                TextField("Tên nguồn riêng", text: $driveSourceName)
-                TextField("https://drive.google.com/drive/folders/…", text: $driveFolderLink)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("Tạo nguồn Google Drive") { importDrivePublic() }
-                    .disabled(driveFolderLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-
-            Section("Dán JSON / YAML") {
-                TextEditor(text: $jsonText)
-                    .font(.system(.caption, design: .monospaced))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .frame(minHeight: 130)
-                HStack(spacing: 12) {
-                    Button("Nạp JSON / YAML") { importJSON() }
-                        .disabled(jsonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Spacer()
-                    Button("Dán từ Clipboard") { paste() }
-                        .foregroundStyle(app.theme.filledAccentColor)
+        let hasPayload = rawLargeJSONPayload != nil || !jsonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // 1) URL Import
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Nạp qua URL")
+                        .font(.subheadline.weight(.semibold))
+                    TextField("https://…/source.json", text: $urlText)
+                        .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        Task { await loadURL() }
+                    } label: {
+                        Label(busy ? "Đang tải…" : "Tải & Nạp nguồn", systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(MeineButtonStyle(.primary))
+                    .disabled(busy || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-            }
+                .padding(14)
+                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
 
-            Section("Tệp, Thư mục & QR") {
-                Button { activePicker = .qr } label: { Label("Quét mã QR", systemImage: "qrcode.viewfinder") }
-                Button { activePicker = .jsonFile } label: { Label("Chọn tệp nguồn", systemImage: "doc") }
-                Button { activePicker = .quickFolder } label: { Label("Chọn thư mục máy", systemImage: "folder") }
+                // 2) Google Drive Public Folder
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Google Drive")
+                        .font(.subheadline.weight(.semibold))
+                    TextField("Tên nguồn riêng", text: $driveSourceName)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("https://drive.google.com/drive/folders/…", text: $driveFolderLink)
+                        .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        importDrivePublic()
+                    } label: {
+                        Label("Tạo nguồn Google Drive", systemImage: "cloud.fill")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary))
+                    .disabled(driveFolderLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(14)
+                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+
+                // 3) Paste JSON / YAML (TextKit 1 fixed-height editor — zero Form layout hang!)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Dán JSON / YAML")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        if let large = rawLargeJSONPayload {
+                            Text("\(max(1, large.utf8.count / 1024)) KB")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                    }
+
+                    FastCodeTextView(
+                        text: Binding(
+                            get: { jsonText },
+                            set: { newVal in
+                                jsonText = newVal
+                                if rawLargeJSONPayload != nil {
+                                    rawLargeJSONPayload = nil
+                                }
+                            }
+                        ),
+                        placeholder: "{ \"id\": \"...\", \"name\": \"...\", \"catalog\": [...] }"
+                    )
+                    .frame(height: 164)
+                    .background(app.theme.surfaceCardFill, in: app.theme.controlShape())
+                    .overlay(app.theme.controlShape().strokeBorder(app.theme.chipBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
+
+                    HStack(spacing: 10) {
+                        Button {
+                            paste()
+                        } label: {
+                            Label("Dán nhanh", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                        Button {
+                            importJSON()
+                        } label: {
+                            Label(busy ? "Đang nạp…" : "Nạp nguồn", systemImage: "checkmark.circle.fill")
+                        }
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                        .disabled(busy || !hasPayload)
+                    }
+                }
+                .padding(14)
+                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+
+                // 4) Local File, Personal Folder & QR
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Tệp, Thư mục & QR")
+                        .font(.subheadline.weight(.semibold))
+                    Button {
+                        HapticTap.light()
+                        folderImportForTemplate = false
+                        activePicker = nil
+                        showFolderImporter = true
+                    } label: {
+                        Label("Chọn thư mục máy", systemImage: "folder.badge.plus")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary))
+
+                    HStack(spacing: 10) {
+                        Button {
+                            HapticTap.light()
+                            activePicker = .jsonFile
+                        } label: {
+                            Label("Chọn tệp", systemImage: "doc")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                        Button {
+                            HapticTap.light()
+                            activePicker = .qr
+                        } label: {
+                            Label("Quét QR", systemImage: "qrcode.viewfinder")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    }
+                }
+                .padding(14)
+                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
             }
+            .padding(16)
         }
-        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func exportMarkdownGuideFile() {
@@ -1450,9 +1536,14 @@ struct SourceImportSheet: View {
                 inlineError = "Không tải được nguồn (HTTP \(code))."
                 return
             }
-            var manifest = try SourceImporter.decode(text)
+            let etag = http?.value(forHTTPHeaderField: "ETag")
+            var manifest = try await Task.detached(priority: .userInitiated) {
+                var decoded = try SourceImporter.decode(text)
+                decoded.catalog = MediaFolderGrouper.repairLegacyCatalog(decoded.catalog, sourceID: decoded.id.rawValue)
+                return decoded
+            }.value
             if manifest.updateURL == nil { manifest.updateURL = url }
-            manifest.etag = http?.value(forHTTPHeaderField: "ETag")
+            manifest.etag = etag
             app.importManifest(manifest)
             dismiss()
         } catch {
@@ -1493,13 +1584,53 @@ struct SourceImportSheet: View {
     }
 
     private func importJSON() {
+        guard !busy else { return }
         inlineError = nil
-        do {
-            let manifest = try SourceImporter.decode(jsonText)
-            app.importManifest(manifest)
-            dismiss()
-        } catch {
-            inlineError = error.localizedDescription
+        let payload = rawLargeJSONPayload ?? jsonText
+        guard !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            inlineError = "Chưa có nội dung JSON / YAML để nạp."
+            return
+        }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let manifest = try await Task.detached(priority: .userInitiated) {
+                    var decoded = try SourceImporter.decode(payload)
+                    decoded.catalog = MediaFolderGrouper.repairLegacyCatalog(decoded.catalog, sourceID: decoded.id.rawValue)
+                    return decoded
+                }.value
+                app.importManifest(manifest)
+                dismiss()
+            } catch {
+                inlineError = error.localizedDescription
+            }
+        }
+    }
+
+    private func importSourceFile(_ url: URL) {
+        guard !busy else { return }
+        inlineError = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let manifest = try await Task.detached(priority: .userInitiated) { () throws -> SourceManifest in
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    let data = try Data(contentsOf: url)
+                    guard let text = TextEncodingDecoder.decode(data) else {
+                        throw SourceImportDiagnosticError(reason: "Không giải mã được văn bản từ tệp \(url.lastPathComponent).")
+                    }
+                    var decoded = try SourceImporter.decode(text)
+                    decoded.catalog = MediaFolderGrouper.repairLegacyCatalog(decoded.catalog, sourceID: decoded.id.rawValue)
+                    return decoded
+                }.value
+                app.importManifest(manifest)
+                dismiss()
+            } catch {
+                inlineError = error.localizedDescription
+            }
         }
     }
 
@@ -1516,8 +1647,65 @@ struct SourceImportSheet: View {
             } else {
                 urlText = trimmed
             }
+            return
+        }
+        // Protect UI responsiveness for massive (>64 KB) manifests while preserving 100% of pasted bytes
+        if text.utf8.count > 65_536 {
+            rawLargeJSONPayload = text
+            let kb = max(1, text.utf8.count / 1024)
+            let preview = String(trimmed.prefix(1_200))
+            jsonText = "// Đã dán trọn vẹn \(kb) KB dữ liệu nguồn — nhấn \"Nạp nguồn\" để xử lý ngay.\n\n\(preview)\n…"
         } else {
+            rawLargeJSONPayload = nil
             jsonText = text
+        }
+    }
+}
+
+/// TextKit 1 fixed-height scrollable code editor immune to SwiftUI Form/TextEditor multi-KB paste freezes.
+private struct FastCodeTextView: UIViewRepresentable {
+    @Binding var text: String
+    var placeholder: String = ""
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView(usingTextLayoutManager: false)
+        tv.delegate = context.coordinator
+        tv.isScrollEnabled = true
+        tv.isEditable = true
+        tv.backgroundColor = .clear
+        tv.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        tv.textColor = .label
+        tv.autocorrectionType = .no
+        tv.autocapitalizationType = .none
+        tv.spellCheckingType = .no
+        tv.smartQuotesType = .no
+        tv.smartDashesType = .no
+        tv.smartInsertDeleteType = .no
+        tv.inlinePredictionType = .no
+        tv.dataDetectorTypes = []
+        tv.textContainerInset = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
+        tv.text = text
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if uiView.text != text && !context.coordinator.isEditingInternal {
+            uiView.text = text
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: FastCodeTextView
+        var isEditingInternal = false
+        init(parent: FastCodeTextView) { self.parent = parent }
+
+        func textViewDidChange(_ textView: UITextView) {
+            isEditingInternal = true
+            parent.text = textView.text ?? ""
+            isEditingInternal = false
         }
     }
 }

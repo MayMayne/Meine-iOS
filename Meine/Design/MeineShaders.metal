@@ -448,5 +448,107 @@ static inline float meineHash21(float2 p) {
     return half4(half3(clamp(col, 0.012, 0.96)), 1.0h);
 }
 
+/// Cyberpunk Tactical Grid + Drifting Ice-Cyan Scanline Shader (cold obsidian & razor-sharp HUD geometry).
+[[ stitchable ]] half4 meineCyberGrid(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 accentCol,
+    half4 iceCol
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+
+    float3 col = mix(float3(0.016, 0.028, 0.052), float3(0.010, 0.016, 0.030), uv.y);
+
+    float2 cell = fract(position / 44.0);
+    float lineX = 1.0 - smoothstep(0.0, 0.032, min(cell.x, 1.0 - cell.x));
+    float lineY = 1.0 - smoothstep(0.0, 0.032, min(cell.y, 1.0 - cell.y));
+    float grid = max(lineX, lineY);
+    float edgeMask = 0.22 + 0.78 * smoothstep(0.18, 0.72, length((uv - float2(0.5, 0.45)) * float2(1.0, 1.1)));
+    col += float3(accentCol.rgb) * grid * 0.085 * edgeMask;
+
+    if (uv.y > 0.62) {
+        float py = max(uv.y - 0.56, 0.02);
+        float z = 0.32 / py;
+        float px = (uv.x - 0.5) * aspect * z;
+        float pz = z + time * 0.35;
+        float2 pCell = fract(float2(px * 1.45, pz * 1.45));
+        float pGrid = max(
+            1.0 - smoothstep(0.0, 0.05, min(pCell.x, 1.0 - pCell.x)),
+            1.0 - smoothstep(0.0, 0.05, min(pCell.y, 1.0 - pCell.y))
+        );
+        float horizonFade = smoothstep(0.62, 0.92, uv.y);
+        col += float3(iceCol.rgb) * pGrid * horizonFade * 0.14;
+    }
+
+    float scanY = fract(time * 0.09);
+    float scanDist = abs(uv.y - scanY);
+    float scanBeam = exp(-scanDist * 58.0) * 0.14 + exp(-scanDist * 14.0) * 0.035;
+    col += float3(accentCol.rgb) * scanBeam;
+
+    float raster = 0.97 + 0.03 * sin(position.y * 1.6);
+    col *= raster;
+
+    float topGlow = exp(-length((uv - float2(0.14, 0.04)) * float2(1.4, 2.2)) * 2.4);
+    float brGlow = exp(-length((uv - float2(0.88, 0.94)) * float2(1.5, 2.0)) * 2.6);
+    col += float3(accentCol.rgb) * topGlow * 0.13 + float3(iceCol.rgb) * brGlow * 0.10;
+
+    return half4(half3(clamp(col, 0.008, 0.96)), 1.0h);
+}
+
+/// Y3K Liquid Mercury & Holographic Chrome Shader (sculpted glossy liquid metal folds + thin-film prism caustics).
+[[ stitchable ]] half4 meineY3KMercury(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    half4 darkMetal,
+    half4 chromeMid,
+    half4 specHighlight
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5) * 2.15;
+    float t = time * 0.24;
+
+    float w1 = sin(p.x * 2.1 + t) * cos(p.y * 1.9 - t * 0.85);
+    float w2 = cos(p.x * 3.0 - p.y * 2.4 + t * 0.72);
+    float2 q = p + float2(w1, w2) * 0.34;
+    float h = sin(q.x * 2.6 - t * 0.65) * cos(q.y * 2.3 + t * 0.55)
+            + 0.45 * sin((q.x + q.y) * 3.8 - t * 0.9);
+
+    float eps = 0.035;
+    float hx = sin((q.x + eps) * 2.6 - t * 0.65) * cos(q.y * 2.3 + t * 0.55)
+             + 0.45 * sin(((q.x + eps) + q.y) * 3.8 - t * 0.9);
+    float hy = sin(q.x * 2.6 - t * 0.65) * cos((q.y + eps) * 2.3 + t * 0.55)
+             + 0.45 * sin((q.x + (q.y + eps)) * 3.8 - t * 0.9);
+    float3 normal = normalize(float3((h - hx) * 7.5, (h - hy) * 7.5, 1.0));
+
+    float3 viewDir = float3(0.0, 0.0, 1.0);
+    float3 lightA = normalize(float3(0.42 * cos(t * 0.5) + 0.25, -0.55, 0.78));
+    float3 lightB = normalize(float3(-0.52, 0.48, 0.70));
+
+    float diff = clamp(dot(normal, lightA) * 0.55 + dot(normal, lightB) * 0.35 + 0.32, 0.0, 1.0);
+    float specA = pow(max(dot(normal, normalize(lightA + viewDir)), 0.0), 48.0);
+    float specB = pow(max(dot(normal, normalize(lightB + viewDir)), 0.0), 26.0);
+
+    float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 2.4);
+    float phase = h * 2.6 + uv.x * 2.2 - uv.y * 1.6 + t * 0.8;
+    float3 prism = 0.52 + 0.48 * cos(phase + float3(0.0, 2.094, 4.188));
+
+    float3 base = mix(float3(darkMetal.rgb), float3(chromeMid.rgb), smoothstep(0.18, 0.88, diff));
+    base += prism * fresnel * 0.24;
+    base += float3(specHighlight.rgb) * (specA * 0.52 + specB * 0.22);
+
+    float vig = 1.0 - smoothstep(0.32, 1.08, length((uv - float2(0.5, 0.48)) * float2(1.0, 1.1)));
+    base *= (0.72 + 0.28 * vig);
+
+    return half4(half3(clamp(base, 0.015, 0.96)), 1.0h);
+}
+
 
 

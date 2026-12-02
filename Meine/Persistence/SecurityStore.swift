@@ -41,7 +41,7 @@ enum KeychainStore {
     }
 }
 
-struct PasswordHash: Codable, Equatable {
+struct PasswordHash: Codable, Equatable, Sendable {
     var salt: Data
     var hash: Data
     var iterations: Int
@@ -96,6 +96,14 @@ enum SourcePasswordHasher {
     }
 }
 
+enum StableHash {
+    /// Deterministic SHA-256 hex digest (safe for persistent disk cache filenames across launches, unlike Swift's per-process randomized `String.hashValue`).
+    static func sha256Hex(of input: String) -> String {
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 actor LRUDiskCache {
     static let shared: LRUDiskCache = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -105,12 +113,32 @@ actor LRUDiskCache {
 
     let root: URL
     var quotaBytes: Int
-    private var index: [String: Date] = [:]
+    private var entries: [String: (size: Int, mtime: Date)] = [:]
+    private var totalTrackedBytes: Int = 0
+    private var hydrated: Bool = false
 
     init(root: URL, quotaBytes: Int) {
         self.root = root
         self.quotaBytes = quotaBytes
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    private func hydrateIfNeeded() {
+        guard !hydrated else { return }
+        hydrated = true
+        entries.removeAll()
+        totalTrackedBytes = 0
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) else { return }
+        for url in files {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = values?.fileSize ?? 0
+            let mtime = values?.contentModificationDate ?? .distantPast
+            entries[url.lastPathComponent] = (size, mtime)
+            totalTrackedBytes += size
+        }
     }
 
     func setQuota(gigabytes: Double) {
@@ -119,27 +147,34 @@ actor LRUDiskCache {
     }
 
     func put(key: String, data: Data) throws {
+        hydrateIfNeeded()
         let url = fileURL(key)
         try data.write(to: url, options: .atomic)
-        index[key] = Date()
-        try enforceQuota()
+        let name = url.lastPathComponent
+        if let old = entries[name] {
+            totalTrackedBytes = max(0, totalTrackedBytes - old.size)
+        }
+        entries[name] = (data.count, Date())
+        totalTrackedBytes += data.count
+        if totalTrackedBytes > quotaBytes {
+            try enforceQuota()
+        }
     }
 
     func get(key: String) -> Data? {
         let url = fileURL(key)
         guard let data = try? Data(contentsOf: url) else { return nil }
-        index[key] = Date()
+        if hydrated {
+            let name = url.lastPathComponent
+            let size = entries[name]?.size ?? data.count
+            entries[name] = (size, Date())
+        }
         return data
     }
 
     func usageBytes() -> Int {
-        guard let files = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey]) else {
-            return 0
-        }
-        return files.reduce(0) { sum, url in
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            return sum + size
-        }
+        hydrateIfNeeded()
+        return totalTrackedBytes
     }
 
     func clearAll() {
@@ -147,21 +182,21 @@ actor LRUDiskCache {
         for file in files {
             try? FileManager.default.removeItem(at: file)
         }
-        index.removeAll()
+        entries.removeAll()
+        totalTrackedBytes = 0
+        hydrated = true
     }
 
     func enforceQuota() throws {
-        let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])
-        var sized: [(URL, Int, Date)] = files.compactMap { url in
-            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            return (url, values?.fileSize ?? 0, values?.contentModificationDate ?? .distantPast)
-        }
-        var total = sized.reduce(0) { $0 + $1.1 }
-        sized.sort { $0.2 < $1.2 }
-        while total > quotaBytes, let first = sized.first {
-            try? FileManager.default.removeItem(at: first.0)
-            total -= first.1
-            sized.removeFirst()
+        hydrateIfNeeded()
+        guard totalTrackedBytes > quotaBytes else { return }
+        let sorted = entries.sorted { $0.value.mtime < $1.value.mtime }
+        for (name, meta) in sorted {
+            guard totalTrackedBytes > quotaBytes else { break }
+            let url = root.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: url)
+            entries.removeValue(forKey: name)
+            totalTrackedBytes = max(0, totalTrackedBytes - meta.size)
         }
     }
 

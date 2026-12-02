@@ -337,6 +337,7 @@ struct SpotifyStageView: View {
 // MARK: - Template 3: Silky 120Hz ProMotion Vinyl Turntable + Animated Tonearm
 
 struct VinylTurntableStageView: View {
+    @Environment(\.scenePhase) private var scenePhase
     var title: String
     var subtitle: String
     var statusText: String?
@@ -355,7 +356,7 @@ struct VinylTurntableStageView: View {
     var body: some View {
         VStack(spacing: 14) {
             ZStack(alignment: .topTrailing) {
-                TimelineView(.animation(paused: !isPlaying || reduceMotion)) { ctx in
+                TimelineView(.animation(paused: !isPlaying || reduceMotion || scenePhase != .active)) { ctx in
                     let angle = reduceMotion ? 0 : rotationClock.degrees(at: ctx.date, isPlaying: isPlaying, speedRate: speedRate)
                     vinylPlatter
                         .drawingGroup()
@@ -556,6 +557,7 @@ struct LMPMinimalStageView: View {
 // MARK: - Template 5: EverPlay Studio Stage (Real-Time Audio Spectrum + 1-Tap Vibe FX Pills)
 
 struct EverPlayStudioStageView: View {
+    @Environment(\.scenePhase) private var scenePhase
     var title: String
     var subtitle: String
     var statusText: String?
@@ -605,7 +607,7 @@ struct EverPlayStudioStageView: View {
             }
 
             // Live Real-Time 16-Bar Spectrum driven directly by MeineAudioDSPProcessor!
-            TimelineView(.periodic(from: .now, by: isPlaying && !reduceMotion ? 0.06 : 0.5)) { _ in
+            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying || reduceMotion || scenePhase != .active)) { _ in
                 let bars = isPlaying ? engine.spectrumBars() : Array(repeating: Float(0.12), count: 16)
                 HStack(alignment: .bottom, spacing: 4) {
                     ForEach(Array(bars.enumerated()), id: \.offset) { idx, level in
@@ -668,10 +670,14 @@ struct EverPlayStudioStageView: View {
                     } label: {
                         Label("Cắt & Mix", systemImage: "scissors")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(accentInk)
+                            .foregroundStyle(stageInk)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
-                            .background(accent, in: Capsule())
+                            .background(stageInk.opacity(0.12), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(accent.opacity(0.65), lineWidth: 1)
+                            )
                     }
                     .buttonStyle(.plain)
                 }
@@ -887,6 +893,7 @@ struct AnimatedTemplateIconStrip: View {
 // MARK: - Template 6: Đĩa 2 · Holographic CD Pha Lê (Iridescent Polycarbonate Disc + Laser Glint)
 
 struct CDCrystalStageView: View {
+    @Environment(\.scenePhase) private var scenePhase
     var title: String
     var subtitle: String
     var statusText: String?
@@ -924,7 +931,7 @@ struct CDCrystalStageView: View {
                             )
                     )
 
-                TimelineView(.animation(paused: !isPlaying || reduceMotion)) { ctx in
+                TimelineView(.animation(paused: !isPlaying || reduceMotion || scenePhase != .active)) { ctx in
                     let angle = reduceMotion ? 0 : rotationClock.degrees(at: ctx.date, isPlaying: isPlaying, speedRate: speedRate)
                     crystalDisc(size: clampedDisc)
                         .drawingGroup()
@@ -1046,6 +1053,7 @@ struct CDCrystalStageView: View {
 // MARK: - Template 7: AirPods Spatial Audio Stage (Animated Opening Case + Live Spatial Soundwaves!)
 
 struct AirPodsSpatialStageView: View {
+    @Environment(\.scenePhase) private var scenePhase
     var title: String
     var subtitle: String
     var statusText: String?
@@ -1065,7 +1073,7 @@ struct AirPodsSpatialStageView: View {
         VStack(spacing: 18) {
             Spacer(minLength: 4)
 
-            TimelineView(.periodic(from: .now, by: isPlaying && !reduceMotion ? 0.06 : 0.4)) { ctx in
+            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying || reduceMotion || scenePhase != .active)) { ctx in
                 let bars = isPlaying ? engine.spectrumBars() : Array(repeating: Float(0.10), count: 16)
                 let energy = CGFloat(bars.prefix(6).reduce(0, +) / 6.0)
                 let floatOffset: CGFloat = (isPlaying && !reduceMotion)
@@ -1446,6 +1454,7 @@ struct MusicPlayerDAPStageView: View {
 // MARK: - Template 9: Băng Cassette Walkman (Dual Synchronized Spinning Reels + Progress Tape Transfer!)
 
 struct CassetteDeckStageView: View {
+    @Environment(\.scenePhase) private var scenePhase
     var title: String
     var subtitle: String
     var statusText: String?
@@ -1526,7 +1535,7 @@ struct CassetteDeckStageView: View {
                     .padding(.horizontal, 16)
 
                     // Clear Recessed Tape Window with Dual Spinning Reels
-                    TimelineView(.animation(paused: !isPlaying || reduceMotion)) { ctx in
+                    TimelineView(.animation(paused: !isPlaying || reduceMotion || scenePhase != .active)) { ctx in
                         let angle = reduceMotion ? 0 : rotationClock.degrees(at: ctx.date, isPlaying: isPlaying, speedRate: speedRate) * 2.2
                         ZStack {
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -1632,6 +1641,7 @@ struct CassetteDeckStageView: View {
 // MARK: - Template 10: Loa Hi-Fi Studio (Real-Time Bass-Reactive Acoustic Woofer Cone + VU Halo!)
 
 struct HiFiSpeakerStageView: View {
+    @Environment(\.scenePhase) private var scenePhase
     var title: String
     var subtitle: String
     var statusText: String?
@@ -1654,7 +1664,7 @@ struct HiFiSpeakerStageView: View {
         VStack(spacing: 16) {
             Spacer(minLength: 2)
 
-            TimelineView(.periodic(from: .now, by: isPlaying && !reduceMotion ? 0.05 : 0.4)) { _ in
+            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying || reduceMotion || scenePhase != .active)) { _ in
                 let bars = isPlaying ? engine.spectrumBars() : Array(repeating: Float(0.08), count: 16)
                 let bassEnergy = CGFloat(bars.prefix(4).reduce(0, +) / 4.0)
                 let highEnergy = CGFloat(bars.suffix(4).reduce(0, +) / 4.0)

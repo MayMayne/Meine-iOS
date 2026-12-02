@@ -127,7 +127,7 @@ struct WorkDetailView: View {
                 let lum = RelativeLuminance.value(r: rgb.r, g: rgb.g, b: rgb.b)
                 return RelativeLuminance.ink(luminance: lum) == .light ? .dark : .light
             }
-            return app.theme.uiTemplate == .cinemaOLED ? .dark : nil
+            return app.theme.uiTemplate.forcesDarkCanvas ? .dark : nil
         }
     }
 

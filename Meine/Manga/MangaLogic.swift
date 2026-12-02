@@ -420,7 +420,7 @@ actor MangaRingBufferCache {
                 guard let data = try? Data(contentsOf: url) else { return nil }
                 return UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
             }
-            let cacheKey = "manga:\(rawURL.hashValue)"
+            let cacheKey = "manga_\(StableHash.sha256Hex(of: rawURL))"
             if let cached = await LRUDiskCache.shared.get(key: cacheKey),
                let img = UIImage(data: cached) {
                 return img.preparingForDisplay() ?? img

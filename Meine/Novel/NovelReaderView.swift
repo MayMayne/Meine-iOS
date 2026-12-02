@@ -113,6 +113,25 @@ struct NovelReaderView: View {
                     }
                     .allowsHitTesting(false)
                 }
+                if autoScroll && !chromeVisible {
+                    VStack {
+                        Spacer()
+                        Button {
+                            HapticTap.light()
+                            autoScroll = false
+                        } label: {
+                            Label("Đang tự cuộn · Dừng", systemImage: "pause.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.hsbInkColor)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .liquidGlassCapsule(border: app.theme.filledAccentColor.opacity(0.55), minBackdropOpacity: 0.78)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 22)
+                    }
+                    .transition(.opacity)
+                }
                 if chromeVisible && !chapters.isEmpty {
                     VStack {
                         Spacer()
@@ -225,9 +244,9 @@ struct NovelReaderView: View {
                 activeDrawer = .translate
             }
             IconButton(
-                systemName: ttsDriver.isSpeaking ? "waveform" : (ambientEngine.isRunning ? app.novelAmbientSound.symbol : "speaker.wave.2"),
-                tooltip: "Giọng đọc AI & Âm nền",
-                isActive: ttsDriver.isSpeaking || ambientEngine.isRunning
+                systemName: ttsDriver.isSpeaking ? "waveform" : "speaker.wave.2",
+                tooltip: "Giọng đọc AI",
+                isActive: ttsDriver.isSpeaking
             ) {
                 activeDrawer = .tts
             }
@@ -242,7 +261,7 @@ struct NovelReaderView: View {
         .foregroundStyle(app.theme.hsbInkColor)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+        .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.72)
         .padding(.horizontal, 16)
         .padding(.top, 8)
     }
@@ -258,15 +277,23 @@ struct NovelReaderView: View {
             .disabled(chapterIndex == 0)
             .opacity(chapterIndex == 0 ? 0.35 : 1)
 
-            VStack(spacing: 3) {
-                Text(chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : item.title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(app.theme.hsbInkColor)
-                    .lineLimit(1)
-                ProgressView(value: currentWorkPercent)
-                    .tint(app.theme.filledAccentColor)
+            Button {
+                HapticTap.light()
+                activeDrawer = .chapters
+            } label: {
+                VStack(spacing: 3) {
+                    Text(chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : item.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.hsbInkColor)
+                        .lineLimit(1)
+                    ProgressView(value: currentWorkPercent)
+                        .tint(app.theme.filledAccentColor)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Mở mục lục chương")
 
             IconButton(
                 systemName: ambientEngine.isRunning ? app.novelAmbientSound.symbol : "cloud.rain",
@@ -288,7 +315,7 @@ struct NovelReaderView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+        .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.72)
         .padding(.horizontal, 16)
         .padding(.bottom, 10)
     }
@@ -1092,10 +1119,6 @@ struct NovelReaderView: View {
             }
             Toggle("Hòa cùng nhạc nền", isOn: $ttsMixMusic)
                 .tint(app.theme.filledAccentColor)
-
-            Divider()
-
-            ambientSoundControls
 
             Divider()
 

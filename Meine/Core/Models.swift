@@ -1017,6 +1017,7 @@ struct LocalFolderBookmark: Codable, Hashable, Sendable, Identifiable {
     var bookmarkData: Data
     var addedAt: Date
     var filterKindRaw: String? = nil
+    var sourceIDRaw: String? = nil
 }
 
 enum MeineError: Error, Equatable {

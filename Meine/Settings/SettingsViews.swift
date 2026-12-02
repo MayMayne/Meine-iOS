@@ -38,11 +38,11 @@ struct SettingsRootView: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .background(MetallicCanvasBackground())
-            .safeAreaInset(edge: .bottom) { NowPlayingMiniBarSlot() }
+            .background(Color.clear)
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.large)
         }
+        .toolbar(.hidden, for: .tabBar)
     }
 
     private func settingsRow<Dest: View>(
@@ -51,6 +51,7 @@ struct SettingsRootView: View {
         detail: String,
         @ViewBuilder dest: () -> Dest
     ) -> some View {
+        let iconShape = app.theme.controlShape()
         NavigationLink {
             dest()
         } label: {
@@ -60,10 +61,11 @@ struct SettingsRootView: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(app.theme.filledAccentColor)
                     .frame(width: 38, height: 38)
-                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                    .background(app.theme.chipUnselectedFill, in: iconShape)
+                    .overlay(iconShape.strokeBorder(app.theme.chipBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
 
                 Text(title)
-                    .font(.body.weight(.medium))
+                    .font(.system(.body, design: app.theme.uiTemplate.labelFontDesign).weight(.medium))
                     .foregroundStyle(app.theme.inkColor)
 
                 Spacer()
@@ -85,7 +87,6 @@ struct SettingsRootView: View {
 private enum SourceManagerSheet: String, Identifiable {
     case creator
     case qr
-    case folder
 
     var id: String { rawValue }
 }
@@ -93,6 +94,7 @@ private enum SourceManagerSheet: String, Identifiable {
 struct SourceManagerView: View {
     @Environment(AppModel.self) private var app
     @State private var activeSheet: SourceManagerSheet?
+    @State private var showFolderImporter = false
     @State private var passwordTarget: SourceID?
     @State private var passwordModeUnlock = false
     @State private var passwordDraft = ""
@@ -111,7 +113,8 @@ struct SourceManagerView: View {
                     Label("Quét mã QR", systemImage: "qrcode.viewfinder")
                 }
                 Button {
-                    activeSheet = .folder
+                    activeSheet = nil
+                    showFolderImporter = true
                 } label: {
                     Label("Thêm thư mục từ máy", systemImage: "folder.badge.plus")
                 }
@@ -226,7 +229,20 @@ struct SourceManagerView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground())
+        .background {
+            MetallicCanvasBackground(animated: false)
+                .fileImporter(
+                    isPresented: $showFolderImporter,
+                    allowedContentTypes: [.folder]
+                ) { result in
+                    switch result {
+                    case .success(let folderURL):
+                        app.importLocalFolder(folderURL)
+                    case .failure(let error):
+                        app.showError("Không mở được thư mục: \(error.localizedDescription)")
+                    }
+                }
+        }
         .navigationTitle("Nguồn")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -240,10 +256,6 @@ struct SourceManagerView: View {
             case .qr:
                 QRScannerSheet { code in
                     handleQRCode(code)
-                }
-            case .folder:
-                FolderPicker { folderURL in
-                    app.importLocalFolder(folderURL)
                 }
             }
         }
@@ -347,7 +359,7 @@ struct CacheQuotaView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground())
+        .background(MetallicCanvasBackground(animated: false))
         .navigationTitle("Bộ nhớ đệm")
         .task {
             usedBytes = await totalCacheUsageBytes()
@@ -406,7 +418,7 @@ struct BackupRestoreView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground())
+        .background(MetallicCanvasBackground(animated: false))
         .navigationTitle("Sao lưu")
         .sheet(item: $activeSheet) { sheet in
             switch sheet {

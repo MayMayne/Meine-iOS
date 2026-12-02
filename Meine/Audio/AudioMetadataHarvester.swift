@@ -1,6 +1,7 @@
 import AVFoundation
 import CryptoKit
 import Foundation
+import ImageIO
 import UIKit
 
 /// Lightweight harvested track metadata extracted via HTTP Byte-Range / local AVURLAsset
@@ -233,19 +234,20 @@ actor AudioMetadataHarvester {
     }
 
     private static func compressedThumbnailJPEG(from data: Data, maxDimension: CGFloat) -> Data? {
+        let cfData = data as CFData
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let src = CGImageSourceCreateWithData(cfData, sourceOpts as CFDictionary) {
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(max(64, maxDimension.rounded()))
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+                return UIImage(cgImage: cg).jpegData(compressionQuality: 0.84)
+            }
+        }
         guard let image = UIImage(data: data) else { return nil }
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return nil }
-        let longest = max(size.width, size.height)
-        if longest <= maxDimension {
-            return image.jpegData(compressionQuality: 0.84)
-        }
-        let scale = maxDimension / longest
-        let target = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
-        let renderer = UIGraphicsImageRenderer(size: target)
-        let scaled = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: target))
-        }
-        return scaled.jpegData(compressionQuality: 0.84)
+        return image.jpegData(compressionQuality: 0.84)
     }
 }

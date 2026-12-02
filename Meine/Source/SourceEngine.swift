@@ -641,16 +641,23 @@ struct CatalogWork: Identifiable, Hashable, Sendable {
 }
 
 enum CatalogWorkGrouper {
+    private static let seriesSuffixRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)\s*(?:[·•\-–—|:]\s*)?(?:tập|tap|chương|chuong|hồi|hoi|episode|ep\.?|chapter|ch\.?|part|phần|phan)\s*\d+.*$|\s+S\d{1,2}E\d{1,3}.*$"#
+    )
+
     /// Strips episode / chapter suffixes (`· Tập 1`, `- Tập 02`, `Episode 1`, `Chương 3`, `S01E02`) to reveal the clean work title.
     static func normalizeSeriesTitle(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return raw }
-        let pattern = #"(?i)\s*(?:[·•\-–—|:]\s*)?(?:tập|tap|chương|chuong|hồi|hoi|episode|ep\.?|chapter|ch\.?|part|phần|phan)\s*\d+.*$|\s+S\d{1,2}E\d{1,3}.*$"#
-        if let range = trimmed.range(of: pattern, options: .regularExpression) {
-            let prefix = String(trimmed[..<range.lowerBound])
-                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·•-–—|:")))
-            if !prefix.isEmpty {
-                return prefix
+        if let regex = seriesSuffixRegex {
+            let ns = trimmed as NSString
+            if let match = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+               match.range.location > 0 {
+                let prefix = ns.substring(to: match.range.location)
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·•-–—|:")))
+                if !prefix.isEmpty {
+                    return prefix
+                }
             }
         }
         return trimmed
@@ -797,6 +804,11 @@ struct SourceImportDiagnosticError: LocalizedError, Equatable, Sendable {
 }
 
 enum SourceImporter {
+    private static let fenceRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?m)^[ \t]*```(?:json|jsonc|yaml|yml)?[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*$"#,
+        options: [.caseInsensitive]
+    )
+
     /// Sanitizes real-world pasted JSON from Markdown guides, iOS Notes, Safari, or TextEditor:
     /// strips UTF-8 BOM, extracts ```json fenced blocks, fixes iOS smart quotes (“ ”),
     /// removes JS-style comments without harming URLs (`https://...`), and trims trailing commas.
@@ -808,11 +820,9 @@ enum SourceImporter {
             .replacingOccurrences(of: "\u{200D}", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Extract fenced markdown block if user copied ```json ... ``` (line-anchored so inline backticks never match)
-        if let fenceRegex = try? NSRegularExpression(
-            pattern: #"(?m)^[ \t]*```(?:json|jsonc|yaml|yml)?[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*$"#,
-            options: [.caseInsensitive]
-        ),
+        // Extract fenced markdown block only when backticks are present (avoids multiline regex over huge raw JSON)
+        if text.contains("```"),
+           let fenceRegex,
            let match = fenceRegex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)),
            match.numberOfRanges >= 2 {
             let inner = (text as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -822,15 +832,18 @@ enum SourceImporter {
         }
 
         // Normalize iOS smart quotes (which SwiftUI TextEditor & Notes insert automatically)
-        text = text
-            .replacingOccurrences(of: "\u{201C}", with: "\"")
-            .replacingOccurrences(of: "\u{201D}", with: "\"")
-            .replacingOccurrences(of: "\u{201E}", with: "\"")
-            .replacingOccurrences(of: "\u{201F}", with: "\"")
-            .replacingOccurrences(of: "\u{00AB}", with: "\"")
-            .replacingOccurrences(of: "\u{00BB}", with: "\"")
-            .replacingOccurrences(of: "\u{2018}", with: "'")
-            .replacingOccurrences(of: "\u{2019}", with: "'")
+        if text.contains("\u{201C}") || text.contains("\u{201D}") || text.contains("\u{201E}") || text.contains("\u{201F}")
+            || text.contains("\u{00AB}") || text.contains("\u{00BB}") || text.contains("\u{2018}") || text.contains("\u{2019}") {
+            text = text
+                .replacingOccurrences(of: "\u{201C}", with: "\"")
+                .replacingOccurrences(of: "\u{201D}", with: "\"")
+                .replacingOccurrences(of: "\u{201E}", with: "\"")
+                .replacingOccurrences(of: "\u{201F}", with: "\"")
+                .replacingOccurrences(of: "\u{00AB}", with: "\"")
+                .replacingOccurrences(of: "\u{00BB}", with: "\"")
+                .replacingOccurrences(of: "\u{2018}", with: "'")
+                .replacingOccurrences(of: "\u{2019}", with: "'")
+        }
 
         // If user pasted prose + JSON object from a guide, slice from first `{` to last `}` when outer text isn't JSON/YAML
         if !text.hasPrefix("{") && !text.hasPrefix("["),
@@ -845,98 +858,114 @@ enum SourceImporter {
 
         guard text.hasPrefix("{") || text.hasPrefix("[") else { return text }
 
-        // Pass 1: String-aware `//` and `/* */` comment stripping (preserves `https://` inside JSON strings)
-        let chars = Array(text)
-        var noComments: [Character] = []
-        noComments.reserveCapacity(chars.count)
+        // Pass 1: UTF-8 byte-level string-aware `//` and `/* */` comment stripping (preserves `https://` & multibyte UTF-8)
+        let bytes = Array(text.utf8)
+        let bQuote: UInt8 = 0x22       // "
+        let bBackslash: UInt8 = 0x5C   // \
+        let bSlash: UInt8 = 0x2F       // /
+        let bStar: UInt8 = 0x2A        // *
+        let bComma: UInt8 = 0x2C       // ,
+        let bCloseBrace: UInt8 = 0x7D  // }
+        let bCloseBrack: UInt8 = 0x5D  // ]
+        let bSpace: UInt8 = 0x20
+        let bTab: UInt8 = 0x09
+        let bLF: UInt8 = 0x0A
+        let bCR: UInt8 = 0x0D
+
+        var noComments: [UInt8] = []
+        noComments.reserveCapacity(bytes.count)
         var inString = false
         var escaped = false
         var i = 0
-        while i < chars.count {
-            let ch = chars[i]
+        while i < bytes.count {
+            let b = bytes[i]
             if inString {
-                noComments.append(ch)
+                noComments.append(b)
                 if escaped {
                     escaped = false
-                } else if ch == "\\" {
+                } else if b == bBackslash {
                     escaped = true
-                } else if ch == "\"" {
+                } else if b == bQuote {
                     inString = false
                 }
                 i += 1
                 continue
             }
-
-            if ch == "\"" {
+            if b == bQuote {
                 inString = true
-                noComments.append(ch)
+                noComments.append(b)
                 i += 1
                 continue
             }
-
-            // Strip `// ...` line comment outside strings
-            if ch == "/", i + 1 < chars.count, chars[i + 1] == "/" {
+            if b == bSlash, i + 1 < bytes.count, bytes[i + 1] == bSlash {
                 i += 2
-                while i < chars.count && chars[i] != "\n" && chars[i] != "\r" {
+                while i < bytes.count && bytes[i] != bLF && bytes[i] != bCR {
                     i += 1
                 }
                 continue
             }
-
-            // Strip `/* ... */` block comment outside strings
-            if ch == "/", i + 1 < chars.count, chars[i + 1] == "*" {
+            if b == bSlash, i + 1 < bytes.count, bytes[i + 1] == bStar {
                 i += 2
-                while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") {
+                while i + 1 < bytes.count && !(bytes[i] == bStar && bytes[i + 1] == bSlash) {
                     i += 1
                 }
-                i = min(chars.count, i + 2)
+                i = min(bytes.count, i + 2)
                 continue
             }
-
-            noComments.append(ch)
+            if b == 0xC2, i + 1 < bytes.count, bytes[i + 1] == 0xA0 {
+                noComments.append(bSpace)
+                i += 2
+                continue
+            }
+            if b == 0xE2, i + 2 < bytes.count, bytes[i + 1] == 0x80, bytes[i + 2] == 0xAF {
+                noComments.append(bSpace)
+                i += 3
+                continue
+            }
+            noComments.append(b)
             i += 1
         }
 
-        // Pass 2: String-aware trailing-comma removal (handles `, // comment\n}` cleanly)
-        var out: [Character] = []
+        // Pass 2: UTF-8 byte-level string-aware trailing-comma removal
+        var out: [UInt8] = []
         out.reserveCapacity(noComments.count)
         inString = false
         escaped = false
         i = 0
         while i < noComments.count {
-            let ch = noComments[i]
+            let b = noComments[i]
             if inString {
-                out.append(ch)
+                out.append(b)
                 if escaped {
                     escaped = false
-                } else if ch == "\\" {
+                } else if b == bBackslash {
                     escaped = true
-                } else if ch == "\"" {
+                } else if b == bQuote {
                     inString = false
                 }
                 i += 1
                 continue
             }
-            if ch == "\"" {
+            if b == bQuote {
                 inString = true
-                out.append(ch)
+                out.append(b)
                 i += 1
                 continue
             }
-            if ch == "," {
+            if b == bComma {
                 var look = i + 1
-                while look < noComments.count && (noComments[look] == " " || noComments[look] == "\t" || noComments[look] == "\n" || noComments[look] == "\r") {
+                while look < noComments.count && (noComments[look] == bSpace || noComments[look] == bTab || noComments[look] == bLF || noComments[look] == bCR) {
                     look += 1
                 }
-                if look < noComments.count && (noComments[look] == "}" || noComments[look] == "]") {
+                if look < noComments.count && (noComments[look] == bCloseBrace || noComments[look] == bCloseBrack) {
                     i += 1
                     continue
                 }
             }
-            out.append(ch)
+            out.append(b)
             i += 1
         }
-        return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (String(bytes: out, encoding: .utf8) ?? text).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func decode(_ text: String) throws -> SourceManifest {
@@ -963,7 +992,7 @@ enum SourceImporter {
                     throw SourceImportDiagnosticError(reason: "Danh sách mục JSON đang trống.")
                 }
                 return SourceManifest(
-                    id: SourceID(rawValue: "custom.list.\(abs(text.hashValue % 999_999))"),
+                    id: SourceID(rawValue: "custom.list.\(StableHash.sha256Hex(of: text).prefix(12))"),
                     name: "Nguồn JSON (\(items.count) mục)",
                     version: "1.0",
                     catalog: items
@@ -1064,7 +1093,7 @@ enum SimpleYAMLConverter {
         }
         guard dict["id"] != nil || dict["name"] != nil else { return nil }
         if dict["id"] == nil, let n = dict["name"] as? String {
-            dict["id"] = "yaml.\(abs(n.hashValue % 999_999))"
+            dict["id"] = "yaml.\(StableHash.sha256Hex(of: n).prefix(12))"
         }
         if dict["name"] == nil, let i = dict["id"] as? String {
             dict["name"] = i
@@ -1129,13 +1158,33 @@ enum MediaFolderGrouper {
                 break
             }
         }
-        return base
+        return normalizedStemSuffixPass(base)
+    }
+
+    private static let whitespaceRegex = try? NSRegularExpression(pattern: #"\s+"#)
+    private static let discPrefixRegex = try? NSRegularExpression(pattern: #"^\d{1,2}[-.]\d{1,3}(?:[\s]*[._–—-]+[\s]*|\s+)"#)
+    private static let bracketPrefixRegex = try? NSRegularExpression(pattern: #"^[\[\(]\d{1,3}[\]\)]\s*"#)
+    private static let sepPrefixRegex = try? NSRegularExpression(pattern: #"^\d{1,3}[\s]*[._–—-]+[\s]*"#)
+    private static let twoDigitSpaceRegex = try? NSRegularExpression(pattern: #"^\d{2,3}\s+"#)
+    private static let twoDigitSepRegex = try? NSRegularExpression(pattern: #"^\d{2,3}(?:[\s]*[._–—-]+[\s]*|\s+)"#)
+    private static let bracketNoiseRegex = try? NSRegularExpression(pattern: #"\s*[\(\[\{][^\)\]\}]*[\)\]\}]"#)
+    private static let nonAlnumRegex = try? NSRegularExpression(pattern: #"[^\p{L}\p{N}]+"#)
+    private static let htmlEntityRegex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#)
+
+    private static func regexReplace(_ text: String, regex: NSRegularExpression?, with template: String) -> String {
+        guard let regex else { return text }
+        let ns = text as NSString
+        return regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: template)
+    }
+
+    private static func normalizedStemSuffixPass(_ base: String) -> String {
+        let step = base
             .replacingOccurrences(of: "’", with: "'")
             .replacingOccurrences(of: "‘", with: "'")
             .replacingOccurrences(of: "–", with: "-")
             .replacingOccurrences(of: "—", with: "-")
             .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return regexReplace(step, regex: whitespaceRegex, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
     }
@@ -1144,53 +1193,43 @@ enum MediaFolderGrouper {
     /// while preserving single-digit song titles like "0 ai nghĩ".
     static func strippedTrackPrefixStem(_ stem: String) -> String {
         // Disc-track prefixes like "1-01 ", "01-02 - ", "1.01 "
-        let noDisc = stem.replacingOccurrences(
-            of: #"^\d{1,2}[-.]\d{1,3}(?:[\s]*[._–—-]+[\s]*|\s+)"#,
-            with: "",
-            options: .regularExpression
-        )
+        let noDisc = regexReplace(stem, regex: discPrefixRegex, with: "")
         if noDisc != stem, !noDisc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return noDisc.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         // Bracketed track prefixes like "[01] Song", "(01) Song"
-        let noBracket = stem.replacingOccurrences(
-            of: #"^[\[\(]\d{1,3}[\]\)]\s*"#,
-            with: "",
-            options: .regularExpression
-        )
+        let noBracket = regexReplace(stem, regex: bracketPrefixRegex, with: "")
         if noBracket != stem, !noBracket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return noBracket.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         // Standard "01 - Title" / "1. Title"
-        let withSep = stem.replacingOccurrences(of: #"^\d{1,3}[\s]*[._–—-]+[\s]*"#, with: "", options: .regularExpression)
+        let withSep = regexReplace(stem, regex: sepPrefixRegex, with: "")
         if withSep != stem, !withSep.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return withSep.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         // Two-digit space prefix "01 Nxde" -> "nxde" (never strips single-digit "0 ai nghĩ")
-        let twoDigit = stem.replacingOccurrences(of: #"^\d{2,3}\s+"#, with: "", options: .regularExpression)
+        let twoDigit = regexReplace(stem, regex: twoDigitSpaceRegex, with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return twoDigit.isEmpty ? stem : twoDigit
     }
 
     /// Strips parenthetical/bracketed quality or version tags like "(Official Audio)", "[FLAC]", "(feat. ...)" for fuzzy matching.
     static func strippedBracketNoise(_ text: String) -> String {
-        let cleaned = text
-            .replacingOccurrences(of: #"\s*[\(\[\{][^\)\]\}]*[\)\]\}]"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let withoutBrackets = regexReplace(text, regex: bracketNoiseRegex, with: "")
+        let cleaned = regexReplace(withoutBrackets, regex: whitespaceRegex, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? text : cleaned
     }
 
     /// Punctuation-insensitive, diacritic-folded key for resilient cross-platform filename pairing (macOS NFD vs Drive NFC).
     static func foldedAlphanumericKey(_ text: String) -> String {
-        let folded = text
+        let base = text
             .precomposedStringWithCanonicalMapping
             .folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: Locale(identifier: "vi"))
             .replacingOccurrences(of: "đ", with: "d")
             .replacingOccurrences(of: "Đ", with: "d")
-            .replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
+        return regexReplace(base, regex: nonAlnumRegex, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return folded
     }
 
     /// Generates all prioritized canonical matching keys for a filename (exact -> prefix-stripped -> title-only -> bracket-stripped -> folded).
@@ -1230,17 +1269,11 @@ enum MediaFolderGrouper {
     }
 
     private static func stripTwoDigitTrackPrefix(_ text: String) -> String {
-        let noDisc = text.replacingOccurrences(
-            of: #"^\d{1,2}[-.]\d{1,3}(?:[\s]*[._–—-]+[\s]*|\s+)"#,
-            with: "",
-            options: .regularExpression
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let noDisc = regexReplace(text, regex: discPrefixRegex, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = noDisc.isEmpty ? text : noDisc
-        let stripped = candidate.replacingOccurrences(
-            of: #"^\d{2,3}(?:[\s]*[._–—-]+[\s]*|\s+)"#,
-            with: "",
-            options: .regularExpression
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = regexReplace(candidate, regex: twoDigitSepRegex, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return stripped.isEmpty ? candidate : stripped
     }
 
@@ -1264,6 +1297,7 @@ enum MediaFolderGrouper {
     }
 
     static func decodeHTMLEntities(_ text: String) -> String {
+        guard text.contains("&") else { return text }
         var out = text
         for _ in 0..<3 {
             let before = out
@@ -1275,7 +1309,7 @@ enum MediaFolderGrouper {
                 .replacingOccurrences(of: "&lt;", with: "<")
                 .replacingOccurrences(of: "&gt;", with: ">")
                 .replacingOccurrences(of: "&nbsp;", with: " ")
-            if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
+            if out.contains("&#"), let regex = htmlEntityRegex {
                 let matches = regex.matches(in: out, range: NSRange(location: 0, length: (out as NSString).length)).reversed()
                 for match in matches where match.numberOfRanges >= 2 {
                     let ns = out as NSString
@@ -1621,7 +1655,7 @@ enum MediaFolderGrouper {
                         if !item.lyricOptions.contains(where: { $0.url == matched.url }) {
                             item.lyricOptions.insert(
                                 LyricTrackOption(
-                                    id: "repaired:\(matched.url.hashValue)",
+                                    id: "repaired:\(StableHash.sha256Hex(of: matched.url).prefix(12))",
                                     label: "\(tag) · Google Drive",
                                     formatRaw: LyricParser.formatFromFilename("x.\(matched.ext)")?.rawValue ?? "lrc",
                                     url: matched.url,

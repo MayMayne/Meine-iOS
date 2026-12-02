@@ -156,6 +156,7 @@ struct CinemaPlayerView: View {
                         lines: danmakuLines,
                         speed: danmakuSpeed,
                         opacity: danmakuOpacity,
+                        isPlaying: host.isPlaying,
                         reduceMotion: reduceMotion
                     )
                 }
@@ -436,10 +437,11 @@ struct CinemaPlayerView: View {
                         } label: {
                             Text("Bỏ qua")
                                 .font(.caption.weight(.bold))
-                                .foregroundStyle(app.theme.filledAccentInkColor)
+                                .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
-                                .background(app.theme.filledAccentColor, in: Capsule())
+                                .background(hudCyan.opacity(0.24), in: Capsule())
+                                .overlay(Capsule().strokeBorder(hudCyan.opacity(0.75), lineWidth: 1))
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                         }
@@ -557,21 +559,20 @@ struct CinemaPlayerView: View {
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
 
-                // 4. Smooth Outro Auto-Next Episode Pill (with 5s animated countdown & WCAG contrast ink)
+                // 4. Smooth Outro Auto-Next Episode Pill (Harmonized Frosted Obsidian + Cyan Ring)
                 if showOutro, let next = nextEpisode {
-                    let outroInk = app.theme.filledAccentInkColor
                     HStack(spacing: 10) {
                         if let rem = outroCountdownRemaining {
                             ZStack {
-                                Circle().stroke(outroInk.opacity(0.26), lineWidth: 2.2)
+                                Circle().stroke(Color.white.opacity(0.22), lineWidth: 2.2)
                                 Circle()
                                     .trim(from: 0, to: CGFloat(min(max(rem / 5.0, 0), 1)))
-                                    .stroke(outroInk, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                                    .stroke(hudCyan, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                                     .rotationEffect(.degrees(-90))
                                     .animation(reduceMotion ? nil : .linear(duration: 0.25), value: rem)
                                 Text("\(max(1, Int(ceil(rem))))")
                                     .font(.caption2.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(outroInk)
+                                    .foregroundStyle(.white)
                             }
                             .frame(width: 24, height: 24)
                         }
@@ -584,11 +585,12 @@ struct CinemaPlayerView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "forward.end.fill")
                                     .font(.caption.weight(.bold))
+                                    .foregroundStyle(hudCyan)
                                 Text("Tập tiếp: \(next.title)")
                                     .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(outroInk)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
@@ -601,7 +603,7 @@ struct CinemaPlayerView: View {
                         } label: {
                             Text("Ở lại")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(outroInk.opacity(0.84))
+                                .foregroundStyle(.white.opacity(0.82))
                                 .padding(.horizontal, 8)
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
@@ -612,8 +614,9 @@ struct CinemaPlayerView: View {
                     .padding(.trailing, 8)
                     .background(
                         Capsule()
-                            .fill(app.theme.filledAccentColor.opacity(0.95))
-                            .overlay(Capsule().strokeBorder(outroInk.opacity(0.24), lineWidth: 1))
+                            .fill(hudObsidian.opacity(0.86))
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(hudCyan.opacity(0.65), lineWidth: 1))
                     )
                     .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
@@ -622,7 +625,7 @@ struct CinemaPlayerView: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.leading, max(insets.leading, 14) + 6)
             .padding(.trailing, max(insets.trailing, 14) + 6)
-            .padding(.bottom, max(insets.bottom, 12) + (chrome ? 116 : 20))
+            .padding(.bottom, max(insets.bottom, 12) + (chrome ? 148 : 20))
         }
         .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: introTarget != nil)
         .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: showOutro)
@@ -631,17 +634,19 @@ struct CinemaPlayerView: View {
     }
 
     private func frostedObsidianCapsule(opacity: Double = 0.78) -> some View {
-        Capsule()
+        let shape = app.theme.uiTemplate.pillShape()
+        return shape
             .fill(hudObsidian.opacity(opacity))
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9))
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9))
     }
 
     private func frostedObsidianCircle(size: CGFloat, opacity: Double = 0.72) -> some View {
-        Circle()
+        let shape = app.theme.uiTemplate.playOrbShape()
+        return shape
             .fill(hudObsidian.opacity(opacity))
-            .background(.ultraThinMaterial, in: Circle())
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.9))
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.9))
             .frame(width: size, height: size)
             .shadow(color: .black.opacity(0.50), radius: 12, y: 4)
     }
@@ -650,7 +655,7 @@ struct CinemaPlayerView: View {
 
     private func controlsOverlay(in fullSize: CGSize, insets: EdgeInsets) -> some View {
         let wideChrome = fullSize.width >= 430
-        let hPad = max(max(insets.leading, insets.trailing), EdgeDeadzone.margin)
+        let barHPad = max(max(insets.leading, insets.trailing), 14)
 
         return ZStack {
             // Top & bottom contrast gradient scrims guaranteeing WCAG legibility even on pure white frames
@@ -665,17 +670,17 @@ struct CinemaPlayerView: View {
                 Spacer()
 
                 LinearGradient(
-                    colors: [.clear, Color.black.opacity(0.30), Color.black.opacity(0.76)],
+                    colors: [.clear, Color.black.opacity(0.32), Color.black.opacity(0.80)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: max(insets.bottom, 20) + 148)
+                .frame(height: max(insets.bottom, 20) + 178)
             }
             .allowsHitTesting(false)
 
             VStack(spacing: 0) {
-                // TOP FROSTED OBSIDIAN CAPSULE
-                HStack(spacing: 2) {
+                // TOP FROSTED OBSIDIAN BAR (Slim 4-item layout on portrait for generous title breathing room!)
+                HStack(spacing: 4) {
                     IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: hudCyan) {
                         persist()
                         dismiss()
@@ -688,45 +693,23 @@ struct CinemaPlayerView: View {
                         Image(systemName: "shield.checkmark.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(app.theme.successColor)
-                            .padding(.leading, 4)
+                            .padding(.leading, 2)
                             .accessibilityLabel("Đã chặn \(hlsAdBlockedStats.segments) quảng cáo")
                     }
-                    Spacer(minLength: 6)
+                    Spacer(minLength: 8)
                     IconButton(
-                        systemName: "sparkles",
-                        tooltip: "AI Dịch phụ đề",
-                        isActive: subtitleTranslator.isTranslating || subtitleTranslator.translatedCount > 0,
+                        systemName: app.inVault(sourceID: sourceID, item: activeItem) ? "bookmark.fill" : "bookmark",
+                        tooltip: "Thư viện riêng",
+                        isActive: app.inVault(sourceID: sourceID, item: activeItem),
                         hierarchical: false,
                         activeColor: hudCyan
                     ) {
-                        syncSubtitleTranslator()
-                        presentModal(.aiSubtitles)
-                    }
-                    IconButton(
-                        systemName: "camera.filters",
-                        tooltip: "Bộ lọc màu",
-                        isActive: !effectiveColorPreset.isNeutral,
-                        hierarchical: false,
-                        activeColor: hudCyan
-                    ) {
-                        openColorStudio()
-                    }
-                    IconButton(systemName: "captions.bubble", tooltip: "Phụ đề", hierarchical: false, activeColor: hudCyan) {
-                        presentModal(.captions)
-                    }
-                    IconButton(systemName: aspectMode.symbol, tooltip: aspectMode.title, hierarchical: false, activeColor: hudCyan) {
-                        cycleAspectMode()
+                        app.toggleVault(sourceID: sourceID, item: activeItem)
                     }
                     if wideChrome {
-                        IconButton(systemName: "rotate.right", tooltip: landscapeLocked ? "Mở xoay" : "Khóa ngang", isActive: landscapeLocked, hierarchical: false, activeColor: hudCyan) {
-                            toggleLandscapeLock()
-                        }
                         CinemaAirPlayButton(activeTint: UIColor(hudCyan))
                             .frame(width: 44, height: 44)
                             .accessibilityLabel("AirPlay")
-                        IconButton(systemName: pipWanted ? "pip.exit" : "pip.enter", tooltip: "Hình trong hình", isActive: pipWanted, hierarchical: false, activeColor: hudCyan) {
-                            togglePiP()
-                        }
                     }
                     IconButton(systemName: "ellipsis.circle", tooltip: "Tùy chọn", hierarchical: false, activeColor: hudCyan) {
                         presentModal(.options)
@@ -737,7 +720,7 @@ struct CinemaPlayerView: View {
                 .padding(.vertical, 4)
                 .background(frostedObsidianCapsule(opacity: 0.78))
                 .shadow(color: .black.opacity(0.45), radius: 14, y: 5)
-                .padding(.horizontal, hPad)
+                .padding(.horizontal, barHPad)
                 .padding(.top, max(insets.top, 10) + 6)
 
                 if subtitleTranslator.isTranslating {
@@ -821,8 +804,8 @@ struct CinemaPlayerView: View {
 
                 Spacer()
 
-                bottomTransport
-                    .padding(.horizontal, hPad)
+                bottomTransport(wideChrome: wideChrome)
+                    .padding(.horizontal, barHPad)
                     .padding(.bottom, max(insets.bottom, 12) + 6)
             }
         }
@@ -830,14 +813,19 @@ struct CinemaPlayerView: View {
         .foregroundStyle(.white)
     }
 
-    private var bottomTransport: some View {
+    private func bottomTransport(wideChrome: Bool) -> some View {
         let shownSeconds = sliderPreview ?? min(seconds, max(length, 1))
+        let panelShape = app.theme.uiTemplate.cardShape()
+        let pillShape = app.theme.uiTemplate.pillShape()
+        let speedLabel = playbackRate == 1.0 ? "1x" : String(format: "%.2gx", playbackRate)
+
         return VStack(alignment: .leading, spacing: 6) {
+            // Row 1: Wide, comfortable full-width timeline scrubber
             HStack(spacing: 10) {
                 Text(TimeCodes.format(shownSeconds))
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 54, alignment: .leading)
+                    .frame(width: 48, alignment: .leading)
                 Slider(
                     value: Binding(
                         get: { shownSeconds },
@@ -858,27 +846,123 @@ struct CinemaPlayerView: View {
                 Text(TimeCodes.format(length))
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.white.opacity(0.84))
-                    .frame(width: 54, alignment: .trailing)
+                    .frame(width: 48, alignment: .trailing)
+            }
+
+            // Row 2: Unified Quick Player Actions — ALWAYS includes 1-tap Khóa ngang (Landscape Lock) in bottom-right with zero 375pt truncation!
+            HStack(spacing: 2) {
+                Menu {
+                    ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                        Button {
+                            HapticTap.selection()
+                            playbackRate = rate
+                            host.setRate(rate)
+                            armHide()
+                        } label: {
+                            if playbackRate == rate {
+                                Label(String(format: "%.2gx", rate), systemImage: "checkmark")
+                            } else {
+                                Text(String(format: "%.2gx", rate))
+                            }
+                        }
+                    }
+                } label: {
+                    Text(speedLabel)
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(playbackRate != 1.0 ? hudCyan : .white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Tốc độ phát \(speedLabel)")
 
                 IconButton(
-                    systemName: app.inVault(sourceID: sourceID, item: activeItem) ? "bookmark.fill" : "bookmark",
-                    tooltip: "Thư viện riêng",
-                    isActive: app.inVault(sourceID: sourceID, item: activeItem),
+                    systemName: "captions.bubble",
+                    tooltip: "Phụ đề & AI dịch",
+                    isActive: subtitleTranslator.isTranslating || subtitleTranslator.translatedCount > 0 || !activeCues.isEmpty,
                     hierarchical: false,
                     activeColor: hudCyan
                 ) {
-                    app.toggleVault(sourceID: sourceID, item: activeItem)
+                    presentModal(.captions)
                 }
+
+                IconButton(
+                    systemName: "camera.filters",
+                    tooltip: "Bộ lọc màu",
+                    isActive: !effectiveColorPreset.isNeutral,
+                    hierarchical: false,
+                    activeColor: hudCyan
+                ) {
+                    openColorStudio()
+                }
+
+                IconButton(
+                    systemName: aspectMode.symbol,
+                    tooltip: aspectMode.title,
+                    hierarchical: false,
+                    activeColor: hudCyan
+                ) {
+                    cycleAspectMode()
+                }
+
+                Spacer(minLength: 4)
+
+                if wideChrome {
+                    IconButton(
+                        systemName: pipWanted ? "pip.exit" : "pip.enter",
+                        tooltip: "Hình trong hình",
+                        isActive: pipWanted,
+                        hierarchical: false,
+                        activeColor: hudCyan
+                    ) {
+                        togglePiP()
+                    }
+                }
+
+                // 1-Tap Always-Visible Landscape Lock (right where thumbs expect fullscreen/rotate!)
+                Button {
+                    toggleLandscapeLock()
+                    armHide()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: landscapeLocked ? "lock.rotation" : "rotate.right")
+                            .font(.caption.weight(.bold))
+                        Text(landscapeLocked ? "Đang khóa" : "Xoay ngang")
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(landscapeLocked ? hudCyan : .white)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
+                    .background(
+                        landscapeLocked ? hudCyan.opacity(0.20) : Color.white.opacity(0.12),
+                        in: pillShape
+                    )
+                    .overlay(
+                        pillShape.strokeBorder(
+                            landscapeLocked ? hudCyan.opacity(0.75) : Color.white.opacity(0.20),
+                            lineWidth: landscapeLocked ? 1.0 : 0.7
+                        )
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(landscapeLocked ? "Mở khóa xoay màn hình" : "Khóa xoay ngang để xem phim")
+                .accessibilityAddTraits(landscapeLocked ? .isSelected : [])
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
         .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(hudObsidian.opacity(0.80))
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            panelShape
+                .fill(hudObsidian.opacity(0.82))
+                .background(.ultraThinMaterial, in: panelShape)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    panelShape
                         .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
                 )
         )
@@ -1284,12 +1368,12 @@ struct CinemaPlayerView: View {
                         captureIntroEnd()
                     } label: {
                         VStack(spacing: 2) {
-                            Text("Hết Intro").font(.caption2.weight(.bold))
-                            Text(TimeCodes.format(seconds)).font(.caption2.monospacedDigit()).opacity(0.85)
+                            Text("Hết Intro").font(.caption2.weight(.semibold))
+                            Text(TimeCodes.format(seconds)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 4)
                     }
-                    .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
                     Button {
                         HapticTap.light()
@@ -3632,9 +3716,11 @@ final class CinemaVolumeBridge {
 }
 
 struct CinemaDanmakuLayer: View {
+    @Environment(\.scenePhase) private var scenePhase
     var lines: [String]
     var speed: Double
     var opacity: Double
+    var isPlaying: Bool = true
     var reduceMotion: Bool = false
 
     var body: some View {
@@ -3655,7 +3741,7 @@ struct CinemaDanmakuLayer: View {
                 .padding(.top, 64)
                 .padding(.trailing, 28)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying || scenePhase != .active)) { timeline in
                     let t = timeline.date.timeIntervalSinceReferenceDate
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
