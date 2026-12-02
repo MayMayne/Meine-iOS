@@ -591,11 +591,13 @@ final class OfflineDownloadManager {
         persistIndex()
     }
 
+    private nonisolated static let indexIOQueue = DispatchQueue(label: "meine.downloads.index.io", qos: .utility)
+
     /// Test helper & offline record insertion for deterministic unit tests.
     func registerDownloadedRecord(_ record: DownloadedMediaRecord) {
         records.removeAll { $0.key == record.key }
         records.insert(record, at: 0)
-        persistIndex()
+        persistIndex(synchronous: true)
     }
 
     private func loadIndex() {
@@ -613,15 +615,20 @@ final class OfflineDownloadManager {
         }
     }
 
-    private func persistIndex() {
+    private func persistIndex(synchronous: Bool = false) {
         let snapshot = records
         let dir = filesDirectory
         let targetURL = indexURL
-        Task.detached(priority: .utility) {
+        let work: @Sendable () -> Void = {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: targetURL, options: .atomic)
             }
+        }
+        if synchronous {
+            Self.indexIOQueue.sync(execute: work)
+        } else {
+            Self.indexIOQueue.async(execute: work)
         }
     }
 
