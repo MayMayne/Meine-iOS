@@ -329,9 +329,9 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .liquidGlass: return "177A94"
         case .minimalInk: return "1B1C20"
-        case .cinemaOLED: return "C48A1D"
+        case .cinemaOLED: return "8A5C08"
         case .softNordic: return "3E6278"
-        case .hiFiStudio: return "C84E1D"
+        case .hiFiStudio: return "B03F12"
         }
     }
 
@@ -671,7 +671,7 @@ final class ThemeStore {
         Color(uiColor: UIColor { traits in
             traits.userInterfaceStyle == .dark
                 ? UIColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 1.0)
-                : UIColor(red: 0.78, green: 0.45, blue: 0.05, alpha: 1.0)
+                : UIColor(red: 0.66, green: 0.34, blue: 0.02, alpha: 1.0)
         })
     }
 
@@ -1033,11 +1033,17 @@ struct MetallicCanvasBackground: View {
         Group {
             switch app.theme.homeBackdropMode {
             case .solidHSB:
-                app.theme.backgroundColor.ignoresSafeArea()
+                ((app.theme.uiTemplate.forcesDarkCanvas && !app.theme.isDarkHSBCanvas)
+                    ? Color(hex: "#07080C")
+                    : app.theme.backgroundColor)
+                    .ignoresSafeArea()
 
             case .metallicSilk:
                 if app.theme.metallicFinish == .none {
-                    app.theme.backgroundColor.ignoresSafeArea()
+                    ((app.theme.uiTemplate.forcesDarkCanvas && !app.theme.isDarkHSBCanvas)
+                        ? Color(hex: "#07080C")
+                        : app.theme.backgroundColor)
+                        .ignoresSafeArea()
                 } else {
                     ZStack {
                         MetallicSilkBackdropView(
@@ -1329,6 +1335,100 @@ struct AppUITemplatePickerView: View {
     }
 }
 
+/// Unified button visual roles eliminating mismatched iOS 26 bordered capsules across all drawers and screens.
+enum MeineButtonRole: Sendable, Equatable {
+    case primary
+    case secondary
+    case subtle
+    case destructive
+}
+
+/// Single cohesive ButtonStyle honoring the active `AppUIStyleTemplate` corner radius, neutral surfaces,
+/// high-contrast ink, 44pt touch target floor, single-line scaling, and `accessibilityReduceMotion`.
+struct MeineButtonStyle: ButtonStyle {
+    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    var role: MeineButtonRole = .secondary
+    var fullWidth: Bool = true
+    var compact: Bool = false
+    var customFill: Color? = nil
+    var customInk: Color? = nil
+
+    init(
+        _ role: MeineButtonRole = .secondary,
+        fullWidth: Bool = true,
+        compact: Bool = false,
+        fill: Color? = nil,
+        ink: Color? = nil
+    ) {
+        self.role = role
+        self.fullWidth = fullWidth
+        self.compact = compact
+        self.customFill = fill
+        self.customInk = ink
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let radius = app?.theme.controlCornerRadius ?? 12
+        let borderWidth = app?.theme.uiTemplate.borderWidth ?? 0.65
+        let primaryFill = app?.theme.filledAccentColor ?? Color(hex: "#177A94")
+        let primaryInk = app?.theme.filledAccentInkColor ?? .white
+        let neutralFill = app?.theme.chipUnselectedFill ?? Color.primary.opacity(0.06)
+        let subtleFill = app?.theme.surfaceCardFill ?? Color.primary.opacity(0.045)
+        let neutralBorder = app?.theme.chipBorderColor ?? Color.primary.opacity(0.09)
+        let destructive = app?.theme.destructiveColor ?? Color.red
+
+        let fill: Color = {
+            if let customFill { return customFill }
+            switch role {
+            case .primary: return primaryFill
+            case .secondary: return neutralFill
+            case .subtle: return subtleFill
+            case .destructive: return destructive.opacity(0.12)
+            }
+        }()
+
+        let ink: Color = {
+            if let customInk { return customInk }
+            switch role {
+            case .primary: return primaryInk
+            case .secondary: return Color.primary
+            case .subtle: return primaryFill
+            case .destructive: return destructive
+            }
+        }()
+
+        let stroke: Color = {
+            switch role {
+            case .primary: return Color.clear
+            case .secondary: return neutralBorder
+            case .subtle: return neutralBorder
+            case .destructive: return destructive.opacity(0.28)
+            }
+        }()
+
+        configuration.label
+            .font((compact ? Font.caption : Font.subheadline).weight(.semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.82)
+            .foregroundStyle(ink)
+            .padding(.horizontal, compact ? 12 : 14)
+            .frame(minWidth: 44, maxWidth: fullWidth ? .infinity : nil, minHeight: compact ? 40 : 44)
+            .background(fill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(stroke, lineWidth: role == .primary ? 0 : borderWidth)
+            )
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.975 : 1.0)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.45)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
 /// Unified semantic choice chip honoring active `AppUIStyleTemplate` geometry & colors (zero color clash across drawers).
 struct MeineChoiceChip: View {
     @Environment(AppModel.self) private var app
@@ -1370,14 +1470,13 @@ struct MeineChoiceChip: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
-/// Unified semantic action button (primary / secondary) with single-line protection and exact template geometry.
+/// Unified semantic action button (primary / secondary / destructive) backed by `MeineButtonStyle`.
 struct MeineActionButton: View {
-    @Environment(AppModel.self) private var app
     var title: String
     var systemImage: String? = nil
     var prominent: Bool = false
@@ -1386,18 +1485,7 @@ struct MeineActionButton: View {
     var action: () -> Void
 
     var body: some View {
-        let radius = app.theme.controlCornerRadius
-        let bg: Color = {
-            if destructive { return app.theme.destructiveColor.opacity(0.14) }
-            if prominent { return app.theme.chipSelectedFill }
-            return app.theme.chipUnselectedFill
-        }()
-        let fg: Color = {
-            if destructive { return app.theme.destructiveColor }
-            if prominent { return app.theme.chipSelectedInk }
-            return app.theme.chipUnselectedInk
-        }()
-
+        let role: MeineButtonRole = destructive ? .destructive : (prominent ? .primary : .secondary)
         Button {
             HapticTap.light()
             action()
@@ -1408,21 +1496,9 @@ struct MeineActionButton: View {
                         .font(.subheadline.weight(.semibold))
                 }
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.80)
             }
-            .foregroundStyle(fg)
-            .padding(.horizontal, 14)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
-            .background(bg, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(prominent ? Color.clear : app.theme.chipBorderColor, lineWidth: app.theme.uiTemplate.borderWidth)
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MeineButtonStyle(role, fullWidth: fullWidth))
     }
 }
 

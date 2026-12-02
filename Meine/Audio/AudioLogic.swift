@@ -517,6 +517,137 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+struct LyricEffectRGB: Equatable, Sendable {
+    var r: Double
+    var g: Double
+    var b: Double
+
+    /// Relative luminance (WCAG 2.1).
+    var relativeLuminance: Double {
+        func linear(_ c: Double) -> Double {
+            c <= 0.03928 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    static func parse(hex: String) -> LyricEffectRGB? {
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard cleaned.count == 6, let val = UInt64(cleaned, radix: 16) else { return nil }
+        return LyricEffectRGB(
+            r: Double((val >> 16) & 0xFF) / 255.0,
+            g: Double((val >> 8) & 0xFF) / 255.0,
+            b: Double(val & 0xFF) / 255.0
+        )
+    }
+
+    var hexString: String {
+        let ri = Int(round(min(max(r, 0), 1) * 255))
+        let gi = Int(round(min(max(g, 0), 1) * 255))
+        let bi = Int(round(min(max(b, 0), 1) * 255))
+        return String(format: "#%02X%02X%02X", ri, gi, bi)
+    }
+
+    /// Deepens overly pale colors when rendered over bright paper/light backdrops to preserve >= 4.5:1 legibility.
+    func adaptedForLightBackdrop() -> LyricEffectRGB {
+        let lum = relativeLuminance
+        guard lum > 0.36 else { return self }
+        // Pure neutral white / near-white becomes crisp charcoal ink on light surfaces
+        let spread = max(r, g, b) - min(r, g, b)
+        if spread < 0.08 && lum > 0.72 {
+            return LyricEffectRGB(r: 0.11, g: 0.12, b: 0.15)
+        }
+        // Darken hue-preservingly until luminance is comfortably readable on light paper (~0.18–0.24)
+        let factor = max(0.32, min(0.62, sqrt(0.18 / max(lum, 0.001))))
+        return LyricEffectRGB(
+            r: min(max(r * factor, 0), 1),
+            g: min(max(g * factor, 0), 1),
+            b: min(max(b * factor, 0), 1)
+        )
+    }
+}
+
+enum LyricEffectColorMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case artworkAuto
+    case matchTheme
+    case pureWhite
+    case iceBlue
+    case warmGold
+    case roseQuartz
+    case emeraldMint
+    case softLavender
+    case coralSunset
+    case custom
+
+    var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = LyricEffectColorMode(rawValue: raw) ?? .artworkAuto
+    }
+
+    var title: String {
+        switch self {
+        case .artworkAuto: return "Tự động"
+        case .matchTheme: return "Chủ đề"
+        case .pureWhite: return "Trắng"
+        case .iceBlue: return "Xanh băng"
+        case .warmGold: return "Vàng ấm"
+        case .roseQuartz: return "Hồng phấn"
+        case .emeraldMint: return "Ngọc bích"
+        case .softLavender: return "Oải hương"
+        case .coralSunset: return "Hoàng hôn"
+        case .custom: return "Tùy chọn"
+        }
+    }
+
+    /// Fixed swatch hex for curated presets (nil for dynamic `.artworkAuto`, `.matchTheme`, `.custom`).
+    var swatchHex: String? {
+        switch self {
+        case .pureWhite: return "#FFFFFF"
+        case .iceBlue: return "#7DD3FC"
+        case .warmGold: return "#FCD34D"
+        case .roseQuartz: return "#FDA4AF"
+        case .emeraldMint: return "#6EE7B7"
+        case .softLavender: return "#C4B5FD"
+        case .coralSunset: return "#FB923C"
+        case .artworkAuto, .matchTheme, .custom: return nil
+        }
+    }
+
+    static func normalizeHex(_ raw: String, fallback: String = "#7DD3FC") -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+            .uppercased()
+        if cleaned.count == 6, UInt64(cleaned, radix: 16) != nil {
+            return "#\(cleaned)"
+        }
+        return fallback
+    }
+
+    static func resolveRGB(
+        mode: LyricEffectColorMode,
+        customHex: String,
+        themeAccentRGB: LyricEffectRGB,
+        artworkRGB: LyricEffectRGB?,
+        isLightBackdrop: Bool
+    ) -> LyricEffectRGB {
+        let base: LyricEffectRGB
+        switch mode {
+        case .artworkAuto:
+            base = artworkRGB ?? themeAccentRGB
+        case .matchTheme:
+            base = themeAccentRGB
+        case .custom:
+            base = LyricEffectRGB.parse(hex: customHex) ?? LyricEffectRGB(r: 0.49, g: 0.83, b: 0.99)
+        default:
+            base = mode.swatchHex.flatMap(LyricEffectRGB.parse(hex:)) ?? themeAccentRGB
+        }
+        return isLightBackdrop ? base.adaptedForLightBackdrop() : base
+    }
+}
+
 enum AudioEffectPalette: String, Codable, CaseIterable, Identifiable, Sendable {
     case albumAuto
     case matrixEmerald

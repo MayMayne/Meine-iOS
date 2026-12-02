@@ -150,36 +150,23 @@ struct SourceManagerView: View {
                                         app.lock(source.id)
                                     } label: {
                                         Label("Khóa lại", systemImage: "lock.fill")
-                                            .font(.footnote.weight(.medium))
-                                            .lineLimit(1)
-                                            .frame(minHeight: 44)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .tint(app.theme.filledAccentColor)
+                                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                                 } else {
-                                    Button {
+                                    Button("Mở khóa") {
                                         passwordTarget = source.id
                                         passwordModeUnlock = true
                                         passwordDraft = ""
-                                    } label: {
-                                        Text("Mở khóa")
-                                            .font(.footnote.weight(.semibold))
-                                            .foregroundStyle(app.theme.filledAccentInkColor)
-                                            .lineLimit(1)
-                                            .frame(minHeight: 44)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(app.theme.filledAccentColor)
+                                    .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
 
                                     if BiometricAuth.isAvailable {
                                         Button {
                                             Task { _ = await app.unlockWithBiometrics(sourceID: source.id) }
                                         } label: {
                                             Image(systemName: BiometricAuth.symbolName)
-                                                .frame(minWidth: 44, minHeight: 44)
                                         }
-                                        .buttonStyle(.bordered)
-                                        .tint(app.theme.filledAccentColor)
+                                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                                         .accessibilityLabel("Mở bằng Face ID")
                                     }
                                 }
@@ -190,12 +177,8 @@ struct SourceManagerView: View {
                                     passwordDraft = ""
                                 } label: {
                                     Label("Đặt mật khẩu", systemImage: "key")
-                                        .font(.footnote.weight(.medium))
-                                        .lineLimit(1)
-                                        .frame(minHeight: 44)
                                 }
-                                .buttonStyle(.bordered)
-                                .tint(app.theme.filledAccentColor)
+                                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                             }
 
                             Spacer()

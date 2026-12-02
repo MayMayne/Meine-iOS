@@ -32,8 +32,8 @@ enum CinemaEngineMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .auto: return "Tự động"
-        case .videoToolbox: return "VideoToolbox"
-        case .ffmpegVLC: return "VLC / FFmpeg"
+        case .videoToolbox: return "Mặc định"
+        case .ffmpegVLC: return "Mở rộng"
         }
     }
 }

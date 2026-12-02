@@ -416,7 +416,7 @@ struct AudioMixStudioSheet: View {
 
     // Live DJ Mix state (synchronized with engine on appear so Deck B persists across reopens)
     @State private var deckBURL: URL?
-    @State private var deckBTitle: String = "Chưa chọn bài Deck B"
+    @State private var deckBTitle: String = "Chưa chọn bài phụ"
     @State private var deckAGain: Float = 1.0
     @State private var deckBGain: Float = 0.65
     @State private var crossfader: Double = 0.35
@@ -445,42 +445,39 @@ struct AudioMixStudioSheet: View {
                     if let statusBanner {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
+                                .foregroundStyle(app.theme.successColor)
                             Text(statusBanner)
                                 .font(.caption.weight(.medium))
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background(app.theme.successColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                     }
 
                     if loadingLocal {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("Đang chuẩn bị bản âm thanh cục bộ để cắt ghép & mix…")
+                            Text("Đang chuẩn bị bản nhạc…")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                         .padding(16)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
                     } else if let errMsg = loadErrorMessage, localTrackURL == nil {
                         VStack(alignment: .leading, spacing: 12) {
                             Label(errMsg, systemImage: "exclamationmark.triangle.fill")
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(app.theme.warningColor)
                             Button {
                                 Task { await prepareLocalAudio() }
                             } label: {
-                                Label("Thử tải lại tệp âm thanh", systemImage: "arrow.clockwise")
-                                    .foregroundStyle(app.theme.filledAccentInkColor)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                Label("Thử tải lại", systemImage: "arrow.clockwise")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(app.theme.filledAccentColor)
+                            .buttonStyle(MeineButtonStyle(.primary))
                         }
                         .padding(16)
-                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .background(app.theme.warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
                     } else if activeTab == .cutSplice {
                         cutAndSpliceSection
                     } else {
@@ -489,7 +486,7 @@ struct AudioMixStudioSheet: View {
                 }
                 .padding(20)
             }
-            .navigationTitle("Phòng thu Cắt & Mix")
+            .navigationTitle("Phòng thu Mix")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -516,7 +513,7 @@ struct AudioMixStudioSheet: View {
                         applyLiveDeckB()
                     }
                 case .deckBLibrary:
-                    LibraryMusicPickerSheet(title: "Chọn bài cho Deck B") { chosen in
+                    LibraryMusicPickerSheet(title: "Chọn bài phụ") { chosen in
                         Task { await attachLibraryDeckB(chosen) }
                     }
                 case .shareExport(let url):
@@ -546,7 +543,7 @@ struct AudioMixStudioSheet: View {
                         .foregroundStyle(app.theme.filledAccentColor)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .background(app.theme.primaryColor.opacity(0.16), in: Capsule())
+                        .background(app.theme.chipUnselectedFill, in: Capsule())
                 }
 
                 waveformCanvas
@@ -585,7 +582,7 @@ struct AudioMixStudioSheet: View {
                             if !editing && loopPreviewActive { syncLoopPreview() }
                         }
                     )
-                    .tint(.orange)
+                    .tint(app.theme.warningColor)
                 }
 
                 HStack(spacing: 8) {
@@ -613,15 +610,11 @@ struct AudioMixStudioSheet: View {
                         syncLoopPreview()
                     } label: {
                         Label(
-                            loopPreviewActive ? "Dừng nghe thử" : "Nghe vòng lặp",
+                            loopPreviewActive ? "Dừng" : "Nghe lặp",
                             systemImage: loopPreviewActive ? "stop.circle.fill" : "repeat.circle.fill"
                         )
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(loopPreviewActive ? Color.white : app.theme.filledAccentInkColor)
-                        .frame(maxWidth: .infinity, minHeight: 44)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(loopPreviewActive ? .orange : app.theme.filledAccentColor)
+                    .buttonStyle(MeineButtonStyle(.primary, compact: true, fill: loopPreviewActive ? app.theme.warningColor : nil, ink: loopPreviewActive ? app.theme.warningInkColor : nil))
 
                     Button {
                         HapticTap.light()
@@ -634,22 +627,24 @@ struct AudioMixStudioSheet: View {
                                 totalDuration: trackDuration
                             )
                             clips.append(seg)
-                            statusBanner = "Đã thêm đoạn cắt vào chuỗi ghép (\(clips.count) đoạn)"
+                            statusBanner = "Đã thêm đoạn cắt (\(clips.count) đoạn)"
                         }
                     } label: {
-                        Label("Thêm đoạn ghép", systemImage: "plus.rectangle.on.rectangle")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                        Label("Thêm đoạn", systemImage: "plus.rectangle.on.rectangle")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                 }
             }
             .padding(16)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
 
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("Chuỗi ghép (\(clips.count) đoạn)")
+                    Text("Chuỗi ghép (\(clips.count))")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Menu {
@@ -661,33 +656,35 @@ struct AudioMixStudioSheet: View {
                         Button {
                             activeSubSheet = .addClipFile
                         } label: {
-                            Label("Nhập tệp âm thanh (Tệp)", systemImage: "folder")
+                            Label("Nhập tệp âm thanh", systemImage: "folder")
                         }
                     } label: {
-                        Label("Ghép thêm bài", systemImage: "plus.circle.fill")
+                        Label("Thêm bài", systemImage: "plus.circle.fill")
                             .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
-                            .background(app.theme.primaryColor.opacity(0.16), in: Capsule())
+                            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+                            )
                     }
                 }
 
-                if clips.isEmpty {
-                    Text("Nếu chuỗi trống, bấm Xuất sẽ cắt trực tiếp đoạn đã chọn ở trên. Thêm nhiều đoạn hoặc nhiều bài để ghép nối mượt bằng crossfade.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
+                if !clips.isEmpty {
                     ForEach(Array(clips.enumerated()), id: \.element.id) { idx, seg in
                         HStack(spacing: 10) {
                             Text("\(idx + 1)")
                                 .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(app.theme.filledAccentColor)
                                 .frame(width: 24, height: 24)
-                                .background(app.theme.primaryColor.opacity(0.22), in: Circle())
+                                .background(app.theme.chipUnselectedFill, in: Circle())
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(seg.title)
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(1)
-                                Text("Thời lượng: \(TimeCodes.format(seg.clipDuration))")
+                                Text(TimeCodes.format(seg.clipDuration))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -704,11 +701,11 @@ struct AudioMixStudioSheet: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(app.theme.elevatedSurfaceColor.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                     }
 
                     HStack {
-                        Text("Crossfade nối đoạn")
+                        Text("Chuyển mượt nối đoạn")
                             .font(.caption)
                         Spacer()
                         Text(String(format: "%.1fs", spliceCrossfade))
@@ -719,13 +716,17 @@ struct AudioMixStudioSheet: View {
                         .tint(app.theme.filledAccentColor)
                 }
 
-                TextField("Tên bản cắt / ghép", text: $outputName)
+                TextField("Tên bản xuất", text: $outputName)
                     .textFieldStyle(.roundedBorder)
 
                 exportActionRow(isMixMode: false)
             }
             .padding(16)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
         }
     }
 
@@ -734,7 +735,7 @@ struct AudioMixStudioSheet: View {
     private var liveDJMixSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Phong cách phối (Vibe FX)")
+                Text("Hiệu ứng")
                     .font(.subheadline.weight(.semibold))
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 8)], spacing: 8) {
@@ -755,25 +756,33 @@ struct AudioMixStudioSheet: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: mode.symbol).font(.caption)
-                                Text(mode.title).font(.caption.weight(selected ? .semibold : .medium))
+                                Text(mode.title).font(.caption.weight(selected ? .semibold : .medium)).lineLimit(1)
                             }
-                            .foregroundStyle(selected ? .white : .primary)
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .padding(.horizontal, 8)
-                            .background(selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65), in: Capsule())
+                            .background(
+                                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
+                            )
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                Text(vibeMode.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             .padding(16)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("Lớp nhịp trống & không khí (Mix trực tiếp)")
+                Text("Nhịp nền")
                     .font(.subheadline.weight(.semibold))
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 8)], spacing: 8) {
@@ -788,10 +797,17 @@ struct AudioMixStudioSheet: View {
                                 Image(systemName: layer.symbol).font(.caption)
                                 Text(layer.title).font(.caption.weight(selected ? .semibold : .medium)).lineLimit(1)
                             }
-                            .foregroundStyle(selected ? .white : .primary)
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .padding(.horizontal, 10)
-                            .background(selected ? app.theme.filledAccentColor : app.theme.elevatedSurfaceColor.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .background(
+                                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
+                            )
                         }
                         .buttonStyle(.plain)
                     }
@@ -799,7 +815,7 @@ struct AudioMixStudioSheet: View {
 
                 if ambientLayer != .none {
                     HStack {
-                        Text("Âm lượng lớp trống / nền")
+                        Text("Âm lượng nhịp nền")
                             .font(.caption)
                         Spacer()
                         Text("\(Int(ambientLevel * 100))%")
@@ -820,28 +836,33 @@ struct AudioMixStudioSheet: View {
                 }
             }
             .padding(16)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
 
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("Phối 2 bài cùng lúc (Deck A + Deck B)")
+                    Text("Trộn 2 bài")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     if deckBURL != nil {
-                        Button("Bỏ Deck B", role: .destructive) {
+                        Button("Bỏ bài phụ", role: .destructive) {
                             deckBURL = nil
-                            deckBTitle = "Chưa chọn bài Deck B"
+                            deckBTitle = "Chưa chọn bài phụ"
                             applyLiveDeckB()
                         }
                         .font(.caption.weight(.semibold))
                         .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                 }
 
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("DECK A · BÀI HIỆN TẠI")
-                            .font(.caption2.weight(.bold))
+                        Text("Bài chính")
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
                         Text(currentTrack.title)
                             .font(.caption.weight(.semibold))
@@ -849,7 +870,11 @@ struct AudioMixStudioSheet: View {
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-                    .background(app.theme.primaryColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+                    )
 
                     Menu {
                         Button {
@@ -864,9 +889,9 @@ struct AudioMixStudioSheet: View {
                         }
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("DECK B · GHÉP TRỘN")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.orange)
+                            Text("Bài phụ")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(app.theme.warningColor)
                             Text(deckBTitle)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary)
@@ -874,22 +899,26 @@ struct AudioMixStudioSheet: View {
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(app.theme.warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                .strokeBorder(app.theme.warningColor.opacity(0.28), lineWidth: 0.65)
+                        )
                     }
                 }
 
                 if deckBURL != nil {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Crossfader tức thì (Deck A ⇄ Deck B)")
+                            Text("Cân bằng trộn")
                                 .font(.caption)
                             Spacer()
-                            Text("A \(Int(deckAGain * 100))% · B \(Int(deckBGain * 100))%")
+                            Text("\(Int(deckAGain * 100))% · \(Int(deckBGain * 100))%")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                         Slider(value: $crossfader, in: 0...1)
-                            .tint(.orange)
+                            .tint(app.theme.warningColor)
                             .onChange(of: crossfader) { _, v in
                                 deckAGain = Float(min(1.0, (1.0 - v) * 1.45))
                                 deckBGain = Float(min(1.0, v * 1.45))
@@ -901,7 +930,7 @@ struct AudioMixStudioSheet: View {
                 Divider()
 
                 HStack {
-                    Text("Tốc độ & Cao độ (Varispeed)")
+                    Text("Tốc độ & Cao độ")
                         .font(.caption)
                     Spacer()
                     Text(String(format: "%.2fx", customRate))
@@ -915,7 +944,7 @@ struct AudioMixStudioSheet: View {
                     }
 
                 HStack {
-                    Text("Độ vang phòng (Reverb)")
+                    Text("Độ vang")
                         .font(.caption)
                     Spacer()
                     Text("\(Int(customReverb * 100))%")
@@ -929,7 +958,7 @@ struct AudioMixStudioSheet: View {
                     }
 
                 HStack {
-                    Text("Bass Boost (110Hz Low-Shelf)")
+                    Text("Tăng Bass")
                         .font(.caption)
                     Spacer()
                     Text("+\(Int(bassBoost)) dB")
@@ -950,13 +979,17 @@ struct AudioMixStudioSheet: View {
                 )
                 .tint(app.theme.filledAccentColor)
 
-                TextField("Tên bản Mix xuất ra", text: $outputName)
+                TextField("Tên bản Mix", text: $outputName)
                     .textFieldStyle(.roundedBorder)
 
                 exportActionRow(isMixMode: true)
             }
             .padding(16)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
         }
     }
 
@@ -995,8 +1028,16 @@ struct AudioMixStudioSheet: View {
         } label: {
             Text(label)
                 .font(.caption.weight(.medium))
+                .foregroundStyle(app.theme.inkColor)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .background(app.theme.elevatedSurfaceColor.opacity(0.70), in: Capsule())
+                .background(
+                    app.theme.chipUnselectedFill,
+                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                        .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+                )
         }
         .buttonStyle(.plain)
     }
@@ -1012,14 +1053,10 @@ struct AudioMixStudioSheet: View {
                     } else {
                         Image(systemName: "waveform.badge.plus")
                     }
-                    Text(exporting ? "Đang xuất M4A…" : (isMixMode ? "Xuất bản Mix (.m4a)" : "Xuất đoạn cắt/ghép (.m4a)"))
-                        .font(.subheadline.weight(.semibold))
+                    Text(exporting ? "Đang xuất…" : (isMixMode ? "Xuất Mix .m4a" : "Xuất .m4a"))
                 }
-                .foregroundStyle(app.theme.filledAccentInkColor)
-                .frame(maxWidth: .infinity, minHeight: 48)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(app.theme.filledAccentColor)
+            .buttonStyle(MeineButtonStyle(.primary))
             .disabled(exporting || localTrackURL == nil)
 
             if let exportedURL {
@@ -1027,9 +1064,8 @@ struct AudioMixStudioSheet: View {
                     activeSubSheet = .shareExport(exportedURL)
                 } label: {
                     Image(systemName: "square.and.arrow.up")
-                        .frame(width: 48, height: 48)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
                 .accessibilityLabel("Chia sẻ tệp vừa xuất")
             }
         }

@@ -43,21 +43,11 @@ enum LocalSourceTemplate: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var eyebrow: String {
-        switch self {
-        case .musicLossless: return "LOCAL AUDIO · LOSSLESS & LYRICS"
-        case .mangaShelf: return "LOCAL MANGA · ZERO-EXTRACT CBZ"
-        case .novelLibrary: return "LOCAL NOVEL · EPUB & AI STUDIO"
-        case .cinemaVault: return "LOCAL CINEMA · HDR & SUBTITLES"
-        case .universalPersonal: return "LOCAL PERSONAL HUB"
-        }
-    }
-
     var accentHex: String {
         switch self {
         case .musicLossless: return "#5A67D8"
-        case .mangaShelf: return "#B5656A"
-        case .novelLibrary: return "#9B7634"
+        case .mangaShelf: return "#A15056"
+        case .novelLibrary: return "#8A6524"
         case .cinemaVault: return "#4A5568"
         case .universalPersonal: return "#177A94"
         }
@@ -70,6 +60,16 @@ enum LocalSourceTemplate: String, CaseIterable, Identifiable, Sendable {
         case .novelLibrary: return "editorial"
         case .cinemaVault: return "grid2"
         case .universalPersonal: return "auto"
+        }
+    }
+
+    var layoutDisplayTitle: String {
+        switch self {
+        case .musicLossless: return "Danh sách nhạc"
+        case .mangaShelf: return "Lưới 3 cột"
+        case .novelLibrary: return "Tạp chí chữ"
+        case .cinemaVault: return "Lưới 2 cột"
+        case .universalPersonal: return "Tự động"
         }
     }
 
@@ -95,7 +95,7 @@ enum LocalSourceTemplate: String, CaseIterable, Identifiable, Sendable {
 
     func makeDesignTheme(customTagline: String? = nil) -> SourceDesignTheme {
         SourceDesignTheme(
-            eyebrow: eyebrow,
+            eyebrow: nil,
             tagline: (customTagline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                 ? customTagline?.trimmingCharacters(in: .whitespacesAndNewlines)
                 : subtitle,
@@ -456,6 +456,7 @@ enum MeineSourceMarkdownGuide {
 struct SourceImportSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum CreatorTab: String, CaseIterable, Identifiable {
         case localTemplate = "Local"
@@ -525,8 +526,8 @@ struct SourceImportSheet: View {
 
     private let metallicAccentChoices: [(name: String, hex: String)] = [
         ("Ngọc Trai", "#5A67D8"),
-        ("Vàng Hồng", "#B5656A"),
-        ("Sâm-panh", "#9B7634"),
+        ("Vàng Hồng", "#A15056"),
+        ("Sâm-panh", "#8A6524"),
         ("Bạc", "#4A5568"),
         ("Xanh Ngọc", "#177A94")
     ]
@@ -546,7 +547,7 @@ struct SourceImportSheet: View {
                 if let inlineError {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(app.theme.warningColor)
                         Text(inlineError)
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(.primary)
@@ -562,7 +563,7 @@ struct SourceImportSheet: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(app.theme.warningColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                     .padding(.horizontal, 16)
                     .padding(.bottom, 6)
                 }
@@ -657,15 +658,10 @@ struct SourceImportSheet: View {
     private var localTemplateCreatorBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Tạo nguồn Local cá nhân")
-                        .font(.system(.title3, design: .serif).weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
-                    Text("Chọn sẵn 1 trong 5 template cố định để Meine tự sắp xếp giao diện, ghép lời bài hát cùng thư mục và giữ quyền đọc bền vững.")
-                        .font(.caption)
-                        .foregroundStyle(app.theme.secondaryInkColor)
-                }
-                .progressiveReveal(index: 0)
+                Text("Nguồn Local cá nhân")
+                    .font(.system(.title3, design: .serif).weight(.semibold))
+                    .foregroundStyle(app.theme.inkColor)
+                    .progressiveReveal(index: 0)
 
                 // Live Preview Card
                 let accent = Color(hex: localAccentHex)
@@ -689,19 +685,19 @@ struct SourceImportSheet: View {
                         Spacer()
                     }
                     HStack(spacing: 8) {
-                        Label("Bố cục: \(selectedTemplate.defaultLayout)", systemImage: "rectangle.3.group")
+                        Label(selectedTemplate.layoutDisplayTitle, systemImage: "rectangle.3.group")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(accent)
+                            .foregroundStyle(app.theme.filledAccentColor)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(accent.opacity(0.14), in: Capsule())
+                            .background(app.theme.chipUnselectedFill, in: Capsule())
                         if restrictToTemplateKind, let kind = selectedTemplate.preferredMediaKind {
                             Label("Chỉ lọc \(kind.accessibilityName)", systemImage: "line.3.horizontal.decrease.circle")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(app.theme.inkColor)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(app.theme.elevatedSurfaceColor, in: Capsule())
+                                .background(app.theme.chipUnselectedFill, in: Capsule())
                         }
                     }
                 }
@@ -711,7 +707,7 @@ struct SourceImportSheet: View {
 
                 // 5 Curated Fixed Templates
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("1. Chọn Template nguồn Local")
+                    Text("1. Chọn mẫu giao diện")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
 
@@ -720,7 +716,7 @@ struct SourceImportSheet: View {
                         let tplAccent = Color(hex: tpl.accentHex)
                         Button {
                             HapticTap.selection()
-                            withAnimation(MeineMotion.quickState) {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                                 selectedTemplate = tpl
                                 localAccentHex = tpl.accentHex
                             }
@@ -759,7 +755,7 @@ struct SourceImportSheet: View {
 
                 // Personalization Inputs
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("2. Tuỳ chỉnh nhanh nguồn của bạn")
+                    Text("2. Tuỳ chỉnh nhanh")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
 
@@ -789,7 +785,14 @@ struct SourceImportSheet: View {
                                     .foregroundStyle(picked ? .white : app.theme.inkColor)
                                     .padding(.horizontal, 12)
                                     .frame(minHeight: 44)
-                                    .background(picked ? Color(hex: choice.hex) : app.theme.elevatedSurfaceColor, in: Capsule())
+                                    .background(
+                                        picked ? Color(hex: choice.hex) : app.theme.chipUnselectedFill,
+                                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                            .strokeBorder(picked ? Color(hex: choice.hex) : app.theme.hairlineBorderColor, lineWidth: picked ? 1 : 0.65)
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -799,7 +802,7 @@ struct SourceImportSheet: View {
                     if let kind = selectedTemplate.preferredMediaKind {
                         Toggle("Chỉ lấy tệp \(kind.accessibilityName) trong thư mục", isOn: $restrictToTemplateKind)
                             .font(.subheadline)
-                            .tint(Color(hex: localAccentHex))
+                            .tint(app.theme.filledAccentColor)
                     }
                 }
                 .padding(14)
@@ -809,12 +812,9 @@ struct SourceImportSheet: View {
                     HapticTap.medium()
                     activePicker = .localFolder
                 } label: {
-                    Label("Chọn thư mục trên máy & Tạo nguồn ngay", systemImage: "folder.badge.plus")
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity, minHeight: 52)
+                    Label("Chọn thư mục & Tạo nguồn", systemImage: "folder.badge.plus")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(hex: localAccentHex))
+                .buttonStyle(MeineButtonStyle(.primary))
             }
             .padding(16)
         }
@@ -825,13 +825,10 @@ struct SourceImportSheet: View {
     private var markdownGuideBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Tài liệu tạo nguồn chuẩn (.md)")
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Tài liệu tạo nguồn (.md)")
                         .font(.system(.title3, design: .serif).weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
-                    Text("Hướng dẫn đầy đủ cách tạo nguồn từ REST API, Web HTML Scraper, Google Drive, Cloudflare R2, S3, WebDAV hay bất kỳ kho lưu trữ nào — kèm mẫu SDUI JSON tự do.")
-                        .font(.caption)
-                        .foregroundStyle(app.theme.secondaryInkColor)
 
                     HStack(spacing: 10) {
                         Button {
@@ -840,21 +837,15 @@ struct SourceImportSheet: View {
                             app.showHUD("Đã sao chép toàn bộ MEINE_SOURCE_GUIDE.md")
                         } label: {
                             Label("Chép .md", systemImage: "doc.on.doc")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
                         Button {
                             exportMarkdownGuideFile()
                         } label: {
                             Label("Xuất tệp .md", systemImage: "square.and.arrow.up")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentInkColor)
-                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(app.theme.filledAccentColor)
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
                     }
 
                     Button {
@@ -864,12 +855,9 @@ struct SourceImportSheet: View {
                             dismiss()
                         }
                     } label: {
-                        Label("Nạp thử Nguồn Mẫu từ tài liệu ngay", systemImage: "sparkles")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                        Label("Nạp thử nguồn mẫu", systemImage: "sparkles")
                     }
-                    .buttonStyle(.bordered)
-                    .tint(app.theme.filledAccentColor)
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                 }
                 .padding(16)
                 .liquidGlassCard(cornerRadius: 22, border: app.theme.hairlineBorderColor)
@@ -916,8 +904,8 @@ struct SourceImportSheet: View {
                     icon: "externaldrive.badge.icloud",
                     title: "3. Google Drive, OneDrive & Quy ước ghép Lời / Bìa",
                     summary: """
-                    • Google Drive: Chia sẻ thư mục Công khai rồi dán thẳng link vào tab "Nạp có sẵn".
-                    • Ghép lời tự động: Đặt trùng tên với file nhạc (ví dụ `01 - Song.flac` + `01 - Song.yrc` + `Song.vi.lrc` + `Song.ttml`). Hỗ trợ đầy đủ LRC, ELRC, YRC, KRC (kể cả krc1 mã hoá), QRC, TTML, ASS, SRT.
+                    • Google Drive: Chia sẻ thư mục Công khai rồi dán thẳng link vào tab "Nạp nhanh".
+                    • Ghép lời tự động: Đặt trùng tên với file nhạc (ví dụ `01 - Song.flac` + `01 - Song.yrc` + `Song.vi.lrc` + `Song.ttml`). Hỗ trợ đầy đủ LRC, ELRC, YRC, KRC, QRC, TTML, ASS, SRT.
                     • Ảnh bìa chung: Đặt `cover.jpg` / `folder.jpg` cùng thư mục hoặc nhúng trực tiếp vào thẻ ID3/MP4/FLAC.
                     • Tự do thiết kế (SDUI JSON): Dùng nút "Thiết kế" ở đầu nguồn để chỉnh trực quan rồi xuất Manifest JSON chia sẻ qua URL hoặc mã QR!
                     """,
@@ -936,7 +924,7 @@ struct SourceImportSheet: View {
                             UIPasteboard.general.string = MeineSourceMarkdownGuide.fullMarkdown
                             app.showHUD("Đã sao chép Markdown")
                         }
-                        .font(.caption.weight(.semibold))
+                        .buttonStyle(MeineButtonStyle(.subtle, fullWidth: false, compact: true))
                     }
                     Text(MeineSourceMarkdownGuide.fullMarkdown)
                         .font(.system(.caption2, design: .monospaced))
@@ -988,12 +976,8 @@ struct SourceImportSheet: View {
                             app.showHUD("Đã chép mẫu JSON")
                         } label: {
                             Label("Chép mẫu", systemImage: "doc.on.doc")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
-                                .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MeineButtonStyle(.subtle, fullWidth: false, compact: true))
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         Text(code)
@@ -1016,18 +1000,13 @@ struct SourceImportSheet: View {
     private var dynamicAPIBuilderBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Map API Động & Tìm kiếm qua API")
-                        .font(.system(.title3, design: .serif).weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
-                    Text("Kết nối bất kỳ REST API JSON nào: tự map khóa `data.items`, trường con `a.b.0.c` hoặc dự phòng `poster_url|thumb_url`, và bật tìm kiếm trực tiếp `{query}` ngay trên thanh tìm kiếm.")
-                        .font(.caption)
-                        .foregroundStyle(app.theme.secondaryInkColor)
-                }
+                Text("Map API Động")
+                    .font(.system(.title3, design: .serif).weight(.semibold))
+                    .foregroundStyle(app.theme.inkColor)
 
                 // Quick Live Presets
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Mẫu điền nhanh để thử ngay")
+                    Text("Mẫu điền nhanh")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(app.theme.secondaryInkColor)
                     HStack(spacing: 8) {
@@ -1035,22 +1014,17 @@ struct SourceImportSheet: View {
                             HapticTap.selection()
                             applyITunesLivePreset()
                         } label: {
-                            Label("iTunes Music (Live)", systemImage: "music.note.list")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
+                            Label("iTunes Music", systemImage: "music.note.list")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color(hex: "#177A94"))
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
 
                         Button {
                             HapticTap.selection()
                             applyFilmRESTTemplatePreset()
                         } label: {
                             Label("Mẫu Phim REST", systemImage: "film.stack")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                     }
                 }
                 .padding(14)
@@ -1127,9 +1101,6 @@ struct SourceImportSheet: View {
                     Text("2. Map trường JSON động (để trống = tự nhận)")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
-                    Text("Hỗ trợ đường dẫn lồng nhau `a.b.0.c` và fallback ngăn cách bằng `|` (VD: `poster_url|thumb_url`).")
-                        .font(.caption2)
-                        .foregroundStyle(app.theme.secondaryInkColor)
 
                     apiMapRow("id", placeholder: "_id|slug|trackId", text: $apiMapID)
                     apiMapRow("title", placeholder: "name|title|trackName", text: $apiMapTitle)
@@ -1157,7 +1128,7 @@ struct SourceImportSheet: View {
 
                 // Live Test & Preview Panel
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("3. Chạy thử & Kiểm tra Map trực tiếp")
+                    Text("3. Chạy thử & Kiểm tra Map")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
 
@@ -1172,15 +1143,12 @@ struct SourceImportSheet: View {
                             Task { await runDynamicAPITest() }
                         } label: {
                             if apiTesting {
-                                ProgressView().frame(minWidth: 74, minHeight: 44)
+                                ProgressView().controlSize(.small).tint(app.theme.filledAccentInkColor)
                             } else {
                                 Label("Test", systemImage: "play.circle.fill")
-                                    .font(.caption.weight(.bold))
-                                    .frame(minWidth: 74, minHeight: 44)
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(app.theme.filledAccentColor)
+                        .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
                         .disabled(apiTesting || (apiListURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && apiSearchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                     }
 
@@ -1188,7 +1156,7 @@ struct SourceImportSheet: View {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Image(systemName: res.items.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                    .foregroundStyle(res.items.isEmpty ? .orange : .green)
+                                    .foregroundStyle(res.items.isEmpty ? app.theme.warningColor : app.theme.successColor)
                                 Text(res.items.isEmpty ? (res.errorMessage ?? "Chưa map được mục nào") : "HTTP \(res.statusCode) · Map thành công \(res.items.count) mục!")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(app.theme.inkColor)
@@ -1221,7 +1189,7 @@ struct SourceImportSheet: View {
                             }
                         }
                         .padding(10)
-                        .background((res.items.isEmpty ? Color.orange : Color.green).opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background((res.items.isEmpty ? app.theme.warningColor : app.theme.successColor).opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                 }
                 .padding(14)
@@ -1240,23 +1208,16 @@ struct SourceImportSheet: View {
                         }
                     } label: {
                         Label("Chép JSON", systemImage: "doc.on.doc")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(minHeight: 50)
-                            .padding(.horizontal, 14)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
 
                     Button {
                         HapticTap.medium()
                         saveDynamicAPISource()
                     } label: {
-                        Label("Tạo & Nạp nguồn API Động", systemImage: "bolt.horizontal.circle.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .frame(maxWidth: .infinity, minHeight: 50)
+                        Label("Tạo nguồn API", systemImage: "bolt.horizontal.circle.fill")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(app.theme.filledAccentColor)
+                    .buttonStyle(MeineButtonStyle(.primary))
                     .disabled(apiListURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && apiSearchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -1384,8 +1345,8 @@ struct SourceImportSheet: View {
             name: finalName,
             version: "1.0",
             design: SourceDesignTheme(
-                eyebrow: cfg.searchURL?.isEmpty == false ? "DYNAMIC API · LIVE SEARCH" : "DYNAMIC REST API",
-                tagline: cfg.searchURL?.isEmpty == false ? "Hỗ trợ map JSON động & tìm kiếm trực tiếp qua API" : "Nguồn dữ liệu đồng bộ trực tiếp từ REST API",
+                eyebrow: nil,
+                tagline: cfg.searchURL?.isEmpty == false ? "Nguồn API có tìm kiếm trực tiếp" : "Nguồn đồng bộ từ API",
                 iconSymbol: apiDefaultKind.symbol,
                 accentHex: "#177A94",
                 fontStyle: "cleanSans",
@@ -1421,7 +1382,7 @@ struct SourceImportSheet: View {
 
     private var quickImportBody: some View {
         Form {
-            Section("Nạp qua URL (GitHub / Gist / Cloudflare / VPS / API)") {
+            Section("Nạp qua URL") {
                 TextField("https://…/source.json", text: $urlText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -1429,16 +1390,16 @@ struct SourceImportSheet: View {
                     .disabled(busy || urlText.isEmpty)
             }
 
-            Section("Google Drive Public Folder") {
-                TextField("Tên nguồn riêng (VD: Kho Nhạc Lossless)", text: $driveSourceName)
+            Section("Google Drive") {
+                TextField("Tên nguồn riêng", text: $driveSourceName)
                 TextField("https://drive.google.com/drive/folders/…", text: $driveFolderLink)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Button("Tạo nguồn Google Drive Public") { importDrivePublic() }
+                Button("Tạo nguồn Google Drive") { importDrivePublic() }
                     .disabled(driveFolderLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
-            Section {
+            Section("Dán JSON / YAML") {
                 TextEditor(text: $jsonText)
                     .font(.system(.caption, design: .monospaced))
                     .textInputAutocapitalization(.never)
@@ -1451,16 +1412,12 @@ struct SourceImportSheet: View {
                     Button("Dán từ Clipboard") { paste() }
                         .foregroundStyle(app.theme.filledAccentColor)
                 }
-            } header: {
-                Text("Dán JSON / YAML trực tiếp")
-            } footer: {
-                Text("Tự động làm sạch ngoặc kép thông minh (“ ”), khung ```json, chú thích // và dấu phẩy thừa khi dán từ hướng dẫn hoặc Notes.")
             }
 
-            Section("Tệp, Thư mục nhanh & QR") {
+            Section("Tệp, Thư mục & QR") {
                 Button { activePicker = .qr } label: { Label("Quét mã QR", systemImage: "qrcode.viewfinder") }
-                Button { activePicker = .jsonFile } label: { Label("Chọn tệp .json / .yaml / .meine từ Files", systemImage: "doc") }
-                Button { activePicker = .quickFolder } label: { Label("Chọn nhanh thư mục máy", systemImage: "folder") }
+                Button { activePicker = .jsonFile } label: { Label("Chọn tệp nguồn", systemImage: "doc") }
+                Button { activePicker = .quickFolder } label: { Label("Chọn thư mục máy", systemImage: "folder") }
             }
         }
         .scrollContentBackground(.hidden)
@@ -1519,7 +1476,7 @@ struct SourceImportSheet: View {
             updateURL: nil,
             passwordProtected: false,
             design: SourceDesignTheme(
-                eyebrow: "GOOGLE DRIVE · DIRECT STREAM",
+                eyebrow: nil,
                 iconSymbol: "cloud.fill",
                 accentHex: "#5A67D8",
                 fontStyle: "editorialSerif",

@@ -3934,14 +3934,8 @@ struct CollectionDetailView: View {
                             presentShortsPlaylist = true
                         } label: {
                             Label("Xem trọn bộ (\(shortsResolved.count) tập)", systemImage: "play.rectangle.on.rectangle.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentInkColor)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.82)
-                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(app.theme.filledAccentColor)
+                        .buttonStyle(MeineButtonStyle(.primary))
 
                         Button {
                             HapticTap.light()
@@ -3949,11 +3943,8 @@ struct CollectionDetailView: View {
                         } label: {
                             Image(systemName: allShortsDownloaded ? "checkmark.circle.fill" : "arrow.down.circle")
                                 .font(.title3.weight(.semibold))
-                                .foregroundStyle(allShortsDownloaded ? app.theme.successColor : app.theme.filledAccentColor)
-                                .frame(width: 44, height: 44)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(allShortsDownloaded ? app.theme.successColor : app.theme.filledAccentColor)
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, ink: allShortsDownloaded ? app.theme.successColor : app.theme.filledAccentColor))
                         .accessibilityLabel(allShortsDownloaded ? "Đã tải trọn bộ Shorts" : "Tải trọn bộ Shorts offline")
                     }
                     .listRowBackground(Color.clear)
@@ -3969,27 +3960,16 @@ struct CollectionDetailView: View {
                             app.playPlaylist(col, startIndex: 0, automix: false)
                         } label: {
                             Label("Phát", systemImage: "play.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentInkColor)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.82)
-                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(app.theme.filledAccentColor)
+                        .buttonStyle(MeineButtonStyle(.primary))
 
                         Button {
                             HapticTap.medium()
                             app.playPlaylist(col, startIndex: 0, automix: true)
                         } label: {
                             Label("Automix", systemImage: "infinity")
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.82)
-                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(app.theme.filledAccentColor)
+                        .buttonStyle(MeineButtonStyle(.secondary))
 
                         Button {
                             HapticTap.light()
@@ -3997,11 +3977,8 @@ struct CollectionDetailView: View {
                         } label: {
                             Image(systemName: allDownloaded ? "checkmark.circle.fill" : "arrow.down.circle")
                                 .font(.title3.weight(.semibold))
-                                .foregroundStyle(allDownloaded ? app.theme.successColor : app.theme.filledAccentColor)
-                                .frame(width: 44, height: 44)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(allDownloaded ? app.theme.successColor : app.theme.filledAccentColor)
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, ink: allDownloaded ? app.theme.successColor : app.theme.filledAccentColor))
                         .accessibilityLabel(allDownloaded ? "Đã tải toàn bộ Playlist" : "Tải toàn bộ Playlist offline")
                     }
                     .listRowBackground(Color.clear)
@@ -4321,9 +4298,8 @@ private struct PublicPlaylistShareSheet: View {
                         app.showHUD("Đã sao chép JSON")
                     } label: {
                         Label("Chép JSON", systemImage: "doc.on.doc")
-                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(MeineButtonStyle(.secondary))
 
                     Button {
                         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(collection.title).json")
@@ -4332,11 +4308,8 @@ private struct PublicPlaylistShareSheet: View {
                         showShareFile = true
                     } label: {
                         Label("Xuất .json", systemImage: "square.and.arrow.up")
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(app.theme.filledAccentColor)
+                    .buttonStyle(MeineButtonStyle(.primary))
                 }
                 Spacer()
             }

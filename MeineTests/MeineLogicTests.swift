@@ -3304,6 +3304,236 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertNil(legacyTheme.backgroundHex)
         XCTAssertNil(legacyTheme.headerStyle)
     }
+
+    // MARK: - Meine v4.1 Tests (Multi-Account OAuth Engine, Responses/Antigravity SSE & Lyric Effect Colors)
+
+    func testV41ChatGPTAndLoopbackOAuthEngine() throws {
+        // 1) OpenAI Sign in with ChatGPT dynamic registration URL
+        let initialURL = AIProviderOAuthSession.buildChatGPTAuthorizeURL(
+            issuedClientID: nil,
+            hostID: "urn:uuid:11111111-2222-3333-4444-555555555555",
+            redirectURI: "http://127.0.0.1:1455/auth/callback",
+            state: "st_abc123",
+            nonce: "nn_xyz789",
+            codeChallenge: "chal_s256"
+        )
+        XCTAssertNotNil(initialURL)
+        let comps = try XCTUnwrap(URLComponents(url: XCTUnwrap(initialURL), resolvingAgainstBaseURL: false))
+        let q = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(q["client_id"], "dynamic_agent_client")
+        XCTAssertEqual(q["agent_name_hint"], "Meine")
+        XCTAssertEqual(q["ext_agent_host_id"], "urn:uuid:11111111-2222-3333-4444-555555555555")
+        XCTAssertEqual(q["resource"], "https://api.openai.com/v1")
+        XCTAssertEqual(q["code_challenge_method"], "S256")
+        XCTAssertEqual(q["redirect_uri"], "http://127.0.0.1:1455/auth/callback")
+
+        // Subsequent sign-in uses persisted oaiapp_ client_id + hints and omits agent_name_hint
+        let reloginURL = AIProviderOAuthSession.buildChatGPTAuthorizeURL(
+            issuedClientID: "oaiapp_persisted_99",
+            hostID: "urn:uuid:11111111-2222-3333-4444-555555555555",
+            redirectURI: "http://127.0.0.1:1455/auth/callback",
+            state: "st_2",
+            nonce: "nn_2",
+            codeChallenge: "chal_2",
+            idTokenHint: "hdr.pay.sig",
+            loginHint: "meine@example.com"
+        )
+        let q2 = Dictionary(uniqueKeysWithValues: (URLComponents(url: try XCTUnwrap(reloginURL), resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(q2["client_id"], "oaiapp_persisted_99")
+        XCTAssertNil(q2["agent_name_hint"])
+        XCTAssertEqual(q2["id_token_hint"], "hdr.pay.sig")
+        XCTAssertEqual(q2["login_hint"], "meine@example.com")
+
+        // 2) LocalLoopbackOAuthServer HTTP 302 bridge to meine:// custom scheme
+        let rawHTTP = "GET /auth/callback?code=auth_code_1&state=st_abc123&client_id=oaiapp_123 HTTP/1.1\r\nHost: 127.0.0.1:1455\r\n\r\n"
+        let bounced = LocalLoopbackOAuthServer.bridgeRedirectURL(
+            from: rawHTTP,
+            expectedPath: "/auth/callback",
+            callbackScheme: "meine"
+        )
+        XCTAssertEqual(bounced, "meine://oauth/callback?code=auth_code_1&state=st_abc123&client_id=oaiapp_123")
+        XCTAssertNil(LocalLoopbackOAuthServer.bridgeRedirectURL(
+            from: "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:1455\r\n\r\n",
+            expectedPath: "/auth/callback",
+            callbackScheme: "meine"
+        ))
+
+        // 3) JWT id_token account label extraction
+        let payloadJSON = Data(##"{"sub":"u1","email":"creator@meine.app","name":"Meine User"}"##.utf8)
+        let fakeJWT = "eyJhbGciOiJSUzI1NiJ9.\(PKCEHelper.base64URL(payloadJSON)).sig"
+        XCTAssertEqual(OAuthJWTHelper.extractAccountLabel(from: fakeJWT), "creator@meine.app")
+
+        // 4) OIDC Discovery parsing (xAI Grok style)
+        let oidcJSON = Data("""
+        {
+          "authorization_endpoint": "https://auth.x.ai/oauth2/authorize",
+          "token_endpoint": "https://auth.x.ai/oauth2/token",
+          "device_authorization_endpoint": "https://auth.x.ai/oauth2/device/code"
+        }
+        """.utf8)
+        let oidc = OIDCDiscoveryClient.parse(oidcJSON)
+        XCTAssertEqual(oidc?.authorizationEndpoint, "https://auth.x.ai/oauth2/authorize")
+        XCTAssertEqual(oidc?.tokenEndpoint, "https://auth.x.ai/oauth2/token")
+        XCTAssertEqual(oidc?.deviceAuthorizationEndpoint, "https://auth.x.ai/oauth2/device/code")
+
+        // 5) Vendor metadata, Antigravity support & backward-compatible AIProviderInstance decode
+        XCTAssertTrue(AIProviderVendor.openAI.supportsZeroConfigOAuth)
+        XCTAssertTrue(AIProviderVendor.openRouter.supportsZeroConfigOAuth)
+        XCTAssertTrue(AIProviderVendor.anthropic.suggestsOpenRouterOAuthBridge)
+        XCTAssertTrue(AIProviderVendor.xAI.suggestsOpenRouterOAuthBridge)
+        XCTAssertTrue(AIProviderVendor.antigravity.suggestsOpenRouterOAuthBridge)
+        XCTAssertEqual(AIProviderVendor.antigravity.gatewayKind, .antigravity)
+
+        let chatGPTInstance = AIProviderInstance(vendor: .openAI)
+        XCTAssertEqual(chatGPTInstance.authMode, .oauthPKCE)
+        XCTAssertTrue(chatGPTInstance.canAutoLaunchWebOAuth)
+
+        let antigravityInstance = AIProviderInstance(vendor: .antigravity, cloudProjectID: "proj-meine-123")
+        let encodedInst = try JSONEncoder().encode(antigravityInstance)
+        let decodedInst = try JSONDecoder().decode(AIProviderInstance.self, from: encodedInst)
+        XCTAssertEqual(decodedInst.vendor, .antigravity)
+        XCTAssertEqual(decodedInst.cloudProjectID, "proj-meine-123")
+
+        XCTAssertNotNil(AIKeyClipboardDetector.detect(from: "ya29.a0AfH6SMA_valid_google_oauth_token_123456", vendor: .antigravity))
+        XCTAssertNotNil(AIKeyClipboardDetector.detect(from: "xai-valid-grok-key-1234567890", vendor: .xAI))
+    }
+
+    func testV41ResponsesAndAntigravityGatewayPayloads() throws {
+        // 1) OpenAI Responses API payload (store: false, stream: true)
+        let respBody = AIRequestBuilder.responsesBody(
+            segments: ["Hello world"],
+            context: .empty(storyID: "resp-1"),
+            model: "gpt-4.1-mini"
+        )
+        XCTAssertEqual(respBody["model"], .string("gpt-4.1-mini"))
+        XCTAssertEqual(respBody["store"], .bool(false))
+        XCTAssertEqual(respBody["stream"], .bool(true))
+        XCTAssertFalse((respBody["instructions"]?.string ?? "").isEmpty)
+        XCTAssertTrue((respBody["input"]?.string ?? "").contains("[0] Hello world"))
+
+        // 2) Antigravity Cloud Code Assist payload
+        let agBody = AIRequestBuilder.antigravityBody(
+            segments: ["Good night"],
+            context: .empty(storyID: "ag-1"),
+            model: "gemini-2.5-flash",
+            projectID: "proj-ag-1"
+        )
+        XCTAssertEqual(agBody["project"], .string("proj-ag-1"))
+        XCTAssertEqual(agBody["model"], .string("gemini-2.5-flash"))
+        XCTAssertNotNil(agBody["request"])
+
+        // 3) OpenAI/xAI Responses SSE stream parsing
+        let responsesSSE = """
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","delta":"Xin "}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","delta":"chào!"}
+
+        data: [DONE]
+        """
+        XCTAssertEqual(try AIGatewayClient.extractResponsesStreamText(from: Data(responsesSSE.utf8)), "Xin chào!")
+
+        // 3b) Responses SSE fallback via output_text.done when deltas omitted
+        let doneOnlySSE = """
+        data: {"type":"response.output_text.done","text":"Hoàn tất dịch"}
+        """
+        XCTAssertEqual(try AIGatewayClient.extractResponsesStreamText(from: Data(doneOnlySSE.utf8)), "Hoàn tất dịch")
+
+        // 4) Non-stream Responses JSON fallback
+        let nonStreamJSON = Data(##"{"output_text":"Chào buổi tối"}"##.utf8)
+        XCTAssertEqual(try AIGatewayClient.extractResponsesStreamText(from: nonStreamJSON), "Chào buổi tối")
+
+        // 5) Antigravity SSE parsing
+        let antigravitySSE = """
+        data: {"response":{"candidates":[{"content":{"parts":[{"text":"Chúc "}]}}]}}
+
+        data: {"response":{"candidates":[{"content":{"parts":[{"text":"ngủ ngon"}]}}]}}
+        """
+        XCTAssertEqual(try AIGatewayClient.extractResponsesStreamText(from: Data(antigravitySSE.utf8)), "Chúc ngủ ngon")
+
+        // 6) Responses SSE error frames & empty stream surface error transparently (never leak raw SSE text)
+        let failedSSE = """
+        data: {"type":"response.failed","response":{"error":{"message":"Quota exceeded"}}}
+        """
+        XCTAssertThrowsError(try AIGatewayClient.extractResponsesStreamText(from: Data(failedSSE.utf8)))
+
+        let errorEventSSE = """
+        data: {"type":"error","error":{"message":"Rate limit reached"}}
+        """
+        XCTAssertThrowsError(try AIGatewayClient.extractResponsesStreamText(from: Data(errorEventSSE.utf8)))
+
+        let emptySSE = """
+        data: {"type":"response.created","response":{"id":"r1"}}
+        data: [DONE]
+        """
+        XCTAssertThrowsError(try AIGatewayClient.extractResponsesStreamText(from: Data(emptySSE.utf8)))
+
+        // 7) Legacy AIGatewayConfig without v4.1 fields decodes cleanly
+        let legacyCfg = try JSONDecoder().decode(
+            AIGatewayConfig.self,
+            from: Data(##"{"provider":"openAICompatible","baseURL":"https://api.openai.com","model":"gpt-4o-mini","apiKey":"sk-test","deepLApiKey":""}"##.utf8)
+        )
+        XCTAssertFalse(legacyCfg.useResponsesAPI)
+        XCTAssertNil(legacyCfg.cloudProjectID)
+    }
+
+    func testV41LyricEffectColorCustomizationAndContrast() throws {
+        // 1) All 10 modes encode/decode cleanly and unknown values fall back safely
+        XCTAssertEqual(LyricEffectColorMode.allCases.count, 10)
+        for mode in LyricEffectColorMode.allCases {
+            let data = try JSONEncoder().encode(mode)
+            let decoded = try JSONDecoder().decode(LyricEffectColorMode.self, from: data)
+            XCTAssertEqual(decoded, mode)
+        }
+        let fallbackMode = try JSONDecoder().decode(LyricEffectColorMode.self, from: Data(#""futureNeonMode""#.utf8))
+        XCTAssertEqual(fallbackMode, .artworkAuto)
+
+        // 2) Hex normalization
+        XCTAssertEqual(LyricEffectColorMode.normalizeHex("ff6b81"), "#FF6B81")
+        XCTAssertEqual(LyricEffectColorMode.normalizeHex(" #a1b2c3 "), "#A1B2C3")
+        XCTAssertEqual(LyricEffectColorMode.normalizeHex("invalid"), "#7DD3FC")
+
+        // 3) Mode resolution on dark backdrop preserves exact preset / custom / artwork hues
+        let themeRGB = try XCTUnwrap(LyricEffectRGB.parse(hex: "#177A94"))
+        let artworkRGB = try XCTUnwrap(LyricEffectRGB.parse(hex: "#F472B6"))
+        let autoDark = LyricEffectColorMode.resolveRGB(
+            mode: .artworkAuto,
+            customHex: "#00FFAA",
+            themeAccentRGB: themeRGB,
+            artworkRGB: artworkRGB,
+            isLightBackdrop: false
+        )
+        XCTAssertEqual(autoDark, artworkRGB)
+
+        let customDark = LyricEffectColorMode.resolveRGB(
+            mode: .custom,
+            customHex: "#FF8A00",
+            themeAccentRGB: themeRGB,
+            artworkRGB: artworkRGB,
+            isLightBackdrop: false
+        )
+        XCTAssertEqual(customDark.hexString, "#FF8A00")
+
+        // 4) Light backdrop contrast protection: pure white adapts to dark charcoal ink & pale presets deepen for readability
+        let whiteOnLight = LyricEffectColorMode.resolveRGB(
+            mode: .pureWhite,
+            customHex: "#FFFFFF",
+            themeAccentRGB: themeRGB,
+            artworkRGB: artworkRGB,
+            isLightBackdrop: true
+        )
+        XCTAssertLessThan(whiteOnLight.relativeLuminance, 0.05)
+
+        let goldOnLight = LyricEffectColorMode.resolveRGB(
+            mode: .warmGold,
+            customHex: "#FCD34D",
+            themeAccentRGB: themeRGB,
+            artworkRGB: artworkRGB,
+            isLightBackdrop: true
+        )
+        XCTAssertLessThan(goldOnLight.relativeLuminance, 0.36)
+    }
 }
 
 

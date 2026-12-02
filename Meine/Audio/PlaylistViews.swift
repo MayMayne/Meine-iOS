@@ -37,22 +37,15 @@ struct AddToPlaylistSheet: View {
                 Section("Tạo Playlist nhạc mới") {
                     HStack(spacing: 10) {
                         TextField("Tên playlist (VD: Chill Đêm Khuya)…", text: $newPlaylistTitle)
-                        Button {
+                        Button("Tạo") {
                             let clean = newPlaylistTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !clean.isEmpty else { return }
                             HapticTap.success()
                             _ = app.createQuickMusicPlaylist(title: clean, initialTrack: (sourceID, item))
                             newPlaylistTitle = ""
                             dismiss()
-                        } label: {
-                            Text("Tạo")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentInkColor)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 44)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(app.theme.filledAccentColor)
+                        .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
                         .disabled(newPlaylistTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }

@@ -460,22 +460,16 @@ struct MangaReaderView: View {
                                 activeModal = .chapters
                             } label: {
                                 Label("Danh sách chương", systemImage: "list.bullet.rectangle")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(minHeight: 44)
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                         }
                         Button {
                             persist()
                             dismiss()
                         } label: {
                             Label("Quay về kệ truyện", systemImage: "chevron.backward")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentInkColor)
-                                .frame(minHeight: 44)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(app.theme.filledAccentColor)
+                        .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
                     }
                 }
             }
@@ -866,7 +860,7 @@ struct MangaReaderView: View {
                     HStack(spacing: 4) {
                         IconButton(
                             systemName: "crop",
-                            tooltip: "Bộ lọc Metal & Cắt viền",
+                            tooltip: "Bộ lọc trang",
                             isActive: hasActiveFilter,
                             hierarchical: false,
                             activeColor: activeCyan
@@ -1082,20 +1076,24 @@ struct MangaReaderView: View {
                     HStack(spacing: 12) {
                         Image(systemName: reading.symbol)
                             .frame(width: 24)
-                            .foregroundStyle(active ? app.theme.activeColor : app.theme.hsbInkColor)
+                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
                         Text(reading.accessibilityName)
                             .font(.subheadline.weight(active ? .semibold : .regular))
-                            .foregroundStyle(app.theme.hsbInkColor)
+                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
                         Spacer()
                         Image(systemName: active ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(active ? app.theme.activeColor : app.theme.hsbSecondaryInkColor)
+                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.secondaryInkColor)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .frame(minHeight: 44)
                     .background(
-                        active ? app.theme.primaryColor.opacity(0.22) : app.theme.elevatedSurfaceColor.opacity(0.5),
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(active ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: active ? 1 : 0.65)
                     )
                 }
                 .buttonStyle(.plain)
@@ -1105,7 +1103,7 @@ struct MangaReaderView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Đệm lề ngang (Padding)")
+                    Text("Lề ngang")
                     Spacer()
                     Text("\(Int(horizontalPadding)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -1113,9 +1111,9 @@ struct MangaReaderView: View {
 
                 if mode == .webtoon {
                     HStack {
-                        Text("Khoảng cách giữa mảnh ảnh")
+                        Text("Khoảng cách trang")
                         Spacer()
-                        Text("\(Int(webtoonGap)) px").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Text("\(Int(webtoonGap)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     Slider(value: $webtoonGap, in: 0...24, step: 1).tint(app.theme.filledAccentColor)
                 }
@@ -1136,10 +1134,15 @@ struct MangaReaderView: View {
                                 Image(systemName: lock.symbol)
                                 Text(lock.accessibilityName).font(.caption2).lineLimit(1)
                             }
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                             .frame(maxWidth: .infinity, minHeight: 50)
                             .background(
-                                selected ? app.theme.primaryColor.opacity(0.28) : app.theme.elevatedSurfaceColor.opacity(0.55),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
                             )
                         }
                         .buttonStyle(.plain)
@@ -1149,7 +1152,7 @@ struct MangaReaderView: View {
 
             Divider()
 
-            Text("Màu nền (12 màu HSB)").font(.subheadline.weight(.semibold))
+            Text("Màu nền").font(.subheadline.weight(.semibold))
             HSBColorMatrixView(color: $theme.background) { app.persistSoon() }
         }
     }
@@ -1158,8 +1161,13 @@ struct MangaReaderView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Bản đồ vùng chạm").font(.headline)
 
-            TapZonePreviewCard(preset: zonePreset, accent: app.theme.filledAccentColor, primary: app.theme.primaryColor)
-                .frame(height: 150)
+            TapZonePreviewCard(
+                preset: zonePreset,
+                accent: app.theme.filledAccentColor,
+                accentInk: app.theme.filledAccentInkColor,
+                primary: app.theme.chipUnselectedFill
+            )
+            .frame(height: 150)
 
             ForEach(TapZonePreset.allCases, id: \.self) { preset in
                 let selected = preset == zonePreset
@@ -1170,16 +1178,21 @@ struct MangaReaderView: View {
                     HStack {
                         Text(preset.accessibilityName)
                             .font(.subheadline.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                         Spacer()
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(selected ? app.theme.activeColor : app.theme.hsbSecondaryInkColor)
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.secondaryInkColor)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .frame(minHeight: 44)
                     .background(
-                        selected ? app.theme.primaryColor.opacity(0.22) : app.theme.elevatedSurfaceColor.opacity(0.5),
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
                     )
                 }
                 .buttonStyle(.plain)
@@ -1189,22 +1202,17 @@ struct MangaReaderView: View {
 
     private var filterDrawerContent: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Tăng tốc đồ họa Metal").font(.headline)
+            Text("Bộ lọc trang").font(.headline)
 
-            Toggle("Smart Invert Shader (Đọc đêm giữ màu da)", isOn: $smartInvert).tint(app.theme.filledAccentColor)
-            Text("Shader GPU đảo nền giấy trắng sang đen OLED nhưng bảo toàn tông màu da và tranh màu.")
-                .font(.caption).foregroundStyle(.secondary)
-
-            Toggle("Enhance Filter (Unsharp Mask tăng nét)", isOn: $enhanceUnsharp).tint(app.theme.filledAccentColor)
-            Toggle("Tự động cắt viền trắng (Auto-Crop)", isOn: $autoCrop).tint(app.theme.filledAccentColor)
-            Text("Quét biên ảnh để loại bỏ viền trắng thừa, mở rộng khung tranh sát chiều ngang màn hình.")
-                .font(.caption).foregroundStyle(.secondary)
+            Toggle("Đảo màu đọc đêm", isOn: $smartInvert).tint(app.theme.filledAccentColor)
+            Toggle("Tăng độ nét", isOn: $enhanceUnsharp).tint(app.theme.filledAccentColor)
+            Toggle("Cắt viền trắng", isOn: $autoCrop).tint(app.theme.filledAccentColor)
         }
     }
 
     private var scrollDrawerContent: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Tự động cuộn & Hẹn giờ tắt").font(.headline)
+            Text("Tự cuộn & Hẹn giờ").font(.headline)
             Toggle("Bật tự cuộn", isOn: $autoscroll).tint(app.theme.filledAccentColor)
 
             HStack {
@@ -1214,7 +1222,7 @@ struct MangaReaderView: View {
             }
             Slider(value: $scrollSpeed, in: 16...200, step: 4).tint(app.theme.filledAccentColor)
 
-            Text("Hẹn giờ dừng tự cuộn (tránh ngủ quên)").font(.subheadline.weight(.semibold))
+            Text("Hẹn giờ dừng").font(.subheadline.weight(.semibold))
             HStack(spacing: 8) {
                 ForEach(MangaAutoscrollStop.allCases) { chip in
                     let active = stopMinutes == chip.minutes
@@ -1227,8 +1235,15 @@ struct MangaReaderView: View {
                         Text("\(chip.minutes)p")
                             .font(.subheadline.monospacedDigit().weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(active ? app.theme.filledAccentColor : app.theme.primaryColor.opacity(0.22), in: Capsule())
-                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.hsbInkColor)
+                            .background(
+                                active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(active ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: active ? 1 : 0.65)
+                            )
+                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Dừng tự cuộn sau \(chip.minutes) phút")
@@ -1236,17 +1251,12 @@ struct MangaReaderView: View {
             }
 
             if stopMinutes != nil {
-                Button("Hủy hẹn giờ") {
+                Button("Hủy hẹn giờ", role: .destructive) {
                     stopMinutes = nil
                     remainingSeconds = 0
                 }
-                .font(.subheadline.weight(.semibold))
-                .frame(minHeight: 44)
-                .foregroundStyle(app.theme.filledAccentColor)
+                .buttonStyle(MeineButtonStyle(.destructive))
             }
-
-            Text("Mẹo: Nhấn giữ lên trang truyện để bật/tắt cuộn nhanh liên tục.")
-                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -1494,6 +1504,7 @@ private struct MangaCachedPageView: View {
 private struct TapZonePreviewCard: View {
     var preset: TapZonePreset
     var accent: Color
+    var accentInk: Color
     var primary: Color
 
     var body: some View {
@@ -1501,52 +1512,52 @@ private struct TapZonePreviewCard: View {
             let w = geo.size.width
             let h = geo.size.height
             ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(primary.opacity(0.14))
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(primary)
                 switch preset {
                 case .leftRight:
                     HStack(spacing: 2) {
-                        zoneCell("Trước", color: primary.opacity(0.35), darkText: true).frame(width: w * 0.35)
-                        zoneCell("Menu", color: Color.gray.opacity(0.22), darkText: true).frame(width: w * 0.30)
-                        zoneCell("Tiếp", color: accent.opacity(0.82), darkText: false).frame(width: w * 0.35)
+                        zoneCell("Trước", color: primary, ink: Color.primary).frame(width: w * 0.35)
+                        zoneCell("Menu", color: Color.gray.opacity(0.22), ink: Color.primary).frame(width: w * 0.30)
+                        zoneCell("Tiếp", color: accent, ink: accentInk).frame(width: w * 0.35)
                     }
                 case .outerEdges:
                     HStack(spacing: 2) {
-                        zoneCell("Trước", color: primary.opacity(0.35), darkText: true).frame(width: w * 0.20)
-                        zoneCell("Menu", color: Color.gray.opacity(0.22), darkText: true).frame(width: w * 0.60)
-                        zoneCell("Tiếp", color: accent.opacity(0.82), darkText: false).frame(width: w * 0.20)
+                        zoneCell("Trước", color: primary, ink: Color.primary).frame(width: w * 0.20)
+                        zoneCell("Menu", color: Color.gray.opacity(0.22), ink: Color.primary).frame(width: w * 0.60)
+                        zoneCell("Tiếp", color: accent, ink: accentInk).frame(width: w * 0.20)
                     }
                 case .kindle:
                     HStack(spacing: 2) {
-                        zoneCell("Trước", color: primary.opacity(0.35), darkText: true).frame(width: w * 0.20)
+                        zoneCell("Trước", color: primary, ink: Color.primary).frame(width: w * 0.20)
                         VStack(spacing: 2) {
-                            zoneCell("Menu (Trên)", color: Color.gray.opacity(0.24), darkText: true).frame(height: h * 0.22)
-                            zoneCell("Tiếp (80% Kindle)", color: accent.opacity(0.85), darkText: false)
+                            zoneCell("Menu", color: Color.gray.opacity(0.24), ink: Color.primary).frame(height: h * 0.22)
+                            zoneCell("Tiếp", color: accent, ink: accentInk)
                         }
                     }
                 case .lShape:
                     VStack(spacing: 2) {
                         HStack(spacing: 2) {
-                            zoneCell("Trước", color: primary.opacity(0.35), darkText: true).frame(width: w * 0.30)
-                            zoneCell("Menu", color: Color.gray.opacity(0.22), darkText: true).frame(width: w * 0.40)
-                            zoneCell("Tiếp", color: accent.opacity(0.82), darkText: false).frame(width: w * 0.30)
+                            zoneCell("Trước", color: primary, ink: Color.primary).frame(width: w * 0.30)
+                            zoneCell("Menu", color: Color.gray.opacity(0.22), ink: Color.primary).frame(width: w * 0.40)
+                            zoneCell("Tiếp", color: accent, ink: accentInk).frame(width: w * 0.30)
                         }
                         .frame(height: h * 0.75)
-                        zoneCell("Tiếp (Chữ L)", color: accent.opacity(0.82), darkText: false)
+                        zoneCell("Tiếp", color: accent, ink: accentInk)
                             .frame(height: h * 0.25)
                     }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
 
-    private func zoneCell(_ title: String, color: Color, darkText: Bool) -> some View {
+    private func zoneCell(_ title: String, color: Color, ink: Color) -> some View {
         ZStack {
             Rectangle().fill(color)
             Text(title)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(darkText ? Color.primary : Color.white)
+                .foregroundStyle(ink)
         }
     }
 }

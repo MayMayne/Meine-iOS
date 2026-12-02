@@ -2,12 +2,13 @@ import BackgroundTasks
 import Foundation
 
 enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
-    case openAICompatible, gemini, claude, elevenLabs, azureSpeech, localPiper, localKokoro, localXTTS
+    case openAICompatible, gemini, antigravity, claude, elevenLabs, azureSpeech, localPiper, localKokoro, localXTTS
     var id: String { rawValue }
     var title: String {
         switch self {
         case .openAICompatible: return "OpenAI-Compatible"
         case .gemini: return "Google Gemini"
+        case .antigravity: return "Antigravity (Google)"
         case .claude: return "Anthropic Claude"
         case .elevenLabs: return "ElevenLabs TTS"
         case .azureSpeech: return "Azure Speech TTS"
@@ -35,6 +36,7 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
         switch self {
         case .openAICompatible: return "https://api.openai.com"
         case .gemini: return "https://generativelanguage.googleapis.com"
+        case .antigravity: return "https://cloudcode-pa.googleapis.com"
         case .claude: return "https://api.anthropic.com"
         case .elevenLabs: return "https://api.elevenlabs.io"
         case .azureSpeech: return "https://eastasia.tts.speech.microsoft.com"
@@ -48,6 +50,7 @@ enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
         switch self {
         case .openAICompatible: return "gpt-4o-mini"
         case .gemini: return "gemini-2.5-flash"
+        case .antigravity: return "gemini-2.5-flash"
         case .claude: return "claude-sonnet-4-20250514"
         case .elevenLabs: return "eleven_multilingual_v2"
         case .azureSpeech: return "vi-VN-HoaiMyNeural"
@@ -105,6 +108,7 @@ enum AIModelCapability: String, Codable, Sendable, CaseIterable {
 enum AIGatewayError: Error, Equatable {
     case rateLimited(http: Int)
     case unauthorized(http: Int)
+    case httpError(Int, String)
     case localhostUnreachable(url: URL)
     case transport(String)
 
@@ -114,6 +118,8 @@ enum AIGatewayError: Error, Equatable {
             return "Hết hạn ngạch API (HTTP \(code)). Đã dừng ngay — hãy đổi provider thủ công hoặc kiểm tra hạn mức."
         case .unauthorized(let code):
             return "API key không hợp lệ hoặc hết quyền truy cập (HTTP \(code))."
+        case .httpError(_, let message):
+            return message
         case .localhostUnreachable(let url):
             return "Không kết nối được Localhost \(url.absoluteString). Kiểm tra IP LAN & máy chủ."
         case .transport(let message):
@@ -133,6 +139,8 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
     var appendV1Suffix: Bool
     var azureHeaderMode: Bool
     var customUserAgent: String?
+    var useResponsesAPI: Bool
+    var cloudProjectID: String?
 
     init(
         provider: ProviderKind,
@@ -144,7 +152,9 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         useBearerAuth: Bool = false,
         appendV1Suffix: Bool = true,
         azureHeaderMode: Bool = false,
-        customUserAgent: String? = nil
+        customUserAgent: String? = nil,
+        useResponsesAPI: Bool = false,
+        cloudProjectID: String? = nil
     ) {
         self.provider = provider
         self.baseURL = baseURL
@@ -156,11 +166,14 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         self.appendV1Suffix = appendV1Suffix
         self.azureHeaderMode = azureHeaderMode
         self.customUserAgent = customUserAgent
+        self.useResponsesAPI = useResponsesAPI
+        self.cloudProjectID = cloudProjectID
     }
 
     private enum CodingKeys: String, CodingKey {
         case provider, baseURL, model, apiKey, deepLApiKey, ttsVoiceID
         case useBearerAuth, appendV1Suffix, azureHeaderMode, customUserAgent
+        case useResponsesAPI, cloudProjectID
     }
 
     init(from decoder: Decoder) throws {
@@ -175,6 +188,8 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         appendV1Suffix = try c.decodeIfPresent(Bool.self, forKey: .appendV1Suffix) ?? true
         azureHeaderMode = try c.decodeIfPresent(Bool.self, forKey: .azureHeaderMode) ?? false
         customUserAgent = try c.decodeIfPresent(String.self, forKey: .customUserAgent)
+        useResponsesAPI = try c.decodeIfPresent(Bool.self, forKey: .useResponsesAPI) ?? false
+        cloudProjectID = try c.decodeIfPresent(String.self, forKey: .cloudProjectID)
     }
 
     static let empty = AIGatewayConfig(
@@ -401,6 +416,50 @@ enum AIRequestBuilder {
         ]
     }
 
+    static func responsesBody(
+        segments: [String],
+        context: StoryAIContext,
+        model: String,
+        previousContext: String? = nil,
+        targetLanguageName: String = "tiếng Việt"
+    ) -> [String: JSONValue] {
+        let system = systemPrompt(for: context, previousContext: previousContext, targetLanguageName: targetLanguageName)
+        let joined = userPayload(segments: segments)
+        return [
+            "model": .string(model.isEmpty ? ProviderKind.openAICompatible.defaultModel : model),
+            "instructions": .string(system),
+            "input": .array([
+                .object(["role": .string("user"), "content": .string(joined)])
+            ]),
+            "store": .bool(false),
+            "stream": .bool(true)
+        ]
+    }
+
+    static func antigravityBody(
+        segments: [String],
+        context: StoryAIContext,
+        model: String,
+        projectID: String,
+        previousContext: String? = nil,
+        targetLanguageName: String = "tiếng Việt"
+    ) -> [String: JSONValue] {
+        let inner = geminiBody(
+            segments: segments,
+            context: context,
+            previousContext: previousContext,
+            targetLanguageName: targetLanguageName
+        )
+        return [
+            "project": .string(projectID.isEmpty ? "default" : projectID),
+            "model": .string(model.isEmpty ? ProviderKind.antigravity.defaultModel : model),
+            "request": .object(inner),
+            "requestType": .string("agent"),
+            "userAgent": .string("antigravity"),
+            "requestId": .string("meine-\(Int(Date().timeIntervalSince1970 * 1000))")
+        ]
+    }
+
     static func claudeBody(
         segments: [String],
         context: StoryAIContext,
@@ -531,6 +590,30 @@ actor AIGatewayClient {
 
         let payload: [String: JSONValue]
         switch cfg.provider {
+        case .antigravity:
+            if !cfg.apiKey.isEmpty {
+                request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            if (url.host ?? "").lowercased().contains("cloudcode-pa.googleapis.com") {
+                request.setValue("antigravity", forHTTPHeaderField: "User-Agent")
+                request.setValue("google-cloud-sdk vscode_cloudshelleditor/0.1", forHTTPHeaderField: "X-Goog-Api-Client")
+                payload = AIRequestBuilder.antigravityBody(
+                    segments: segments,
+                    context: context,
+                    model: cfg.model,
+                    projectID: cfg.cloudProjectID ?? "default",
+                    previousContext: previousContext,
+                    targetLanguageName: targetLanguageName
+                )
+            } else {
+                payload = AIRequestBuilder.translateBody(
+                    segments: segments,
+                    context: context,
+                    model: cfg.model,
+                    previousContext: previousContext,
+                    targetLanguageName: targetLanguageName
+                )
+            }
         case .gemini:
             if cfg.useBearerAuth, !cfg.apiKey.isEmpty {
                 request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
@@ -565,18 +648,29 @@ actor AIGatewayClient {
                     request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
                 }
             }
-            payload = AIRequestBuilder.translateBody(
-                segments: segments,
-                context: context,
-                model: cfg.model,
-                previousContext: previousContext,
-                targetLanguageName: targetLanguageName
-            )
+            if cfg.useResponsesAPI {
+                request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                payload = AIRequestBuilder.responsesBody(
+                    segments: segments,
+                    context: context,
+                    model: cfg.model,
+                    previousContext: previousContext,
+                    targetLanguageName: targetLanguageName
+                )
+            } else {
+                payload = AIRequestBuilder.translateBody(
+                    segments: segments,
+                    context: context,
+                    model: cfg.model,
+                    previousContext: previousContext,
+                    targetLanguageName: targetLanguageName
+                )
+            }
         }
 
         request.httpBody = try JSONEncoder().encode(payload)
         let (_, data) = try await perform(request: request, url: url, config: cfg)
-        let text = extractText(data) ?? String(data: data, encoding: .utf8) ?? ""
+        let text = try extractText(data) ?? String(data: data, encoding: .utf8) ?? ""
         return AIRequestBuilder.splitTranslated(text, expected: segments.count)
     }
 
@@ -594,7 +688,7 @@ actor AIGatewayClient {
         }
 
         switch cfg.provider {
-        case .gemini:
+        case .gemini, .antigravity:
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if cfg.useBearerAuth, !cfg.apiKey.isEmpty {
                 request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
@@ -770,7 +864,7 @@ actor AIGatewayClient {
         guard !lines.isEmpty else { return [] }
         let cfg = overrideConfig ?? config
         if AIModelCapability.classify(modelID: cfg.model, providerKind: cfg.provider) == .speech {
-            throw AIGatewayError.transport("Model hiện tại là model giọng nói (TTS). Vui lòng chọn model văn bản trong AI & Providers để dịch lời.")
+            throw AIGatewayError.transport("Model hiện tại là model giọng nói (TTS). Vui lòng chọn model văn bản trong AI & Giọng nói để dịch lời.")
         }
         let metaArtist = artist?.isEmpty == false ? " — \(artist!)" : ""
         let ctx = StoryAIContext(
@@ -843,6 +937,23 @@ actor AIGatewayClient {
         var path = components.path
         if path.hasSuffix("/") { path.removeLast() }
         switch cfg.provider {
+        case .antigravity:
+            if (components.host ?? "").lowercased().contains("cloudcode-pa.googleapis.com") {
+                if !path.contains("streamGenerateContent") {
+                    path += "/v1internal:streamGenerateContent"
+                }
+                var items = components.queryItems ?? []
+                if !items.contains(where: { $0.name == "alt" }) {
+                    items.append(URLQueryItem(name: "alt", value: "sse"))
+                }
+                components.queryItems = items
+            } else if !path.hasSuffix("/chat/completions") {
+                if cfg.appendV1Suffix && !path.hasSuffix("/v1") {
+                    path += "/v1/chat/completions"
+                } else {
+                    path += "/chat/completions"
+                }
+            }
         case .gemini:
             let model = cfg.model.isEmpty ? ProviderKind.gemini.defaultModel : cfg.model
             if !path.contains(":generateContent") {
@@ -860,7 +971,15 @@ actor AIGatewayClient {
                 path += "/v1/messages"
             }
         default:
-            if !path.hasSuffix("/chat/completions") {
+            if cfg.useResponsesAPI {
+                if !path.hasSuffix("/responses") {
+                    if cfg.appendV1Suffix && !path.hasSuffix("/v1") {
+                        path += "/v1/responses"
+                    } else {
+                        path += "/responses"
+                    }
+                }
+            } else if !path.hasSuffix("/chat/completions") {
                 if cfg.appendV1Suffix && !path.hasSuffix("/v1") {
                     path += "/v1/chat/completions"
                 } else {
@@ -881,6 +1000,8 @@ actor AIGatewayClient {
         var path = components.path
         if path.hasSuffix("/") { path.removeLast() }
         switch cfg.provider {
+        case .antigravity:
+            throw AIGatewayError.transport("Antigravity hiện chỉ hỗ trợ dịch văn bản. Hãy chọn Gemini, OpenAI, ElevenLabs hoặc Giọng máy để đọc truyện.")
         case .gemini:
             let m = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
             let speechModel = AIModelCapability.classify(modelID: m, providerKind: .gemini) == .speech && !m.isEmpty
@@ -925,7 +1046,76 @@ actor AIGatewayClient {
         return url
     }
 
-    private func extractText(_ data: Data) -> String? {
+    nonisolated static func extractResponsesStreamText(from data: Data) throws -> String? {
+        guard let raw = String(data: data, encoding: .utf8) else { return nil }
+        if raw.contains("data:") {
+            var accumulated = ""
+            var doneFallback = ""
+            var sawEvent = false
+            for line in raw.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed.hasPrefix("data:") else { continue }
+                let payloadStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                if payloadStr.isEmpty || payloadStr == "[DONE]" { continue }
+                guard let payloadData = payloadStr.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else { continue }
+                sawEvent = true
+                let eventType = (obj["type"] as? String) ?? ""
+                if eventType == "response.output_text.delta", let delta = obj["delta"] as? String {
+                    accumulated += delta
+                } else if eventType == "response.output_text.done", let doneText = obj["text"] as? String, !doneText.isEmpty {
+                    doneFallback = doneText
+                } else if eventType == "response.completed",
+                          let resp = obj["response"] as? [String: Any],
+                          let outputs = resp["output"] as? [[String: Any]] {
+                    let parts: [String] = outputs.flatMap { item -> [String] in
+                        guard let content = item["content"] as? [[String: Any]] else { return [] }
+                        return content.compactMap { $0["text"] as? String }
+                    }
+                    let joined = parts.joined()
+                    if !joined.isEmpty { doneFallback = joined }
+                } else if eventType == "response.failed" || eventType == "error" {
+                    let errObj = ((obj["response"] as? [String: Any])?["error"] as? [String: Any])
+                        ?? (obj["error"] as? [String: Any])
+                    let msg = (errObj?["message"] as? String)
+                        ?? (obj["message"] as? String)
+                        ?? (errObj?["code"] as? String)
+                        ?? "Phiên phản hồi thất bại."
+                    throw AIGatewayError.transport(msg)
+                } else if let resp = obj["response"] as? [String: Any],
+                          let candidates = resp["candidates"] as? [[String: Any]],
+                          let content = candidates.first?["content"] as? [String: Any],
+                          let parts = content["parts"] as? [[String: Any]] {
+                    for part in parts {
+                        if let t = part["text"] as? String { accumulated += t }
+                    }
+                }
+            }
+            if sawEvent {
+                let finalText = accumulated.isEmpty ? doneFallback : accumulated
+                guard !finalText.isEmpty else {
+                    throw AIGatewayError.transport("Máy chủ AI không trả về nội dung văn bản.")
+                }
+                return finalText
+            }
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let outText = obj["output_text"] as? String, !outText.isEmpty { return outText }
+            if let outputs = obj["output"] as? [[String: Any]] {
+                let texts: [String] = outputs.flatMap { item -> [String] in
+                    guard let content = item["content"] as? [[String: Any]] else { return [] }
+                    return content.compactMap { $0["text"] as? String }
+                }
+                if !texts.isEmpty { return texts.joined() }
+            }
+        }
+        return nil
+    }
+
+    private func extractText(_ data: Data) throws -> String? {
+        if let streamOrResponses = try Self.extractResponsesStreamText(from: data), !streamOrResponses.isEmpty {
+            return streamOrResponses
+        }
         guard let object = try? JSONDecoder().decode(JSONValue.self, from: data) else { return nil }
         if let content = object["choices"]?[0]?["message"]?["content"]?.string { return content }
         if let content = object["content"]?[0]?["text"]?.string { return content }

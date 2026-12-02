@@ -174,6 +174,8 @@ final class AppModel {
     var audioCustomBackdropBlur: Double = 4.0
     var audioCustomBackdropGlobal: Bool = false
     var audioLyricDisplayStyle: LyricDisplayStyle = .standard
+    var audioLyricEffectColorMode: LyricEffectColorMode = .artworkAuto
+    var audioLyricEffectColorHex: String = "#7DD3FC"
     var audioEffectPalette: AudioEffectPalette = .albumAuto
     var audioLyricOffset: Double = 0
     var audioAutomixEnabled: Bool = false
@@ -1607,7 +1609,7 @@ final class AppModel {
             let speech = instance.effectiveSpeechModel
             if !speech.isEmpty {
                 resolvedModel = speech
-            } else if resolvedKind == .gemini {
+            } else if resolvedKind == .gemini || resolvedKind == .antigravity {
                 resolvedModel = "gemini-2.5-flash-preview-tts"
             } else {
                 resolvedModel = instance.selectedModel
@@ -1615,6 +1617,10 @@ final class AppModel {
         } else {
             resolvedModel = instance.effectiveTextModel
         }
+        let useResponses = !forSpeech && (
+            (instance.vendor == .openAI && instance.authMode == .oauthPKCE)
+            || (instance.vendor == .xAI && (instance.authMode == .oauthDeviceCode || instance.authMode == .oauthPKCE))
+        )
         return AIGatewayConfig(
             provider: resolvedKind,
             baseURL: instance.baseURL,
@@ -1625,7 +1631,9 @@ final class AppModel {
             useBearerAuth: useBearer,
             appendV1Suffix: instance.appendV1Suffix,
             azureHeaderMode: instance.azureHeaderMode,
-            customUserAgent: instance.customUserAgent
+            customUserAgent: instance.customUserAgent,
+            useResponsesAPI: useResponses,
+            cloudProjectID: instance.cloudProjectID
         )
     }
 
@@ -1651,6 +1659,7 @@ final class AppModel {
         var cfg: AIGatewayConfig
         if let inst = activeTTSProviderInstance {
             cfg = gatewayConfig(for: inst, forSpeech: true)
+            scheduleOAuthRefreshIfExpiring(for: inst)
         } else {
             cfg = aiConfig
         }
@@ -1665,6 +1674,40 @@ final class AppModel {
         if let active = aiProviders.first(where: { $0.id == activeAIProviderID }) {
             aiConfig = gatewayConfig(for: active, forSpeech: false)
             applyAIConfig()
+            scheduleOAuthRefreshIfExpiring(for: active)
+        }
+    }
+
+    private func scheduleOAuthRefreshIfExpiring(for instance: AIProviderInstance) {
+        guard let exp = instance.tokenExpiresAt, exp.timeIntervalSinceNow < 300 else { return }
+        let targetID = instance.id
+        let secret = AIProviderSecretVault.load(instanceID: targetID)
+        guard !secret.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if let refreshed = try await AIProviderOAuthSession.shared.refreshTokenIfNeeded(for: instance, secret: secret) {
+                    AIProviderSecretVault.save(refreshed.secret, instanceID: targetID)
+                    if let idx = self.aiProviders.firstIndex(where: { $0.id == targetID }) {
+                        self.aiProviders[idx].tokenExpiresAt = refreshed.expiresAt
+                        self.persistSoon()
+                        if self.activeAIProviderID == targetID {
+                            self.aiConfig = self.gatewayConfig(for: self.aiProviders[idx], forSpeech: false)
+                            self.applyAIConfig()
+                        }
+                    }
+                }
+            } catch let err as AIGatewayError {
+                if case .httpError(let code, let msg) = err, (code == 400 || code == 401) {
+                    if let idx = self.aiProviders.firstIndex(where: { $0.id == targetID }) {
+                        self.aiProviders[idx].tokenExpiresAt = nil
+                        self.persistSoon()
+                    }
+                    self.showError(msg)
+                }
+            } catch {
+                // Transient offline errors keep the existing refresh token intact for the next online request.
+            }
         }
     }
 
@@ -1759,6 +1802,8 @@ final class AppModel {
             if let cBlur = blob.audioCustomBackdropBlur { audioCustomBackdropBlur = min(max(cBlur, 0.0), 30.0) }
             if let cGlob = blob.audioCustomBackdropGlobal { audioCustomBackdropGlobal = cGlob }
             if let lds = blob.audioLyricDisplayStyle { audioLyricDisplayStyle = lds }
+            if let lcm = blob.audioLyricEffectColorMode { audioLyricEffectColorMode = lcm }
+            if let lch = blob.audioLyricEffectColorHex { audioLyricEffectColorHex = LyricEffectColorMode.normalizeHex(lch) }
             if let nAmb = blob.novelAmbientSound { novelAmbientSound = nAmb }
             if let nVol = blob.novelAmbientVolume { novelAmbientVolume = min(max(nVol, 0.0), 1.0) }
             if let nSys = blob.novelSystemVoiceID { novelSystemVoiceID = nSys }
@@ -1793,6 +1838,7 @@ final class AppModel {
                 let vendor: AIProviderVendor = {
                     switch config.provider {
                     case .gemini: return .gemini
+                    case .antigravity: return .antigravity
                     case .claude: return .anthropic
                     case .elevenLabs: return .elevenLabs
                     case .azureSpeech: return .azureSpeech
@@ -1936,7 +1982,9 @@ final class AppModel {
             novelAmbientSound: novelAmbientSound,
             novelAmbientVolume: novelAmbientVolume,
             novelSystemVoiceID: novelSystemVoiceID,
-            novelAIVoiceOverride: novelAIVoiceOverride
+            novelAIVoiceOverride: novelAIVoiceOverride,
+            audioLyricEffectColorMode: audioLyricEffectColorMode,
+            audioLyricEffectColorHex: audioLyricEffectColorHex
         )
         let dir = supportDir()
         if let data = try? JSONEncoder().encode(blob) {
@@ -2085,6 +2133,8 @@ struct LibraryBlob: Codable {
     var novelAmbientVolume: Double?
     var novelSystemVoiceID: String?
     var novelAIVoiceOverride: String?
+    var audioLyricEffectColorMode: LyricEffectColorMode?
+    var audioLyricEffectColorHex: String?
 }
 
 @MainActor

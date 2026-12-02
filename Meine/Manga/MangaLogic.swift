@@ -34,8 +34,8 @@ enum ReadingMode: String, Codable, CaseIterable {
 
     var accessibilityName: String {
         switch self {
-        case .webtoon: return "Webtoon dọc (0px)"
-        case .singleVertical: return "Trang đơn dọc (Snap)"
+        case .webtoon: return "Webtoon dọc"
+        case .singleVertical: return "Trang đơn dọc"
         case .singleHorizontalLTR: return "Trang đơn ngang (Trái → Phải)"
         case .singleHorizontalRTL: return "Trang đơn ngang (Phải → Trái)"
         case .dualPage: return "Trang đôi (Ngang / iPad)"
@@ -54,7 +54,7 @@ enum TapZonePreset: String, Codable, CaseIterable {
         case .leftRight: return "Trái / Phải"
         case .outerEdges: return "Viền ngoài"
         case .lShape: return "Chữ L"
-        case .kindle: return "Kindle (80% Next)"
+        case .kindle: return "Kiểu Kindle"
         }
     }
 }

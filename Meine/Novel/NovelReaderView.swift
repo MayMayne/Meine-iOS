@@ -218,7 +218,7 @@ struct NovelReaderView: View {
             IconButton(systemName: "list.bullet.indent", tooltip: "Mục lục") {
                 activeDrawer = .chapters
             }
-            IconButton(systemName: "textformat.size", tooltip: "Hiển thị & Màu HSB") {
+            IconButton(systemName: "textformat.size", tooltip: "Hiển thị & Màu nền") {
                 activeDrawer = .display
             }
             IconButton(systemName: "character.book.closed", tooltip: "Dịch tại chỗ", isActive: isTranslating) {
@@ -545,12 +545,8 @@ struct NovelReaderView: View {
                         showFontPicker = true
                     } label: {
                         Label("Thêm font", systemImage: "plus.circle")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .frame(minHeight: 44)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(app.theme.filledAccentColor)
+                    .buttonStyle(MeineButtonStyle(.subtle, fullWidth: false, compact: true))
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -613,7 +609,11 @@ struct NovelReaderView: View {
             .frame(minHeight: 44)
             .background(
                 selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                in: Capsule()
+                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
             )
         }
         .buttonStyle(.plain)
@@ -657,9 +657,8 @@ struct NovelReaderView: View {
                     app.activeBackgroundStatus = nil
                 } label: {
                     Label("Dừng dịch hàng loạt", systemImage: "stop.circle")
-                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(MeineButtonStyle(.destructive))
             }
 
             if translateMode == .aiGateway {
@@ -738,9 +737,7 @@ struct NovelReaderView: View {
                         TextField("Tên mẫu mới…", text: $newPresetName)
                             .textFieldStyle(.roundedBorder)
                         Button("Lưu mẫu") { saveAsGlobalPreset() }
-                            .buttonStyle(.bordered)
-                            .tint(app.theme.filledAccentColor)
-                            .frame(minHeight: 44)
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                             .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
@@ -775,10 +772,8 @@ struct NovelReaderView: View {
                         addGlossaryEntry()
                     } label: {
                         Label("Thêm nhân vật", systemImage: "plus")
-                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(app.theme.filledAccentColor)
+                    .buttonStyle(MeineButtonStyle(.secondary))
 
                     let entries = app.context(for: item.id).allGlossaryEntries
                     ForEach(entries) { entry in
@@ -1116,12 +1111,8 @@ struct NovelReaderView: View {
                         addPhoneticRule()
                     } label: {
                         Image(systemName: "plus")
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(app.theme.filledAccentColor)
+                    .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
                     .accessibilityLabel("Thêm quy tắc phát âm")
                 }
                 ForEach(app.phoneticRules) { rule in
@@ -1203,7 +1194,14 @@ struct NovelReaderView: View {
                             .padding(.horizontal, 13)
                             .padding(.vertical, 10)
                             .frame(minHeight: 44)
-                            .background(selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
+                            .background(
+                                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
+                            )
                             .foregroundStyle(selected ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
                         }
                         .buttonStyle(.plain)
@@ -1213,10 +1211,6 @@ struct NovelReaderView: View {
             }
 
             if app.novelAmbientSound != .off {
-                Text(app.novelAmbientSound.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("Âm lượng âm nền")

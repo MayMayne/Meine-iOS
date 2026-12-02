@@ -676,7 +676,7 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
                 AIVoicePreset(id: "am_adam", name: "Kokoro Adam", subtitle: "Nam · Kokoro"),
                 AIVoicePreset(id: "vi_VN-vais1000-medium", name: "Piper VN", subtitle: "Tiếng Việt · Piper")
             ]
-        case .gemini:
+        case .gemini, .antigravity:
             return [
                 AIVoicePreset(id: "Kore", name: "Kore", subtitle: "Nữ · Rõ ràng, cân bằng"),
                 AIVoicePreset(id: "Puck", name: "Puck", subtitle: "Nam · Tự nhiên, linh hoạt"),
@@ -754,7 +754,7 @@ enum NovelAmbientSound: String, Codable, CaseIterable, Identifiable, Sendable {
         case .off: return "Tắt âm thanh nền khi đọc truyện"
         case .whiteNoise: return "Nhiễu trắng dịu nhẹ giúp lọc tạp âm xung quanh"
         case .pinkNoise: return "Nhiễu hồng cân bằng tự nhiên, êm tai khi đọc lâu"
-        case .brownNoise: return "Âm trầm ấm sâu (1/f²) tập trung đọc ban đêm"
+        case .brownNoise: return "Âm trầm ấm sâu giúp tập trung đọc ban đêm"
         case .rainWindow: return "Tiếng mưa rơi tí tách bên khung cửa sổ"
         case .fireplace: return "Tiếng củi cháy lách tách & hơi ấm lò sưởi"
         case .forestWind: return "Gió thổi rì rào qua tán lá rừng yên tĩnh"

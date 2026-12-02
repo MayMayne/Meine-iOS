@@ -880,7 +880,7 @@ struct ShortsFeedView: View {
                                 if let creator = active?.artist, !creator.isEmpty {
                                     Text(creator)
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color(hex: "#7DD3FC"))
+                                        .foregroundStyle(Color(hex: app.theme.darkFilledAccentHex))
                                 }
                             }
                             Spacer()
@@ -894,15 +894,11 @@ struct ShortsFeedView: View {
                                     activeModal = nil
                                 } label: {
                                     Label(
-                                        lockedSeriesTitle == seriesTitle ? "Đang xem trọn bộ" : "Xem trọn bộ",
+                                        lockedSeriesTitle == seriesTitle ? "Đang xem" : "Trọn bộ",
                                         systemImage: "play.rectangle.on.rectangle.fill"
                                     )
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(app.theme.filledAccentInkColor)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(app.theme.filledAccentColor)
+                                .buttonStyle(MeineButtonStyle(.primary, compact: true))
                             }
 
                             Button {
@@ -914,12 +910,9 @@ struct ShortsFeedView: View {
                                     items: episodes
                                 )
                             } label: {
-                                Label("Lưu trọn bộ Playlist", systemImage: "text.badge.plus")
-                                    .font(.caption.weight(.bold))
-                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                Label("Lưu Playlist", systemImage: "text.badge.plus")
                             }
-                            .buttonStyle(.bordered)
-                            .tint(Color(hex: "#7DD3FC"))
+                            .buttonStyle(MeineButtonStyle(.secondary, compact: true, fill: Color.white.opacity(0.11), ink: Color(hex: app.theme.darkFilledAccentHex)))
                         }
 
                         if episodes.contains(where: { $0.streamURL != nil }) {
@@ -929,15 +922,12 @@ struct ShortsFeedView: View {
                                 app.downloads.downloadPlaylist(entries: entries) { app.showHUD($0) }
                             } label: {
                                 Label("Tải trọn bộ \(episodes.count) tập xem offline", systemImage: "arrow.down.circle")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(maxWidth: .infinity, minHeight: 44)
                             }
-                            .buttonStyle(.bordered)
-                            .tint(.white.opacity(0.85))
+                            .buttonStyle(MeineButtonStyle(.secondary, compact: true, fill: Color.white.opacity(0.11), ink: .white))
                         }
                     }
                     .padding(16)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
 
                     // Episode Selector List (Shows Episode # + Title + Progress)
                     VStack(alignment: .leading, spacing: 10) {
@@ -1073,7 +1063,7 @@ struct ShortsFeedView: View {
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
-                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                             }
                         }
                     }
@@ -1117,19 +1107,13 @@ struct ShortsFeedView: View {
                 HStack(spacing: 8) {
                     TextField("Viết bình luận…", text: $commentDraft)
                         .textFieldStyle(.roundedBorder)
-                    Button {
+                    Button("Gửi") {
                         let clean = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !clean.isEmpty else { return }
                         commentsByItem[currentKey, default: rows].append(clean)
                         commentDraft = ""
-                    } label: {
-                        Text("Gửi")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentInkColor)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(app.theme.filledAccentColor)
-                    .frame(minHeight: 44)
+                    .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 14)
