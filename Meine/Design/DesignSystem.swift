@@ -688,24 +688,88 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+// MARK: - 120Hz Scroll Motion Gate (Observed ONLY by MetallicCanvasBackground to pause GPU shaders during scroll flings)
+
+@MainActor
+@Observable
+final class ScrollMotionGate {
+    static let shared = ScrollMotionGate()
+    var isScrolling: Bool = false
+}
+
 // MARK: - Theme Store
 
 @MainActor
 @Observable
 final class ThemeStore {
-    var uiTemplate: AppUIStyleTemplate
-    var background: HSBColor
-    var metallicFinish: MetallicFinish
-    var homeBackdropMode: HomeBackdropMode
-    var homeEffectPalette: AudioEffectPalette
-    var homeWallpaperImage: UIImage?
-    var homeWallpaperBlur: Double
-    var glassOpacity: Double
+    var uiTemplate: AppUIStyleTemplate { didSet { if uiTemplate != oldValue { rebuildCachedColors() } } }
+    var background: HSBColor { didSet { if background != oldValue { rebuildCachedColors() } } }
+    var metallicFinish: MetallicFinish { didSet { if metallicFinish != oldValue { rebuildCachedColors() } } }
+    var homeBackdropMode: HomeBackdropMode { didSet { if homeBackdropMode != oldValue { rebuildCachedColors() } } }
+    var homeEffectPalette: AudioEffectPalette { didSet { if homeEffectPalette != oldValue { rebuildCachedColors() } } }
+    var homeWallpaperImage: UIImage? {
+        didSet {
+            if homeWallpaperImage !== oldValue {
+                schedulePreblurredWallpaper()
+            }
+        }
+    }
+    var homeWallpaperBlurredImage: UIImage?
+    var homeWallpaperBlur: Double {
+        didSet {
+            if abs(homeWallpaperBlur - oldValue) > 0.25 {
+                schedulePreblurredWallpaper()
+            }
+        }
+    }
+    var glassOpacity: Double { didSet { if abs(glassOpacity - oldValue) > 0.005 { rebuildCachedColors() } } }
     var glassFrost: GlassFrostLevel
-    var glassTintHex: String?
+    var glassTintHex: String? { didSet { if glassTintHex != oldValue { rebuildCachedColors() } } }
     var fontScale: Double
     var customFontName: String
     var lyricFontName: String
+
+    @ObservationIgnored private var wallpaperBlurTask: Task<Void, Never>?
+    private nonisolated(unsafe) static let blurCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    // Static template-independent dynamic colors (zero closure allocations per body read)
+    private static let sharedSuccessColor = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 1.0)
+            : UIColor(red: 0.07, green: 0.50, blue: 0.26, alpha: 1.0)
+    })
+    private static let sharedWarningColor = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 1.0)
+            : UIColor(red: 0.66, green: 0.34, blue: 0.02, alpha: 1.0)
+    })
+    private static let sharedWarningInkColor = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0x0B / 255.0, green: 0x11 / 255.0, blue: 0x1A / 255.0, alpha: 1.0)
+            : UIColor.white
+    })
+    private static let sharedDestructiveColor = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.98, green: 0.42, blue: 0.42, alpha: 1.0)
+            : UIColor(red: 0.80, green: 0.18, blue: 0.20, alpha: 1.0)
+    })
+    private static let sharedFilledAccentInkColor = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0x07 / 255.0, green: 0x0B / 255.0, blue: 0x12 / 255.0, alpha: 1.0)
+            : .white
+    })
+
+    // Single tracked revision token keeps all cached Color getters 100% reactive with O(1) observation overhead.
+    private var colorCacheRevision: UInt64 = 0
+    @ObservationIgnored private var _cachedInkColor: Color = .primary
+    @ObservationIgnored private var _cachedSecondaryInkColor: Color = .secondary
+    @ObservationIgnored private var _cachedFilledAccentColor: Color = Color(hex: "#177A94")
+    @ObservationIgnored private var _cachedHairlineBorderColor: Color = .primary.opacity(0.08)
+    @ObservationIgnored private var _cachedElevatedSurfaceColor: Color = .white
+    @ObservationIgnored private var _cachedChipUnselectedFill: Color = .primary.opacity(0.06)
+    @ObservationIgnored private var _cachedChipBorderColor: Color = .primary.opacity(0.10)
+    @ObservationIgnored private var _cachedSurfaceCardFill: Color = .white
+    @ObservationIgnored private var _cachedBackgroundColor: Color = .white
 
     init(
         uiTemplate: AppUIStyleTemplate = .liquidGlass,
@@ -733,6 +797,7 @@ final class ThemeStore {
         self.fontScale = fontScale
         self.customFontName = customFontName
         self.lyricFontName = lyricFontName
+        rebuildCachedColors()
     }
 
     /// Applies one of the 10 iconic full-app design paradigms — transforming geometry, materials, ambient backdrop, typography & controls cohesively.
@@ -784,23 +849,24 @@ final class ThemeStore {
             glassFrost = .clear
         case .cinemaOLED:
             metallicFinish = .champagneGold
-            homeBackdropMode = .solidHSB
+            homeBackdropMode = .metallicSilk
             background = HSBColor(baseHex: "#000000", saturation: 0.0, brightness: 0.0)
             glassOpacity = 0.86
             glassFrost = .clear
         case .minimalInk:
             metallicFinish = .none
-            homeBackdropMode = .solidHSB
+            homeBackdropMode = .metallicSilk
             background = HSBColor(baseHex: "#F7F5F0", saturation: 0.03, brightness: 0.97)
             glassOpacity = 0.96
             glassFrost = .clear
         case .hiFiStudio:
             metallicFinish = .none
-            homeBackdropMode = .solidHSB
+            homeBackdropMode = .metallicSilk
             background = HSBColor(baseHex: "#101218", saturation: 0.20, brightness: 0.09)
             glassOpacity = 0.90
             glassFrost = .clear
         }
+        rebuildCachedColors()
     }
 
     var clampedGlassOpacity: Double { min(max(glassOpacity, 0.0), 1.0) }
@@ -907,319 +973,32 @@ final class ThemeStore {
     }
 
     /// Optimal high-contrast text/icon color rendered ON TOP of `filledAccentColor` backgrounds.
-    var filledAccentInkColor: Color {
-        Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0x07 / 255.0, green: 0x0B / 255.0, blue: 0x12 / 255.0, alpha: 1.0)
-                : .white
-        })
-    }
-
-    var backgroundColor: Color {
-        let rgb = background.resolvedRGB()
-        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
-    }
-
-    var elevatedSurfaceColor: Color {
-        let alpha = clampedGlassOpacity
-        if let hex = glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines), !hex.isEmpty {
-            return Color(hex: hex).opacity(0.06 + alpha * 0.54)
-        }
-        switch uiTemplate {
-        case .cyberpunk:
-            return Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x09 / 255.0, green: 0x12 / 255.0, blue: 0x1F / 255.0, alpha: 0.94)
-                    : UIColor(red: 0xEA / 255.0, green: 0xF3 / 255.0, blue: 0xF8 / 255.0, alpha: 1.0)
-            })
-        case .y3kChrome:
-            return Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x19 / 255.0, green: 0x1F / 255.0, blue: 0x2C / 255.0, alpha: 0.92)
-                    : UIColor(red: 0xEC / 255.0, green: 0xF0 / 255.0, blue: 0xF6 / 255.0, alpha: 1.0)
-            })
-        case .frutigerAero:
-            return Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x0E / 255.0, green: 0x2D / 255.0, blue: 0x44 / 255.0, alpha: 0.88)
-                    : UIColor(red: 0xF0 / 255.0, green: 0xFA / 255.0, blue: 0xFF / 255.0, alpha: 0.86)
-            })
-        case .neoBrutal:
-            return Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x1C / 255.0, green: 0x1B / 255.0, blue: 0x18 / 255.0, alpha: 1.0)
-                    : UIColor(red: 0xFF / 255.0, green: 0xFF / 255.0, blue: 0xFF / 255.0, alpha: 1.0)
-            })
-        case .artDeco:
-            return Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x0D / 255.0, green: 0x24 / 255.0, blue: 0x20 / 255.0, alpha: 0.96)
-                    : UIColor(red: 0xF7 / 255.0, green: 0xF2 / 255.0, blue: 0xE5 / 255.0, alpha: 1.0)
-            })
-        case .retroCRT:
-            return Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x18 / 255.0, green: 0x11 / 255.0, blue: 0x05 / 255.0, alpha: 0.96)
-                    : UIColor(red: 0xFB / 255.0, green: 0xF3 / 255.0, blue: 0xE2 / 255.0, alpha: 1.0)
-            })
-        case .cinemaOLED:
-            return Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x0D / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0, alpha: 1.0)
-                    : UIColor(red: 0xF2 / 255.0, green: 0xF3 / 255.0, blue: 0xF6 / 255.0, alpha: 1.0)
-            })
-        case .hiFiStudio:
-            return Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x1B / 255.0, green: 0x1F / 255.0, blue: 0x29 / 255.0, alpha: 1.0)
-                    : UIColor(red: 0xEA / 255.0, green: 0xEC / 255.0, blue: 0xEF / 255.0, alpha: 1.0)
-            })
-        case .minimalInk:
-            return Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0x18 / 255.0, green: 0x19 / 255.0, blue: 0x1E / 255.0, alpha: 1.0)
-                    : UIColor(red: 0xF2 / 255.0, green: 0xF0 / 255.0, blue: 0xEB / 255.0, alpha: 1.0)
-            })
-        case .liquidGlass:
-            let bgRGB = background.elevatedSurfaceRGB()
-            let metallic = (metallicFinish != .none || homeBackdropMode == .metallicSilk)
-            return Color(uiColor: UIColor { traits in
-                if traits.userInterfaceStyle == .dark {
-                    return UIColor(white: 1.0, alpha: 0.03 + alpha * 0.24)
-                }
-                if metallic {
-                    return UIColor(white: 1.0, alpha: 0.08 + alpha * 0.72)
-                }
-                return UIColor(red: bgRGB.r, green: bgRGB.g, blue: bgRGB.b, alpha: 0.10 + alpha * 0.85)
-            })
-        }
-    }
-
-    // MARK: - Unified Semantic Tokens for Sheets, Chips, Buttons & Status (Zero Color Clash!)
-
-    /// Unified neutral fill for EVERY unselected chip/tile/secondary button in sheets & canvases.
-    var chipUnselectedFill: Color {
-        let tpl = uiTemplate
-        return Color(uiColor: UIColor { traits in
-            let dark = traits.userInterfaceStyle == .dark
-            switch tpl {
-            case .cyberpunk:
-                return dark
-                    ? UIColor(red: 0.05, green: 0.10, blue: 0.17, alpha: 0.90)
-                    : UIColor(red: 0.89, green: 0.95, blue: 0.98, alpha: 1.0)
-            case .y3kChrome:
-                return dark
-                    ? UIColor(red: 0.14, green: 0.17, blue: 0.24, alpha: 0.88)
-                    : UIColor(red: 0.90, green: 0.92, blue: 0.96, alpha: 1.0)
-            case .frutigerAero:
-                return dark
-                    ? UIColor(red: 0.08, green: 0.22, blue: 0.34, alpha: 0.86)
-                    : UIColor(red: 0.88, green: 0.97, blue: 1.0, alpha: 0.88)
-            case .neoBrutal:
-                return dark
-                    ? UIColor(red: 0.14, green: 0.14, blue: 0.13, alpha: 1.0)
-                    : UIColor(red: 1.0, green: 0.99, blue: 0.95, alpha: 1.0)
-            case .artDeco:
-                return dark
-                    ? UIColor(red: 0.07, green: 0.16, blue: 0.14, alpha: 1.0)
-                    : UIColor(red: 0.96, green: 0.93, blue: 0.85, alpha: 1.0)
-            case .retroCRT:
-                return dark
-                    ? UIColor(red: 0.12, green: 0.085, blue: 0.025, alpha: 1.0)
-                    : UIColor(red: 0.97, green: 0.93, blue: 0.84, alpha: 1.0)
-            case .cinemaOLED:
-                return dark
-                    ? UIColor(red: 0.09, green: 0.10, blue: 0.13, alpha: 1.0)
-                    : UIColor(white: 0.0, alpha: 0.06)
-            case .hiFiStudio:
-                return dark
-                    ? UIColor(red: 0.14, green: 0.155, blue: 0.20, alpha: 1.0)
-                    : UIColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 1.0)
-            case .minimalInk:
-                return dark
-                    ? UIColor(white: 1.0, alpha: 0.08)
-                    : UIColor(white: 0.0, alpha: 0.045)
-            case .liquidGlass:
-                return dark
-                    ? UIColor(white: 1.0, alpha: 0.10)
-                    : UIColor(white: 0.0, alpha: 0.06)
-            }
-        })
-    }
-
-    var chipUnselectedInk: Color {
-        Color.primary
-    }
-
-    var chipSelectedFill: Color { filledAccentColor }
-    var chipSelectedInk: Color { filledAccentInkColor }
-
-    var chipBorderColor: Color {
-        let tpl = uiTemplate
-        return Color(uiColor: UIColor { traits in
-            let dark = traits.userInterfaceStyle == .dark
-            switch tpl {
-            case .cyberpunk:
-                return dark
-                    ? UIColor(red: 0.0, green: 0.94, blue: 1.0, alpha: 0.34)
-                    : UIColor(red: 0.0, green: 0.43, blue: 0.50, alpha: 0.26)
-            case .y3kChrome:
-                return dark
-                    ? UIColor(red: 0.82, green: 0.88, blue: 0.98, alpha: 0.32)
-                    : UIColor(red: 0.30, green: 0.36, blue: 0.48, alpha: 0.20)
-            case .frutigerAero:
-                return dark
-                    ? UIColor(red: 0.40, green: 0.85, blue: 1.0, alpha: 0.38)
-                    : UIColor(red: 0.0, green: 0.52, blue: 0.78, alpha: 0.30)
-            case .neoBrutal:
-                return dark
-                    ? UIColor(red: 0.98, green: 0.95, blue: 0.88, alpha: 0.85)
-                    : UIColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 0.92)
-            case .artDeco:
-                return dark
-                    ? UIColor(red: 0.86, green: 0.72, blue: 0.34, alpha: 0.45)
-                    : UIColor(red: 0.56, green: 0.42, blue: 0.08, alpha: 0.30)
-            case .retroCRT:
-                return dark
-                    ? UIColor(red: 1.0, green: 0.69, blue: 0.0, alpha: 0.42)
-                    : UIColor(red: 0.63, green: 0.36, blue: 0.0, alpha: 0.30)
-            case .minimalInk, .hiFiStudio:
-                return dark ? UIColor(white: 1.0, alpha: 0.18) : UIColor(white: 0.0, alpha: 0.14)
-            case .cinemaOLED:
-                return dark
-                    ? UIColor(red: 0.90, green: 0.77, blue: 0.47, alpha: 0.24)
-                    : UIColor(white: 0.0, alpha: 0.08)
-            case .liquidGlass:
-                return dark ? UIColor(white: 1.0, alpha: 0.11) : UIColor(white: 0.0, alpha: 0.07)
-            }
-        })
-    }
-
-    var surfaceCardFill: Color {
-        let tpl = uiTemplate
-        return Color(uiColor: UIColor { traits in
-            let dark = traits.userInterfaceStyle == .dark
-            switch tpl {
-            case .cyberpunk:
-                return dark
-                    ? UIColor(red: 0.04, green: 0.075, blue: 0.13, alpha: 0.90)
-                    : UIColor(red: 0.93, green: 0.97, blue: 0.99, alpha: 1.0)
-            case .y3kChrome:
-                return dark
-                    ? UIColor(red: 0.10, green: 0.13, blue: 0.19, alpha: 0.88)
-                    : UIColor(red: 0.94, green: 0.955, blue: 0.98, alpha: 1.0)
-            case .frutigerAero:
-                return dark
-                    ? UIColor(red: 0.06, green: 0.17, blue: 0.27, alpha: 0.84)
-                    : UIColor(red: 0.95, green: 0.99, blue: 1.0, alpha: 0.88)
-            case .neoBrutal:
-                return dark
-                    ? UIColor(red: 0.11, green: 0.11, blue: 0.10, alpha: 1.0)
-                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-            case .artDeco:
-                return dark
-                    ? UIColor(red: 0.05, green: 0.13, blue: 0.115, alpha: 0.95)
-                    : UIColor(red: 0.98, green: 0.96, blue: 0.90, alpha: 1.0)
-            case .retroCRT:
-                return dark
-                    ? UIColor(red: 0.085, green: 0.06, blue: 0.02, alpha: 0.95)
-                    : UIColor(red: 0.99, green: 0.96, blue: 0.90, alpha: 1.0)
-            case .cinemaOLED:
-                return dark
-                    ? UIColor(red: 0.06, green: 0.065, blue: 0.09, alpha: 1.0)
-                    : UIColor(white: 0.0, alpha: 0.045)
-            case .hiFiStudio:
-                return dark
-                    ? UIColor(red: 0.11, green: 0.125, blue: 0.16, alpha: 1.0)
-                    : UIColor(red: 0.95, green: 0.955, blue: 0.965, alpha: 1.0)
-            case .minimalInk:
-                return dark
-                    ? UIColor(white: 1.0, alpha: 0.055)
-                    : UIColor(white: 1.0, alpha: 1.0)
-            case .liquidGlass:
-                return dark
-                    ? UIColor(white: 1.0, alpha: 0.075)
-                    : UIColor(white: 0.0, alpha: 0.045)
-            }
-        })
-    }
-
-    var successColor: Color {
-        Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 1.0)
-                : UIColor(red: 0.07, green: 0.50, blue: 0.26, alpha: 1.0)
-        })
-    }
-
-    var warningColor: Color {
-        Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 1.0)
-                : UIColor(red: 0.66, green: 0.34, blue: 0.02, alpha: 1.0)
-        })
-    }
-
-    var warningInkColor: Color {
-        Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0x0B / 255.0, green: 0x11 / 255.0, blue: 0x1A / 255.0, alpha: 1.0)
-                : UIColor.white
-        })
-    }
-
-    var destructiveColor: Color {
-        Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.98, green: 0.42, blue: 0.42, alpha: 1.0)
-                : UIColor(red: 0.80, green: 0.18, blue: 0.20, alpha: 1.0)
-        })
-    }
-
-    /// Trait-aware primary ink: automatically adapts to dark player drawers and dark/light custom source overrides!
-    var inkColor: Color {
-        Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0, alpha: 1.0)
-                : UIColor(red: 0x1A / 255.0, green: 0x1B / 255.0, blue: 0x22 / 255.0, alpha: 1.0)
-        })
-    }
-
-    /// Secondary ink raised to 0.74 opacity so it remains legible even on rich metallic satin folds.
-    var secondaryInkColor: Color {
-        inkColor.opacity(0.74)
-    }
-
-    /// Refined subtle hairline border — adapts to local light/dark polarity.
-    var hairlineBorderColor: Color {
-        let alpha = clampedGlassOpacity
-        return Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(white: 1.0, alpha: 0.08 + alpha * 0.10)
-                : UIColor(white: 0.0, alpha: 0.06 + alpha * 0.05)
-        })
-    }
+    var filledAccentInkColor: Color { Self.sharedFilledAccentInkColor }
+    var backgroundColor: Color { _ = colorCacheRevision; return _cachedBackgroundColor }
+    var elevatedSurfaceColor: Color { _ = colorCacheRevision; return _cachedElevatedSurfaceColor }
+    var chipUnselectedFill: Color { _ = colorCacheRevision; return _cachedChipUnselectedFill }
+    var chipUnselectedInk: Color { _ = colorCacheRevision; return _cachedInkColor }
+    var chipSelectedFill: Color { _ = colorCacheRevision; return _cachedFilledAccentColor }
+    var chipSelectedInk: Color { Self.sharedFilledAccentInkColor }
+    var chipBorderColor: Color { _ = colorCacheRevision; return _cachedChipBorderColor }
+    var surfaceCardFill: Color { _ = colorCacheRevision; return _cachedSurfaceCardFill }
+    var successColor: Color { Self.sharedSuccessColor }
+    var warningColor: Color { Self.sharedWarningColor }
+    var warningInkColor: Color { Self.sharedWarningInkColor }
+    var destructiveColor: Color { Self.sharedDestructiveColor }
+    var inkColor: Color { _ = colorCacheRevision; return _cachedInkColor }
+    var secondaryInkColor: Color { _ = colorCacheRevision; return _cachedSecondaryInkColor }
+    var hairlineBorderColor: Color { _ = colorCacheRevision; return _cachedHairlineBorderColor }
+    var activeColor: Color { _ = colorCacheRevision; return _cachedFilledAccentColor }
+    var filledAccentColor: Color { _ = colorCacheRevision; return _cachedFilledAccentColor }
 
     var primaryColor: Color {
+        _ = colorCacheRevision
         if uiTemplate != .liquidGlass {
-            return filledAccentColor.opacity(0.24)
+            return _cachedFilledAccentColor.opacity(0.24)
         }
         let rgb = HexColor.parse(metallicFinish == .none ? defaultPrimaryHex : metallicFinish.lightStops.mid)
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
-    }
-
-    var activeColor: Color {
-        filledAccentColor
-    }
-
-    /// Trait-aware dynamic accent: guarantees >= 4.8:1 on Light sheets/canvases AND >= 7:1 on Dark sheets/player drawers!
-    var filledAccentColor: Color {
-        let lightRGB = HexColor.parse(lightFilledAccentHex)
-        let darkRGB = HexColor.parse(darkFilledAccentHex)
-        return Color(uiColor: UIColor { traits in
-            let rgb = traits.userInterfaceStyle == .dark ? darkRGB : lightRGB
-            return UIColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
-        })
     }
 
     var metallicSheenGradient: LinearGradient {
@@ -1233,6 +1012,147 @@ final class ThemeStore {
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
+    }
+
+    private func rebuildCachedColors() {
+        let tpl = uiTemplate
+        let alpha = clampedGlassOpacity
+        let bgRGB = background.resolvedRGB()
+        _cachedBackgroundColor = Color(red: bgRGB.r, green: bgRGB.g, blue: bgRGB.b)
+
+        // Template-tinted trait-aware primary & secondary ink (gives CRT amber, Art Deco champagne, Cyberpunk ice-white, Aero ocean ink!)
+        let inkUI = UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            switch tpl {
+            case .retroCRT:
+                return dark
+                    ? UIColor(red: 1.00, green: 0.88, blue: 0.60, alpha: 1.0)
+                    : UIColor(red: 0x2A / 255.0, green: 0x1A / 255.0, blue: 0x05 / 255.0, alpha: 1.0)
+            case .artDeco:
+                return dark
+                    ? UIColor(red: 0xFB / 255.0, green: 0xF3 / 255.0, blue: 0xDF / 255.0, alpha: 1.0)
+                    : UIColor(red: 0x14 / 255.0, green: 0x1D / 255.0, blue: 0x1A / 255.0, alpha: 1.0)
+            case .cyberpunk:
+                return dark
+                    ? UIColor(red: 0xE8 / 255.0, green: 0xFB / 255.0, blue: 0xFF / 255.0, alpha: 1.0)
+                    : UIColor(red: 0x0A / 255.0, green: 0x1B / 255.0, blue: 0x26 / 255.0, alpha: 1.0)
+            case .frutigerAero:
+                return dark
+                    ? UIColor(red: 0xEB / 255.0, green: 0xF9 / 255.0, blue: 0xFF / 255.0, alpha: 1.0)
+                    : UIColor(red: 0x09 / 255.0, green: 0x2B / 255.0, blue: 0x40 / 255.0, alpha: 1.0)
+            case .neoBrutal:
+                return dark
+                    ? UIColor(red: 0xFF / 255.0, green: 0xF8 / 255.0, blue: 0xE7 / 255.0, alpha: 1.0)
+                    : UIColor(red: 0x11 / 255.0, green: 0x11 / 255.0, blue: 0x11 / 255.0, alpha: 1.0)
+            default:
+                return dark
+                    ? UIColor(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0, alpha: 1.0)
+                    : UIColor(red: 0x1A / 255.0, green: 0x1B / 255.0, blue: 0x22 / 255.0, alpha: 1.0)
+            }
+        }
+        _cachedInkColor = Color(uiColor: inkUI)
+        _cachedSecondaryInkColor = Color(uiColor: UIColor { traits in
+            if tpl == .retroCRT && traits.userInterfaceStyle == .dark {
+                return UIColor(red: 0xD4 / 255.0, green: 0x9A / 255.0, blue: 0x2A / 255.0, alpha: 0.92)
+            }
+            return inkUI.resolvedColor(with: traits).withAlphaComponent(0.74)
+        })
+
+        let lightRGB = HexColor.parse(lightFilledAccentHex)
+        let darkRGB = HexColor.parse(darkFilledAccentHex)
+        _cachedFilledAccentColor = Color(uiColor: UIColor { traits in
+            let rgb = traits.userInterfaceStyle == .dark ? darkRGB : lightRGB
+            return UIColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
+        })
+
+        _cachedHairlineBorderColor = Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(white: 1.0, alpha: 0.10 + alpha * 0.10)
+                : UIColor(white: 0.0, alpha: 0.06 + alpha * 0.05)
+        })
+
+        let customHex = glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let customHex, !customHex.isEmpty {
+            _cachedElevatedSurfaceColor = Color(hex: customHex).opacity(0.06 + alpha * 0.54)
+        } else {
+            let elevRGB = background.elevatedSurfaceRGB()
+            let metallic = (metallicFinish != .none || homeBackdropMode == .metallicSilk)
+            _cachedElevatedSurfaceColor = Color(uiColor: UIColor { traits in
+                let dark = traits.userInterfaceStyle == .dark
+                switch tpl {
+                case .cyberpunk:
+                    return dark ? UIColor(red: 0x09/255, green: 0x12/255, blue: 0x1F/255, alpha: 0.94) : UIColor(red: 0xEA/255, green: 0xF3/255, blue: 0xF8/255, alpha: 1.0)
+                case .y3kChrome:
+                    return dark ? UIColor(red: 0x19/255, green: 0x1F/255, blue: 0x2C/255, alpha: 0.92) : UIColor(red: 0xEC/255, green: 0xF0/255, blue: 0xF6/255, alpha: 1.0)
+                case .frutigerAero:
+                    return dark ? UIColor(red: 0x0E/255, green: 0x2D/255, blue: 0x44/255, alpha: 0.88) : UIColor(red: 0xF0/255, green: 0xFA/255, blue: 0xFF/255, alpha: 0.86)
+                case .neoBrutal:
+                    return dark ? UIColor(red: 0x1C/255, green: 0x1B/255, blue: 0x18/255, alpha: 1.0) : UIColor.white
+                case .artDeco:
+                    return dark ? UIColor(red: 0x0D/255, green: 0x24/255, blue: 0x20/255, alpha: 0.96) : UIColor(red: 0xF7/255, green: 0xF2/255, blue: 0xE5/255, alpha: 1.0)
+                case .retroCRT:
+                    return dark ? UIColor(red: 0x18/255, green: 0x11/255, blue: 0x05/255, alpha: 0.96) : UIColor(red: 0xFB/255, green: 0xF3/255, blue: 0xE2/255, alpha: 1.0)
+                case .cinemaOLED:
+                    return dark ? UIColor(red: 0x0D/255, green: 0x0E/255, blue: 0x13/255, alpha: 1.0) : UIColor(red: 0xF2/255, green: 0xF3/255, blue: 0xF6/255, alpha: 1.0)
+                case .hiFiStudio:
+                    return dark ? UIColor(red: 0x1B/255, green: 0x1F/255, blue: 0x29/255, alpha: 1.0) : UIColor(red: 0xEA/255, green: 0xEC/255, blue: 0xEF/255, alpha: 1.0)
+                case .minimalInk:
+                    return dark ? UIColor(red: 0x18/255, green: 0x19/255, blue: 0x1E/255, alpha: 1.0) : UIColor(red: 0xF2/255, green: 0xF0/255, blue: 0xEB/255, alpha: 1.0)
+                case .liquidGlass:
+                    if dark { return UIColor(white: 1.0, alpha: 0.08 + alpha * 0.20) }
+                    if metallic { return UIColor(white: 1.0, alpha: 0.14 + alpha * 0.68) }
+                    return UIColor(red: elevRGB.r, green: elevRGB.g, blue: elevRGB.b, alpha: 0.14 + alpha * 0.80)
+                }
+            })
+        }
+
+        _cachedChipUnselectedFill = Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            switch tpl {
+            case .cyberpunk: return dark ? UIColor(red: 0.05, green: 0.10, blue: 0.17, alpha: 0.90) : UIColor(red: 0.89, green: 0.95, blue: 0.98, alpha: 1.0)
+            case .y3kChrome: return dark ? UIColor(red: 0.14, green: 0.17, blue: 0.24, alpha: 0.88) : UIColor(red: 0.90, green: 0.92, blue: 0.96, alpha: 1.0)
+            case .frutigerAero: return dark ? UIColor(red: 0.08, green: 0.22, blue: 0.34, alpha: 0.86) : UIColor(red: 0.88, green: 0.97, blue: 1.0, alpha: 0.88)
+            case .neoBrutal: return dark ? UIColor(red: 0.14, green: 0.14, blue: 0.13, alpha: 1.0) : UIColor(red: 1.0, green: 0.99, blue: 0.95, alpha: 1.0)
+            case .artDeco: return dark ? UIColor(red: 0.07, green: 0.16, blue: 0.14, alpha: 1.0) : UIColor(red: 0.96, green: 0.93, blue: 0.85, alpha: 1.0)
+            case .retroCRT: return dark ? UIColor(red: 0.12, green: 0.085, blue: 0.025, alpha: 1.0) : UIColor(red: 0.97, green: 0.93, blue: 0.84, alpha: 1.0)
+            case .cinemaOLED: return dark ? UIColor(red: 0.11, green: 0.12, blue: 0.16, alpha: 1.0) : UIColor(white: 0.0, alpha: 0.06)
+            case .hiFiStudio: return dark ? UIColor(red: 0.14, green: 0.155, blue: 0.20, alpha: 1.0) : UIColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 1.0)
+            case .minimalInk: return dark ? UIColor(white: 1.0, alpha: 0.10) : UIColor(white: 0.0, alpha: 0.045)
+            case .liquidGlass: return dark ? UIColor(white: 1.0, alpha: 0.12) : UIColor(white: 0.0, alpha: 0.06)
+            }
+        })
+
+        _cachedChipBorderColor = Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            switch tpl {
+            case .cyberpunk: return dark ? UIColor(red: 0.0, green: 0.94, blue: 1.0, alpha: 0.36) : UIColor(red: 0.0, green: 0.43, blue: 0.50, alpha: 0.26)
+            case .y3kChrome: return dark ? UIColor(red: 0.82, green: 0.88, blue: 0.98, alpha: 0.34) : UIColor(red: 0.30, green: 0.36, blue: 0.48, alpha: 0.20)
+            case .frutigerAero: return dark ? UIColor(red: 0.40, green: 0.85, blue: 1.0, alpha: 0.40) : UIColor(red: 0.0, green: 0.52, blue: 0.78, alpha: 0.30)
+            case .neoBrutal: return dark ? UIColor(red: 0.98, green: 0.95, blue: 0.88, alpha: 0.88) : UIColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 0.94)
+            case .artDeco: return dark ? UIColor(red: 0.86, green: 0.72, blue: 0.34, alpha: 0.46) : UIColor(red: 0.56, green: 0.42, blue: 0.08, alpha: 0.30)
+            case .retroCRT: return dark ? UIColor(red: 1.0, green: 0.69, blue: 0.0, alpha: 0.44) : UIColor(red: 0.63, green: 0.36, blue: 0.0, alpha: 0.30)
+            case .minimalInk, .hiFiStudio: return dark ? UIColor(white: 1.0, alpha: 0.20) : UIColor(white: 0.0, alpha: 0.14)
+            case .cinemaOLED: return dark ? UIColor(red: 0.90, green: 0.77, blue: 0.47, alpha: 0.26) : UIColor(white: 0.0, alpha: 0.08)
+            case .liquidGlass: return dark ? UIColor(white: 1.0, alpha: 0.16) : UIColor(white: 0.0, alpha: 0.08)
+            }
+        })
+
+        _cachedSurfaceCardFill = Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            switch tpl {
+            case .cyberpunk: return dark ? UIColor(red: 0.04, green: 0.075, blue: 0.13, alpha: 0.90) : UIColor(red: 0.93, green: 0.97, blue: 0.99, alpha: 1.0)
+            case .y3kChrome: return dark ? UIColor(red: 0.10, green: 0.13, blue: 0.19, alpha: 0.88) : UIColor(red: 0.94, green: 0.955, blue: 0.98, alpha: 1.0)
+            case .frutigerAero: return dark ? UIColor(red: 0.06, green: 0.17, blue: 0.27, alpha: 0.84) : UIColor(red: 0.95, green: 0.99, blue: 1.0, alpha: 0.88)
+            case .neoBrutal: return dark ? UIColor(red: 0.11, green: 0.11, blue: 0.10, alpha: 1.0) : UIColor.white
+            case .artDeco: return dark ? UIColor(red: 0.05, green: 0.13, blue: 0.115, alpha: 0.95) : UIColor(red: 0.98, green: 0.96, blue: 0.90, alpha: 1.0)
+            case .retroCRT: return dark ? UIColor(red: 0.085, green: 0.06, blue: 0.02, alpha: 0.95) : UIColor(red: 0.99, green: 0.96, blue: 0.90, alpha: 1.0)
+            case .cinemaOLED: return dark ? UIColor(red: 0.06, green: 0.065, blue: 0.09, alpha: 1.0) : UIColor(white: 0.0, alpha: 0.045)
+            case .hiFiStudio: return dark ? UIColor(red: 0.11, green: 0.125, blue: 0.16, alpha: 1.0) : UIColor(red: 0.95, green: 0.955, blue: 0.965, alpha: 1.0)
+            case .minimalInk: return dark ? UIColor(white: 1.0, alpha: 0.07) : UIColor.white
+            case .liquidGlass: return dark ? UIColor(white: 1.0, alpha: 0.09) : UIColor(white: 0.0, alpha: 0.045)
+            }
+        })
+        colorCacheRevision &+= 1
     }
 
     func selectPaletteHex(_ hex: String) {
@@ -1250,11 +1170,45 @@ final class ThemeStore {
     func loadSavedHomeWallpaperAsync() {
         Task.detached(priority: .userInitiated) {
             guard let data = HomeWallpaperStore.loadWallpaperData(),
-                  let img = UIImage(data: data) else { return }
+                  let raw = UIImage(data: data) else { return }
+            let prepared = raw.preparingForDisplay() ?? raw
             await MainActor.run {
-                self.homeWallpaperImage = img
+                self.homeWallpaperImage = prepared
             }
         }
+    }
+
+    /// Pre-blurs the personal wallpaper ONCE off-MainActor with CoreImage so scrolling never runs live Gaussian blur per frame.
+    private func schedulePreblurredWallpaper() {
+        wallpaperBlurTask?.cancel()
+        guard let source = homeWallpaperImage else {
+            homeWallpaperBlurredImage = nil
+            return
+        }
+        let radius = clampedHomeWallpaperBlur
+        guard radius > 0.5 else {
+            homeWallpaperBlurredImage = source
+            return
+        }
+        wallpaperBlurTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let blurred = Self.renderPreblurredImage(source, radius: radius)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                self?.homeWallpaperBlurredImage = blurred ?? source
+            }
+        }
+    }
+
+    private nonisolated static func renderPreblurredImage(_ image: UIImage, radius: Double) -> UIImage? {
+        guard let ciInput = CIImage(image: image) else { return nil }
+        let clamped = ciInput.clampedToExtent()
+        let filter = CIFilter.gaussianBlur()
+        filter.inputImage = clamped
+        filter.radius = Float(radius * 1.45)
+        guard let output = filter.outputImage?.cropped(to: ciInput.extent),
+              let cg = blurCIContext.createCGImage(output, from: ciInput.extent) else { return nil }
+        let ui = UIImage(cgImage: cg, scale: image.scale, orientation: image.imageOrientation)
+        return ui.preparingForDisplay() ?? ui
     }
 }
 
@@ -1460,6 +1414,7 @@ struct MetallicSilkBackdropView: View {
     var finish: MetallicFinish
     var dark: Bool = false
     var animated: Bool = true
+    var paused: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var startDate = Date()
@@ -1470,7 +1425,7 @@ struct MetallicSilkBackdropView: View {
         let midCol = Color(hex: stops.mid)
         let shadowCol = Color(hex: stops.shadow)
         let specCol = Color(hex: stops.specular)
-        let shouldRun = animated && !reduceMotion && scenePhase == .active
+        let shouldRun = animated && !paused && !reduceMotion && scenePhase == .active
 
         if reduceMotion || !animated {
             LinearGradient(
@@ -1480,9 +1435,9 @@ struct MetallicSilkBackdropView: View {
             )
             .ignoresSafeArea()
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldRun)) { ctx in
-                let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                GeometryReader { geo in
+            GeometryReader { geo in
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldRun)) { ctx in
+                    let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                     Rectangle()
                         .fill(baseCol)
                         .colorEffect(
@@ -1504,15 +1459,16 @@ struct MetallicSilkBackdropView: View {
     }
 }
 
-/// Full-bleed adaptive Home & App Canvas: renders each paradigm's signature world (Cyberpunk Grid, Y3K Liquid Mercury,
-/// Liquid Metallic Silk, Cinema OLED Obsidian, Anodized Hi-Fi Aluminum, Swiss Archival Paper) plus Matrix, Hollow, Aurora,
-/// Personal Wallpaper (with live blur + overscan) & HSB — auto-paused when offscreen or inside a full-screen player.
+/// Full-bleed adaptive Home & App Canvas: renders each of the 10 paradigms' genuine tactile worlds
+/// (including zero-clock Brushed Aluminum & Swiss Paper shaders) while honoring active dark/light source polarity & pigment,
+/// and automatically pausing animated GPU shaders during scroll flings, search, or full-screen playback.
 struct MetallicCanvasBackground: View {
     @Environment(AppModel.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     var animated: Bool = true
     @State private var startDate = Date()
+    private let scrollGate = ScrollMotionGate.shared
 
     private var paletteTri: (Color, Color, Color) {
         let p = app.theme.homeEffectPalette
@@ -1520,17 +1476,34 @@ struct MetallicCanvasBackground: View {
     }
 
     private var shouldRunShader: Bool {
-        animated && !reduceMotion && scenePhase == .active && !app.isInMediaPlayer && !app.presentMiniPlayer && !app.isSearchingSource
+        animated
+            && !reduceMotion
+            && scenePhase == .active
+            && !scrollGate.isScrolling
+            && !app.isInMediaPlayer
+            && !app.presentMiniPlayer
+            && !app.isSearchingSource
+    }
+
+    private var effectiveDark: Bool {
+        app.effectiveCanvasIsDark
+    }
+
+    private var activeSourceBgHex: String? {
+        let hex = app.activeCanvasSourceDesign?.backgroundHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (hex?.isEmpty == false) ? hex : nil
     }
 
     @ViewBuilder
     private var templateSignatureStaticBackdrop: some View {
+        let dark = effectiveDark
+        let srcColor = activeSourceBgHex.map(Color.init(hex:))
         switch app.theme.uiTemplate {
         case .cinemaOLED:
             ZStack {
-                Color.black
+                (dark ? (srcColor ?? Color.black) : (srcColor ?? Color(hex: "#F6F5F1")))
                 RadialGradient(
-                    colors: [Color(hex: "#E5C478").opacity(0.06), Color.clear],
+                    colors: [Color(hex: "#E5C478").opacity(dark ? 0.08 : 0.10), Color.clear],
                     center: .top,
                     startRadius: 20,
                     endRadius: 360
@@ -1538,54 +1511,72 @@ struct MetallicCanvasBackground: View {
             }
             .ignoresSafeArea()
         case .hiFiStudio:
-            ZStack {
-                LinearGradient(
-                    colors: [Color(hex: "#191C24"), Color(hex: "#101218"), Color(hex: "#0B0D12")],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                LinearGradient(
-                    colors: [Color.white.opacity(0.045), Color.clear, Color.white.opacity(0.02), Color.clear],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(dark ? (srcColor ?? Color(hex: "#12151C")) : (srcColor ?? Color(hex: "#E8EAEE")))
+                    .colorEffect(
+                        ShaderLibrary.meineBrushedAluminum(
+                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
+                            .color(dark ? (srcColor ?? Color(hex: "#151820")) : (srcColor ?? Color(hex: "#E4E7EC"))),
+                            .color(dark ? Color(hex: "#CBD5E1") : Color.white)
+                        )
+                    )
+            }
+            .ignoresSafeArea()
+        case .minimalInk:
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(dark ? (srcColor ?? Color(hex: "#121317")) : (srcColor ?? Color(hex: "#F7F5F0")))
+                    .colorEffect(
+                        ShaderLibrary.meinePaperGrain(
+                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
+                            .color(dark ? (srcColor ?? Color(hex: "#121317")) : (srcColor ?? Color(hex: "#F7F5F0"))),
+                            .color(dark ? Color.white : Color(hex: "#141518"))
+                        )
+                    )
             }
             .ignoresSafeArea()
         case .cyberpunk:
             LinearGradient(
-                colors: [Color(hex: "#040812"), Color(hex: "#02050B")],
+                colors: dark
+                    ? [srcColor ?? Color(hex: "#040812"), Color(hex: "#02050B")]
+                    : [srcColor ?? Color(hex: "#EBF5FA"), Color(hex: "#DCEEF5")],
                 startPoint: .top,
                 endPoint: .bottom
             )
             .ignoresSafeArea()
         case .y3kChrome:
             LinearGradient(
-                colors: [Color(hex: "#1A202E"), Color(hex: "#0E121B"), Color(hex: "#1E2638")],
+                colors: dark
+                    ? [srcColor ?? Color(hex: "#1A202E"), Color(hex: "#0E121B"), Color(hex: "#1E2638")]
+                    : [srcColor ?? Color(hex: "#EDF1F8"), Color(hex: "#DCE3F0"), Color(hex: "#F4F7FC")],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             .ignoresSafeArea()
         case .frutigerAero:
             LinearGradient(
-                colors: app.theme.isDarkCanvas
-                    ? [Color(hex: "#061B2B"), Color(hex: "#0A2E47"), Color(hex: "#07262E")]
-                    : [Color(hex: "#E4F7FF"), Color(hex: "#BEEBFF"), Color(hex: "#C8F5E0")],
+                colors: dark
+                    ? [srcColor ?? Color(hex: "#061B2B"), Color(hex: "#0A2E47"), Color(hex: "#07262E")]
+                    : [srcColor ?? Color(hex: "#E4F7FF"), Color(hex: "#BEEBFF"), Color(hex: "#C8F5E0")],
                 startPoint: .top,
                 endPoint: .bottomTrailing
             )
             .ignoresSafeArea()
         case .neoBrutal:
-            (app.theme.isDarkCanvas ? Color(hex: "#141413") : Color(hex: "#FFF8E7"))
+            (dark ? (srcColor ?? Color(hex: "#141413")) : (srcColor ?? Color(hex: "#FFF8E7")))
                 .ignoresSafeArea()
         case .artDeco:
             ZStack {
                 LinearGradient(
-                    colors: [Color(hex: "#091F1C"), Color(hex: "#05110F")],
+                    colors: dark
+                        ? [srcColor ?? Color(hex: "#091F1C"), Color(hex: "#05110F")]
+                        : [srcColor ?? Color(hex: "#F9F4E6"), Color(hex: "#EFE6CE")],
                     startPoint: .top,
                     endPoint: .bottom
                 )
                 RadialGradient(
-                    colors: [Color(hex: "#D4AF37").opacity(0.12), Color.clear],
+                    colors: [Color(hex: "#D4AF37").opacity(dark ? 0.14 : 0.12), Color.clear],
                     center: UnitPoint(x: 0.5, y: 0.16),
                     startRadius: 10,
                     endRadius: 340
@@ -1594,42 +1585,48 @@ struct MetallicCanvasBackground: View {
             .ignoresSafeArea()
         case .retroCRT:
             ZStack {
-                Color(hex: "#0B0804")
+                (dark ? (srcColor ?? Color(hex: "#0B0804")) : (srcColor ?? Color(hex: "#FBF3E0")))
                 RadialGradient(
-                    colors: [Color(hex: "#FFB000").opacity(0.09), Color.clear],
+                    colors: [Color(hex: "#FFB000").opacity(dark ? 0.10 : 0.08), Color.clear],
                     center: .center,
                     startRadius: 20,
                     endRadius: 380
                 )
             }
             .ignoresSafeArea()
-        case .minimalInk, .liquidGlass:
-            app.theme.backgroundColor
+        case .liquidGlass:
+            (srcColor ?? (dark ? Color(hex: "#090D16") : app.theme.backgroundColor))
                 .ignoresSafeArea()
         }
     }
 
     var body: some View {
         let shouldAnimate = shouldRunShader
+        let dark = effectiveDark
+        let srcColor = activeSourceBgHex.map(Color.init(hex:))
         Group {
             switch app.theme.homeBackdropMode {
             case .solidHSB:
-                ((app.theme.uiTemplate.forcesDarkCanvas && !app.theme.isDarkHSBCanvas)
-                    ? Color(hex: "#07080C")
-                    : app.theme.backgroundColor)
-                    .ignoresSafeArea()
+                if let srcColor {
+                    srcColor.ignoresSafeArea()
+                } else {
+                    ((dark && !app.theme.isDarkHSBCanvas)
+                        ? Color(hex: "#07080C")
+                        : app.theme.backgroundColor)
+                        .ignoresSafeArea()
+                }
 
             case .metallicSilk:
                 switch app.theme.uiTemplate {
                 case .cyberpunk:
-                    if reduceMotion || !animated {
+                    if reduceMotion || !animated || !dark {
                         templateSignatureStaticBackdrop
                     } else {
                         GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { ctx in
+                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
                                 let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                                 Rectangle()
-                                    .fill(Color(hex: "#03060C"))
+                                    .fill(srcColor ?? Color(hex: "#03060C"))
                                     .colorEffect(
                                         ShaderLibrary.meineCyberGrid(
                                             .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
@@ -1647,17 +1644,17 @@ struct MetallicCanvasBackground: View {
                         templateSignatureStaticBackdrop
                     } else {
                         GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { ctx in
+                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
                                 let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                                 Rectangle()
-                                    .fill(Color(hex: "#0E111A"))
+                                    .fill(dark ? (srcColor ?? Color(hex: "#0E111A")) : (srcColor ?? Color(hex: "#E6ECF5")))
                                     .colorEffect(
                                         ShaderLibrary.meineY3KMercury(
                                             .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
                                             .float(elapsed),
-                                            .color(Color(hex: "#0B0E16")),
-                                            .color(Color(hex: "#45526B")),
-                                            .color(Color(hex: "#F1F5F9"))
+                                            .color(dark ? (srcColor ?? Color(hex: "#0B0E16")) : (srcColor ?? Color(hex: "#CBD5E1"))),
+                                            .color(dark ? Color(hex: "#45526B") : Color(hex: "#E2E8F0")),
+                                            .color(Color(hex: "#F8FAFC"))
                                         )
                                     )
                             }
@@ -1668,19 +1665,18 @@ struct MetallicCanvasBackground: View {
                     if reduceMotion || !animated {
                         templateSignatureStaticBackdrop
                     } else {
-                        let darkCanvas = app.theme.isDarkCanvas
                         GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { ctx in
+                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
                                 let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                                 Rectangle()
-                                    .fill(darkCanvas ? Color(hex: "#061B2B") : Color(hex: "#E4F7FF"))
+                                    .fill(dark ? (srcColor ?? Color(hex: "#061B2B")) : (srcColor ?? Color(hex: "#E4F7FF")))
                                     .colorEffect(
                                         ShaderLibrary.meineAeroCaustics(
                                             .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
                                             .float(elapsed),
-                                            .color(darkCanvas ? Color(hex: "#061B2B") : Color(hex: "#E6F8FF")),
-                                            .color(darkCanvas ? Color(hex: "#0C3D5E") : Color(hex: "#B5EAFF")),
-                                            .color(darkCanvas ? Color(hex: "#0D4A42") : Color(hex: "#A8F5CA"))
+                                            .color(dark ? (srcColor ?? Color(hex: "#061B2B")) : (srcColor ?? Color(hex: "#E6F8FF"))),
+                                            .color(dark ? Color(hex: "#0C3D5E") : Color(hex: "#B5EAFF")),
+                                            .color(dark ? Color(hex: "#0D4A42") : Color(hex: "#A8F5CA"))
                                         )
                                     )
                             }
@@ -1691,19 +1687,18 @@ struct MetallicCanvasBackground: View {
                     if reduceMotion || !animated {
                         templateSignatureStaticBackdrop
                     } else {
-                        let darkCanvas = app.theme.isDarkCanvas
                         GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
+                            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimate)) { ctx in
                                 let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                                 Rectangle()
-                                    .fill(darkCanvas ? Color(hex: "#141413") : Color(hex: "#FFF8E7"))
+                                    .fill(dark ? (srcColor ?? Color(hex: "#141413")) : (srcColor ?? Color(hex: "#FFF8E7")))
                                     .colorEffect(
                                         ShaderLibrary.meineBrutalHalftone(
                                             .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
                                             .float(elapsed),
-                                            .color(darkCanvas ? Color(hex: "#141413") : Color(hex: "#FFF8E7")),
-                                            .color(darkCanvas ? Color(hex: "#FFF8E7") : Color(hex: "#141518")),
-                                            .color(darkCanvas ? Color(hex: "#FF595E") : Color(hex: "#E63946"))
+                                            .color(dark ? (srcColor ?? Color(hex: "#141413")) : (srcColor ?? Color(hex: "#FFF8E7"))),
+                                            .color(dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518")),
+                                            .color(dark ? Color(hex: "#FF595E") : Color(hex: "#E63946"))
                                         )
                                     )
                             }
@@ -1711,19 +1706,19 @@ struct MetallicCanvasBackground: View {
                         .ignoresSafeArea()
                     }
                 case .artDeco:
-                    if reduceMotion || !animated {
+                    if reduceMotion || !animated || !dark {
                         templateSignatureStaticBackdrop
                     } else {
                         GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
+                            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimate)) { ctx in
                                 let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                                 Rectangle()
-                                    .fill(Color(hex: "#061412"))
+                                    .fill(srcColor ?? Color(hex: "#061412"))
                                     .colorEffect(
                                         ShaderLibrary.meineDecoSunburst(
                                             .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
                                             .float(elapsed),
-                                            .color(Color(hex: "#061412")),
+                                            .color(srcColor ?? Color(hex: "#061412")),
                                             .color(Color(hex: "#D4AF37")),
                                             .color(Color(hex: "#F5D67B"))
                                         )
@@ -1733,19 +1728,19 @@ struct MetallicCanvasBackground: View {
                         .ignoresSafeArea()
                     }
                 case .retroCRT:
-                    if reduceMotion || !animated {
+                    if reduceMotion || !animated || !dark {
                         templateSignatureStaticBackdrop
                     } else {
                         GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { ctx in
+                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
                                 let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                                 Rectangle()
-                                    .fill(Color(hex: "#0B0804"))
+                                    .fill(srcColor ?? Color(hex: "#0B0804"))
                                     .colorEffect(
                                         ShaderLibrary.meineAmberCRT(
                                             .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
                                             .float(elapsed),
-                                            .color(Color(hex: "#0B0804")),
+                                            .color(srcColor ?? Color(hex: "#0B0804")),
                                             .color(Color(hex: "#FFB000")),
                                             .color(Color(hex: "#FFD966"))
                                         )
@@ -1754,27 +1749,31 @@ struct MetallicCanvasBackground: View {
                         }
                         .ignoresSafeArea()
                     }
-                case .cinemaOLED, .hiFiStudio:
+                case .cinemaOLED, .hiFiStudio, .minimalInk:
                     templateSignatureStaticBackdrop
-                case .minimalInk, .liquidGlass:
+                case .liquidGlass:
                     if app.theme.metallicFinish == .none {
-                        app.theme.backgroundColor
-                            .ignoresSafeArea()
+                        templateSignatureStaticBackdrop
                     } else {
                         ZStack {
                             MetallicSilkBackdropView(
                                 finish: app.theme.metallicFinish,
-                                dark: app.theme.isDarkCanvas,
-                                animated: shouldAnimate
+                                dark: dark,
+                                animated: animated,
+                                paused: !shouldAnimate
                             )
-                            LinearGradient(
-                                colors: app.theme.isDarkCanvas
-                                    ? [Color.black.opacity(0.14), Color.clear, Color.black.opacity(0.18)]
-                                    : [Color.white.opacity(0.10), Color.clear, Color.white.opacity(0.06)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .ignoresSafeArea()
+                            if let srcColor {
+                                srcColor.opacity(dark ? 0.56 : 0.42).ignoresSafeArea()
+                            } else {
+                                LinearGradient(
+                                    colors: dark
+                                        ? [Color.black.opacity(0.14), Color.clear, Color.black.opacity(0.18)]
+                                        : [Color.white.opacity(0.10), Color.clear, Color.white.opacity(0.06)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .ignoresSafeArea()
+                            }
                         }
                     }
                 }
@@ -1792,7 +1791,7 @@ struct MetallicCanvasBackground: View {
                     .ignoresSafeArea()
                 } else {
                     GeometryReader { geo in
-                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { ctx in
+                        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
                             let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                             Rectangle()
                                 .fill(.black)
@@ -1824,7 +1823,7 @@ struct MetallicCanvasBackground: View {
                     .ignoresSafeArea()
                 } else {
                     GeometryReader { geo in
-                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { ctx in
+                        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
                             let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                             Rectangle()
                                 .fill(.black)
@@ -1853,7 +1852,7 @@ struct MetallicCanvasBackground: View {
                     .ignoresSafeArea()
                 } else {
                     GeometryReader { geo in
-                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { ctx in
+                        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
                             let elapsed = Float(ctx.date.timeIntervalSince(startDate))
                             Rectangle()
                                 .fill(.black)
@@ -1872,21 +1871,17 @@ struct MetallicCanvasBackground: View {
                 }
 
             case .personalPhoto:
-                let blurRadius = CGFloat(app.theme.clampedHomeWallpaperBlur)
-                let overscan: CGFloat = blurRadius > 0.5 ? (1.0 + min(blurRadius * 0.008, 0.22)) : 1.0
                 ZStack {
-                    if let wallpaper = app.theme.homeWallpaperImage {
+                    if let wallpaper = app.theme.homeWallpaperBlurredImage ?? app.theme.homeWallpaperImage {
                         Color.clear
                             .overlay {
                                 Image(uiImage: wallpaper)
                                     .resizable()
                                     .scaledToFill()
-                                    .scaleEffect(overscan)
-                                    .blur(radius: blurRadius, opaque: false)
                             }
                             .clipped()
                         LinearGradient(
-                            colors: [Color.black.opacity(0.32), Color.black.opacity(0.24), Color.black.opacity(0.46)],
+                            colors: [Color.black.opacity(0.34), Color.black.opacity(0.26), Color.black.opacity(0.48)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -2574,7 +2569,7 @@ struct MeineChoiceChip: View {
             HStack(spacing: 6) {
                 if tpl == .hiFiStudio && isSelected {
                     Circle()
-                        .fill(Color(hex: "#0D1117"))
+                        .fill(app.theme.chipSelectedInk)
                         .frame(width: 5, height: 5)
                 }
                 if let systemImage, !systemImage.isEmpty {
@@ -2693,8 +2688,103 @@ struct XyrisSectionHeader: View {
     }
 }
 
+/// Iconic 2007 Frutiger Aero curved top-half glossy glass meniscus dome.
+private struct AeroGlossMeniscusShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        guard rect.width > 4, rect.height > 4 else { return p }
+        let midY = rect.height * 0.46
+        let dipY = rect.height * 0.56
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addLine(to: CGPoint(x: rect.width, y: 0))
+        p.addLine(to: CGPoint(x: rect.width, y: midY))
+        p.addQuadCurve(
+            to: CGPoint(x: 0, y: midY),
+            control: CGPoint(x: rect.midX, y: dipY)
+        )
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// Single-pass static horizontal scanline / micro-texture overlay (0fps GPU cost) for Retro CRT & Cyberpunk HUD cards.
+private struct TactileScanlineOverlay: View {
+    var color: Color
+    var spacing: CGFloat = 3.0
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard size.height > 8 else { return }
+            var path = Path()
+            var y: CGFloat = 1
+            while y < size.height {
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: size.width, y: y))
+                y += spacing
+            }
+            ctx.stroke(path, with: .color(color), lineWidth: 0.75)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Single-pass gilded double-pinstripe & top-keystone frame for Art Deco cards & chrome.
+private struct DecoDoubleFrameOverlay: View {
+    var color: Color
+    var step: CGFloat = 8
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard size.width > 40, size.height > 28 else { return }
+            let inset: CGFloat = 4.0
+            let innerPath = SteppedDecoRectangle(step: max(4, step - 2), insetAmount: inset)
+                .path(in: CGRect(origin: .zero, size: size))
+            ctx.stroke(innerPath, with: .color(color.opacity(0.55)), lineWidth: 0.7)
+
+            // Top center Art Deco diamond keystone
+            let cx = size.width * 0.5
+            let d: CGFloat = 3.2
+            var diamond = Path()
+            diamond.move(to: CGPoint(x: cx, y: inset - d))
+            diamond.addLine(to: CGPoint(x: cx + d * 1.4, y: inset))
+            diamond.addLine(to: CGPoint(x: cx, y: inset + d))
+            diamond.addLine(to: CGPoint(x: cx - d * 1.4, y: inset))
+            diamond.closeSubpath()
+            ctx.fill(diamond, with: .color(color.opacity(0.9)))
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Precision corner micro-rivets for anodized Hi-Fi Studio machined aluminum hardware panels.
+private struct HiFiCornerRivetsOverlay: View {
+    var color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard size.width > 48, size.height > 36 else { return }
+            let m: CGFloat = 6.5
+            let r: CGFloat = 1.6
+            let pts = [
+                CGPoint(x: m, y: m),
+                CGPoint(x: size.width - m, y: m),
+                CGPoint(x: m, y: size.height - m),
+                CGPoint(x: size.width - m, y: size.height - m)
+            ]
+            for pt in pts {
+                let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
+                ctx.fill(Path(ellipseIn: rect), with: .color(color))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 enum MeineSurfaceRole: Sendable {
     case card
+    /// 120Hz scrolling card role: renders full paradigm tactile fills, gloss meniscus, bevels, scanlines & borders
+    /// WITHOUT per-cell live `CABackdropLayer` blur or unpathed `.shadow(radius: 10)` offscreen passes.
+    case scrollCard
     case capsule
     case floatingChrome
 }
@@ -2717,6 +2807,11 @@ private struct MeineSurfaceModifier: ViewModifier {
         let hasCustomTint = customHex?.isEmpty == false
         let baseTint: Color = app?.theme.resolvedGlassTintColor(isDark: dark)
             ?? (dark ? Color(hex: "#0D121B") : Color.white)
+        let isScrollFast = (role == .scrollCard)
+        let effectiveCut: CGFloat = {
+            if role == .floatingChrome { return 10 }
+            return cornerRadius == 22 ? 12 : min(max(cornerRadius * 0.55, 7), 14)
+        }()
 
         let shape: MeineThemeShape = {
             switch role {
@@ -2726,47 +2821,50 @@ private struct MeineSurfaceModifier: ViewModifier {
                 switch tpl {
                 case .cyberpunk: return MeineThemeShape(kind: .chamfered(10))
                 case .artDeco: return MeineThemeShape(kind: .steppedDeco(8))
-                case .neoBrutal: return MeineThemeShape(kind: .continuous(4))
+                case .neoBrutal: return MeineThemeShape(kind: .continuous(3))
                 case .retroCRT: return MeineThemeShape(kind: .continuous(4))
-                case .minimalInk: return MeineThemeShape(kind: .continuous(6))
+                case .minimalInk: return MeineThemeShape(kind: .continuous(5))
                 case .hiFiStudio: return MeineThemeShape(kind: .continuous(10))
                 case .liquidGlass, .y3kChrome, .frutigerAero, .cinemaOLED: return MeineThemeShape(kind: .capsule)
                 }
-            case .card:
+            case .card, .scrollCard:
                 return tpl.cardShape(cornerRadiusOverride: cornerRadius == 22 ? nil : cornerRadius)
             }
         }()
 
         let fillAlpha: Double = {
             if minBackdropOpacity > 0 {
-                return max(minBackdropOpacity, opacity * (dark ? 0.84 : 0.90))
+                return max(minBackdropOpacity, opacity * (dark ? 0.86 : 0.92))
             }
             if tpl != .liquidGlass && !hasCustomTint {
                 switch tpl {
-                case .cyberpunk: return dark ? (0.64 + opacity * 0.28) : (0.76 + opacity * 0.20)
-                case .y3kChrome: return dark ? (0.58 + opacity * 0.30) : (0.74 + opacity * 0.20)
-                case .frutigerAero: return dark ? (0.56 + opacity * 0.28) : (0.58 + opacity * 0.30)
+                case .cyberpunk: return dark ? (0.76 + opacity * 0.20) : (0.86 + opacity * 0.12)
+                case .y3kChrome: return dark ? (0.74 + opacity * 0.22) : (0.82 + opacity * 0.14)
+                case .frutigerAero: return dark ? (0.72 + opacity * 0.20) : (0.74 + opacity * 0.20)
                 case .neoBrutal: return 1.0
-                case .artDeco: return 0.82 + opacity * 0.16
-                case .retroCRT: return 0.84 + opacity * 0.14
-                case .cinemaOLED: return 0.78 + opacity * 0.20
-                case .minimalInk: return 0.86 + opacity * 0.14
-                case .hiFiStudio: return 0.76 + opacity * 0.22
+                case .artDeco: return 0.88 + opacity * 0.10
+                case .retroCRT: return 0.90 + opacity * 0.08
+                case .cinemaOLED: return 0.84 + opacity * 0.14
+                case .minimalInk: return 0.94 + opacity * 0.06
+                case .hiFiStudio: return 0.88 + opacity * 0.10
                 case .liquidGlass: break
                 }
             }
             if opacity <= 0.01 { return 0.0 }
-            if hasCustomTint {
-                return opacity * (dark ? 0.68 : 0.62)
-            }
+            if hasCustomTint { return opacity * (dark ? 0.72 : 0.66) }
+            if isScrollFast { return dark ? max(0.68, opacity * 0.86) : max(0.76, opacity * 0.92) }
             return dark ? (opacity * 0.78) : (opacity * 0.86)
         }()
 
         let materialAlpha: Double = {
+            if isScrollFast { return 0.0 }
             if minBackdropOpacity > 0 { return max(0.75, opacity) }
             guard tpl.usesGlassMaterial, frost.material != nil, opacity >= 0.08 else { return 0.0 }
             return min(1.0, opacity)
         }()
+
+        let shadowCol = isScrollFast && tpl != .neoBrutal ? Color.clear : surfaceShadowColor(for: tpl, dark: dark)
+        let shadowRadius: CGFloat = (shadowCol == .clear || tpl == .minimalInk || tpl == .cinemaOLED || tpl == .neoBrutal) ? 0 : 10
 
         content
             .background {
@@ -2777,57 +2875,107 @@ private struct MeineSurfaceModifier: ViewModifier {
                             .fill(mat)
                             .opacity(materialAlpha)
                     }
-                    if tpl == .y3kChrome && !hasCustomTint && dark {
+                    // Paradigm-distinct tactile base material construction
+                    if tpl == .y3kChrome && !hasCustomTint {
+                        // 5-stop sharp metallic S-curve horizon sheen
                         shape.fill(
                             LinearGradient(
-                                colors: [Color(hex: "#283246").opacity(fillAlpha), Color(hex: "#121722").opacity(fillAlpha), Color(hex: "#1D2536").opacity(fillAlpha)],
+                                stops: dark
+                                    ? [
+                                        .init(color: Color(hex: "#3A4760").opacity(fillAlpha), location: 0.0),
+                                        .init(color: Color(hex: "#19202F").opacity(fillAlpha), location: 0.36),
+                                        .init(color: Color(hex: "#0D111A").opacity(fillAlpha), location: 0.52),
+                                        .init(color: Color(hex: "#273146").opacity(fillAlpha), location: 0.78),
+                                        .init(color: Color(hex: "#161C29").opacity(fillAlpha), location: 1.0)
+                                    ]
+                                    : [
+                                        .init(color: Color.white.opacity(fillAlpha), location: 0.0),
+                                        .init(color: Color(hex: "#D5DEE9").opacity(fillAlpha), location: 0.44),
+                                        .init(color: Color(hex: "#C2CEDE").opacity(fillAlpha), location: 0.52),
+                                        .init(color: Color(hex: "#EEF3F9").opacity(fillAlpha), location: 0.85),
+                                        .init(color: Color(hex: "#DDE6F2").opacity(fillAlpha), location: 1.0)
+                                    ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                         )
+                        // Sharp top metallic reflection band
                         shape.fill(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.16), Color.clear],
+                                colors: [Color.white.opacity(dark ? 0.26 : 0.72), Color.clear],
                                 startPoint: .top,
                                 endPoint: .center
                             )
                         )
                     } else if tpl == .frutigerAero && !hasCustomTint {
+                        // Translucent aqua gel body + crisp 2007 top-half curved glossy meniscus + emerald/cyan bottom caustic
                         shape.fill(
                             LinearGradient(
                                 colors: dark
-                                    ? [Color(hex: "#113752").opacity(fillAlpha), Color(hex: "#082032").opacity(fillAlpha)]
-                                    : [Color.white.opacity(fillAlpha), Color(hex: "#DFF4FF").opacity(fillAlpha)],
+                                    ? [Color(hex: "#144363").opacity(fillAlpha), Color(hex: "#082236").opacity(fillAlpha), Color(hex: "#0A363D").opacity(fillAlpha)]
+                                    : [Color.white.opacity(fillAlpha), Color(hex: "#DCF4FF").opacity(fillAlpha), Color(hex: "#C5F5E6").opacity(fillAlpha * 0.92)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
                         )
-                        // Iconic 2007 glossy dome specular highlight
-                        shape.fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(dark ? 0.18 : 0.68), Color.white.opacity(0.05), .clear],
-                                startPoint: .top,
-                                endPoint: .center
+                        AeroGlossMeniscusShape()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(dark ? 0.28 : 0.82), Color.white.opacity(dark ? 0.08 : 0.24)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
                             )
-                        )
-                    } else if tpl == .artDeco && !hasCustomTint && dark {
+                            .clipShape(shape)
+                    } else if tpl == .artDeco && !hasCustomTint {
                         shape.fill(
                             LinearGradient(
-                                colors: [Color(hex: "#0F2A25").opacity(fillAlpha), Color(hex: "#071614").opacity(fillAlpha)],
+                                colors: dark
+                                    ? [Color(hex: "#102E28").opacity(fillAlpha), Color(hex: "#071815").opacity(fillAlpha)]
+                                    : [Color(hex: "#FDF9EE").opacity(fillAlpha), Color(hex: "#F2E9D2").opacity(fillAlpha)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                         )
-                    } else if tpl == .hiFiStudio && !hasCustomTint && dark {
+                    } else if tpl == .hiFiStudio && !hasCustomTint {
+                        // Machined anodized brushed-metal surface with subtle studio top-catch light
                         shape.fill(
                             LinearGradient(
-                                colors: [Color(hex: "#202430").opacity(fillAlpha), Color(hex: "#14171F").opacity(fillAlpha)],
+                                stops: dark
+                                    ? [
+                                        .init(color: Color(hex: "#262B38").opacity(fillAlpha), location: 0.0),
+                                        .init(color: Color(hex: "#191C26").opacity(fillAlpha), location: 0.45),
+                                        .init(color: Color(hex: "#11141C").opacity(fillAlpha), location: 1.0)
+                                    ]
+                                    : [
+                                        .init(color: Color(hex: "#F4F5F7").opacity(fillAlpha), location: 0.0),
+                                        .init(color: Color(hex: "#E5E8EE").opacity(fillAlpha), location: 0.55),
+                                        .init(color: Color(hex: "#DCE0E8").opacity(fillAlpha), location: 1.0)
+                                    ],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
                         )
+                    } else if tpl == .retroCRT && !hasCustomTint {
+                        shape.fill(baseTint.opacity(fillAlpha))
+                        TactileScanlineOverlay(color: Color(hex: "#FFB000").opacity(dark ? 0.075 : 0.045), spacing: 3.0)
+                            .clipShape(shape)
+                    } else if tpl == .cyberpunk && !hasCustomTint {
+                        shape.fill(baseTint.opacity(fillAlpha))
+                        TactileScanlineOverlay(color: Color(hex: "#00F0FF").opacity(dark ? 0.055 : 0.03), spacing: 4.0)
+                            .clipShape(shape)
                     } else if fillAlpha > 0.005 {
                         shape.fill(baseTint.opacity(fillAlpha))
+                        if tpl == .liquidGlass && !hasCustomTint {
+                            // Subtle optical top meniscus gleam
+                            shape.fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(dark ? 0.14 : 0.52), Color.clear],
+                                    startPoint: .top,
+                                    endPoint: .center
+                                )
+                            )
+                        }
                     }
                 }
             }
@@ -2835,128 +2983,213 @@ private struct MeineSurfaceModifier: ViewModifier {
                 if tpl == .cyberpunk {
                     shape.strokeBorder(
                         LinearGradient(
-                            colors: [Color(hex: "#00F0FF").opacity(dark ? 0.56 : 0.42), Color(hex: "#38BDF8").opacity(0.24), Color(hex: "#00F0FF").opacity(0.42)],
+                            colors: [Color(hex: "#00F0FF").opacity(dark ? 0.62 : 0.45), Color(hex: "#38BDF8").opacity(0.24), Color(hex: "#00F0FF").opacity(0.46)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.0
+                        lineWidth: 1.05
                     )
-                    if role == .card || role == .floatingChrome {
+                    if role == .card || role == .scrollCard || role == .floatingChrome {
                         CyberCornerBrackets(
-                            color: Color(hex: "#00F0FF").opacity(dark ? 0.85 : 0.60),
-                            cut: role == .floatingChrome ? 10 : 12,
+                            color: Color(hex: "#00F0FF").opacity(dark ? 0.88 : 0.65),
+                            cut: effectiveCut,
                             legLength: role == .floatingChrome ? 7 : 9,
-                            lineWidth: 1.25
+                            lineWidth: 1.3
                         )
                     }
                 } else if tpl == .y3kChrome {
                     shape.strokeBorder(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(dark ? 0.62 : 0.40),
-                                Color(hex: "#67E8F9").opacity(dark ? 0.52 : 0.30),
-                                Color(hex: "#E879F9").opacity(dark ? 0.42 : 0.24),
-                                Color(hex: "#A5B4FC").opacity(dark ? 0.48 : 0.28),
-                                Color.white.opacity(dark ? 0.52 : 0.34)
+                                Color.white.opacity(dark ? 0.72 : 0.85),
+                                Color(hex: "#67E8F9").opacity(dark ? 0.56 : 0.34),
+                                Color(hex: "#E879F9").opacity(dark ? 0.44 : 0.26),
+                                Color(hex: "#A5B4FC").opacity(dark ? 0.52 : 0.30),
+                                Color.white.opacity(dark ? 0.58 : 0.72)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.25
+                        lineWidth: 1.35
                     )
                 } else if tpl == .frutigerAero {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(dark ? 0.55 : 0.90), Color(hex: "#38BDF8").opacity(0.55), Color(hex: "#10B981").opacity(0.35)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1.15
-                    )
+                    ZStack {
+                        shape.inset(by: 1.2)
+                            .strokeBorder(Color.white.opacity(dark ? 0.24 : 0.72), lineWidth: 0.85)
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(dark ? 0.65 : 0.95), Color(hex: "#38BDF8").opacity(0.62), Color(hex: "#10B981").opacity(0.42)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1.25
+                        )
+                    }
                 } else if tpl == .neoBrutal {
                     shape.strokeBorder(
                         dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518"),
-                        lineWidth: 2.0
+                        lineWidth: 2.2
                     )
                 } else if tpl == .artDeco {
                     shape.strokeBorder(
                         LinearGradient(
-                            colors: [Color(hex: "#F5D67B").opacity(0.70), Color(hex: "#A68022").opacity(0.38), Color(hex: "#D4AF37").opacity(0.60)],
+                            colors: [Color(hex: "#F5D67B").opacity(0.82), Color(hex: "#A68022").opacity(0.45), Color(hex: "#D4AF37").opacity(0.72)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.05
+                        lineWidth: 1.2
                     )
-                    if role == .card || role == .floatingChrome {
-                        DecoCornerOrnaments(color: Color(hex: "#F5D67B").opacity(0.65), step: role == .floatingChrome ? 6 : 9)
+                    if role == .card || role == .scrollCard || role == .floatingChrome {
+                        DecoDoubleFrameOverlay(color: Color(hex: "#F5D67B").opacity(dark ? 0.72 : 0.58), step: role == .floatingChrome ? 6 : 8)
                     }
                 } else if tpl == .retroCRT {
                     shape.strokeBorder(
-                        Color(hex: "#FFB000").opacity(dark ? 0.48 : 0.35),
-                        lineWidth: 1.05
+                        Color(hex: "#FFB000").opacity(dark ? 0.56 : 0.42),
+                        lineWidth: 1.15
                     )
                 } else if tpl == .cinemaOLED {
                     shape.strokeBorder(
                         LinearGradient(
-                            colors: [Color(hex: "#E5C478").opacity(dark ? 0.34 : 0.22), Color(hex: "#8F6F30").opacity(0.16), Color(hex: "#E5C478").opacity(dark ? 0.26 : 0.16)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.75
-                    )
-                } else if tpl == .hiFiStudio {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(dark ? 0.22 : 0.30), Color.black.opacity(dark ? 0.52 : 0.14)],
+                            colors: [Color(hex: "#E5C478").opacity(dark ? 0.42 : 0.24), Color.clear, Color(hex: "#E5C478").opacity(dark ? 0.16 : 0.12)],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 1.1
+                        lineWidth: 0.85
                     )
+                } else if tpl == .hiFiStudio {
+                    ZStack {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(dark ? 0.28 : 0.85), Color.black.opacity(dark ? 0.62 : 0.22)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1.25
+                        )
+                        if role == .card || role == .floatingChrome {
+                            HiFiCornerRivetsOverlay(color: dark ? Color.white.opacity(0.24) : Color.black.opacity(0.20))
+                        }
+                    }
                 } else if tpl == .minimalInk {
                     shape.strokeBorder(
-                        dark ? Color.white.opacity(0.16) : Color.black.opacity(0.14),
+                        dark ? Color.white.opacity(0.20) : Color.black.opacity(0.16),
                         lineWidth: 1.0
                     )
                 } else {
                     let edgeHighlight: Color = hasCustomTint
                         ? baseTint.opacity(0.22 + opacity * 0.42)
-                        : (dark ? Color.white.opacity(0.16 + opacity * 0.14) : Color.white.opacity(0.65))
+                        : (dark ? Color.white.opacity(0.22 + opacity * 0.16) : Color.white.opacity(0.76))
                     shape.strokeBorder(
                         LinearGradient(
                             colors: [edgeHighlight, border.opacity(0.40 + opacity * 0.28), edgeHighlight.opacity(0.35)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: hasCustomTint ? 0.9 : tpl.borderWidth
+                        lineWidth: hasCustomTint ? 0.95 : tpl.borderWidth
                     )
                 }
             }
             .shadow(
-                color: surfaceShadowColor(for: tpl, dark: dark),
-                radius: (tpl == .minimalInk || tpl == .cinemaOLED || tpl == .neoBrutal) ? 0 : 10,
-                x: tpl == .neoBrutal ? 3.5 : 0,
-                y: (tpl == .minimalInk || tpl == .cinemaOLED) ? 0 : (tpl == .neoBrutal ? 3.5 : 3)
+                color: shadowCol,
+                radius: shadowRadius,
+                x: tpl == .neoBrutal ? 4.0 : 0,
+                y: tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 3 : 0)
             )
     }
 
     private func surfaceShadowColor(for tpl: AppUIStyleTemplate, dark: Bool) -> Color {
         switch tpl {
         case .neoBrutal:
-            return dark ? Color(hex: "#FFF8E7").opacity(0.85) : Color(hex: "#141518")
+            return dark ? Color(hex: "#FFF8E7").opacity(0.88) : Color(hex: "#141518")
         case .cyberpunk:
-            return dark ? Color(hex: "#00F0FF").opacity(0.10) : .clear
+            return dark ? Color(hex: "#00F0FF").opacity(0.12) : .clear
         case .retroCRT:
-            return dark ? Color(hex: "#FFB000").opacity(0.12) : .clear
+            return dark ? Color(hex: "#FFB000").opacity(0.14) : .clear
         case .frutigerAero:
-            return Color(hex: "#0077B6").opacity(dark ? 0.18 : 0.10)
+            return Color(hex: "#0077B6").opacity(dark ? 0.18 : 0.12)
         case .y3kChrome:
-            return dark ? Color(hex: "#A5B4FC").opacity(0.12) : .clear
+            return dark ? Color(hex: "#A5B4FC").opacity(0.14) : .clear
         case .liquidGlass:
-            return Color.black.opacity(dark ? 0.22 : 0.05)
+            return Color.black.opacity(dark ? 0.22 : 0.06)
         default:
             return .clear
         }
+    }
+}
+
+/// Lightweight 120Hz media-frame modifier for Hero banners, Poster cards, Bento tiles, and Shorts clips
+/// so full-bleed artwork adopts the active paradigm's physical silhouette & tactile frame (never uniform stock RoundedRectangle).
+private struct MeineMediaFrameModifier: ViewModifier {
+    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.colorScheme) private var colorScheme
+    var cornerRadius: CGFloat? = nil
+
+    func body(content: Content) -> some View {
+        let tpl = app?.theme.uiTemplate ?? .liquidGlass
+        let dark = colorScheme == .dark
+        let shape = tpl.cardShape(cornerRadiusOverride: cornerRadius)
+        let brutalStroke = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518")
+
+        content
+            .clipShape(shape)
+            .overlay {
+                switch tpl {
+                case .cyberpunk:
+                    shape.strokeBorder(Color(hex: "#00F0FF").opacity(dark ? 0.56 : 0.42), lineWidth: 1.0)
+                case .y3kChrome:
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.65), Color(hex: "#67E8F9").opacity(0.45), Color(hex: "#E879F9").opacity(0.35), .white.opacity(0.55)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.2
+                    )
+                case .frutigerAero:
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.85), Color(hex: "#38BDF8").opacity(0.50)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1.15
+                    )
+                case .neoBrutal:
+                    shape.strokeBorder(brutalStroke, lineWidth: 2.2)
+                case .artDeco:
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color(hex: "#F5D67B").opacity(0.75), Color(hex: "#A68022").opacity(0.42)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.15
+                    )
+                case .retroCRT:
+                    shape.strokeBorder(Color(hex: "#FFB000").opacity(0.52), lineWidth: 1.1)
+                case .hiFiStudio:
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(dark ? 0.25 : 0.72), .black.opacity(dark ? 0.55 : 0.20)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1.1
+                    )
+                case .cinemaOLED:
+                    shape.strokeBorder(Color(hex: "#E5C478").opacity(dark ? 0.24 : 0.14), lineWidth: 0.75)
+                case .minimalInk:
+                    shape.strokeBorder(dark ? Color.white.opacity(0.18) : Color.black.opacity(0.14), lineWidth: 0.9)
+                case .liquidGlass:
+                    shape.strokeBorder(dark ? Color.white.opacity(0.16) : Color.white.opacity(0.60), lineWidth: 0.8)
+                }
+            }
+            .shadow(
+                color: tpl == .neoBrutal ? brutalStroke.opacity(dark ? 0.85 : 1.0) : .clear,
+                radius: 0,
+                x: tpl == .neoBrutal ? 3.5 : 0,
+                y: tpl == .neoBrutal ? 3.5 : 0
+            )
     }
 }
 
@@ -2969,15 +3202,10 @@ extension View {
         modifier(ScrollRevealModifier())
     }
 
-    /// Combines crisp entrance reveal with lightweight GPU scroll depth transition.
+    /// 120Hz-safe catalog cell presentation: zero offscreen scroll-transition opacity compositing stalls.
     @ViewBuilder
     func catalogReveal(index: Int, aboveFold: Int = 6) -> some View {
-        if index < aboveFold {
-            modifier(ProgressiveRevealModifier(index: index, active: true))
-                .modifier(ScrollRevealModifier())
-        } else {
-            modifier(ScrollRevealModifier())
-        }
+        self
     }
 
     func meineSurface(
@@ -2989,8 +3217,12 @@ extension View {
         modifier(MeineSurfaceModifier(role: role, cornerRadius: cornerRadius, border: border, minBackdropOpacity: minBackdropOpacity))
     }
 
+    func meineMediaFrame(cornerRadius: CGFloat? = nil) -> some View {
+        modifier(MeineMediaFrameModifier(cornerRadius: cornerRadius))
+    }
+
     func liquidGlassCard(cornerRadius: CGFloat = 22, border: Color = .primary.opacity(0.08)) -> some View {
-        modifier(MeineSurfaceModifier(role: .card, cornerRadius: cornerRadius, border: border))
+        modifier(MeineSurfaceModifier(role: .scrollCard, cornerRadius: cornerRadius, border: border))
     }
 
     func liquidGlassCapsule(border: Color = .primary.opacity(0.08), minBackdropOpacity: Double = 0.0) -> some View {
@@ -3015,7 +3247,9 @@ struct IconButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let tpl = app?.theme.uiTemplate ?? .liquidGlass
         let resolvedActive = activeColor ?? app?.theme.filledAccentColor ?? Color(hex: "#219EBC")
+        let weight: Font.Weight = (tpl == .neoBrutal || tpl == .cyberpunk) ? .bold : (tpl == .minimalInk ? .regular : .semibold)
         Button {
             if suppressNextTap {
                 suppressNextTap = false
@@ -3026,8 +3260,8 @@ struct IconButton: View {
         } label: {
             Image(systemName: systemName)
                 .symbolRenderingMode(isActive ? .palette : (hierarchical ? .hierarchical : .monochrome))
-                .foregroundStyle(isActive ? AnyShapeStyle(resolvedActive) : AnyShapeStyle(.primary))
-                .font(.title3.weight(.semibold))
+                .foregroundStyle(isActive ? AnyShapeStyle(resolvedActive) : AnyShapeStyle(app?.theme.inkColor ?? .primary))
+                .font(.system(.title3, design: tpl.labelFontDesign).weight(weight))
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
@@ -3078,7 +3312,7 @@ private struct TactileIconButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Contextual Drawer (Honors App UI Style Template & Clears Drag Indicator)
+// MARK: - Contextual Drawer (Honors App UI Style Template & Effective Canvas Polarity)
 
 struct GlassBackground: ViewModifier {
     func body(content: Content) -> some View {
@@ -3133,7 +3367,7 @@ struct DrawerChrome<C: View>: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(app.theme.warningColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                .background(app.theme.warningColor.opacity(0.14), in: app.theme.controlShape())
                 .padding(.horizontal, 16)
                 .padding(.bottom, 6)
             } else if let hud = app.hudMessage {
@@ -3154,87 +3388,157 @@ struct DrawerChrome<C: View>: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .preferredColorScheme(app.theme.uiTemplate.forcesDarkCanvas ? .dark : nil)
+        .preferredColorScheme(app.effectiveColorScheme)
     }
 }
 
-// MARK: - Cached Cover Artwork Pipeline (64MB Memory NSCache + Off-Main ImageIO Downsampling + Deterministic SHA-256 Disk Cache)
+// MARK: - Cached Cover Artwork Pipeline (96MB Memory NSCache + Actor-Free ThumbnailDiskCache + LIFO Cancellable Coordinator)
 
 private actor CoverImageCoordinator {
     static let shared = CoverImageCoordinator()
-    private var inFlight: [String: Task<UIImage?, Never>] = [:]
-    private var activeSlots: Int = 0
-    private let maxConcurrent: Int = 6
-    private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    private func acquireSlot() async {
+    private struct InFlightEntry {
+        var task: Task<UIImage?, Never>
+        var callers: Set<UUID>
+    }
+
+    private var inFlight: [String: InFlightEntry] = [:]
+    private var activeSlots: Int = 0
+    private let maxConcurrent: Int = 8
+    private var waiters: [(id: UUID, cont: CheckedContinuation<Bool, Never>)] = []
+    private var cancelledWaiters: Set<UUID> = []
+
+    private func acquireSlot() async -> Bool {
+        if Task.isCancelled { return false }
         if activeSlots < maxConcurrent {
             activeSlots += 1
-            return
+            return true
         }
-        await withCheckedContinuation { cont in
-            waiters.append(cont)
+        let waiterID = UUID()
+        let acquired = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                if self.cancelledWaiters.remove(waiterID) != nil || Task.isCancelled {
+                    cont.resume(returning: false)
+                    return
+                }
+                if self.activeSlots < self.maxConcurrent {
+                    self.activeSlots += 1
+                    cont.resume(returning: true)
+                    return
+                }
+                self.waiters.append((waiterID, cont))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+        cancelledWaiters.remove(waiterID)
+        return acquired
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let entry = waiters.remove(at: idx)
+            entry.cont.resume(returning: false)
+        } else {
+            cancelledWaiters.insert(id)
         }
     }
 
     private func releaseSlot() {
-        if !waiters.isEmpty {
-            let next = waiters.removeFirst()
-            next.resume()
-        } else {
-            activeSlots = max(0, activeSlots - 1)
+        while let next = waiters.popLast() {
+            next.cont.resume(returning: true)
+            return
         }
+        activeSlots = max(0, activeSlots - 1)
     }
 
-    func fetch(memKey: String, url: URL, maxPixelSize: Int) async -> UIImage? {
-        if let existing = inFlight[memKey] {
-            return await existing.value
+    private func retainTask(memKey: String, callerID: UUID, url: URL, bucket: Int) -> Task<UIImage?, Never> {
+        if var existing = inFlight[memKey] {
+            existing.callers.insert(callerID)
+            inFlight[memKey] = existing
+            return existing.task
         }
         let task = Task<UIImage?, Never> { [weak self] in
             guard let self else { return nil }
-            await self.acquireSlot()
+            let acquired = await self.acquireSlot()
+            guard acquired else { return nil }
             defer { Task { await self.releaseSlot() } }
             guard !Task.isCancelled else { return nil }
 
             if url.isFileURL {
+                let ready = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 8)
+                guard ready, !Task.isCancelled else { return nil }
                 let loaded: UIImage? = await Task.detached(priority: .userInitiated) {
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    guard let data = try? Data(contentsOf: url) else { return nil }
-                    return CoverImagePipeline.downsample(data: data, maxPixelSize: maxPixelSize)
+                    guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+                    return CoverImagePipeline.downsample(data: data, maxPixelSize: bucket)
                 }.value
                 if let loaded { CoverImagePipeline.storeMemory(loaded, for: memKey) }
                 return loaded
             }
 
-            let diskKey = "cover_\(StableHash.sha256Hex(of: url.absoluteString))"
-            if let diskData = await LRUDiskCache.shared.get(key: diskKey) {
-                let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-                    CoverImagePipeline.downsample(data: diskData, maxPixelSize: maxPixelSize)
-                }.value
-                if let decoded {
-                    CoverImagePipeline.storeMemory(decoded, for: memKey)
-                    return decoded
-                }
+            let urlString = url.absoluteString
+            // Fast concurrent, actor-free pre-downsampled thumbnail disk hit
+            let diskHit: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let thumbData = ThumbnailDiskCache.read(urlString: urlString, bucket: bucket) else { return nil }
+                return CoverImagePipeline.downsample(data: thumbData, maxPixelSize: bucket)
+            }.value
+            if let diskHit {
+                CoverImagePipeline.storeMemory(diskHit, for: memKey)
+                return diskHit
             }
 
             guard !Task.isCancelled else { return nil }
-            guard let (data, resp) = try? await URLSession.shared.data(from: url),
-                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
+            var req = URLRequest(url: url, timeoutInterval: 20)
+            req.cachePolicy = .returnCacheDataElseLoad
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+
+            guard let (data, resp) = try? await MeineNetwork.imageSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  !data.isEmpty,
+                  !Task.isCancelled else {
                 return nil
             }
+
             let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-                CoverImagePipeline.downsample(data: data, maxPixelSize: maxPixelSize)
+                CoverImagePipeline.downsample(data: data, maxPixelSize: bucket)
             }.value
             if let decoded {
-                try? await LRUDiskCache.shared.put(key: diskKey, data: data)
                 CoverImagePipeline.storeMemory(decoded, for: memKey)
+                Task.detached(priority: .utility) {
+                    if let jpg = decoded.jpegData(compressionQuality: 0.84) {
+                        ThumbnailDiskCache.write(jpg, urlString: urlString, bucket: bucket)
+                    }
+                }
             }
             return decoded
         }
-        inFlight[memKey] = task
-        let result = await task.value
-        inFlight.removeValue(forKey: memKey)
+        inFlight[memKey] = InFlightEntry(task: task, callers: [callerID])
+        return task
+    }
+
+    private func releaseTask(memKey: String, callerID: UUID, cancelled: Bool) {
+        guard var entry = inFlight[memKey], entry.callers.remove(callerID) != nil else { return }
+        if entry.callers.isEmpty {
+            if cancelled {
+                entry.task.cancel()
+            }
+            inFlight.removeValue(forKey: memKey)
+        } else {
+            inFlight[memKey] = entry
+        }
+    }
+
+    func fetch(memKey: String, url: URL, bucket: Int) async -> UIImage? {
+        let callerID = UUID()
+        let task = retainTask(memKey: memKey, callerID: callerID, url: url, bucket: bucket)
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { await self.releaseTask(memKey: memKey, callerID: callerID, cancelled: true) }
+        }
+        releaseTask(memKey: memKey, callerID: callerID, cancelled: false)
         return result
     }
 }
@@ -3242,10 +3546,15 @@ private actor CoverImageCoordinator {
 enum CoverImagePipeline {
     private static let memoryCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
-        cache.totalCostLimit = 64 * 1024 * 1024
-        cache.countLimit = 400
+        cache.totalCostLimit = 96 * 1024 * 1024
+        cache.countLimit = 600
         return cache
     }()
+
+    static func cacheKey(urlString: String, maxPixelSize: Int) -> (key: String, bucket: Int) {
+        let bucket = ThumbnailDiskCache.bucketSize(for: CGFloat(maxPixelSize))
+        return ("\(bucket):\(urlString)", bucket)
+    }
 
     static func memoryImage(for key: String) -> UIImage? {
         memoryCache.object(forKey: key as NSString)
@@ -3262,7 +3571,7 @@ enum CoverImagePipeline {
         if let src = CGImageSourceCreateWithData(cfData, sourceOpts as CFDictionary) {
             let thumbOpts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceShouldCacheImmediately: false,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
             ]
@@ -3276,12 +3585,37 @@ enum CoverImagePipeline {
     }
 
     static func load(urlString: String, maxPixelSize: Int = 512) async -> UIImage? {
-        let memKey = "\(maxPixelSize):\(urlString)"
+        let (memKey, bucket) = cacheKey(urlString: urlString, maxPixelSize: maxPixelSize)
         if let cached = memoryImage(for: memKey) {
             return cached
         }
         guard let url = MediaLocator.url(for: urlString) else { return nil }
-        return await CoverImageCoordinator.shared.fetch(memKey: memKey, url: url, maxPixelSize: maxPixelSize)
+        return await CoverImageCoordinator.shared.fetch(memKey: memKey, url: url, bucket: bucket)
+    }
+
+    /// Warms up upcoming cover artwork into memory and `ThumbnailDiskCache` without stalling visible rows.
+    static func prefetch(urls: [String], maxPixelSize: Int = 360) {
+        var seen = Set<String>()
+        var targets: [String] = []
+        targets.reserveCapacity(min(urls.count, 16))
+        for raw in urls where !raw.isEmpty {
+            let (memKey, _) = cacheKey(urlString: raw, maxPixelSize: maxPixelSize)
+            if memoryImage(for: memKey) == nil, seen.insert(memKey).inserted {
+                targets.append(raw)
+                if targets.count >= 16 { break }
+            }
+        }
+        guard !targets.isEmpty else { return }
+        let snapshot = targets
+        Task.detached(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                for raw in snapshot {
+                    group.addTask {
+                        _ = await CoverImagePipeline.load(urlString: raw, maxPixelSize: maxPixelSize)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3290,9 +3624,15 @@ struct CachedCoverImage: View {
     var fallbackSymbol: String = "photo"
     var maxPixelSize: Int = 512
     @State private var image: UIImage?
+    @State private var loadedKey: String?
 
     var body: some View {
-        let resolvedImage: UIImage? = image ?? urlString.flatMap { CoverImagePipeline.memoryImage(for: "\(maxPixelSize):\($0)") }
+        let memKey: String? = urlString.flatMap { raw in
+            raw.isEmpty ? nil : CoverImagePipeline.cacheKey(urlString: raw, maxPixelSize: maxPixelSize).key
+        }
+        let memoryHit: UIImage? = memKey.flatMap { CoverImagePipeline.memoryImage(for: $0) }
+        let resolvedImage: UIImage? = memoryHit ?? (loadedKey == memKey ? image : nil)
+
         Group {
             if let resolvedImage {
                 Color.clear
@@ -3302,7 +3642,6 @@ struct CachedCoverImage: View {
                             .scaledToFill()
                     }
                     .clipped()
-                    .transition(.opacity)
             } else if !fallbackSymbol.isEmpty {
                 Image(systemName: fallbackSymbol)
                     .font(.system(size: 26, weight: .light))
@@ -3312,24 +3651,26 @@ struct CachedCoverImage: View {
                 Color.clear
             }
         }
-        .animation(.easeOut(duration: 0.22), value: resolvedImage != nil)
-        .task(id: urlString) {
-            await load()
+        .task(id: memKey) {
+            await load(expectedKey: memKey)
         }
     }
 
-    private func load() async {
-        guard let urlString, !urlString.isEmpty else {
-            image = nil
+    private func load(expectedKey: String?) async {
+        guard let urlString, !urlString.isEmpty, let expectedKey else {
+            if image != nil || loadedKey != nil {
+                image = nil
+                loadedKey = nil
+            }
             return
         }
-        let memKey = "\(maxPixelSize):\(urlString)"
-        if let cached = CoverImagePipeline.memoryImage(for: memKey) {
-            image = cached
+        // Instant memory hit: skip redundant @State mutation so 120Hz scrolling stays zero-re-render.
+        if CoverImagePipeline.memoryImage(for: expectedKey) != nil {
             return
         }
         let loaded = await CoverImagePipeline.load(urlString: urlString, maxPixelSize: maxPixelSize)
         if !Task.isCancelled {
+            loadedKey = expectedKey
             image = loaded
         }
     }
@@ -3435,20 +3776,17 @@ struct HSBColorMatrixView: View {
 // MARK: - Biometric Authentication (Face ID / Touch ID)
 
 enum BiometricAuth {
-    static var symbolName: String {
+    private static let cachedCapability: (available: Bool, symbol: String) = {
         let ctx = LAContext()
         var error: NSError?
         guard ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
-            return "lock.shield"
+            return (false, "lock.shield")
         }
-        return ctx.biometryType == .faceID ? "faceid" : "touchid"
-    }
+        return (true, ctx.biometryType == .faceID ? "faceid" : "touchid")
+    }()
 
-    static var isAvailable: Bool {
-        let ctx = LAContext()
-        var error: NSError?
-        return ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
-    }
+    static var symbolName: String { cachedCapability.symbol }
+    static var isAvailable: Bool { cachedCapability.available }
 
     static func authenticate(reason: String) async -> Bool {
         let ctx = LAContext()
@@ -3730,19 +4068,25 @@ struct DocumentPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick, onFinish: { dismiss() }) }
 
+    @MainActor
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-        let onFinish: () -> Void
-        init(onPick: @escaping (URL) -> Void, onFinish: @escaping () -> Void) {
+        let onPick: @MainActor (URL) -> Void
+        let onFinish: @MainActor () -> Void
+        init(onPick: @escaping @MainActor (URL) -> Void, onFinish: @escaping @MainActor () -> Void) {
             self.onPick = onPick
             self.onFinish = onFinish
         }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            if let url = urls.first { onPick(url) }
-            onFinish()
+        nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            let first = urls.first
+            Task { @MainActor [weak self] in
+                if let url = first { self?.onPick(url) }
+                self?.onFinish()
+            }
         }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onFinish()
+        nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            Task { @MainActor [weak self] in
+                self?.onFinish()
+            }
         }
     }
 }
@@ -3763,19 +4107,24 @@ struct MultiDocumentPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick, onFinish: { dismiss() }) }
 
+    @MainActor
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: ([URL]) -> Void
-        let onFinish: () -> Void
-        init(onPick: @escaping ([URL]) -> Void, onFinish: @escaping () -> Void) {
+        let onPick: @MainActor ([URL]) -> Void
+        let onFinish: @MainActor () -> Void
+        init(onPick: @escaping @MainActor ([URL]) -> Void, onFinish: @escaping @MainActor () -> Void) {
             self.onPick = onPick
             self.onFinish = onFinish
         }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            if !urls.isEmpty { onPick(urls) }
-            onFinish()
+        nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            Task { @MainActor [weak self] in
+                if !urls.isEmpty { self?.onPick(urls) }
+                self?.onFinish()
+            }
         }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onFinish()
+        nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            Task { @MainActor [weak self] in
+                self?.onFinish()
+            }
         }
     }
 }
@@ -3794,89 +4143,151 @@ struct FolderPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick, onFinish: { dismiss() }) }
 
+    @MainActor
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-        let onFinish: () -> Void
-        init(onPick: @escaping (URL) -> Void, onFinish: @escaping () -> Void) {
+        let onPick: @MainActor (URL) -> Void
+        let onFinish: @MainActor () -> Void
+        init(onPick: @escaping @MainActor (URL) -> Void, onFinish: @escaping @MainActor () -> Void) {
             self.onPick = onPick
             self.onFinish = onFinish
         }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            if let url = urls.first { onPick(url) }
-            onFinish()
+        nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            let first = urls.first
+            Task { @MainActor [weak self] in
+                if let url = first { self?.onPick(url) }
+                self?.onFinish()
+            }
         }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onFinish()
+        nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            Task { @MainActor [weak self] in
+                self?.onFinish()
+            }
         }
     }
 }
 
-/// Imperative UIKit folder picker presenter immune to iOS 18/26 SwiftUI `.fileImporter`-inside-`.sheet` and `.background` deadlocks.
-/// Presents `UIDocumentPickerViewController(forOpeningContentTypes: [.folder])` directly on the topmost active `UIViewController`.
+struct PickedFolderResult: Sendable {
+    let url: URL
+    let accessed: Bool
+    let bookmarkData: Data?
+}
+
+/// Imperative UIKit folder picker presenter immune to iOS 18/26 SwiftUI `.fileImporter`-inside-`.sheet` deadlocks
+/// and FileProviderD security-scoped token revocation.
+/// Acquires `startAccessingSecurityScopedResource()` AND `bookmarkData` synchronously inside `didPickDocumentsAt`
+/// BEFORE returning control to UIKit.
 @MainActor
-final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate {
     static let shared = UIKitFolderPickerPresenter()
 
-    private var onPick: ((URL) -> Void)?
+    private var onPick: ((PickedFolderResult) -> Void)?
     private var onCancel: (() -> Void)?
     private var isPresenting = false
+    private var didDeliverResult = false
+    private weak var activePicker: UIDocumentPickerViewController?
 
     func presentFolderPicker(
-        onPick: @escaping (URL) -> Void,
+        onPick: @escaping (PickedFolderResult) -> Void,
         onCancel: @escaping () -> Void = {}
     ) {
-        guard !isPresenting else { return }
-        guard let host = Self.topViewController() else {
-            onCancel()
-            return
+        // Recover cleanly if a previous picker was dismissed externally without invoking delegate cancel.
+        if isPresenting {
+            if let existing = activePicker, existing.presentingViewController != nil, !existing.isBeingDismissed {
+                return
+            }
+            isPresenting = false
+            activePicker = nil
+            self.onPick = nil
+            self.onCancel = nil
         }
+
         isPresenting = true
+        didDeliverResult = false
         self.onPick = onPick
         self.onCancel = onCancel
 
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
-        picker.allowsMultipleSelection = false
-        picker.shouldShowFileExtensions = true
-        picker.delegate = self
-        picker.presentationController?.delegate = self
-        host.present(picker, animated: true)
-    }
+        // Ensure `Files › Trên iPhone của tôi › Meine` is populated and set as default browse directory
+        // so Files opens in Browse mode (folders selectable) rather than Recents (folders disabled).
+        let defaultDir = LocalFolderManager.ensureMeineDocumentsRoot()
 
-    private func finishWithURL(_ url: URL?) {
-        let pick = onPick
-        let cancel = onCancel
-        onPick = nil
-        onCancel = nil
-        isPresenting = false
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let host = await Self.waitForStableHostViewController()
+            guard let host else {
+                self.finish(result: nil)
+                return
+            }
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+            picker.allowsMultipleSelection = false
+            picker.shouldShowFileExtensions = true
+            picker.directoryURL = defaultDir
+            picker.delegate = self
+            self.activePicker = picker
 
-        // Give UIKit / DOCRemoteViewController a brief settle tick before dismissing any underlying SwiftUI sheet
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 140_000_000)
-            if let url {
-                pick?(url)
-            } else {
-                cancel?()
+            host.present(picker, animated: true) { [weak self, weak picker] in
+                guard let self else { return }
+                // If UIKit dropped the presentation (e.g., overlapping transition), release the lock immediately.
+                if picker?.presentingViewController == nil && !self.didDeliverResult {
+                    self.finish(result: nil)
+                }
             }
         }
     }
 
+    private func finish(result: PickedFolderResult?) {
+        guard !didDeliverResult else { return }
+        didDeliverResult = true
+        let pick = onPick
+        let cancel = onCancel
+        onPick = nil
+        onCancel = nil
+        activePicker = nil
+        isPresenting = false
+
+        if let result {
+            pick?(result)
+        } else {
+            cancel?()
+        }
+    }
+
     nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        let first = urls.first
+        guard let url = urls.first else {
+            Task { @MainActor [weak self] in
+                self?.finish(result: nil)
+            }
+            return
+        }
+        // CRITICAL (iOS 18/26 FileProviderD): start security-scoped access AND snapshot bookmark SYNCHRONOUSLY
+        // inside the delegate callback before UIKit tears down the remote document picker sandbox extension.
+        let accessed = url.startAccessingSecurityScopedResource()
+        let bookmark = (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+            ?? (try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+        let result = PickedFolderResult(url: url, accessed: accessed, bookmarkData: bookmark)
+
         Task { @MainActor [weak self] in
-            self?.finishWithURL(first)
+            self?.finish(result: result)
         }
     }
 
     nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         Task { @MainActor [weak self] in
-            self?.finishWithURL(nil)
+            self?.finish(result: nil)
         }
     }
 
-    nonisolated func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-        Task { @MainActor [weak self] in
-            self?.finishWithURL(nil)
+    private static func waitForStableHostViewController() async -> UIViewController? {
+        for _ in 0..<12 {
+            if let host = topViewController(), !host.isBeingDismissed, !host.isBeingPresented {
+                if let presented = host.presentedViewController, presented.isBeingDismissed {
+                    try? await Task.sleep(nanoseconds: 35_000_000)
+                    continue
+                }
+                return host
+            }
+            try? await Task.sleep(nanoseconds: 35_000_000)
         }
+        return topViewController()
     }
 
     private static func topViewController() -> UIViewController? {
@@ -3885,9 +4296,11 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAd
             .sorted { lhs, rhs in
                 (lhs.activationState == .foregroundActive ? 0 : 1) < (rhs.activationState == .foregroundActive ? 0 : 1)
             }
-        let keyWindow = scenes
+        let normalWindows = scenes
             .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
+            .filter { $0.windowLevel == .normal && !$0.isHidden }
+        let keyWindow = normalWindows.first(where: \.isKeyWindow)
+            ?? normalWindows.first
             ?? scenes.first?.windows.first
         guard var top = keyWindow?.rootViewController else { return nil }
         while let presented = top.presentedViewController, !presented.isBeingDismissed {
@@ -3927,12 +4340,16 @@ extension Color {
         self.init(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
+    /// True WCAG 2.1 contrast ratio picker comparing dark charcoal (`#14161B`) vs pure white (`#FFFFFF`).
+    /// Fixes mid-luminance accents like gold (`#E5A93C`, L≈0.453) that previously received unreadable white ink.
     static func contrastingInk(forHex hex: String?) -> Color {
         guard let hex, !hex.isEmpty else { return .white }
         let rgb = HexColor.parse(hex)
         let lum = RelativeLuminance.value(r: rgb.r, g: rgb.g, b: rgb.b)
-        return RelativeLuminance.ink(luminance: lum) == .dark
-            ? Color(red: 0x1E / 255.0, green: 0x1E / 255.0, blue: 0x1E / 255.0)
+        let contrastWithDark = (lum + 0.05) / 0.0585
+        let contrastWithWhite = 1.05 / (lum + 0.05)
+        return contrastWithDark >= contrastWithWhite
+            ? Color(red: 0x14 / 255.0, green: 0x16 / 255.0, blue: 0x1B / 255.0)
             : .white
     }
 

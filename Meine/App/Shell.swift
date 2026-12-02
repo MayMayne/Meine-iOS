@@ -47,7 +47,7 @@ struct MeineApp: App {
         WindowGroup {
             RootTabView()
                 .environment(app)
-                .preferredColorScheme(app.theme.ink == .light ? .dark : .light)
+                .preferredColorScheme(app.effectiveColorScheme)
                 .tint(app.theme.filledAccentColor)
                 .onAppear { app.loadPersisted() }
                 .onOpenURL { url in
@@ -57,12 +57,11 @@ struct MeineApp: App {
     }
 }
 
-// MARK: - Root 4-Tab Native iOS Shell (Single Hoisted Canvas + Unified Paradigm-Morphing Floating TabBar)
+// MARK: - Root 4-Tab Native iOS Shell (Single Hoisted Canvas + Leaf-Isolated Transient Overlays)
 
 struct RootTabView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tab = 0
     @State private var lastClipboardChangeCount = -1
     @State private var clipboardTask: Task<Void, Never>?
@@ -84,23 +83,18 @@ struct RootTabView: View {
             }
             .background(Color.clear)
         }
-        .preferredColorScheme(app.theme.uiTemplate.forcesDarkCanvas ? .dark : nil)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !app.isInMediaPlayer && !app.presentMiniPlayer {
-                VStack(spacing: 6) {
-                    NowPlayingMiniBarSlot()
-                    MeineFloatingTabBar(selection: $tab)
-                }
-                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-            }
+            BottomChromeOverlay(selection: $tab)
         }
-        .overlay(alignment: .top) { topBanners }
-        .task(id: app.audioEngine.playing && !app.isAudioPlayerVisible) {
-            guard app.audioEngine.playing && !app.isAudioPlayerVisible else { return }
-            while !Task.isCancelled && app.audioEngine.playing && !app.isAudioPlayerVisible {
-                app.tickBackgroundAudio(now: Date())
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
+        .overlay(alignment: .top) {
+            TopBannersOverlay()
+        }
+        .background {
+            BackgroundAudioTickerHost()
+            ClipboardAlertHost()
+        }
+        .onChange(of: tab) { _, next in
+            app.activeRootTab = next
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { detectClipboard() }
@@ -114,83 +108,6 @@ struct RootTabView: View {
                 }
             }
         }
-        .alert("Nạp nguồn từ Clipboard?", isPresented: clipboardPresented) {
-            Button("Nạp ngay") {
-                if let pending = app.pendingClipboard { app.importManifest(pending) }
-                app.pendingClipboard = nil
-            }
-            Button("Bỏ qua", role: .cancel) { app.pendingClipboard = nil }
-        } message: {
-            Text(app.pendingClipboard?.name ?? "")
-        }
-    }
-
-    private var clipboardPresented: Binding<Bool> {
-        Binding(get: { app.pendingClipboard != nil }, set: { if !$0 { app.pendingClipboard = nil } })
-    }
-
-    @ViewBuilder
-    private var topBanners: some View {
-        let slide: AnyTransition = reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
-        VStack(spacing: 8) {
-            if let errorText = app.persistentErrorBanner {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(app.theme.warningColor)
-                    Text(errorText)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(app.theme.inkColor)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 4)
-                    Button {
-                        app.persistentErrorBanner = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(app.theme.secondaryInkColor)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Đóng thông báo lỗi")
-                }
-                .padding(.leading, 16)
-                .padding(.trailing, 6)
-                .padding(.vertical, 8)
-                .liquidGlassCard(cornerRadius: 20, border: app.theme.warningColor.opacity(0.55))
-                .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
-                .padding(.horizontal, 16)
-                .transition(slide)
-            }
-
-            if let status = app.activeBackgroundStatus {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.mini)
-                    Text(status)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
-                .allowsHitTesting(false)
-                .transition(slide)
-            }
-
-            if let message = app.hudMessage {
-                Text(message)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(app.theme.inkColor)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 11)
-                    .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
-                    .shadow(color: .black.opacity(0.08), radius: 14, y: 6)
-                    .padding(.horizontal, 28)
-                    .allowsHitTesting(false)
-                    .transition(slide)
-            }
-        }
-        .padding(.top, 8)
     }
 
     private func detectClipboard() {
@@ -218,7 +135,129 @@ struct RootTabView: View {
     }
 }
 
-// MARK: - Paradigm-Morphing Floating TabBar (10 Distinct Iconic Styles)
+private struct BottomChromeOverlay: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding var selection: Int
+
+    var body: some View {
+        if !app.isInMediaPlayer && !app.presentMiniPlayer {
+            VStack(spacing: 6) {
+                NowPlayingMiniBarSlot()
+                MeineFloatingTabBar(selection: $selection)
+            }
+            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+private struct BackgroundAudioTickerHost: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .task(id: app.audioEngine.playing && !app.isAudioPlayerVisible) {
+                guard app.audioEngine.playing && !app.isAudioPlayerVisible else { return }
+                while !Task.isCancelled && app.audioEngine.playing && !app.isAudioPlayerVisible {
+                    app.tickBackgroundAudio(now: Date())
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+    }
+}
+
+private struct ClipboardAlertHost: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let presented = Binding<Bool>(
+            get: { app.pendingClipboard != nil },
+            set: { if !$0 { app.pendingClipboard = nil } }
+        )
+        Color.clear
+            .frame(width: 0, height: 0)
+            .alert("Nạp nguồn từ Clipboard?", isPresented: presented) {
+                Button("Nạp ngay") {
+                    if let pending = app.pendingClipboard { app.importManifest(pending) }
+                    app.pendingClipboard = nil
+                }
+                Button("Bỏ qua", role: .cancel) { app.pendingClipboard = nil }
+            } message: {
+                Text(app.pendingClipboard?.name ?? "")
+            }
+    }
+}
+
+private struct TopBannersOverlay: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let slide: AnyTransition = reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
+        VStack(spacing: 8) {
+            if let errorText = app.persistentErrorBanner {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(app.theme.warningColor)
+                    Text(errorText)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    Button {
+                        app.persistentErrorBanner = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Đóng thông báo lỗi")
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 6)
+                .padding(.vertical, 8)
+                .meineSurface(.card, cornerRadius: 20, border: app.theme.warningColor.opacity(0.55), minBackdropOpacity: 0.78)
+                .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+                .padding(.horizontal, 16)
+                .transition(slide)
+            }
+
+            if let status = app.activeBackgroundStatus {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text(status)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .meineSurface(.capsule, cornerRadius: 22, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.75)
+                .allowsHitTesting(false)
+                .transition(slide)
+            }
+
+            if let message = app.hudMessage {
+                Text(message)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .meineSurface(.card, cornerRadius: 20, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.78)
+                    .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+                    .padding(.horizontal, 28)
+                    .allowsHitTesting(false)
+                    .transition(slide)
+            }
+        }
+        .padding(.top, 8)
+    }
+}
+
+// MARK: - Paradigm-Morphing Floating TabBar (10 Distinct Iconic Styles, Adaptive Dark/Light Polarity)
 
 private struct MeineFloatingTabBar: View {
     @Environment(AppModel.self) private var app
@@ -239,6 +278,9 @@ private struct MeineFloatingTabBar: View {
         let dark = colorScheme == .dark
         let accent = app.theme.filledAccentColor
         let activeShape = tpl.pillShape()
+        let inactiveInk: Color = dark ? Color.white.opacity(0.66) : Color(hex: "#1C1E26").opacity(0.62)
+        let brutalStroke: Color = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141414")
+        let crtAmber: Color = dark ? Color(hex: "#FFB000") : Color(hex: "#995A00")
 
         HStack(spacing: 4) {
             ForEach(items, id: \.tag) { item in
@@ -252,19 +294,21 @@ private struct MeineFloatingTabBar: View {
                     VStack(spacing: 3) {
                         let activeInk: Color = {
                             switch tpl {
-                            case .y3kChrome where dark: return Color(hex: "#090D16")
+                            case .y3kChrome: return dark ? Color(hex: "#090D16") : .white
                             case .frutigerAero: return .white
                             case .neoBrutal: return Color(hex: "#141414")
-                            case .retroCRT: return Color(hex: "#FFB000")
+                            case .retroCRT: return crtAmber
+                            case .cyberpunk: return dark ? Color(hex: "#00F0FF") : Color(hex: "#00738A")
+                            case .minimalInk: return dark ? .white : Color(hex: "#121317")
                             default: return accent
                             }
                         }()
                         Image(systemName: isSelected ? item.activeSymbol : item.symbol)
                             .font(.callout.weight(isSelected ? .bold : .medium))
-                            .foregroundStyle(isSelected ? activeInk : app.theme.secondaryInkColor)
+                            .foregroundStyle(isSelected ? activeInk : inactiveInk)
                         Text(item.title)
                             .font(.system(.caption2, design: tpl.labelFontDesign).weight(isSelected ? .bold : .medium))
-                            .foregroundStyle(isSelected ? activeInk : app.theme.secondaryInkColor)
+                            .foregroundStyle(isSelected ? activeInk : inactiveInk)
                             .lineLimit(1)
                             .minimumScaleFactor(0.80)
 
@@ -275,11 +319,11 @@ private struct MeineFloatingTabBar: View {
                                 .shadow(color: isSelected ? accent.opacity(0.85) : .clear, radius: 3)
                         } else if tpl == .cyberpunk || tpl == .minimalInk || tpl == .retroCRT {
                             Rectangle()
-                                .fill(isSelected ? (tpl == .minimalInk ? app.theme.inkColor : accent) : Color.clear)
+                                .fill(isSelected ? activeInk : Color.clear)
                                 .frame(width: 18, height: 2)
                         } else if tpl == .artDeco {
                             Rectangle()
-                                .fill(isSelected ? accent : Color.clear)
+                                .fill(isSelected ? Color(hex: "#D4AF37") : Color.clear)
                                 .frame(width: 5, height: 5)
                                 .rotationEffect(.degrees(45))
                         }
@@ -289,46 +333,58 @@ private struct MeineFloatingTabBar: View {
                         if isSelected {
                             Group {
                                 switch tpl {
-                                case .y3kChrome where dark:
-                                    activeShape.fill(
-                                        LinearGradient(
-                                            colors: [.white, Color(hex: "#CBD5E1")],
-                                            startPoint: .top,
-                                            endPoint: .bottom
+                                case .y3kChrome:
+                                    if dark {
+                                        activeShape.fill(
+                                            LinearGradient(
+                                                colors: [.white, Color(hex: "#CBD5E1")],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
                                         )
-                                    )
+                                    } else {
+                                        activeShape.fill(
+                                            LinearGradient(
+                                                colors: [Color(hex: "#253147"), Color(hex: "#121927")],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                        )
+                                        .overlay(activeShape.strokeBorder(Color.white.opacity(0.42), lineWidth: 0.8))
+                                    }
                                 case .cyberpunk:
-                                    activeShape.fill(Color(hex: "#00F0FF").opacity(0.14))
-                                        .overlay(activeShape.strokeBorder(Color(hex: "#00F0FF").opacity(0.45), lineWidth: 0.85))
+                                    activeShape.fill(Color(hex: "#00F0FF").opacity(dark ? 0.16 : 0.14))
+                                        .overlay(activeShape.strokeBorder(Color(hex: "#00F0FF").opacity(dark ? 0.55 : 0.65), lineWidth: 1.0))
                                 case .liquidGlass:
-                                    activeShape.fill(accent.opacity(dark ? 0.18 : 0.12))
+                                    activeShape.fill(accent.opacity(dark ? 0.22 : 0.14))
                                 case .cinemaOLED:
-                                    activeShape.fill(Color(hex: "#E5C478").opacity(0.12))
+                                    activeShape.fill(Color(hex: "#E5C478").opacity(dark ? 0.16 : 0.14))
                                 case .hiFiStudio:
-                                    activeShape.fill(Color.white.opacity(dark ? 0.08 : 0.06))
+                                    activeShape.fill(dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
+                                        .overlay(activeShape.strokeBorder(dark ? Color.white.opacity(0.18) : Color.black.opacity(0.14), lineWidth: 0.75))
                                 case .frutigerAero:
                                     activeShape.fill(
                                         LinearGradient(
-                                            colors: [Color(hex: "#0077B6"), Color(hex: "#004E89")],
+                                            colors: [Color(hex: "#0096C7"), Color(hex: "#004E89")],
                                             startPoint: .top,
                                             endPoint: .bottom
                                         )
                                     )
                                     .overlay(
-                                        activeShape.strokeBorder(Color.white.opacity(0.55), lineWidth: 0.9)
+                                        activeShape.strokeBorder(Color.white.opacity(0.65), lineWidth: 1.0)
                                     )
                                 case .neoBrutal:
                                     activeShape.fill(Color(hex: "#FFE500"))
-                                        .overlay(activeShape.strokeBorder(Color(hex: "#141414"), lineWidth: 2))
-                                        .shadow(color: Color(hex: "#141414"), radius: 0, x: 2, y: 2)
+                                        .overlay(activeShape.strokeBorder(brutalStroke, lineWidth: 2))
+                                        .shadow(color: brutalStroke, radius: 0, x: 2, y: 2)
                                 case .artDeco:
-                                    activeShape.fill(Color(hex: "#D4AF37").opacity(0.14))
-                                        .overlay(activeShape.strokeBorder(Color(hex: "#D4AF37").opacity(0.65), lineWidth: 1.0))
+                                    activeShape.fill(Color(hex: "#D4AF37").opacity(dark ? 0.18 : 0.14))
+                                        .overlay(activeShape.strokeBorder(Color(hex: "#D4AF37").opacity(0.70), lineWidth: 1.0))
                                 case .retroCRT:
-                                    activeShape.fill(Color(hex: "#FFB000").opacity(0.16))
-                                        .overlay(activeShape.strokeBorder(Color(hex: "#FFB000").opacity(0.60), lineWidth: 1.0))
-                                default:
-                                    Color.clear
+                                    activeShape.fill(crtAmber.opacity(dark ? 0.18 : 0.12))
+                                        .overlay(activeShape.strokeBorder(crtAmber.opacity(0.65), lineWidth: 1.0))
+                                case .minimalInk:
+                                    activeShape.fill(dark ? Color.white.opacity(0.12) : Color.black.opacity(0.07))
                                 }
                             }
                             .matchedGeometryEffect(id: "meine.tab.indicator", in: tabNS)
@@ -343,7 +399,7 @@ private struct MeineFloatingTabBar: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.78)
+        .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.80)
         .padding(.horizontal, 14)
         .padding(.bottom, 6)
     }
@@ -358,7 +414,7 @@ private struct MiniBarProgressLine: View {
         let progress = min(1.0, max(0.0, app.audioEngine.effectiveAudioSeconds / max(app.audioEngine.duration, 1.0)))
         GeometryReader { g in
             ZStack(alignment: .leading) {
-                Rectangle().fill(app.theme.inkColor.opacity(0.10))
+                Rectangle().fill(Color.primary.opacity(0.12))
                 Rectangle()
                     .fill(app.theme.filledAccentColor)
                     .frame(width: max(0, g.size.width * progress))
@@ -375,7 +431,7 @@ struct NowPlayingMiniBarSlot: View {
     var body: some View {
         if !app.isInMediaPlayer, !app.presentMiniPlayer,
            let track = app.activeAudioItem,
-           (app.audioEngine.playing || app.audioEngine.seconds > 0) {
+           (app.audioEngine.playing || app.audioEngine.hasActiveSession) {
             let sid = app.activeAudioSourceID
             let offlineCover = sid.flatMap { app.downloads.localCoverURL(sourceID: $0, itemID: track.id)?.absoluteString }
             let coverURL = offlineCover ?? track.coverURL
@@ -408,7 +464,7 @@ struct NowPlayingMiniBarSlot: View {
                                         .frame(width: 42, height: 42)
                                         .clipShape(coverShape)
                                 } else if coverURL != nil {
-                                    CachedCoverImage(urlString: coverURL, fallbackSymbol: "music.note", maxPixelSize: 160)
+                                    CachedCoverImage(urlString: coverURL, fallbackSymbol: "music.note", maxPixelSize: 144)
                                         .frame(width: 42, height: 42)
                                         .clipShape(coverShape)
                                 } else {
@@ -434,11 +490,11 @@ struct NowPlayingMiniBarSlot: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(track.title)
                                     .font(.system(.footnote, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
-                                    .foregroundStyle(app.theme.inkColor)
+                                    .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 Text(app.audioEngine.isBuffering ? "Đang tải…" : (track.artist ?? track.subtitle))
                                     .font(.caption2)
-                                    .foregroundStyle(app.theme.secondaryInkColor)
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 4)
@@ -469,7 +525,7 @@ struct NowPlayingMiniBarSlot: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 3)
             }
-            .meineSurface(.card, cornerRadius: 20, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.72)
+            .meineSurface(.card, cornerRadius: 20, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.76)
             .padding(.horizontal, 14)
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
@@ -528,24 +584,8 @@ struct HomeView: View {
         return max(2, base)
     }
 
-    private var activeSourceDesign: SourceDesignTheme? {
-        app.isMergedHome ? nil : app.selectedHomeSource?.design
-    }
-
-    private var activeSourceColorScheme: ColorScheme? {
-        if let scheme = activeSourceDesign?.colorScheme {
-            if scheme == "dark" { return .dark }
-            if scheme == "light" { return .light }
-        }
-        if let bgHex = activeSourceDesign?.backgroundHex, !bgHex.isEmpty {
-            let rgb = HexColor.parse(bgHex)
-            let lum = RelativeLuminance.value(r: rgb.r, g: rgb.g, b: rgb.b)
-            return RelativeLuminance.ink(luminance: lum) == .light ? .dark : .light
-        }
-        return app.theme.uiTemplate.forcesDarkCanvas ? .dark : nil
-    }
-
     var body: some View {
+        let resolvedScheme = app.effectiveColorScheme
         NavigationStack(path: $homePath) {
             GeometryReader { geo in
                 let viewportWidth = geo.size.width
@@ -555,7 +595,6 @@ struct HomeView: View {
                     LazyVStack(alignment: .leading, spacing: 18) {
                         if app.visibleSources.count > 1 || app.isMergedHome {
                             sourceSwitcherStrip
-                                .progressiveReveal(index: 0)
                         }
 
                         if searchExpanded {
@@ -582,19 +621,24 @@ struct HomeView: View {
                     .padding(.top, 6)
                     .padding(.bottom, 24)
                 }
-            }
-            .background {
-                if let bgHex = activeSourceDesign?.backgroundHex, !bgHex.isEmpty {
-                    Color(hex: bgHex).ignoresSafeArea()
-                } else {
-                    Color.clear
+                .onScrollPhaseChange { _, phase in
+                    ScrollMotionGate.shared.isScrolling = phase.isScrolling
+                }
+                .onDisappear {
+                    ScrollMotionGate.shared.isScrolling = false
                 }
             }
-            .preferredColorScheme(activeSourceColorScheme)
+            .background(Color.clear)
+            .environment(\.colorScheme, resolvedScheme)
+            .toolbarColorScheme(resolvedScheme, for: .navigationBar)
             .navigationTitle(navTitleText)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !app.isMergedHome, let activeSource = app.selectedHomeSource {
+                        let accent = activeSource.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+                        sourceOptionsMenu(source: activeSource, accent: accent, compactToolbar: true)
+                    }
                     IconButton(
                         systemName: searchExpanded ? "xmark" : "magnifyingglass",
                         tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm kiếm",
@@ -642,8 +686,11 @@ struct HomeView: View {
             }
             .task { await app.refreshSourceETags() }
             .task(id: app.selectedHomeSource?.id) {
-                if let active = app.selectedHomeSource, active.catalog.contains(where: { $0.kind == .music }) {
-                    app.harvestMetadataForSource(active.id)
+                if let active = app.selectedHomeSource {
+                    app.prefetchLeadingCovers(for: active, limit: 12)
+                    if active.catalog.contains(where: { $0.kind == .music }) {
+                        app.harvestMetadataForSource(active.id)
+                    }
                 }
             }
             .onChange(of: homeWallpaperItem) { _, picked in
@@ -689,7 +736,13 @@ struct HomeView: View {
     // MARK: - Independent Source Switcher vs User-Opted Merged Mode
 
     private var sourceSwitcherStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let pillShape = app.theme.pillShape()
+        let dark = app.effectiveCanvasIsDark
+        let unselectedFill: Color = dark ? Color.white.opacity(0.11) : Color.black.opacity(0.065)
+        let unselectedBorder: Color = dark ? Color.white.opacity(0.20) : Color.black.opacity(0.12)
+        let unselectedInk: Color = dark ? Color.white.opacity(0.90) : Color(hex: "#1C1E26")
+
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(app.visibleSources, id: \.id) { src in
                     let isSelected = !app.isMergedHome && app.selectedHomeSource?.id == src.id
@@ -705,6 +758,7 @@ struct HomeView: View {
                             activeFilterTags.removeAll()
                         }
                         app.persistSoon()
+                        app.prefetchLeadingCovers(for: src, limit: 12)
                         if src.catalog.contains(where: { $0.kind == .music }) {
                             app.harvestMetadataForSource(src.id)
                         }
@@ -714,22 +768,22 @@ struct HomeView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(isSelected ? selectedInk : accent)
                             Text(src.name)
-                                .font(.caption.weight(isSelected ? .semibold : .medium))
+                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(isSelected ? .bold : .medium))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(isSelected ? selectedInk : app.theme.chipUnselectedInk)
+                        .foregroundStyle(isSelected ? selectedInk : unselectedInk)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .frame(minHeight: 44)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 42)
                         .background {
                             if isSelected {
-                                Capsule()
+                                pillShape
                                     .fill(accent)
                                     .matchedGeometryEffect(id: "homeSourcePill", in: homePillNS)
                             } else {
-                                Capsule()
-                                    .fill(app.theme.chipUnselectedFill)
-                                    .overlay(Capsule().strokeBorder(app.theme.chipBorderColor, lineWidth: 0.65))
+                                pillShape
+                                    .fill(unselectedFill)
+                                    .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
                             }
                         }
                     }
@@ -751,21 +805,21 @@ struct HomeView: View {
                             Image(systemName: "square.stack.3d.up.fill")
                                 .font(.caption.weight(.semibold))
                             Text("Gộp")
-                                .font(.caption.weight(on ? .semibold : .medium))
+                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(on ? .bold : .medium))
                         }
                         .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .frame(minHeight: 44)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 42)
                         .background {
                             if on {
-                                Capsule()
+                                pillShape
                                     .fill(app.theme.filledAccentColor)
                                     .matchedGeometryEffect(id: "homeSourcePill", in: homePillNS)
                             } else {
-                                Capsule()
-                                    .fill(app.theme.chipUnselectedFill)
-                                    .overlay(Capsule().strokeBorder(app.theme.chipBorderColor, lineWidth: 0.65))
+                                pillShape
+                                    .fill(unselectedFill)
+                                    .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
                             }
                         }
                     }
@@ -780,186 +834,164 @@ struct HomeView: View {
 
     // MARK: - Isolated Per-Source Space (100% Creative Source-Owner Layouts, Zero Duplication)
 
-    private func sduiTreeContainsContinueRail(_ node: SDUINode) -> Bool {
-        switch node {
-        case .continueRail:
-            return true
-        case .vStack(let children, _), .hStack(let children, _), .zStack(let children), .glassCard(let children, _), .grid(_, let children):
-            return children.contains(where: sduiTreeContainsContinueRail)
-        case .scroll(_, let child):
-            return sduiTreeContainsContinueRail(child)
-        case .sourceTabs(let tabs):
-            return tabs.contains { $0.children.contains(where: sduiTreeContainsContinueRail) }
-        default:
-            return false
-        }
-    }
-
     @ViewBuilder
     private func isolatedSourceBody(_ source: SourceManifest, viewportWidth: CGFloat) -> some View {
-        let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        let accent = source.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
         let preferredLayout = source.design?.defaultLayout ?? "auto"
         let headerStyle = source.design?.headerStyle ?? "floating"
         let allWorks = app.groupedWorks(for: source)
-        let musicItems = source.catalog.filter { $0.kind == .music }
-        let shortsItems = source.catalog.filter { $0.kind == .shorts }
+        let metrics = app.homeMetrics(for: source)
+        let musicItems = metrics.musicItems
         let isMusicFocused = !musicItems.isEmpty && Double(musicItems.count) / Double(max(source.catalog.count, 1)) >= 0.6
         let usesSDUI = source.home != nil && (preferredLayout == "auto" || preferredLayout == "sdui")
         let hasHeroBanner = (source.design?.heroBannerURL?.isEmpty == false) && headerStyle == "heroBanner"
-        let sduiHasContinue = usesSDUI && source.home.map(sduiTreeContainsContinueRail) == true
-        let recents = sduiHasContinue ? [] : recentItems(in: [source.id])
-        let isHydrating = app.hydratingSourceIDs.contains(source.id.rawValue)
+        // Suppress redundant outer hero banner whenever SDUI already renders its own spotlightHero / hero / bannerCard.
+        let showExternalHeroBanner = hasHeroBanner && !(usesSDUI && metrics.sduiHasHero)
+        let showExternalContinue = !(usesSDUI && metrics.sduiHasContinueRail)
+        let heroBannerURL = showExternalHeroBanner ? source.design?.heroBannerURL : nil
+        let workByItemID = app.workByItemID(for: source)
+        let foldedFilterTags = Set(activeFilterTags.map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) })
+        let shortsItems: [CatalogItem] = metrics.shortsItems.filter { item in
+            if let w = workByItemID[item.id], metrics.featuredWorkIDs.contains(w.id) { return false }
+            if let heroBannerURL, !heroBannerURL.isEmpty, item.coverURL == heroBannerURL { return false }
+            if !foldedFilterTags.isEmpty {
+                let itemTags = Set((item.tags + item.genres).map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) })
+                if foldedFilterTags.isDisjoint(with: itemTags) { return false }
+            }
+            return true
+        }
+        let showExternalShorts = !shortsItems.isEmpty && !(usesSDUI && metrics.sduiHasShorts) && (selectedCategory == "Tất cả" || selectedCategory == "Shorts")
 
         VStack(alignment: .leading, spacing: 18) {
-            if hasHeroBanner, let bannerURL = source.design?.heroBannerURL {
-                sourceHeroBanner(source: source, urlString: bannerURL, accent: accent)
-                    .progressiveReveal(index: 0)
+            if showExternalHeroBanner, let bannerURL = source.design?.heroBannerURL {
+                sourceHeroBanner(source: source, urlString: bannerURL, workCount: allWorks.count, accent: accent)
             }
 
-            if !recents.isEmpty {
-                continueRibbon(items: recents, accent: accent)
-                    .progressiveReveal(index: 0)
+            if showExternalContinue {
+                ContinueRibbonSection(allowedIDs: [source.id], accent: accent)
             }
 
-            // Dedicated vertical Shorts strip whenever the source offers Shorts (only outside SDUI or if SDUI has no shorts shelf)
-            if !shortsItems.isEmpty && (selectedCategory == "Tất cả" || selectedCategory == "Shorts") {
+            if showExternalShorts {
                 shortsPosterStrip(source: source, items: shortsItems, accent: accent)
-                    .progressiveReveal(index: 1)
             }
 
-            if isHydrating && source.catalog.isEmpty {
-                HStack(spacing: 12) {
-                    ProgressView()
-                        .tint(accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Đang tải danh mục nguồn…")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.inkColor)
-                        Text("Các mục sẽ tự hiện ngay khi đồng bộ xong")
-                            .font(.caption)
-                            .foregroundStyle(app.theme.secondaryInkColor)
-                    }
-                    Spacer()
-                }
-                .padding(16)
-                .liquidGlassCard(cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-            } else if let home = source.home, usesSDUI {
-                if !hasHeroBanner {
-                    HStack(spacing: 8) {
-                        if let tagline = source.design?.tagline, !tagline.isEmpty {
-                            Text(tagline)
-                                .font(.caption)
-                                .foregroundStyle(app.theme.secondaryInkColor)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        sourceOptionsMenu(source: source, accent: accent)
-                    }
-                }
+            SourceHydratingBanner(sourceID: source.id.rawValue, isCatalogEmpty: source.catalog.isEmpty, accent: accent)
 
-                SDUIView(
-                    node: home,
-                    source: source,
-                    containerWidth: viewportWidth,
-                    selectedCategory: $selectedCategory,
-                    activeFilterTags: $activeFilterTags,
-                    onOpenFilter: { tags in
-                        filterTagsOffered = tags
-                        activeSheet = .filter
-                    },
-                    onAddToPlaylist: { sid, item in
-                        activeSheet = .addToPlaylist(sid, item)
-                    }
-                )
-            } else {
-                if !hasHeroBanner && headerStyle != "minimal" {
-                    isolatedSourceHeader(source, accent: accent, musicItems: musicItems, groupedCount: allWorks.count, headerStyle: headerStyle)
-                        .progressiveReveal(index: 1)
-                } else if !hasHeroBanner {
-                    HStack {
-                        Spacer()
-                        sourceOptionsMenu(source: source, accent: accent)
-                    }
+            if let home = source.home, usesSDUI {
+                if !source.catalog.isEmpty {
+                    SDUIView(
+                        node: home,
+                        source: source,
+                        containerWidth: viewportWidth,
+                        selectedCategory: $selectedCategory,
+                        activeFilterTags: $activeFilterTags,
+                        onOpenFilter: { tags in
+                            filterTagsOffered = tags
+                            activeSheet = .filter
+                        },
+                        onAddToPlaylist: { sid, item in
+                            activeSheet = .addToPlaylist(sid, item)
+                        }
+                    )
+                }
+            } else if !source.catalog.isEmpty {
+                if !showExternalHeroBanner && headerStyle != "minimal" {
+                    isolatedSourceHeader(source, metrics: metrics, accent: accent, groupedCount: allWorks.count, headerStyle: headerStyle)
                 } else if let firstSong = musicItems.first {
                     musicPlaybackActionRow(source: source, musicItems: musicItems, firstSong: firstSong, accent: accent)
                 }
 
-                let groupedWorks = filteredWorks(from: allWorks)
+                // Exclude `.shorts` from the grid below if `shortsPosterStrip` already displayed them above.
+                let baseWorks = (showExternalShorts && selectedCategory == "Tất cả")
+                    ? allWorks.filter { $0.kind != .shorts }
+                    : allWorks
+                let groupedWorks = filteredWorks(from: baseWorks)
                 let customCols = source.design?.gridColumns
 
-                if groupedWorks.isEmpty {
+                if groupedWorks.isEmpty && !showExternalShorts {
                     VStack(spacing: 10) {
                         Image(systemName: "tray")
                             .font(.system(size: 34, weight: .ultraLight))
-                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .foregroundStyle(.secondary)
                         Text("Không có mục phù hợp")
                             .font(.subheadline)
-                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 36)
-                } else if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
-                    LazyVStack(spacing: 9) {
-                        ForEach(Array(groupedWorks.enumerated()), id: \.element.id) { idx, work in
-                            NavigationLink(value: Route.entry(for: work)) {
-                                TrackRowView(
-                                    index: idx + 1,
-                                    sourceID: source.id,
-                                    item: work.primaryItem,
-                                    accent: accent,
-                                    sourceNameBadge: nil,
-                                    workOverride: work
-                                )
+                } else if !groupedWorks.isEmpty {
+                    if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
+                        LazyVStack(spacing: 9) {
+                            ForEach(groupedWorks) { work in
+                                NavigationLink(value: Route.entry(for: work)) {
+                                    TrackRowView(
+                                        sourceID: source.id,
+                                        item: work.primaryItem,
+                                        accent: accent,
+                                        sourceNameBadge: nil,
+                                        workOverride: work
+                                    )
+                                }
+                                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                                .contextMenu {
+                                    trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                                }
                             }
-                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                            .contextMenu {
-                                trackContextMenu(sourceID: source.id, item: work.primaryItem)
-                            }
-                            .catalogReveal(index: idx, aboveFold: 6)
                         }
-                    }
-                } else if preferredLayout == "editorial" {
-                    let featured = Array(groupedWorks.prefix(6))
-                    let remainder = Array(groupedWorks.dropFirst(6))
-                    VStack(alignment: .leading, spacing: 18) {
-                        XyrisCardDeck(
-                            entries: featured.map { (source, $0.primaryItem) },
-                            showSourceBadge: false
-                        )
-                        .progressiveReveal(index: 2)
-                        if !remainder.isEmpty {
-                            XyrisSectionHeader(
-                                title: "Danh mục khác",
-                                subtitle: nil,
-                                accent: accent,
-                                ink: app.theme.inkColor,
-                                secondaryInk: app.theme.secondaryInkColor
+                    } else if preferredLayout == "editorial" {
+                        let featured = Array(groupedWorks.prefix(6))
+                        let remainder = Array(groupedWorks.dropFirst(6))
+                        VStack(alignment: .leading, spacing: 18) {
+                            XyrisCardDeck(
+                                entries: featured.map { (source, $0.primaryItem) },
+                                showSourceBadge: false
                             )
-                            sourceWorkGrid(source: source, works: remainder, columns: adaptiveColumns(for: viewportWidth, base: customCols ?? 2))
+                            if !remainder.isEmpty {
+                                XyrisSectionHeader(
+                                    title: "Danh mục khác",
+                                    subtitle: nil,
+                                    accent: accent,
+                                    ink: .primary,
+                                    secondaryInk: .secondary
+                                )
+                                sourceWorkGrid(source: source, works: remainder, columns: adaptiveColumns(for: viewportWidth, base: customCols ?? 2))
+                            }
                         }
+                    } else {
+                        let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
+                        sourceWorkGrid(source: source, works: groupedWorks, columns: adaptiveColumns(for: viewportWidth, base: baseCols))
                     }
-                } else {
-                    let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
-                    sourceWorkGrid(source: source, works: groupedWorks, columns: adaptiveColumns(for: viewportWidth, base: baseCols))
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func sourceOptionsMenu(source: SourceManifest, accent: Color) -> some View {
+    private func sourceOptionsMenu(source: SourceManifest, accent: Color, compactToolbar: Bool = false) -> some View {
+        let isLocalBookmarked = app.localBookmarks.contains(where: { $0.sourceIDRaw == source.id.rawValue })
         Menu {
             if source.hasDynamicUpstream {
                 Button {
                     HapticTap.light()
                     refreshingSourceID = source.id
                     Task {
-                        await app.rehydrateSource(source.id)
+                        await app.rehydrateSource(source.id, force: true)
                         refreshingSourceID = nil
                         app.showHUD("Đã làm mới \(source.name)")
                     }
                 } label: {
                     Label("Làm mới nguồn", systemImage: "arrow.clockwise")
+                }
+            } else if isLocalBookmarked {
+                Button {
+                    HapticTap.light()
+                    refreshingSourceID = source.id
+                    Task {
+                        _ = await app.rescanLocalSource(source.id)
+                        refreshingSourceID = nil
+                    }
+                } label: {
+                    Label("Quét lại thư mục", systemImage: "folder.badge.gearshape")
                 }
             }
             Button {
@@ -969,36 +1001,48 @@ struct HomeView: View {
                 Label("Thiết kế nguồn", systemImage: "paintbrush.pointed")
             }
         } label: {
-            Group {
-                if refreshingSourceID == source.id {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "ellipsis")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(accent)
+            if compactToolbar {
+                Group {
+                    if refreshingSourceID == source.id {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(.title3, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
                 }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            } else {
+                Group {
+                    if refreshingSourceID == source.id {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "ellipsis")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .background(accent.opacity(0.14), in: app.theme.pillShape())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
-            .frame(width: 34, height: 34)
-            .background(accent.opacity(0.14), in: Circle())
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
         }
         .accessibilityLabel("Tùy chọn nguồn \(source.name)")
     }
 
-    private func sourceHeroBanner(source: SourceManifest, urlString: String, accent: Color) -> some View {
-        let corner = CGFloat(source.design?.cornerRadius ?? 22)
+    private func sourceHeroBanner(source: SourceManifest, urlString: String, workCount: Int, accent: Color) -> some View {
+        let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
         return ZStack(alignment: .bottomLeading) {
-            CachedCoverImage(urlString: urlString, fallbackSymbol: source.design?.iconSymbol ?? "sparkles")
+            CachedCoverImage(urlString: urlString, fallbackSymbol: source.design?.iconSymbol ?? "sparkles", maxPixelSize: 720)
                 .frame(height: 184)
                 .frame(maxWidth: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             LinearGradient(
                 colors: [.clear, .black.opacity(0.76)],
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 4) {
                     if let tagline = source.design?.tagline, !tagline.isEmpty {
@@ -1007,16 +1051,16 @@ struct HomeView: View {
                             .foregroundStyle(.white)
                             .lineLimit(2)
                     }
-                    Text("\(app.groupedWorks(for: source).count) tác phẩm")
+                    Text("\(workCount) tác phẩm")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.82))
                 }
                 Spacer()
-                sourceOptionsMenu(source: source, accent: .white)
             }
             .padding(16)
         }
         .frame(height: 184)
+        .meineMediaFrame(cornerRadius: corner)
     }
 
     @ViewBuilder
@@ -1055,15 +1099,16 @@ struct HomeView: View {
     }
 
     private func shortsPosterStrip(source: SourceManifest, items: [CatalogItem], accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let shape = app.theme.cardShape()
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 HStack(spacing: 6) {
                     Image(systemName: "play.rectangle.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(accent)
                     Text("Video ngắn")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(app.theme.inkColor)
+                        .font(.system(.title3, design: app.theme.displayFontDesign).weight(.bold))
+                        .foregroundStyle(.primary)
                 }
                 Spacer()
                 if let first = items.first {
@@ -1082,7 +1127,7 @@ struct HomeView: View {
                     ForEach(items) { clip in
                         NavigationLink(value: Route.item(source.id.rawValue, clip.id)) {
                             ZStack(alignment: .bottomLeading) {
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                shape
                                     .fill(
                                         LinearGradient(
                                             colors: ArtworkColorExtractor.deterministicPalette(for: clip.title),
@@ -1091,13 +1136,11 @@ struct HomeView: View {
                                         )
                                     )
                                 CachedCoverImage(urlString: clip.coverURL, fallbackSymbol: "play.rectangle.fill", maxPixelSize: 360)
-                                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                                 LinearGradient(
                                     colors: [.clear, .clear, .black.opacity(0.75)],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 )
-                                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(clip.title)
@@ -1118,15 +1161,11 @@ struct HomeView: View {
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(.white)
                                     .padding(6)
-                                    .background(.black.opacity(0.42), in: Circle())
+                                    .background(.black.opacity(0.45), in: app.theme.pillShape())
                                     .padding(8)
                             }
                             .frame(width: 112, height: 196)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .strokeBorder(.white.opacity(0.16), lineWidth: 0.65)
-                            )
-                            .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
+                            .meineMediaFrame(cornerRadius: app.theme.cardCornerRadius)
                         }
                         .buttonStyle(TactileCardButtonStyle())
                     }
@@ -1138,6 +1177,7 @@ struct HomeView: View {
 
     private func musicPlaybackActionRow(source: SourceManifest, musicItems: [CatalogItem], firstSong: CatalogItem, accent: Color) -> some View {
         let accentInk = source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
+        let pillShape = app.theme.pillShape()
         return HStack(spacing: 8) {
             Button {
                 HapticTap.light()
@@ -1152,7 +1192,7 @@ struct HomeView: View {
                 .font(.footnote)
                 .foregroundStyle(accentInk)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .background(accent, in: Capsule())
+                .background(accent, in: pillShape)
             }
             .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
@@ -1169,9 +1209,9 @@ struct HomeView: View {
                         .fontWeight(.semibold)
                 }
                 .font(.footnote)
-                .foregroundStyle(app.theme.inkColor)
+                .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
             }
             .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
@@ -1188,7 +1228,7 @@ struct HomeView: View {
                     .frame(width: 44, height: 44)
                     .background(
                         app.audioAutomixEnabled ? accent : accent.opacity(0.14),
-                        in: Circle()
+                        in: pillShape
                     )
             }
             .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
@@ -1196,20 +1236,10 @@ struct HomeView: View {
         }
     }
 
-    private func isolatedSourceHeader(_ source: SourceManifest, accent: Color, musicItems: [CatalogItem], groupedCount: Int, headerStyle: String = "floating") -> some View {
-        let lyricTags: Set<String> = ["LRC", "ELRC", "TTML", "YRC", "KRC", "QRC", "LYRIC"]
-        let lrcCount = musicItems.filter { item in
-            item.lyrics != nil || item.lyricsURL != nil || item.tags.contains { lyricTags.contains($0.uppercased()) }
-        }.count
-        let harvestedCovers: [String] = {
-            var seen: Set<String> = []
-            var out: [String] = []
-            for c in source.catalog.compactMap(\.coverURL) where !c.isEmpty && seen.insert(c).inserted {
-                out.append(c)
-                if out.count >= 4 { break }
-            }
-            return out
-        }()
+    private func isolatedSourceHeader(_ source: SourceManifest, metrics: AppModel.SourceHomeMetrics, accent: Color, groupedCount: Int, headerStyle: String = "floating") -> some View {
+        let musicItems = metrics.musicItems
+        let lrcCount = metrics.lyricMusicCount
+        let harvestedCovers = metrics.mosaicCovers
         let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
         let tagline = source.design?.tagline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let summary = musicItems.isEmpty
@@ -1230,20 +1260,19 @@ struct HomeView: View {
                     if !tagline.isEmpty {
                         Text(tagline)
                             .font(headerStyle == "magazine" ? .system(.subheadline, design: .serif).weight(.semibold) : .subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.inkColor)
+                            .foregroundStyle(.primary)
                             .lineLimit(2)
                         Text(summary)
                             .font(.caption)
-                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .foregroundStyle(.secondary)
                     } else {
                         Text(summary)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.inkColor)
+                            .foregroundStyle(.primary)
                     }
                 }
 
                 Spacer(minLength: 4)
-                sourceOptionsMenu(source: source, accent: accent)
             }
 
             if let firstSong = musicItems.first {
@@ -1251,13 +1280,13 @@ struct HomeView: View {
             }
         }
         .padding(14)
-        .liquidGlassCard(cornerRadius: corner, border: accent.opacity(0.20))
+        .meineSurface(.scrollCard, cornerRadius: corner, border: accent.opacity(0.24))
     }
 
     @ViewBuilder
     private func sourceCoverMosaic(covers: [String], accent: Color, fallbackSymbol: String) -> some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
+            app.theme.controlShape()
                 .fill(
                     LinearGradient(
                         colors: [accent.opacity(0.85), accent.opacity(0.45)],
@@ -1268,23 +1297,21 @@ struct HomeView: View {
             if covers.count >= 4 {
                 VStack(spacing: 1.5) {
                     HStack(spacing: 1.5) {
-                        CachedCoverImage(urlString: covers[0], fallbackSymbol: fallbackSymbol, maxPixelSize: 96)
+                        CachedCoverImage(urlString: covers[0], fallbackSymbol: fallbackSymbol, maxPixelSize: 120)
                             .frame(width: 28, height: 28).clipped()
-                        CachedCoverImage(urlString: covers[1], fallbackSymbol: fallbackSymbol, maxPixelSize: 96)
+                        CachedCoverImage(urlString: covers[1], fallbackSymbol: fallbackSymbol, maxPixelSize: 120)
                             .frame(width: 28, height: 28).clipped()
                     }
                     HStack(spacing: 1.5) {
-                        CachedCoverImage(urlString: covers[2], fallbackSymbol: fallbackSymbol, maxPixelSize: 96)
+                        CachedCoverImage(urlString: covers[2], fallbackSymbol: fallbackSymbol, maxPixelSize: 120)
                             .frame(width: 28, height: 28).clipped()
-                        CachedCoverImage(urlString: covers[3], fallbackSymbol: fallbackSymbol, maxPixelSize: 96)
+                        CachedCoverImage(urlString: covers[3], fallbackSymbol: fallbackSymbol, maxPixelSize: 120)
                             .frame(width: 28, height: 28).clipped()
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
             } else if let first = covers.first {
-                CachedCoverImage(urlString: first, fallbackSymbol: fallbackSymbol, maxPixelSize: 180)
+                CachedCoverImage(urlString: first, fallbackSymbol: fallbackSymbol, maxPixelSize: 160)
                     .frame(width: 58, height: 58)
-                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
             } else {
                 Image(systemName: fallbackSymbol)
                     .font(.title3.weight(.light))
@@ -1292,10 +1319,7 @@ struct HomeView: View {
             }
         }
         .frame(width: 58, height: 58)
-        .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.65)
-        )
+        .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
     }
 
     private func sourceWorkGrid(source: SourceManifest, works: [CatalogWork], columns: Int) -> some View {
@@ -1308,7 +1332,15 @@ struct HomeView: View {
                 .contextMenu {
                     trackContextMenu(sourceID: source.id, item: work.primaryItem)
                 }
-                .catalogReveal(index: idx, aboveFold: 6)
+                .onAppear {
+                    if idx % 8 == 0 {
+                        let end = min(works.count, idx + 14)
+                        if idx + 1 < end {
+                            let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
+                            CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1559,72 +1591,6 @@ struct HomeView: View {
             : app.selectedHomeSource.map { Set([$0.id.rawValue]) }
     }
 
-    private func recentItems(in allowedIDs: [SourceID]) -> [(SourceID, CatalogItem, ProgressSnapshot)] {
-        let set = Set(allowedIDs)
-        return app.progressByKey.values
-            .sorted { $0.updatedAt > $1.updatedAt }
-            .compactMap { snap in
-                guard set.contains(snap.ref.sourceID),
-                      let item = app.item(sourceID: snap.ref.sourceID, itemID: snap.ref.itemID.rawValue) else { return nil }
-                return (snap.ref.sourceID, item, snap)
-            }
-            .prefix(6)
-            .map { $0 }
-    }
-
-    private func continueRibbon(items: [(SourceID, CatalogItem, ProgressSnapshot)], accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Tiếp tục")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(app.theme.inkColor)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 10) {
-                    ForEach(items, id: \.2.ref) { pair in
-                        NavigationLink(value: Route.item(pair.0.rawValue, pair.1.id)) {
-                            HStack(spacing: 10) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                        .fill(accent.opacity(0.18))
-                                    if pair.1.coverURL != nil {
-                                        CachedCoverImage(urlString: pair.1.coverURL, fallbackSymbol: pair.1.symbol, maxPixelSize: 120)
-                                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                    } else {
-                                        Image(systemName: pair.1.symbol)
-                                            .font(.callout.weight(.semibold))
-                                            .foregroundStyle(accent)
-                                    }
-                                }
-                                .frame(width: 40, height: 40)
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(pair.1.title)
-                                        .font(.footnote.weight(.semibold))
-                                        .foregroundStyle(app.theme.inkColor)
-                                        .lineLimit(1)
-                                    if let frac = pair.2.completionFraction {
-                                        ProgressView(value: frac)
-                                            .tint(accent)
-                                            .frame(width: 88)
-                                    } else {
-                                        Text(pair.1.artist ?? pair.1.kind.accessibilityName)
-                                            .font(.caption2)
-                                            .foregroundStyle(app.theme.secondaryInkColor)
-                                            .lineLimit(1)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .liquidGlassCard(cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-                        }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
-                    }
-                }
-            }
-        }
-    }
-
     private func filteredWorks(from works: [CatalogWork]) -> [CatalogWork] {
         if selectedCategory == "Tất cả" && activeFilterTags.isEmpty {
             return works
@@ -1775,14 +1741,13 @@ struct HomeView: View {
 
                     if let wp = theme.homeWallpaperImage {
                         let previewBlur = CGFloat(theme.clampedHomeWallpaperBlur)
+                        let previewImg = theme.homeWallpaperBlurredImage ?? wp
                         Color.clear
                             .frame(height: 92)
                             .overlay {
-                                Image(uiImage: wp)
+                                Image(uiImage: previewImg)
                                     .resizable()
                                     .scaledToFill()
-                                    .scaleEffect(previewBlur > 0.5 ? 1.14 : 1.0)
-                                    .blur(radius: previewBlur * 0.45, opaque: false)
                             }
                             .clipShape(app.theme.cardShape(cornerRadiusOverride: 16))
                             .overlay(
@@ -1829,15 +1794,13 @@ struct HomeView: View {
 
                 ZStack {
                     if theme.homeBackdropMode == .personalPhoto, let wp = theme.homeWallpaperImage {
-                        let previewBlur = CGFloat(theme.clampedHomeWallpaperBlur)
+                        let previewImg = theme.homeWallpaperBlurredImage ?? wp
                         Color.clear
                             .frame(height: 82)
                             .overlay {
-                                Image(uiImage: wp)
+                                Image(uiImage: previewImg)
                                     .resizable()
                                     .scaledToFill()
-                                    .scaleEffect(previewBlur > 0.5 ? 1.14 : 1.0)
-                                    .blur(radius: previewBlur * 0.45, opaque: false)
                             }
                             .clipShape(app.theme.cardShape())
                     } else {
@@ -2112,6 +2075,187 @@ enum Route: Hashable {
             return .work(source.id.rawValue, work.id)
         }
         return .work(source.id.rawValue, item.seriesID ?? item.id)
+    }
+}
+
+// MARK: - Isolated Leaf Views (Prevent progress/download/hydration mutations from invalidating HomeView & Cards)
+
+private struct ContinueRibbonSection: View {
+    @Environment(AppModel.self) private var app
+    let allowedIDs: [SourceID]
+    let accent: Color
+
+    var body: some View {
+        let items = deduplicatedRecentWorks()
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Tiếp tục")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 10) {
+                        ForEach(items, id: \.snap.ref) { entry in
+                            NavigationLink(value: Route.item(entry.sourceID.rawValue, entry.item.id)) {
+                                HStack(spacing: 10) {
+                                    ZStack {
+                                        app.theme.controlShape()
+                                            .fill(accent.opacity(0.18))
+                                        if entry.item.coverURL != nil {
+                                            CachedCoverImage(urlString: entry.item.coverURL, fallbackSymbol: entry.item.symbol, maxPixelSize: 144)
+                                        } else {
+                                            Image(systemName: entry.item.symbol)
+                                                .font(.callout.weight(.semibold))
+                                                .foregroundStyle(accent)
+                                        }
+                                    }
+                                    .frame(width: 40, height: 40)
+                                    .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(entry.displayTitle)
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if let frac = entry.snap.completionFraction {
+                                            ProgressView(value: frac)
+                                                .tint(accent)
+                                                .frame(width: 88)
+                                        } else {
+                                            Text(entry.item.artist ?? entry.item.kind.accessibilityName)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                            }
+                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func deduplicatedRecentWorks() -> [(sourceID: SourceID, item: CatalogItem, displayTitle: String, snap: ProgressSnapshot)] {
+        let allowed = Set(allowedIDs)
+        let sorted = app.progressByKey.values
+            .filter { allowed.contains($0.ref.sourceID) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+        var seenWorkKeys = Set<String>()
+        var out: [(SourceID, CatalogItem, String, ProgressSnapshot)] = []
+        out.reserveCapacity(6)
+        for snap in sorted {
+            guard let item = app.item(sourceID: snap.ref.sourceID, itemID: snap.ref.itemID.rawValue) else { continue }
+            let work = app.source(byID: snap.ref.sourceID).flatMap { app.work(forWorkID: item.id, in: $0) }
+            let dedupKey = "\(snap.ref.sourceID.rawValue)|\(work?.id ?? item.seriesID ?? item.id)"
+            guard seenWorkKeys.insert(dedupKey).inserted else { continue }
+            out.append((snap.ref.sourceID, item, work?.title ?? item.title, snap))
+            if out.count >= 6 { break }
+        }
+        return out
+    }
+}
+
+private struct SourceHydratingBanner: View {
+    @Environment(AppModel.self) private var app
+    let sourceID: String
+    let isCatalogEmpty: Bool
+    let accent: Color
+
+    var body: some View {
+        let isHydrating = app.hydratingSourceIDs.contains(sourceID)
+        if isHydrating && isCatalogEmpty {
+            HStack(spacing: 12) {
+                ProgressView()
+                    .tint(accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Đang tải danh mục nguồn…")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("Các mục sẽ tự hiện ngay khi đồng bộ xong")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(16)
+            .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+        } else if isCatalogEmpty {
+            let sid = SourceID(rawValue: sourceID)
+            let isLocalBookmarked = app.localBookmarks.contains(where: { $0.sourceIDRaw == sourceID })
+            VStack(spacing: 10) {
+                Image(systemName: isLocalBookmarked ? "folder.badge.plus" : "tray")
+                    .font(.system(size: 32, weight: .ultraLight))
+                    .foregroundStyle(.secondary)
+                Text(isLocalBookmarked ? "Thư mục chưa có tệp media" : "Nguồn chưa có dữ liệu")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                if isLocalBookmarked {
+                    Text("Mở ứng dụng Tệp › Trên iPhone của tôi › Meine để chép phim, nhạc, truyện vào thư mục này rồi bấm Quét lại.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    MeineActionButton(title: "Quét lại thư mục", systemImage: "arrow.clockwise", prominent: true) {
+                        Task { _ = await app.rescanLocalSource(sid) }
+                    }
+                    .frame(maxWidth: 220)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(20)
+            .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+        }
+    }
+}
+
+private struct CardProgressBar: View {
+    @Environment(AppModel.self) private var app
+    let sourceID: SourceID
+    let item: CatalogItem
+    let accent: Color
+
+    var body: some View {
+        if let progress = app.progress(for: app.mediaRef(sourceID: sourceID, item: item))?.completionFraction, progress > 0.01 {
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.28))
+                    Capsule().fill(accent).frame(width: max(4, g.size.width * min(1, progress)))
+                }
+            }
+            .frame(height: 3)
+            .padding(9)
+        }
+    }
+}
+
+private struct CardTopRightBadge: View {
+    @Environment(AppModel.self) private var app
+    let sourceID: SourceID
+    let itemID: String
+    let displayRating: Double?
+
+    var body: some View {
+        if app.downloads.isDownloaded(sourceID: sourceID, itemID: itemID) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.caption)
+                .foregroundStyle(app.theme.successColor)
+                .padding(4)
+                .background(.black.opacity(0.48), in: app.theme.pillShape())
+        } else if let rating = displayRating {
+            HStack(spacing: 2) {
+                Image(systemName: "star.fill").font(.caption2)
+                Text(String(format: "%.1f", rating)).font(.caption2.weight(.bold).monospacedDigit())
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(.black.opacity(0.52), in: app.theme.pillShape())
+        }
     }
 }
 
@@ -2423,7 +2567,7 @@ private struct SearchResultRowView: View {
 
 struct TrackRowView: View {
     @Environment(AppModel.self) private var app
-    var index: Int
+    var index: Int = 0
     var sourceID: SourceID
     var item: CatalogItem
     var accent: Color
@@ -2458,10 +2602,11 @@ struct TrackRowView: View {
         let displayBadge = workOverride?.countBadge ?? item.badge
         let palette = ArtworkColorExtractor.deterministicPalette(for: displayTitle + item.id)
         let cover = app.downloads.localCoverURL(sourceID: sourceID, itemID: item.id)?.absoluteString ?? workOverride?.coverURL ?? item.coverURL
+        let coverShape = app.theme.controlShape()
 
         HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                coverShape
                     .fill(
                         LinearGradient(
                             colors: [palette.first ?? accent, (palette.dropFirst().first ?? accent).opacity(0.75)],
@@ -2472,9 +2617,8 @@ struct TrackRowView: View {
                 if cover != nil {
                     CachedCoverImage(urlString: cover, fallbackSymbol: item.symbol, maxPixelSize: 144)
                         .frame(width: 48, height: 48)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     if isNowPlaying {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        coverShape
                             .fill(.black.opacity(0.36))
                         Image(systemName: "waveform")
                             .font(.subheadline.weight(.bold))
@@ -2487,15 +2631,12 @@ struct TrackRowView: View {
                 }
             }
             .frame(width: 48, height: 48)
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6)
-            )
+            .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(displayTitle)
                     .font(.subheadline.weight(isNowPlaying ? .bold : .semibold))
-                    .foregroundStyle(isNowPlaying ? accent : app.theme.inkColor)
+                    .foregroundStyle(isNowPlaying ? accent : .primary)
                     .lineLimit(1)
 
                 HStack(spacing: 6) {
@@ -2507,7 +2648,7 @@ struct TrackRowView: View {
                     }
                     Text(subtitleLine)
                         .font(.caption)
-                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
@@ -2527,23 +2668,23 @@ struct TrackRowView: View {
                             .foregroundStyle(accent)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(accent.opacity(0.13), in: Capsule())
+                            .background(accent.opacity(0.14), in: app.theme.pillShape())
                     } else if let badge = displayBadge, !badge.isEmpty {
                         Text(badge)
                             .font(.system(.caption2, design: .monospaced).weight(.medium))
-                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 if let dur = item.duration, dur > 1 {
                     Text(TimeCodes.format(dur))
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(app.theme.secondaryInkColor.opacity(0.85))
+                        .foregroundStyle(.secondary.opacity(0.85))
                 }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .liquidGlassCard(cornerRadius: app.theme.cardCornerRadius, border: isNowPlaying ? accent.opacity(0.45) : app.theme.hairlineBorderColor)
+        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: isNowPlaying ? accent.opacity(0.45) : app.theme.hairlineBorderColor)
         .accessibilityElement(children: .combine)
         .task(id: item.id) {
             if item.kind == .music && (item.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: item.coverURL) || item.duration == nil) {
@@ -2699,18 +2840,28 @@ struct MediaCard: View {
         let displayBadge = workOverride?.countBadge ?? item.badge
         let displayRating = workOverride?.rating ?? item.rating
         let coverURL = workOverride?.coverURL ?? item.coverURL
-        let progress = app.progress(for: app.mediaRef(sourceID: sourceID, item: item))?.completionFraction
-        let isOffline = app.downloads.isDownloaded(sourceID: sourceID, itemID: item.id)
         let palette = ArtworkColorExtractor.deterministicPalette(for: displayTitle + item.id)
-        let accent = design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        let accent = design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
         let radius = CGFloat(design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
         let cardStyle = design?.cardStyle ?? "glass"
         let isMinimal = cardStyle == "minimal"
         let isPosterBleed = cardStyle == "posterBleed"
         let isOutlined = cardStyle == "outlined"
         let isEditorial = cardStyle == "editorial"
-        let customSurface = design?.surfaceHex.flatMap { $0.isEmpty ? nil : Color(hex: $0) }
-        let customInk = design?.inkHex.flatMap { $0.isEmpty ? nil : Color(hex: $0) } ?? app.theme.inkColor
+        let customSurfaceHex = design?.surfaceHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customSurface = (customSurfaceHex?.isEmpty == false) ? customSurfaceHex.map(Color.init(hex:)) : nil
+        let resolvedInk: Color = {
+            if let hex = design?.inkHex, !hex.isEmpty { return Color(hex: hex) }
+            if let surfHex = customSurfaceHex, !surfHex.isEmpty { return Color.contrastingInk(forHex: surfHex) }
+            return .primary
+        }()
+        let resolvedSubInk: Color = {
+            if let surfHex = customSurfaceHex, !surfHex.isEmpty {
+                return Color.contrastingInk(forHex: surfHex).opacity(0.68)
+            }
+            return .secondary
+        }()
+        let cardShape = app.theme.cardShape(cornerRadiusOverride: radius)
 
         let coverHeight: CGFloat = {
             switch design?.posterAspect {
@@ -2734,13 +2885,12 @@ struct MediaCard: View {
         Group {
             if isPosterBleed {
                 ZStack(alignment: .bottomLeading) {
-                    posterArtView(coverURL: coverURL, palette: palette, accent: accent, corner: radius, progress: progress, isOffline: isOffline, displayBadge: displayBadge, displayRating: displayRating)
+                    posterArtView(coverURL: coverURL, palette: palette, accent: accent, corner: radius, displayBadge: displayBadge, displayRating: displayRating)
                     LinearGradient(
                         colors: [.clear, .clear, .black.opacity(0.84)],
                         startPoint: .top,
                         endPoint: .bottom
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(displayTitle)
                             .font(titleFont)
@@ -2754,13 +2904,10 @@ struct MediaCard: View {
                     .padding(11)
                 }
                 .frame(height: coverHeight)
-                .overlay(
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
-                )
+                .meineMediaFrame(cornerRadius: radius)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    posterArtView(coverURL: coverURL, palette: palette, accent: accent, corner: max(10, radius - 4), progress: progress, isOffline: isOffline, displayBadge: displayBadge, displayRating: displayRating)
+                    posterArtView(coverURL: coverURL, palette: palette, accent: accent, corner: max(8, radius - 4), displayBadge: displayBadge, displayRating: displayRating)
                         .frame(height: coverHeight)
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -2772,12 +2919,12 @@ struct MediaCard: View {
                         }
                         Text(displayTitle)
                             .font(titleFont)
-                            .foregroundStyle(customInk)
+                            .foregroundStyle(resolvedInk)
                             .lineLimit(1)
                         if !displaySubtitle.isEmpty {
                             Text(displaySubtitle)
                                 .font(.caption)
-                                .foregroundStyle(app.theme.secondaryInkColor)
+                                .foregroundStyle(resolvedSubInk)
                                 .lineLimit(1)
                         }
                     }
@@ -2785,20 +2932,25 @@ struct MediaCard: View {
                 .padding(isMinimal ? 4 : 10)
                 .background {
                     if let customSurface {
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .fill(customSurface)
+                        ZStack {
+                            if app.theme.uiTemplate == .neoBrutal {
+                                cardShape
+                                    .fill(app.theme.chipBorderColor)
+                                    .offset(x: 4, y: 4)
+                            }
+                            cardShape.fill(customSurface)
+                        }
                     } else if isOutlined || isEditorial {
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .fill(app.theme.surfaceCardFill)
+                        cardShape.fill(app.theme.surfaceCardFill)
                     }
                 }
                 .overlay {
                     if isOutlined {
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .strokeBorder(accent.opacity(0.42), lineWidth: 1.0)
+                        cardShape.strokeBorder(accent.opacity(0.45), lineWidth: 1.0)
                     } else if isEditorial {
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+                        cardShape.strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+                    } else if customSurface != nil && !isMinimal {
+                        cardShape.strokeBorder(app.theme.chipBorderColor, lineWidth: app.theme.uiTemplate.borderWidth)
                     }
                 }
                 .modifier(ConditionalGlassCard(enabled: !isMinimal && !isOutlined && !isEditorial && customSurface == nil, cornerRadius: radius, border: app.theme.hairlineBorderColor))
@@ -2818,13 +2970,13 @@ struct MediaCard: View {
         palette: [Color],
         accent: Color,
         corner: CGFloat,
-        progress: Double?,
-        isOffline: Bool,
         displayBadge: String?,
         displayRating: Double?
     ) -> some View {
-        ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
+        let shape = app.theme.cardShape(cornerRadiusOverride: corner)
+        let pillShape = app.theme.pillShape()
+        return ZStack(alignment: .topLeading) {
+            shape
                 .fill(
                     LinearGradient(
                         colors: [
@@ -2836,8 +2988,7 @@ struct MediaCard: View {
                     )
                 )
 
-            CachedCoverImage(urlString: coverURL, fallbackSymbol: item.symbol)
-                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            CachedCoverImage(urlString: coverURL, fallbackSymbol: item.symbol, maxPixelSize: 360)
 
             HStack(spacing: 4) {
                 if let lTag = lyricBadge {
@@ -2846,49 +2997,26 @@ struct MediaCard: View {
                         .foregroundStyle(design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2.5)
-                        .background(accent.opacity(0.88), in: Capsule())
+                        .background(accent.opacity(0.90), in: pillShape)
                 } else if let badge = displayBadge, !badge.isEmpty {
                     Text(badge)
                         .font(.system(.caption2, design: .monospaced).weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
-                        .background(.black.opacity(0.52), in: Capsule())
+                        .background(.black.opacity(0.55), in: pillShape)
                 }
                 Spacer()
-                if isOffline {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(app.theme.successColor)
-                        .padding(4)
-                        .background(.black.opacity(0.45), in: Circle())
-                } else if let rating = displayRating {
-                    HStack(spacing: 2) {
-                        Image(systemName: "star.fill").font(.caption2)
-                        Text(String(format: "%.1f", rating)).font(.caption2.weight(.bold).monospacedDigit())
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(.black.opacity(0.48), in: Capsule())
-                }
+                CardTopRightBadge(sourceID: sourceID, itemID: item.id, displayRating: displayRating)
             }
             .padding(8)
 
-            if let progress {
-                VStack {
-                    Spacer()
-                    GeometryReader { g in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(.white.opacity(0.28))
-                            Capsule().fill(accent).frame(width: max(4, g.size.width * progress))
-                        }
-                    }
-                    .frame(height: 3)
-                    .padding(9)
-                }
+            VStack {
+                Spacer()
+                CardProgressBar(sourceID: sourceID, item: item, accent: accent)
             }
         }
+        .meineMediaFrame(cornerRadius: corner)
     }
 }
 
@@ -2929,37 +3057,57 @@ private struct SDUISourceTabsView: View {
     var onAddToPlaylist: ((SourceID, CatalogItem) -> Void)?
 
     @State private var activeTabIndex = 0
+    @Namespace private var sduiTabNS
 
     var body: some View {
-        let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
-        let accentInk = source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
+        let accent = source.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
         let safeIdx = tabs.indices.contains(activeTabIndex) ? activeTabIndex : 0
 
         VStack(alignment: .leading, spacing: 14) {
+            // Visually distinct underlined editorial tab rail (never looks like a duplicate pill row above genreStrip)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 18) {
                     ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
                         let on = idx == safeIdx
                         Button {
                             HapticTap.selection()
                             withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) { activeTabIndex = idx }
                         } label: {
-                            HStack(spacing: 6) {
-                                if let sym = tab.symbol, !sym.isEmpty {
-                                    Image(systemName: sym).font(.caption.weight(.semibold))
+                            VStack(spacing: 6) {
+                                HStack(spacing: 6) {
+                                    if let sym = tab.symbol, !sym.isEmpty {
+                                        Image(systemName: sym).font(.caption.weight(.semibold))
+                                    }
+                                    Text(tab.title)
+                                        .font(.system(.subheadline, design: app.theme.uiTemplate.labelFontDesign).weight(on ? .bold : .medium))
                                 }
-                                Text(tab.title)
-                                    .font(.caption.weight(on ? .semibold : .medium))
+                                .foregroundStyle(on ? accent : .secondary)
+
+                                ZStack {
+                                    Rectangle()
+                                        .fill(Color.clear)
+                                        .frame(height: 2.5)
+                                    if on {
+                                        Rectangle()
+                                            .fill(accent)
+                                            .frame(height: 2.5)
+                                            .matchedGeometryEffect(id: "sduiUnderlineTab", in: sduiTabNS)
+                                    }
+                                }
                             }
-                            .foregroundStyle(on ? accentInk : app.theme.chipUnselectedInk)
-                            .padding(.horizontal, 14)
                             .frame(minHeight: 44)
-                            .background(on ? accent : app.theme.chipUnselectedFill, in: Capsule())
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(on ? .isSelected : [])
                     }
                 }
+                .padding(.horizontal, 2)
+            }
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.10))
+                    .frame(height: 0.75)
             }
 
             if tabs.indices.contains(safeIdx) {
@@ -2994,7 +3142,7 @@ private struct SDUIBlock: View {
     var onAddToPlaylist: ((SourceID, CatalogItem) -> Void)? = nil
 
     private var sourceAccent: Color {
-        source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        source.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
     }
 
     var body: some View {
@@ -3178,7 +3326,6 @@ private struct SDUIBlock: View {
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                         .contextMenu { sduiContextMenu(for: item) }
-                        .scrollReveal()
                     }
                 }
             }
@@ -3211,9 +3358,13 @@ private struct SDUIBlock: View {
                     SDUIParallaxBanner(item: item, height: CGFloat(height ?? 126))
                 }
                 .buttonStyle(TactileCardButtonStyle())
-                .scrollReveal()
             }
         case .segmentedPills(let categories):
+            let pillShape = app.theme.pillShape()
+            let dark = app.effectiveCanvasIsDark
+            let unselectedFill: Color = dark ? Color.white.opacity(0.11) : Color.black.opacity(0.065)
+            let unselectedBorder: Color = dark ? Color.white.opacity(0.20) : Color.black.opacity(0.12)
+            let unselectedInk: Color = dark ? Color.white.opacity(0.88) : Color(hex: "#1C1E26")
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(categories, id: \.self) { cat in
@@ -3223,16 +3374,15 @@ private struct SDUIBlock: View {
                             withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) { selectedCategory = cat }
                         } label: {
                             Text(cat)
-                                .font(.caption.weight(selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? (source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor) : app.theme.chipUnselectedInk)
+                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(selected ? .bold : .medium))
+                                .foregroundStyle(selected ? (source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor) : unselectedInk)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
                                 .frame(minHeight: 44)
                                 .background(
-                                    selected ? sourceAccent : app.theme.chipUnselectedFill,
-                                    in: Capsule()
+                                    selected ? sourceAccent : unselectedFill,
+                                    in: pillShape
                                 )
-                                .overlay(Capsule().strokeBorder(app.theme.chipBorderColor, lineWidth: selected ? 0 : 0.65))
+                                .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: selected ? 0 : 0.7))
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -3246,9 +3396,9 @@ private struct SDUIBlock: View {
             } label: {
                 Image(systemName: activeFilterTags.isEmpty ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(activeFilterTags.isEmpty ? app.theme.inkColor : sourceAccent)
+                    .foregroundStyle(activeFilterTags.isEmpty ? .primary : sourceAccent)
                     .frame(width: 44, height: 44)
-                    .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+                    .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(label)
@@ -3278,18 +3428,17 @@ private struct SDUIBlock: View {
                             onOpenFilter: onOpenFilter,
                             onAddToPlaylist: onAddToPlaylist
                         )
-                        .scrollReveal()
                     }
                 }
             }
 
         // MARK: - SDUI v2 Creative Source-Owner Blocks
         case .workShelf(let title, let kind, let tag, let limit):
-            let works = resolveWorks(kind: kind, tag: tag, limit: limit)
+            let works = resolveWorks(kind: kind, tag: tag, limit: limit, excludeFeatured: true)
             if !works.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     if let title, !title.isEmpty {
-                        XyrisSectionHeader(title: title, subtitle: nil, accent: sourceAccent, ink: app.theme.inkColor, secondaryInk: app.theme.secondaryInkColor)
+                        XyrisSectionHeader(title: title, subtitle: nil, accent: sourceAccent, ink: .primary, secondaryInk: .secondary)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(spacing: 12) {
@@ -3306,7 +3455,7 @@ private struct SDUIBlock: View {
             }
 
         case .workGrid(let columns, let kind, let tag, let limit):
-            let works = resolveWorks(kind: kind, tag: tag, limit: limit)
+            let works = resolveWorks(kind: kind, tag: tag, limit: limit, excludeFeatured: true)
             let adaptiveCols: Int = {
                 if containerWidth >= 740 || sizeClass == .regular { return min(4, max(columns, 3)) }
                 if containerWidth >= 500 { return min(4, max(columns, 3)) }
@@ -3314,11 +3463,20 @@ private struct SDUIBlock: View {
             }()
             if !works.isEmpty {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: adaptiveCols), spacing: 14) {
-                    ForEach(works) { work in
+                    ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
                         NavigationLink(value: Route.entry(for: work)) {
                             MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, workOverride: work)
                         }
                         .buttonStyle(TactileCardButtonStyle())
+                        .onAppear {
+                            if idx % 8 == 0 {
+                                let end = min(works.count, idx + 14)
+                                if idx + 1 < end {
+                                    let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
+                                    CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3374,12 +3532,10 @@ private struct SDUIBlock: View {
                 let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
                 NavigationLink(value: route) {
                     ZStack(alignment: .bottomLeading) {
-                        CachedCoverImage(urlString: work?.backdropURL ?? item.coverURL, fallbackSymbol: item.symbol)
+                        CachedCoverImage(urlString: work?.backdropURL ?? item.coverURL, fallbackSymbol: item.symbol, maxPixelSize: 720)
                             .frame(height: h)
                             .frame(maxWidth: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                        LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .top, endPoint: .bottom)
-                            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                        LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom)
                         VStack(alignment: .leading, spacing: 6) {
                             if let badge = work?.countBadge ?? item.badge {
                                 Text(badge)
@@ -3387,22 +3543,23 @@ private struct SDUIBlock: View {
                                     .foregroundStyle(source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
-                                    .background(sourceAccent.opacity(0.92), in: Capsule())
+                                    .background(sourceAccent.opacity(0.94), in: app.theme.pillShape())
                             }
                             Text(work?.title ?? item.title)
-                                .font(.title2.weight(.bold))
+                                .font(.system(.title2, design: app.theme.displayFontDesign).weight(.bold))
                                 .foregroundStyle(.white)
                                 .lineLimit(2)
                             if let syn = work?.synopsis ?? item.synopsis, !syn.isEmpty {
                                 Text(syn)
                                     .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.84))
+                                    .foregroundStyle(.white.opacity(0.86))
                                     .lineLimit(2)
                             }
                         }
                         .padding(18)
                     }
                     .frame(height: h)
+                    .meineMediaFrame(cornerRadius: corner)
                 }
                 .buttonStyle(TactileCardButtonStyle())
             }
@@ -3425,33 +3582,44 @@ private struct SDUIBlock: View {
             let snaps = app.progressByKey.values
                 .filter { $0.ref.sourceID == source.id }
                 .sorted { $0.updatedAt > $1.updatedAt }
-                .prefix(8)
-            let pairs: [(CatalogItem, ProgressSnapshot)] = snaps.compactMap { snap in
-                guard let it = itemsMap[snap.ref.itemID.rawValue] else { return nil }
-                return (it, snap)
-            }
+            let pairs: [(item: CatalogItem, displayTitle: String, snap: ProgressSnapshot)] = {
+                var seenWorks = Set<String>()
+                var out: [(CatalogItem, String, ProgressSnapshot)] = []
+                for snap in snaps {
+                    guard let it = itemsMap[snap.ref.itemID.rawValue] else { continue }
+                    let work = app.work(forWorkID: it.id, in: source)
+                    let key = work?.id ?? it.seriesID ?? it.id
+                    guard seenWorks.insert(key).inserted else { continue }
+                    out.append((it, work?.title ?? it.title, snap))
+                    if out.count >= 8 { break }
+                }
+                return out
+            }()
             if !pairs.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(title ?? "Tiếp tục")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
+                        .foregroundStyle(.primary)
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(spacing: 10) {
-                            ForEach(pairs, id: \.1.ref) { it, snap in
-                                NavigationLink(value: Route.item(source.id.rawValue, it.id)) {
+                            ForEach(pairs, id: \.snap.ref) { entry in
+                                NavigationLink(value: Route.item(source.id.rawValue, entry.item.id)) {
                                     HStack(spacing: 10) {
-                                        CachedCoverImage(urlString: it.coverURL, fallbackSymbol: it.symbol, maxPixelSize: 120)
+                                        CachedCoverImage(urlString: entry.item.coverURL, fallbackSymbol: entry.item.symbol, maxPixelSize: 144)
                                             .frame(width: 42, height: 42)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
                                         VStack(alignment: .leading, spacing: 3) {
-                                            Text(it.title).font(.caption.weight(.semibold)).foregroundStyle(app.theme.inkColor).lineLimit(1)
-                                            if let f = snap.completionFraction {
+                                            Text(entry.displayTitle)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if let f = entry.snap.completionFraction {
                                                 ProgressView(value: f).tint(sourceAccent).frame(width: 80)
                                             }
                                         }
                                     }
                                     .padding(8)
-                                    .liquidGlassCard(cornerRadius: 16, border: app.theme.hairlineBorderColor)
+                                    .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                                 }
                                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
                             }
@@ -3462,27 +3630,46 @@ private struct SDUIBlock: View {
 
         case .genreStrip(let genres):
             if !genres.isEmpty {
+                let pillShape = app.theme.pillShape()
+                let dark = app.effectiveCanvasIsDark
+                let unselectedFill: Color = dark ? Color.white.opacity(0.09) : Color.black.opacity(0.055)
+                let unselectedBorder: Color = dark ? Color.white.opacity(0.18) : Color.black.opacity(0.11)
+                let unselectedInk: Color = dark ? Color.white.opacity(0.84) : Color(hex: "#1C1E26").opacity(0.84)
+                let selectedInk = source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
+
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         ForEach(genres, id: \.self) { g in
-                            let on = activeFilterTags.contains(g)
+                            let isAllTag = g.caseInsensitiveCompare("Tất cả") == .orderedSame
+                                || g.caseInsensitiveCompare("All") == .orderedSame
+                            let on = isAllTag ? activeFilterTags.isEmpty : activeFilterTags.contains(g)
                             Button {
                                 HapticTap.selection()
                                 withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                    if on { activeFilterTags.remove(g) } else { activeFilterTags.insert(g) }
+                                    if isAllTag {
+                                        activeFilterTags.removeAll()
+                                        selectedCategory = "Tất cả"
+                                    } else if activeFilterTags.contains(g) {
+                                        activeFilterTags.remove(g)
+                                    } else {
+                                        activeFilterTags.insert(g)
+                                    }
                                 }
                             } label: {
                                 Text(g)
-                                    .font(.caption.weight(on ? .semibold : .medium))
+                                    .font(.system(.caption2, design: app.theme.uiTemplate.labelFontDesign).weight(on ? .bold : .medium))
                                     .lineLimit(1)
-                                    .foregroundStyle(on ? (source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor) : app.theme.chipUnselectedInk)
-                                    .padding(.horizontal, 14)
+                                    .foregroundStyle(on ? selectedInk : unselectedInk)
+                                    .padding(.horizontal, 12)
                                     .frame(minHeight: 44)
-                                    .background(on ? sourceAccent : app.theme.chipUnselectedFill, in: Capsule())
+                                    .background(on ? sourceAccent : unselectedFill, in: pillShape)
+                                    .overlay(pillShape.strokeBorder(on ? Color.clear : unselectedBorder, lineWidth: 0.7))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(on ? .isSelected : [])
                         }
                     }
+                    .padding(.vertical, 1)
                 }
             }
 
@@ -3500,7 +3687,7 @@ private struct SDUIBlock: View {
         let bannerAccent = accentHex.map(Color.init(hex:)) ?? sourceAccent
         let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
         let content = ZStack(alignment: .bottomLeading) {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
+            app.theme.cardShape(cornerRadiusOverride: corner)
                 .fill(
                     LinearGradient(
                         colors: [bannerAccent.opacity(0.90), Color(hex: "#0D131A")],
@@ -3509,10 +3696,10 @@ private struct SDUIBlock: View {
                     )
                 )
             if let imageURL, !imageURL.isEmpty {
-                CachedCoverImage(urlString: imageURL, fallbackSymbol: "sparkles")
-                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                LinearGradient(colors: [.clear, .black.opacity(0.74)], startPoint: .center, endPoint: .bottom)
-                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                CachedCoverImage(urlString: imageURL, fallbackSymbol: "sparkles", maxPixelSize: 720)
+                LinearGradient(colors: [.clear, .black.opacity(0.76)], startPoint: .center, endPoint: .bottom)
+            } else {
+                LinearGradient(colors: [.clear, .black.opacity(0.46)], startPoint: .top, endPoint: .bottom)
             }
             VStack(alignment: .leading, spacing: 5) {
                 if let badge, !badge.isEmpty {
@@ -3520,7 +3707,7 @@ private struct SDUIBlock: View {
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(.white.opacity(0.20), in: Capsule())
+                        .background(.white.opacity(0.22), in: app.theme.pillShape())
                 }
                 Text(title)
                     .font(.system(.title3, design: app.theme.displayFontDesign).weight(.semibold))
@@ -3535,7 +3722,7 @@ private struct SDUIBlock: View {
             .padding(18)
         }
         .frame(height: 148)
-        .scrollReveal()
+        .meineMediaFrame(cornerRadius: corner)
 
         if let itemID, let target = app.itemByID(for: source)[itemID] {
             NavigationLink(value: Route.entry(source: source, item: target, app: app)) {
@@ -3550,12 +3737,10 @@ private struct SDUIBlock: View {
     private func bentoTile(work: CatalogWork, height: CGFloat) -> some View {
         let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
         return ZStack(alignment: .bottomLeading) {
-            CachedCoverImage(urlString: work.coverURL ?? work.backdropURL, fallbackSymbol: work.kind.symbol)
+            CachedCoverImage(urlString: work.coverURL ?? work.backdropURL, fallbackSymbol: work.kind.symbol, maxPixelSize: 512)
                 .frame(maxWidth: .infinity)
                 .frame(height: height)
-                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-            LinearGradient(colors: [.clear, .black.opacity(0.80)], startPoint: .center, endPoint: .bottom)
-                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .center, endPoint: .bottom)
             VStack(alignment: .leading, spacing: 2) {
                 Text(work.title)
                     .font(.subheadline.weight(.bold))
@@ -3571,6 +3756,7 @@ private struct SDUIBlock: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
+        .meineMediaFrame(cornerRadius: corner)
     }
 
     private func workMatches(_ work: CatalogWork, targetKind: MediaKind?, tag: String?) -> Bool {
@@ -3586,17 +3772,28 @@ private struct SDUIBlock: View {
         return true
     }
 
-    private func resolveWorks(kind: String?, tag: String?, limit: Int?) -> [CatalogWork] {
+    private func resolveWorks(kind: String?, tag: String?, limit: Int?, excludeFeatured: Bool = false) -> [CatalogWork] {
         let targetKind = kind.flatMap(MediaKind.parseFlexible)
         let allWorks = app.groupedWorks(for: source)
         let maxCount = (limit ?? 0) > 0 ? limit! : Int.max
+        let shouldDeduplicate = excludeFeatured && activeFilterTags.isEmpty && selectedCategory == "Tất cả" && (tag == nil || tag?.isEmpty == true)
+        let featuredIDs = shouldDeduplicate ? app.homeMetrics(for: source).featuredWorkIDs : []
+
         var result: [CatalogWork] = []
+        var fallback: [CatalogWork] = []
         result.reserveCapacity(min(allWorks.count, maxCount == Int.max ? allWorks.count : maxCount))
         for work in allWorks {
-            if workMatches(work, targetKind: targetKind, tag: tag) {
-                result.append(work)
-                if result.count >= maxCount { break }
+            guard workMatches(work, targetKind: targetKind, tag: tag) else { continue }
+            if !featuredIDs.isEmpty && featuredIDs.contains(work.id) {
+                fallback.append(work)
+                continue
             }
+            result.append(work)
+            if result.count >= maxCount { break }
+        }
+        // Only hide featured works if other catalog entries exist below.
+        if result.isEmpty && !fallback.isEmpty {
+            return Array(fallback.prefix(maxCount))
         }
         return result
     }
@@ -3682,8 +3879,10 @@ private struct SDUIBlock: View {
 
     private func matchesActiveFilter(_ item: CatalogItem) -> Bool {
         let catMatch = selectedCategory == "Tất cả" || item.kind.accessibilityName == selectedCategory
-        let tagMatch = activeFilterTags.isEmpty || !activeFilterTags.isDisjoint(with: Set(item.tags + item.genres))
-        return catMatch && tagMatch
+        if activeFilterTags.isEmpty { return catMatch }
+        let foldedActive = Set(activeFilterTags.map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) })
+        let foldedItem = Set((item.tags + item.genres).map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) })
+        return catMatch && !foldedActive.isDisjoint(with: foldedItem)
     }
 }
 
@@ -3700,9 +3899,10 @@ private struct SDUIHero: View {
         let displayTitle = workOverride?.title ?? item.title
         let displayBadge = workOverride?.countBadge ?? item.badge
         let palette = ArtworkColorExtractor.deterministicPalette(for: displayTitle)
+        let corner = app.theme.cardCornerRadius + 4
 
         ZStack(alignment: .bottomLeading) {
-            RoundedRectangle(cornerRadius: app.theme.cardCornerRadius + 4, style: .continuous)
+            app.theme.cardShape(cornerRadiusOverride: corner)
                 .fill(
                     LinearGradient(
                         colors: [
@@ -3714,11 +3914,9 @@ private struct SDUIHero: View {
                     )
                 )
             if let cover = workOverride?.backdropURL ?? item.coverURL {
-                CachedCoverImage(urlString: cover, fallbackSymbol: item.symbol)
-                    .clipShape(RoundedRectangle(cornerRadius: app.theme.cardCornerRadius + 4, style: .continuous))
+                CachedCoverImage(urlString: cover, fallbackSymbol: item.symbol, maxPixelSize: 720)
             }
-            LinearGradient(colors: [.clear, .black.opacity(0.68)], startPoint: .top, endPoint: .bottom)
-                .clipShape(RoundedRectangle(cornerRadius: app.theme.cardCornerRadius + 4, style: .continuous))
+            LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom)
 
             VStack(alignment: .leading, spacing: 5) {
                 if let badge = displayBadge {
@@ -3726,7 +3924,7 @@ private struct SDUIHero: View {
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(.black.opacity(0.45), in: Capsule())
+                        .background(.black.opacity(0.48), in: app.theme.pillShape())
                 }
                 Text(displayTitle)
                     .font(.system(.title3, design: app.theme.displayFontDesign).weight(.semibold))
@@ -3740,6 +3938,7 @@ private struct SDUIHero: View {
             .padding(18)
         }
         .frame(width: width, height: height)
+        .meineMediaFrame(cornerRadius: corner)
         .shadow(color: app.theme.filledAccentColor.opacity(0.16), radius: 14, y: 8)
     }
 }
@@ -3889,6 +4088,21 @@ private enum VaultTab: String, CaseIterable, Identifiable {
     }
 }
 
+private struct VaultDownloadBadgeText: View {
+    @Environment(AppModel.self) private var app
+    let selected: Bool
+
+    var body: some View {
+        let count = app.downloads.records.count + app.downloads.activeCount
+        if count > 0 {
+            Text("\(count)")
+                .font(.caption2.monospacedDigit().weight(.bold))
+                .lineLimit(1)
+                .opacity(selected ? 0.85 : 0.65)
+        }
+    }
+}
+
 struct VaultView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -3908,30 +4122,24 @@ struct VaultView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     vaultTabBar
-                        .progressiveReveal(index: 0)
 
                     kindFilterBar
-                        .progressiveReveal(index: 1)
 
                     switch activeTab {
                     case .playlists:
                         let showMusicShelf = (filterKind == nil || filterKind == .music) && !app.musicPlaylists.isEmpty
                         if showMusicShelf {
-                            MusicPlaylistShelfView {
+                            MusicPlaylistShelfView(showCreateButton: false) {
                                 activeVaultSheet = .createCollection
                             }
-                            .progressiveReveal(index: 2)
                         }
                         collectionsSection(excludingMusicPlaylists: showMusicShelf)
-                            .progressiveReveal(index: showMusicShelf ? 3 : 2)
 
                     case .downloads:
                         DownloadsManagerSectionView(filterKind: filterKind)
-                            .progressiveReveal(index: 2)
 
                     case .saved:
                         savedItemsSection
-                            .progressiveReveal(index: 2)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -3939,6 +4147,12 @@ struct VaultView: View {
                 .padding(.bottom, 24)
                 .frame(maxWidth: sizeClass == .regular ? 820 : .infinity)
                 .frame(maxWidth: .infinity)
+            }
+            .onScrollPhaseChange { _, phase in
+                ScrollMotionGate.shared.isScrolling = phase.isScrolling
+            }
+            .onDisappear {
+                ScrollMotionGate.shared.isScrolling = false
             }
             .background(Color.clear)
             .navigationTitle("Thư viện")
@@ -3970,7 +4184,7 @@ struct VaultView: View {
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .font(.body.weight(.semibold))
-                            .foregroundStyle(app.theme.inkColor)
+                            .foregroundStyle(.primary)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -3980,14 +4194,16 @@ struct VaultView: View {
             .navigationDestination(for: Route.self) { route in
                 switch route {
                 case .item(let source, let id, let chapterIdx):
-                    if let sid = app.sources.first(where: { $0.id.rawValue == source })?.id,
+                    let sid = SourceID(rawValue: source)
+                    if app.source(byID: sid) != nil,
                        let item = app.item(sourceID: sid, itemID: id) {
                         PlayerHost(sourceID: sid, item: item, initialChapterIndex: chapterIdx)
                     } else {
                         MissingView()
                     }
                 case .work(let source, let workID):
-                    if let sid = app.sources.first(where: { $0.id.rawValue == source })?.id {
+                    let sid = SourceID(rawValue: source)
+                    if app.source(byID: sid) != nil {
                         WorkDetailView(sourceID: sid, workID: workID) { s, it, chIdx in
                             vaultPath.append(Route.item(s.rawValue, it.id, chIdx))
                         }
@@ -4056,13 +4272,6 @@ struct VaultView: View {
         HStack(spacing: 6) {
             ForEach(VaultTab.allCases) { tab in
                 let selected = activeTab == tab
-                let badgeCount: Int = {
-                    switch tab {
-                    case .downloads: return app.downloads.records.count + app.downloads.activeCount
-                    case .playlists: return app.visibleCollections.count
-                    case .saved: return app.vault.count
-                    }
-                }()
                 Button {
                     HapticTap.selection()
                     withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
@@ -4076,14 +4285,28 @@ struct VaultView: View {
                             .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(selected ? .bold : .medium))
                             .lineLimit(1)
                             .minimumScaleFactor(0.82)
-                        if badgeCount > 0 {
-                            Text("\(badgeCount)")
-                                .font(.caption2.monospacedDigit().weight(.bold))
-                                .lineLimit(1)
-                                .opacity(selected ? 0.85 : 0.65)
+                        switch tab {
+                        case .downloads:
+                            VaultDownloadBadgeText(selected: selected)
+                        case .playlists:
+                            let count = app.visibleCollections.count
+                            if count > 0 {
+                                Text("\(count)")
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .lineLimit(1)
+                                    .opacity(selected ? 0.85 : 0.65)
+                            }
+                        case .saved:
+                            let count = app.vault.count
+                            if count > 0 {
+                                Text("\(count)")
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .lineLimit(1)
+                                    .opacity(selected ? 0.85 : 0.65)
+                            }
                         }
                     }
-                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : .primary)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .background {
                         if selected {
@@ -4098,7 +4321,7 @@ struct VaultView: View {
             }
         }
         .padding(4)
-        .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+        .meineSurface(.capsule, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
     }
 
     private func handlePrivateVaultToggle() {
@@ -4139,19 +4362,20 @@ struct VaultView: View {
 
     private func kindPill(_ kind: MediaKind?, _ title: String) -> some View {
         let on = filterKind == kind
+        let pillShape = app.theme.pillShape()
         return Button {
             HapticTap.selection()
             withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { filterKind = kind }
         } label: {
             Text(title)
-                .font(.caption.weight(on ? .semibold : .medium))
-                .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(on ? .bold : .medium))
+                .foregroundStyle(on ? app.theme.filledAccentInkColor : .primary)
                 .lineLimit(1)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(minHeight: 44)
-                .background(on ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
-                .overlay(Capsule().strokeBorder(app.theme.hairlineBorderColor, lineWidth: on ? 0 : 0.65))
+                .padding(.vertical, 9)
+                .frame(minHeight: 40)
+                .background(on ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: pillShape)
+                .overlay(pillShape.strokeBorder(app.theme.hairlineBorderColor, lineWidth: on ? 0 : 0.65))
         }
         .buttonStyle(.plain)
     }
@@ -4170,7 +4394,7 @@ struct VaultView: View {
                 HStack {
                     Text(excludingMusicPlaylists ? "Bộ sưu tập khác" : "Danh sách & Album")
                         .font(.headline)
-                        .foregroundStyle(app.theme.inkColor)
+                        .foregroundStyle(.primary)
                     Spacer()
                     Button {
                         activeVaultSheet = .importPlaylist
@@ -4196,84 +4420,86 @@ struct VaultView: View {
                                 .foregroundStyle(app.theme.filledAccentColor)
                             Text("Tạo danh sách hoặc album mới")
                                 .font(.caption)
-                                .foregroundStyle(app.theme.secondaryInkColor)
+                                .foregroundStyle(.secondary)
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .liquidGlassCard(cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                 } else {
-                    ForEach(cols) { col in
-                    let resolvedEntries = app.playlistItems(for: col)
-                    HStack(spacing: 8) {
-                        NavigationLink(value: Route.collection(col.id)) {
-                            HStack(spacing: 12) {
-                                Image(systemName: col.collectionKind.symbol)
-                                    .font(.title3)
-                                    .foregroundStyle(col.isPrivate ? app.theme.warningColor : app.theme.filledAccentColor)
-                                    .frame(width: 44, height: 44)
-                                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 5) {
-                                        Text(col.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(app.theme.inkColor)
-                                            .lineLimit(1)
-                                        if col.isPrivate {
-                                            Image(systemName: "lock.fill")
-                                                .font(.caption2)
-                                                .foregroundStyle(app.theme.warningColor)
+                    LazyVStack(spacing: 10) {
+                        ForEach(cols) { col in
+                            HStack(spacing: 8) {
+                                NavigationLink(value: Route.collection(col.id)) {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: col.collectionKind.symbol)
+                                            .font(.title3)
+                                            .foregroundStyle(col.isPrivate ? app.theme.warningColor : app.theme.filledAccentColor)
+                                            .frame(width: 44, height: 44)
+                                            .background(app.theme.chipUnselectedFill, in: app.theme.controlShape())
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 5) {
+                                                Text(col.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                if col.isPrivate {
+                                                    Image(systemName: "lock.fill")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(app.theme.warningColor)
+                                                }
+                                            }
+                                            Text(collectionSummary(col))
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 4)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+
+                                if col.kind == .music && !col.items.isEmpty {
+                                    IconButton(systemName: "play.fill", tooltip: "Phát") {
+                                        app.playPlaylist(col, startIndex: 0, automix: false)
+                                    }
+                                }
+
+                                Menu {
+                                    if col.kind == .music && !col.items.isEmpty {
+                                        Button {
+                                            let entries = app.playlistItems(for: col)
+                                            app.downloads.downloadPlaylist(entries: entries) { app.showHUD($0) }
+                                        } label: {
+                                            Label("Tải offline", systemImage: "arrow.down.circle")
                                         }
                                     }
-                                    Text(collectionSummary(col))
-                                        .font(.caption)
-                                        .foregroundStyle(app.theme.secondaryInkColor)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 4)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-
-                        if col.kind == .music && !col.items.isEmpty {
-                            IconButton(systemName: "play.fill", tooltip: "Phát") {
-                                app.playPlaylist(col, startIndex: 0, automix: false)
-                            }
-                        }
-
-                        Menu {
-                            if col.kind == .music && !col.items.isEmpty {
-                                Button {
-                                    app.downloads.downloadPlaylist(entries: resolvedEntries) { app.showHUD($0) }
+                                    if !col.isPrivate {
+                                        Button {
+                                            activeVaultSheet = .shareCollection(col)
+                                        } label: {
+                                            Label("Chia sẻ QR / JSON", systemImage: "qrcode")
+                                        }
+                                    }
+                                    Button(role: .destructive) {
+                                        app.deleteCollection(col)
+                                    } label: {
+                                        Label("Xóa danh sách", systemImage: "trash")
+                                    }
                                 } label: {
-                                    Label("Tải offline", systemImage: "arrow.down.circle")
+                                    Image(systemName: "ellipsis.circle")
+                                        .font(.title3)
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
+                                .accessibilityLabel("Tùy chọn \(col.title)")
                             }
-                            if !col.isPrivate {
-                                Button {
-                                    activeVaultSheet = .shareCollection(col)
-                                } label: {
-                                    Label("Chia sẻ QR / JSON", systemImage: "qrcode")
-                                }
-                            }
-                            Button(role: .destructive) {
-                                app.deleteCollection(col)
-                            } label: {
-                                Label("Xóa danh sách", systemImage: "trash")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.title3)
-                                .foregroundStyle(app.theme.secondaryInkColor)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
+                            .padding(12)
+                            .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                         }
-                        .accessibilityLabel("Tùy chọn \(col.title)")
-                    }
-                    .padding(12)
-                    .liquidGlassCard(cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                     }
                 }
             }
@@ -4289,21 +4515,21 @@ struct VaultView: View {
 
     private var savedItemsSection: some View {
         let filtered = app.vault.filter { filterKind == nil || $0.kind == filterKind }
-        return VStack(alignment: .leading, spacing: 10) {
+        return LazyVStack(alignment: .leading, spacing: 10) {
             if filtered.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "bookmark")
                         .font(.system(size: 38, weight: .ultraLight))
-                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .foregroundStyle(.secondary)
                     Text("Chưa có mục đã lưu")
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(app.theme.inkColor)
+                        .foregroundStyle(.primary)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 36)
             } else {
                 ForEach(filtered) { record in
-                    let resolvedSource = app.sources.first(where: { $0.id == record.sourceID })
+                    let resolvedSource = app.source(byID: record.sourceID)
                     let resolvedItem = app.item(sourceID: record.sourceID, itemID: record.itemID)
                     let coverURL = app.downloads.localCoverURL(sourceID: record.sourceID, itemID: record.itemID)?.absoluteString
                         ?? resolvedItem?.coverURL
@@ -4318,11 +4544,10 @@ struct VaultView: View {
                     NavigationLink(value: destination) {
                         HStack(spacing: 12) {
                             ZStack {
-                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                app.theme.controlShape()
                                     .fill(app.theme.chipUnselectedFill)
                                 if coverURL != nil {
-                                    CachedCoverImage(urlString: coverURL, fallbackSymbol: record.symbol)
-                                        .clipShape(RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                    CachedCoverImage(urlString: coverURL, fallbackSymbol: record.symbol, maxPixelSize: 144)
                                 } else {
                                     Image(systemName: record.symbol)
                                         .font(.title3)
@@ -4330,15 +4555,16 @@ struct VaultView: View {
                                 }
                             }
                             .frame(width: 44, height: 44)
+                            .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(record.title)
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(app.theme.inkColor)
+                                    .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 Text(resolvedItem?.artist ?? record.kind.accessibilityName)
                                     .font(.caption)
-                                    .foregroundStyle(app.theme.secondaryInkColor)
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
                             Spacer()
@@ -4349,10 +4575,10 @@ struct VaultView: View {
                             }
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.secondaryInkColor)
+                                .foregroundStyle(.secondary)
                         }
                         .padding(11)
-                        .liquidGlassCard(cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                 }
@@ -4600,12 +4826,13 @@ private struct CreateCollectionSheet: View {
     @State private var isPrivate = false
     @State private var selectedRefs: Set<MediaRef> = []
     @State private var selectedChildIDs: Set<String> = []
+    @State private var cachedCandidates: [(sourceID: SourceID, item: CatalogItem)] = []
 
-    private var catalogCandidates: [(sourceID: SourceID, item: CatalogItem)] {
+    private func rebuildCandidates(for kind: MediaKind) -> [(sourceID: SourceID, item: CatalogItem)] {
         var seen = Set<MediaRef>()
         var result: [(SourceID, CatalogItem)] = []
         for src in app.visibleSources {
-            for item in src.catalog where item.kind == mediaKind {
+            for item in src.catalog where item.kind == kind {
                 let ref = app.mediaRef(sourceID: src.id, item: item)
                 if seen.insert(ref).inserted {
                     result.append((src.id, item))
@@ -4617,7 +4844,7 @@ private struct CreateCollectionSheet: View {
 
     var body: some View {
         let candidateChildren = app.visibleCollections.filter { $0.isPrivate == isPrivate && $0.collectionKind != .album }
-        let itemsToPick = catalogCandidates
+        let itemsToPick = cachedCandidates
 
         NavigationStack {
             Form {
@@ -4716,6 +4943,9 @@ private struct CreateCollectionSheet: View {
                     .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+            .task(id: mediaKind) {
+                cachedCandidates = rebuildCandidates(for: mediaKind)
+            }
         }
     }
 }
@@ -4805,9 +5035,10 @@ struct RecentsView: View {
     @State private var recentsPath = NavigationPath()
 
     var body: some View {
+        let recentList = recent
         NavigationStack(path: $recentsPath) {
             List {
-                ForEach(recent, id: \.ref) { snapshot in
+                ForEach(recentList, id: \.ref) { snapshot in
                     if let item = app.item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID.rawValue) {
                         NavigationLink(value: Route.item(snapshot.ref.sourceID.rawValue, item.id)) {
                             HStack(spacing: 12) {
@@ -4817,8 +5048,7 @@ struct RecentsView: View {
                                     shape
                                         .fill(app.theme.chipUnselectedFill)
                                     if cover != nil {
-                                        CachedCoverImage(urlString: cover, fallbackSymbol: item.symbol, maxPixelSize: 160)
-                                            .clipShape(shape)
+                                        CachedCoverImage(urlString: cover, fallbackSymbol: item.symbol, maxPixelSize: 144)
                                     } else {
                                         Image(systemName: item.symbol)
                                             .font(.title3)
@@ -4826,14 +5056,15 @@ struct RecentsView: View {
                                     }
                                 }
                                 .frame(width: 44, height: 44)
+                                .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(item.title)
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(app.theme.inkColor)
+                                        .foregroundStyle(.primary)
                                         .lineLimit(1)
                                     Text("\(progressSummary(snapshot)) · \(relative(snapshot.updatedAt))")
                                         .font(.caption)
-                                        .foregroundStyle(app.theme.secondaryInkColor)
+                                        .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                     if let frac = snapshot.completionFraction {
                                         ProgressView(value: frac)
@@ -4841,8 +5072,12 @@ struct RecentsView: View {
                                     }
                                 }
                             }
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 10)
+                            .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                         }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                         .swipeActions(edge: .trailing) {
                             Button("Xóa", role: .destructive) {
                                 app.removeProgress(for: snapshot.ref)
@@ -4851,18 +5086,25 @@ struct RecentsView: View {
                     }
                 }
             }
+            .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
+            .onScrollPhaseChange { _, phase in
+                ScrollMotionGate.shared.isScrolling = phase.isScrolling
+            }
+            .onDisappear {
+                ScrollMotionGate.shared.isScrolling = false
+            }
             .navigationTitle("Tiến trình")
             .overlay {
-                if recent.isEmpty {
+                if recentList.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "play.circle")
                             .font(.system(size: 44, weight: .ultraLight))
-                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .foregroundStyle(.secondary)
                         Text("Chưa có lịch sử phát")
                             .font(.subheadline)
-                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .foregroundStyle(.secondary)
                     }
                     .padding(32)
                 }
@@ -4870,14 +5112,16 @@ struct RecentsView: View {
             .navigationDestination(for: Route.self) { route in
                 switch route {
                 case .item(let source, let id, let chapterIdx):
-                    if let sid = app.sources.first(where: { $0.id.rawValue == source })?.id,
+                    let sid = SourceID(rawValue: source)
+                    if app.source(byID: sid) != nil,
                        let item = app.item(sourceID: sid, itemID: id) {
                         PlayerHost(sourceID: sid, item: item, initialChapterIndex: chapterIdx)
                     } else {
                         MissingView()
                     }
                 case .work(let source, let workID):
-                    if let sid = app.sources.first(where: { $0.id.rawValue == source })?.id {
+                    let sid = SourceID(rawValue: source)
+                    if app.source(byID: sid) != nil {
                         WorkDetailView(sourceID: sid, workID: workID) { s, it, chIdx in
                             recentsPath.append(Route.item(s.rawValue, it.id, chIdx))
                         }

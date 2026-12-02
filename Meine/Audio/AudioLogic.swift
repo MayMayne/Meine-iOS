@@ -1102,6 +1102,7 @@ actor AudioStreamCache {
                 var req = URLRequest(url: candidate)
                 req.timeoutInterval = 120
                 req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
 
                 do {
                     let (tmpURL, response) = try await URLSession.shared.download(for: req)
@@ -1145,10 +1146,14 @@ actor AudioStreamCache {
     func prefetchNext(item: CatalogItem) async {
         if let rawLyrics = item.lyricsURL, let lURL = MediaLocator.url(for: rawLyrics), !lURL.isFileURL {
             let key = "lyrics:\(lURL.absoluteString)"
-            if await LRUDiskCache.shared.get(key: key) == nil,
-               let (data, resp) = try? await URLSession.shared.data(from: lURL),
-               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) {
-                try? await LRUDiskCache.shared.put(key: key, data: data)
+            if await LRUDiskCache.shared.get(key: key) == nil {
+                var req = URLRequest(url: lURL)
+                req.timeoutInterval = 14
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) {
+                    try? await LRUDiskCache.shared.put(key: key, data: data)
+                }
             }
         }
         _ = await cacheInBackground(item: item)

@@ -17,10 +17,10 @@ struct AddToPlaylistSheet: View {
             List {
                 Section {
                     HStack(spacing: 12) {
-                        CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol)
+                        CachedCoverImage(urlString: item.coverURL, fallbackSymbol: item.symbol, maxPixelSize: 144)
                             .frame(width: 48, height: 48)
                             .background(app.theme.filledAccentColor.opacity(0.22))
-                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.title)
                                 .font(.subheadline.weight(.semibold))
@@ -112,17 +112,21 @@ struct AddToPlaylistSheet: View {
 
 struct MusicPlaylistShelfView: View {
     @Environment(AppModel.self) private var app
+    var showCreateButton: Bool = true
     var onCreateTap: () -> Void
 
     var body: some View {
         let playlists = app.musicPlaylists
+        let controlShape = app.theme.controlShape()
+        let pillShape = app.theme.pillShape()
+
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Playlist")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(app.theme.inkColor)
+                    .font(.system(.title3, design: app.theme.displayFontDesign).weight(.bold))
+                    .foregroundStyle(.primary)
                 Spacer()
-                if !playlists.isEmpty {
+                if showCreateButton && !playlists.isEmpty {
                     Button {
                         HapticTap.light()
                         onCreateTap()
@@ -130,9 +134,9 @@ struct MusicPlaylistShelfView: View {
                         Label("Tạo", systemImage: "plus")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentInkColor)
-                            .padding(.horizontal, 13)
+                            .padding(.horizontal, 14)
                             .frame(minHeight: 44)
-                            .background(app.theme.filledAccentColor, in: Capsule())
+                            .background(app.theme.filledAccentColor, in: pillShape)
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                 }
@@ -147,11 +151,11 @@ struct MusicPlaylistShelfView: View {
                         Image(systemName: "music.note.list")
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
-                            .frame(width: 42, height: 42)
-                            .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .frame(width: 44, height: 44)
+                            .background(app.theme.filledAccentColor.opacity(0.14), in: controlShape)
                         Text("Tạo Playlist nhạc đầu tiên")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.inkColor)
+                            .foregroundStyle(.primary)
                         Spacer(minLength: 4)
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
@@ -159,13 +163,13 @@ struct MusicPlaylistShelfView: View {
                     }
                     .padding(12)
                     .frame(minHeight: 58)
-                    .liquidGlassCard(cornerRadius: 18, border: app.theme.hairlineBorderColor)
+                    .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                 }
                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(Array(playlists.enumerated()), id: \.element.id) { idx, col in
+                    LazyHStack(spacing: 12) {
+                        ForEach(playlists) { col in
                             let resolved = app.playlistItems(for: col)
                             let firstCover = resolved.first?.item.coverURL
                             let allOffline = !resolved.isEmpty && resolved.allSatisfy {
@@ -174,7 +178,7 @@ struct MusicPlaylistShelfView: View {
                             VStack(alignment: .leading, spacing: 9) {
                                 NavigationLink(value: Route.collection(col.id)) {
                                     ZStack(alignment: .bottomTrailing) {
-                                        CachedCoverImage(urlString: firstCover, fallbackSymbol: "music.note.list")
+                                        CachedCoverImage(urlString: firstCover, fallbackSymbol: "music.note.list", maxPixelSize: 360)
                                             .frame(width: 162, height: 108)
                                             .background(
                                                 LinearGradient(
@@ -183,14 +187,14 @@ struct MusicPlaylistShelfView: View {
                                                     endPoint: .bottomTrailing
                                                 )
                                             )
-                                            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                            .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
 
                                         Text("\(resolved.count) bài")
                                             .font(.caption2.weight(.bold).monospacedDigit())
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3.5)
-                                            .background(.black.opacity(0.55), in: Capsule())
+                                            .background(.black.opacity(0.58), in: pillShape)
                                             .padding(8)
                                     }
                                 }
@@ -198,7 +202,7 @@ struct MusicPlaylistShelfView: View {
 
                                 Text(col.title)
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(app.theme.inkColor)
+                                    .foregroundStyle(.primary)
                                     .lineLimit(1)
 
                                 HStack(spacing: 6) {
@@ -210,7 +214,7 @@ struct MusicPlaylistShelfView: View {
                                             .font(.subheadline.weight(.bold))
                                             .foregroundStyle(app.theme.filledAccentInkColor)
                                             .frame(maxWidth: .infinity, minHeight: 44)
-                                            .background(app.theme.filledAccentColor, in: Capsule())
+                                            .background(app.theme.filledAccentColor, in: controlShape)
                                     }
                                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                                     .disabled(resolved.isEmpty)
@@ -224,7 +228,7 @@ struct MusicPlaylistShelfView: View {
                                             .font(.subheadline.weight(.bold))
                                             .foregroundStyle(app.theme.filledAccentColor)
                                             .frame(width: 44, height: 44)
-                                            .background(app.theme.filledAccentColor.opacity(0.14), in: Circle())
+                                            .background(app.theme.filledAccentColor.opacity(0.14), in: controlShape)
                                     }
                                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
                                     .disabled(resolved.isEmpty)
@@ -240,7 +244,7 @@ struct MusicPlaylistShelfView: View {
                                             .frame(width: 44, height: 44)
                                             .background(
                                                 (allOffline ? app.theme.successColor : app.theme.filledAccentColor).opacity(0.14),
-                                                in: Circle()
+                                                in: controlShape
                                             )
                                     }
                                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
@@ -250,8 +254,7 @@ struct MusicPlaylistShelfView: View {
                             }
                             .padding(10)
                             .frame(width: 182)
-                            .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
-                            .catalogReveal(index: idx)
+                            .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                         }
                     }
                     .padding(.vertical, 2)

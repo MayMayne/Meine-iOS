@@ -5867,7 +5867,10 @@ struct AudioPlayerView: View {
                 updateNowPlaying()
                 return
             }
-            if let (data, _) = try? await URLSession.shared.data(from: url) {
+            var artReq = URLRequest(url: url)
+            artReq.timeoutInterval = 14
+            CloudHTTPAuthRegistry.shared.apply(to: &artReq)
+            if let (data, _) = try? await MeineNetwork.imageSession.data(for: artReq) {
                 let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color])? in
                     guard let img = UIImage(data: data) else { return nil }
                     let pal = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
@@ -6084,10 +6087,11 @@ struct AudioPlayerView: View {
             } else if let localOrCachedURL {
                 asset = AVURLAsset(url: localOrCachedURL)
             } else if let remoteURL = rawStreamURL {
-                var opts: [String: Any] = [:]
+                var baseOpts: [String: Any] = [:]
                 if let mime = AudioFormatSupport.mimeType(forBadge: track.badge, url: remoteURL) {
-                    opts[AVURLAssetOverrideMIMETypeKey] = mime
+                    baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
                 }
+                let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: remoteURL, base: baseOpts)
                 asset = AVURLAsset(url: remoteURL, options: opts.isEmpty ? nil : opts)
             } else {
                 asset = nil
@@ -6124,6 +6128,7 @@ struct AudioPlayerView: View {
 
     private static func fetchLyricData(from url: URL) async -> Data? {
         if url.isFileURL {
+            _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 8)
             return await Task.detached(priority: .userInitiated) {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -6148,7 +6153,8 @@ struct AudioPlayerView: View {
             var req = URLRequest(url: candidate)
             req.timeoutInterval = 14
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                let http = resp as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
                !data.isEmpty,
@@ -7110,6 +7116,8 @@ private final class PhotoAlbumSaveBridge: NSObject {
 @Observable
 final class AudioPlaybackEngine {
     var playing = false
+    /// Remains true while a track is actively loaded/paused in the engine (avoids observing high-frequency `seconds` in the MiniBar).
+    var hasActiveSession = false
     var isBuffering = false
     var preparingLocalDSP = false
     var seconds: Double = 0
@@ -7173,64 +7181,64 @@ final class AudioPlaybackEngine {
         fallbackAttemptedStreamGen = streamGeneration
     }
 
-    let dspProcessor = MeineAudioDSPProcessor()
+    @ObservationIgnored let dspProcessor = MeineAudioDSPProcessor()
 
-    private var player: AVPlayer?
-    private var tapHandle: StreamingAudioTapBridge.TapHandle?
-    private var streamPlaybackStartedAt: Date?
-    private var fallbackAttemptedStreamGen: UInt64?
-    private nonisolated(unsafe) var endObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var routeChangeObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
-    private var statusObservation: NSKeyValueObservation?
-    private var timeControlObservation: NSKeyValueObservation?
-    private var tapAttachTask: Task<Void, Never>?
-    private var localEngineStartTask: Task<Void, Never>?
+    @ObservationIgnored private var player: AVPlayer?
+    @ObservationIgnored private var tapHandle: StreamingAudioTapBridge.TapHandle?
+    @ObservationIgnored private var streamPlaybackStartedAt: Date?
+    @ObservationIgnored private var fallbackAttemptedStreamGen: UInt64?
+    @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var routeChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
+    @ObservationIgnored private var tapAttachTask: Task<Void, Never>?
+    @ObservationIgnored private var localEngineStartTask: Task<Void, Never>?
 
-    private var remainingMirrors: [URL] = []
-    private var originalStreamURL: URL?
-    private var currentLocalEngineURL: URL?
-    private var streamGeneration: UInt64 = 0
-    private var engineGeneration: UInt64 = 0
-    private var pendingSeekTarget: Double?
-    private var pendingSeekDeadline: Date?
-    private var seekRequestID: UInt64 = 0
-    private var cachedOutputLatencySeconds: Double = 0.02
-    private var lastDeckBGainA: Float = 1.0
-    private var lastDeckBGainB: Float = 0.0
-    private var lastDeckBOffset: Double = 0
+    @ObservationIgnored private var remainingMirrors: [URL] = []
+    @ObservationIgnored private var originalStreamURL: URL?
+    @ObservationIgnored private var currentLocalEngineURL: URL?
+    @ObservationIgnored private var streamGeneration: UInt64 = 0
+    @ObservationIgnored private var engineGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingSeekTarget: Double?
+    @ObservationIgnored private var pendingSeekDeadline: Date?
+    @ObservationIgnored private var seekRequestID: UInt64 = 0
+    @ObservationIgnored private var cachedOutputLatencySeconds: Double = 0.02
+    @ObservationIgnored private var lastDeckBGainA: Float = 1.0
+    @ObservationIgnored private var lastDeckBGainB: Float = 0.0
+    @ObservationIgnored private var lastDeckBOffset: Double = 0
 
     private var lastBands: [Float] = Array(repeating: 0, count: 10)
     private var lastBass: Float = 0
-    private var lastReplayGain = true
-    private var lastBadge: String?
-    private var lastSeek: Double = 0
-    private var lastAppliedVolume: Float = -1
+    @ObservationIgnored private var lastReplayGain = true
+    @ObservationIgnored private var lastBadge: String?
+    @ObservationIgnored private var lastSeek: Double = 0
+    @ObservationIgnored private var lastAppliedVolume: Float = -1
 
     private var customVarispeedRate: Float?
     private var customReverbMix: Float?
 
-    private var engine: AVAudioEngine?
-    private var sourceNode: AVAudioSourceNode?
-    private var varispeed: AVAudioUnitVarispeed?
-    private var ringCore: AudioRingBufferCore?
-    private var sampleRate: Double = 44_100
+    @ObservationIgnored private var engine: AVAudioEngine?
+    @ObservationIgnored private var sourceNode: AVAudioSourceNode?
+    @ObservationIgnored private var varispeed: AVAudioUnitVarispeed?
+    @ObservationIgnored private var ringCore: AudioRingBufferCore?
+    @ObservationIgnored private var sampleRate: Double = 44_100
     private var usingEngine = false
-    private var wasPlayingBeforeInterruption = false
+    @ObservationIgnored private var wasPlayingBeforeInterruption = false
 
-    private var duck: Float = 1
-    private var sleepGain: Float = 1
-    private var userVolume: Float = 1
-    private var replayGainLinear: Float = 1
-    private var measuredRMS: Float = 0.24
-    private var measuredPeak: Float = 0.92
-    private var fading = false
-    private var diagnosticEntries: [AudioDiagnosticEntry] = []
+    @ObservationIgnored private var duck: Float = 1
+    @ObservationIgnored private var sleepGain: Float = 1
+    @ObservationIgnored private var userVolume: Float = 1
+    @ObservationIgnored private var replayGainLinear: Float = 1
+    @ObservationIgnored private var measuredRMS: Float = 0.24
+    @ObservationIgnored private var measuredPeak: Float = 0.92
+    @ObservationIgnored private var fading = false
+    @ObservationIgnored private var diagnosticEntries: [AudioDiagnosticEntry] = []
 
     #if canImport(VLCKitSPM)
-    private var vlcPlayer: VLCMediaPlayer?
+    @ObservationIgnored private var vlcPlayer: VLCMediaPlayer?
     #endif
 
     init() {
@@ -7680,6 +7688,7 @@ final class AudioPlaybackEngine {
     ) {
         stop()
         self.loadedItemID = item.id
+        self.hasActiveSession = true
         self.duck = 1.0
         self.sleepGain = 1.0
         self.seconds = seek
@@ -7728,6 +7737,10 @@ final class AudioPlaybackEngine {
             isBuffering = true
             localEngineStartTask = Task { [weak self] in
                 guard let self else { return }
+                if localURL.isFileURL {
+                    _ = await LocalFileAccessHelper.ensureLocalReady(localURL, timeoutSeconds: 15)
+                    guard !Task.isCancelled, self.engineGeneration == gen else { return }
+                }
                 do {
                     let prepared = try await prepareAndStartRingEngineAsync(
                         url: localURL,
@@ -7781,12 +7794,13 @@ final class AudioPlaybackEngine {
         }
         syncDSPParameters()
 
-        var options: [String: Any] = [
+        var baseOptions: [String: Any] = [
             AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
         ]
         if let mime = AudioFormatSupport.mimeType(forBadge: badge, url: url) {
-            options[AVURLAssetOverrideMIMETypeKey] = mime
+            baseOptions[AVURLAssetOverrideMIMETypeKey] = mime
         }
+        let options = CloudHTTPAuthRegistry.shared.avAssetOptions(for: url, base: baseOptions)
         let asset = AVURLAsset(url: url, options: options)
         self.activeURLAsset = asset
         let playerItem = AVPlayerItem(asset: asset)
@@ -7923,7 +7937,10 @@ final class AudioPlaybackEngine {
     #if canImport(VLCKitSPM)
     private func startVLC(url: URL, seek: Double, bands: [Float], bass: Float) {
         let vp = VLCMediaPlayer()
-        vp.media = VLCMedia(url: url)
+        let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: url)
+        let media = VLCMedia(url: vlcResolved.url)
+        for opt in vlcResolved.options { media.addOption(opt) }
+        vp.media = media
         applyVLCEQ(to: vp, bands: bands, bass: bass)
         vp.play()
         vp.rate = effectiveVarispeedRate
@@ -8048,6 +8065,7 @@ final class AudioPlaybackEngine {
         lastDeckBOffset = 0
         originalStreamURL = nil
         loadedItemID = nil
+        hasActiveSession = false
         isAutomixing = false
         automixNextTitle = nil
         seconds = 0

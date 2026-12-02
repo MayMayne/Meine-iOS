@@ -282,7 +282,7 @@ actor MangaRingBufferCache {
     private var croppedDecoded: [Int: UIImage] = [:]
     private var inFlight: [Int: Task<UIImage?, Never>] = [:]
 
-    func configure(archivePath: String?, pageURLs: [String]) -> Int {
+    func configure(archivePath: String?, pageURLs: [String]) async -> Int {
         decoded.removeAll()
         croppedDecoded.removeAll()
         for task in inFlight.values { task.cancel() }
@@ -295,6 +295,7 @@ actor MangaRingBufferCache {
 
         if let archivePath, !archivePath.isEmpty {
             let url = URL(fileURLWithPath: archivePath)
+            _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 15)
             if url.pathExtension.lowercased() == "pdf" {
                 let count = MangaPDFRenderer.pageCount(at: url)
                 if count > 0 {
@@ -417,6 +418,7 @@ actor MangaRingBufferCache {
             }
             guard let rawURL, let url = MediaLocator.url(for: rawURL) else { return nil }
             if url.isFileURL {
+                _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 10)
                 guard let data = try? Data(contentsOf: url) else { return nil }
                 return UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
             }
@@ -425,7 +427,10 @@ actor MangaRingBufferCache {
                let img = UIImage(data: cached) {
                 return img.preparingForDisplay() ?? img
             }
-            guard let (data, response) = try? await URLSession.shared.data(from: url),
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 25
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            guard let (data, response) = try? await MeineNetwork.imageSession.data(for: req),
                   (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
                   let img = UIImage(data: data) else { return nil }
             try? await LRUDiskCache.shared.put(key: cacheKey, data: data)

@@ -3767,10 +3767,156 @@ final class MeineLogicTests: XCTestCase {
         app.showError("Lỗi thử nghiệm tự tắt", duration: 2.0)
         XCTAssertEqual(app.persistentErrorBanner, "Lỗi thử nghiệm tự tắt")
     }
+
+    // MARK: - Meine v5.2 Unit Tests (11 Cloud Drives, WCAG Contrast, CompiledPath, Local Folder Diagnostics, Auth Registry)
+
+    func testV52UniversalCloudDriveDetectorAliasesAndResolvers() throws {
+        // 1) All 11 Cloud Storage providers registered and decodable from user-friendly aliases
+        XCTAssertEqual(UpstreamKind.cloudStorageKinds.count, 11)
+        let aliasPairs: [(String, UpstreamKind)] = [
+            ("gdrive", .googleDrivePublic),
+            ("onedrive", .oneDrive),
+            ("sharepoint", .oneDrive),
+            ("dropbox", .dropbox),
+            ("webdav", .webdav),
+            ("nas", .webdav),
+            ("nextcloud", .nextcloudPublic),
+            ("alist", .alist),
+            ("openlist", .alist),
+            ("r2", .s3Public),
+            ("minio", .s3Public),
+            ("autoindex", .httpIndex),
+            ("pcloud", .pcloudPublic),
+            ("pixeldrain", .pixeldrain),
+            ("gofile", .gofile)
+        ]
+        for (raw, expected) in aliasPairs {
+            let decoded = try JSONDecoder().decode(UpstreamKind.self, from: Data("\"\(raw)\"".utf8))
+            XCTAssertEqual(decoded, expected, "Alias '\(raw)' must decode to \(expected)")
+            XCTAssertTrue(decoded.isCloudStorage)
+        }
+
+        // 2) Deterministic URL detection across cloud providers (zero network needed)
+        XCTAssertEqual(CloudDriveDetector.detect("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz")?.kind, .googleDrivePublic)
+        XCTAssertEqual(CloudDriveDetector.detect("https://1drv.ms/f/s!ExampleShareToken")?.kind, .oneDrive)
+        XCTAssertEqual(CloudDriveDetector.detect("https://contoso-my.sharepoint.com/personal/demo/Documents")?.kind, .oneDrive)
+        XCTAssertEqual(CloudDriveDetector.detect("https://www.dropbox.com/scl/fo/abc123/def456?rlkey=xyz&dl=0")?.kind, .dropbox)
+        XCTAssertEqual(CloudDriveDetector.detect("webdavs://nas.home.local/media/Movies")?.kind, .webdav)
+        XCTAssertEqual(CloudDriveDetector.detect("https://app.koofr.net/dav/Koofr/Music")?.kind, .webdav)
+        XCTAssertEqual(CloudDriveDetector.detect("https://cloud.example.com/s/AbC123DeF")?.kind, .nextcloudPublic)
+        XCTAssertEqual(CloudDriveDetector.detect("https://pub-12345.r2.dev/library/")?.kind, .s3Public)
+        XCTAssertEqual(CloudDriveDetector.detect("https://my-bucket.s3.us-east-1.amazonaws.com/")?.kind, .s3Public)
+        XCTAssertEqual(CloudDriveDetector.detect("https://e.pcloud.link/publink/show?code=kZ12345")?.kind, .pcloudPublic)
+        XCTAssertEqual(CloudDriveDetector.detect("https://pixeldrain.com/l/AbCdEf12")?.kind, .pixeldrain)
+        XCTAssertEqual(CloudDriveDetector.detect("https://gofile.io/d/XyZ987")?.kind, .gofile)
+
+        // 3) Provider-specific URL/token resolvers
+        let odToken = CloudDriveResolver.encodeOneDriveShareToken("https://1drv.ms/f/s!Test")
+        XCTAssertTrue(odToken.hasPrefix("u!"))
+        XCTAssertFalse(odToken.contains("+"))
+        XCTAssertFalse(odToken.contains("/"))
+        XCTAssertFalse(odToken.contains("="))
+
+        let dbxDirect = CloudDriveResolver.rewriteDropboxDirectURL("https://www.dropbox.com/scl/fi/abc/song.mp3?dl=0")
+        XCTAssertTrue(dbxDirect.contains("raw=1"))
+        XCTAssertFalse(dbxDirect.contains("dl=0"))
+
+        let ncShare = try XCTUnwrap(URL(string: "https://cloud.example.com/s/TokenXYZ"))
+        let ncDAV = try XCTUnwrap(CloudDriveResolver.buildNextcloudPublicDAV(from: ncShare, password: "secret", explicitSubpath: "Albums"))
+        XCTAssertEqual(ncDAV.url.absoluteString, "https://cloud.example.com/public.php/dav/files/TokenXYZ/Albums/")
+        XCTAssertTrue(ncDAV.headers["Authorization"]?.hasPrefix("Basic ") == true)
+
+        // 4) CloudHTTPAuthRegistry longest-prefix match, AVURLAsset headers, & VLC Basic auth embedding
+        let reg = CloudHTTPAuthRegistry()
+        reg.register(urlPrefix: "https://nas.test.local", headers: ["Authorization": "Basic dXNlcjpwYXNz"])
+        reg.register(urlPrefix: "https://nas.test.local/private", headers: ["Authorization": "Bearer secret-tok", "Referer": "https://nas.test.local"])
+        let publicURL = try XCTUnwrap(URL(string: "https://nas.test.local/music/track.flac"))
+        let privateURL = try XCTUnwrap(URL(string: "https://nas.test.local/private/movie.mkv"))
+
+        let avOpts = reg.avAssetOptions(for: privateURL)
+        let hdrs = avOpts["AVURLAssetHTTPHeaderFieldsKey"] as? [String: String]
+        XCTAssertEqual(hdrs?["Authorization"], "Bearer secret-tok")
+        XCTAssertEqual(hdrs?["Referer"], "https://nas.test.local")
+
+        let vlcBasic = reg.vlcMediaURLAndOptions(for: publicURL)
+        XCTAssertEqual(vlcBasic.url.user, "user")
+        XCTAssertEqual(vlcBasic.url.password, "pass")
+    }
+
+    @MainActor
+    func testV52WCAGContrastingInkDarkSourcePolarityAndCompiledJSONPath() throws {
+        // 1) True WCAG 2.1 contrastingInk gives dark charcoal ink on warm gold (#E5A93C) and white on near-black (#08090C)
+        let goldInk = Color.contrastingInk(forHex: "#E5A93C").toHexString()
+        XCTAssertEqual(goldInk, "#14161B", "Warm gold accent (#E5A93C) must receive dark ink for >=8:1 WCAG contrast")
+        let darkInk = Color.contrastingInk(forHex: "#08090C").toHexString()
+        XCTAssertEqual(darkInk, "#FFFFFF")
+
+        // 2) Hoisted dark source polarity overrides light app template cleanly
+        let app = AppModel()
+        app.theme.applyUITemplate(.minimalInk) // Light canvas template
+        XCTAssertFalse(app.theme.isDarkCanvas)
+        let darkSource = SourceManifest(
+            id: SourceID(rawValue: "v52.dark-cinema"),
+            name: "Dark Cinema",
+            version: "1.0",
+            design: SourceDesignTheme(accentHex: "#E5A93C", backgroundHex: "#08090C", surfaceHex: "#12151C"),
+            catalog: []
+        )
+        app.importManifest(darkSource)
+        app.activeRootTab = 0
+        app.isMergedHome = false
+        app.activeHomeSourceID = darkSource.id.rawValue
+        XCTAssertTrue(app.effectiveCanvasIsDark, "Dark source (#08090C) must switch effective canvas polarity to dark")
+        XCTAssertEqual(app.effectiveColorScheme, .dark)
+
+        // 3) Precompiled JSONPathResolver.CompiledPath parity with dynamic path extraction
+        let jsonData = Data(#"{"data":{"items":[{"title":"Ep 1","thumb":null,"poster":"https://cdn.test/p.jpg","tags":["Action","Sci-Fi"]}]}}"#.utf8)
+        let root = try XCTUnwrap(JSONValue.decodeFast(from: jsonData))
+        let compiledTitle = JSONPathResolver.CompiledPath("data.items.0.title")
+        let compiledCover = JSONPathResolver.CompiledPath("data.items.0.thumb|data.items.0.poster")
+        let compiledTags = JSONPathResolver.CompiledPath("data.items.0.tags")
+
+        XCTAssertEqual(JSONPathResolver.extractString(from: root, compiled: compiledTitle), "Ep 1")
+        XCTAssertEqual(JSONPathResolver.extractString(from: root, compiled: compiledCover), "https://cdn.test/p.jpg")
+        XCTAssertEqual(JSONPathResolver.extractStringArray(from: root, compiled: compiledTags), ["Action", "Sci-Fi"])
+    }
+
+    func testV52DetailedLocalFolderScanManagedBookmarkAndThumbBuckets() throws {
+        // 1) LocalFolderScanner.scanFolderDetailed pairs .txt lyrics with audio & reports diagnostics
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine-v52-scan-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        try Data([0xFF, 0xFB, 0x90, 0x00]).write(to: tmpDir.appendingPathComponent("Blue Hour.mp3"))
+        try Data("Verse 1\nWalking through the rain".utf8).write(to: tmpDir.appendingPathComponent("Blue Hour.txt"))
+        try Data("random bytes".utf8).write(to: tmpDir.appendingPathComponent("archive.7z"))
+
+        let report = LocalFolderScanner.scanFolderDetailed(tmpDir)
+        XCTAssertFalse(report.permissionDenied)
+        XCTAssertEqual(report.totalFilesSeen, 3)
+        XCTAssertTrue(report.unsupportedExtensions.contains("7z"))
+        let song = report.manifest.catalog.first(where: { $0.kind == .music })
+        XCTAssertNotNil(song)
+        XCTAssertNotNil(song?.lyricsURL, "Matching .txt sidecar next to .mp3 must pair as lyricsURL instead of separate novel")
+        XCTAssertEqual(report.manifest.catalog.filter { $0.kind == .novel }.count, 0)
+
+        // 2) LocalFolderBookmark backward-compatible Codable with relativeDocumentsSubpath
+        let managed = LocalFolderBookmark(
+            id: "bm-managed",
+            name: "Thư mục Meine",
+            bookmarkData: Data(),
+            addedAt: Date(),
+            filterKindRaw: nil,
+            sourceIDRaw: "local-folder-managed",
+            relativeDocumentsSubpath: "Thư mục Meine"
+        )
+        let roundTrip = try JSONDecoder().decode(LocalFolderBookmark.self, from: JSONEncoder().encode(managed))
+        XCTAssertEqual(roundTrip.relativeDocumentsSubpath, "Thư mục Meine")
+
+        // 3) ThumbnailDiskCache deterministic pixel buckets
+        XCTAssertEqual(ThumbnailDiskCache.bucketSize(for: 96), 160)
+        XCTAssertEqual(ThumbnailDiskCache.bucketSize(for: 160), 160)
+        XCTAssertEqual(ThumbnailDiskCache.bucketSize(for: 300), 384)
+        XCTAssertEqual(ThumbnailDiskCache.bucketSize(for: 600), 720)
+    }
 }
-
-
-
-
-
-

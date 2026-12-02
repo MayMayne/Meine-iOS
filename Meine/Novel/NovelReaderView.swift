@@ -169,7 +169,17 @@ struct NovelReaderView: View {
         }
         .translationPresentation(isPresented: $showAppleSheet, text: appleText)
         .onAppear(perform: restore)
-        .task { await periodicAutosave() }
+        .task {
+            if chapters.isEmpty, let path = item.localArchivePath, !path.isEmpty {
+                let fileURL = URL(fileURLWithPath: path)
+                let ready = await LocalFileAccessHelper.ensureLocalReady(fileURL, timeoutSeconds: 15)
+                if ready && !Task.isCancelled && chapters.isEmpty {
+                    didRestore = false
+                    restore()
+                }
+            }
+            await periodicAutosave()
+        }
         .task(id: autoScroll) { await runAutoScroll() }
         .onChange(of: chapterIndex) { _, newIdx in
             guard didRestore else { return }
@@ -1376,11 +1386,12 @@ struct NovelReaderView: View {
             loaded = []
         }
 
-        // Apply any previously cached offline translations
+        // Apply any previously cached offline translations (lazy-loaded on first novel open)
+        app.ensureTranslatedChaptersLoaded()
         chapters = loaded
         bodies = loaded.map { ch in
             let key = TranslationContinue.cacheKey(chapterID: ch.id, original: ch.body)
-            if let hit = app.translatedChapters[key] {
+            if let hit = app.translatedChapterText(for: key) {
                 app.translatedChapterIDs.insert(ch.id)
                 return hit
             }
@@ -1419,7 +1430,7 @@ struct NovelReaderView: View {
         if let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: archiveURL, cachedEntries: epubEntries) {
             chapters[index].body = body
             let key = TranslationContinue.cacheKey(chapterID: chapters[index].id, original: body)
-            if let hit = app.translatedChapters[key] {
+            if let hit = app.translatedChapterText(for: key) {
                 app.translatedChapterIDs.insert(chapters[index].id)
                 bodies[index] = hit
             } else {
@@ -1510,7 +1521,7 @@ struct NovelReaderView: View {
             inflateLazyChapterIfNeeded(index: idx)
             let chapter = chapters[idx]
             let cacheKey = TranslationContinue.cacheKey(chapterID: chapter.id, original: chapter.body)
-            if skipCached, app.translatedChapters[cacheKey] != nil {
+            if skipCached, app.translatedChapterText(for: cacheKey) != nil {
                 app.translatedChapterIDs.insert(chapter.id)
                 continue
             }

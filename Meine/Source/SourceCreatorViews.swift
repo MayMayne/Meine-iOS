@@ -469,12 +469,14 @@ struct SourceImportSheet: View {
     private enum ActivePicker: Identifiable {
         case qr
         case jsonFile
+        case multiMediaFiles
         case shareGuide(URL)
 
         var id: String {
             switch self {
             case .qr: return "qr"
             case .jsonFile: return "jsonFile"
+            case .multiMediaFiles: return "multiMediaFiles"
             case .shareGuide: return "shareGuide"
             }
         }
@@ -484,12 +486,13 @@ struct SourceImportSheet: View {
     @State private var activePicker: ActivePicker?
     @State private var showRawMarkdown = false
 
-    // Pillar 1: Local Source Template Creator
+    // Pillar 1: Local Source Template Creator & Managed Folders
     @State private var selectedTemplate: LocalSourceTemplate = .musicLossless
     @State private var localSourceName: String = ""
     @State private var localSourceTagline: String = ""
     @State private var localAccentHex: String = "#5A67D8"
     @State private var restrictToTemplateKind: Bool = false
+    @State private var managedFolders: [(name: String, url: URL, relativeSubpath: String)] = []
 
     // Pillar 2: Interactive Dynamic API Mapper & Live API Search Builder
     @State private var apiSourceName: String = ""
@@ -513,12 +516,21 @@ struct SourceImportSheet: View {
     @State private var apiTesting: Bool = false
     @State private var apiTestResult: DynamicAPITestResult?
 
-    // Pillar 4: Quick Import
+    // Pillar 4: Universal Cloud Drive & Quick Import
     @State private var urlText = ""
     @State private var jsonText = ""
     @State private var rawLargeJSONPayload: String? = nil
-    @State private var driveFolderLink = ""
-    @State private var driveSourceName = ""
+    @State private var cloudProviderOverride: UpstreamKind? = nil
+    @State private var cloudURL = ""
+    @State private var cloudSourceName = ""
+    @State private var cloudUsername = ""
+    @State private var cloudPassword = ""
+    @State private var cloudToken = ""
+    @State private var cloudSubpath = ""
+    @State private var showCloudAdvanced = false
+    @State private var cloudTesting = false
+    @State private var cloudTestSummary: String? = nil
+    @State private var cloudTestSucceeded = false
     @State private var busy = false
     @State private var inlineError: String?
 
@@ -565,14 +577,16 @@ struct SourceImportSheet: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(app.theme.warningColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                    .background(app.theme.warningColor.opacity(0.14), in: app.theme.controlShape())
                     .padding(.horizontal, 16)
                     .padding(.bottom, 6)
                     .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
 
-                SheetFeedbackBanner()
-                    .padding(.horizontal, 16)
+                if inlineError == nil {
+                    SheetFeedbackBanner()
+                        .padding(.horizontal, 16)
+                }
 
                 switch selectedTab {
                 case .localTemplate:
@@ -601,11 +615,11 @@ struct SourceImportSheet: View {
                         if let manifest = try? SourceImporter.importQRPayload(trimmed) {
                             app.importManifest(manifest)
                             dismiss()
-                        } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+                        } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.lowercased().hasPrefix("webdav") {
                             selectedTab = .quickImport
-                            if DrivePublicResolver.folderID(from: trimmed) != nil {
-                                driveFolderLink = trimmed
-                                importDrivePublic()
+                            if CloudDriveDetector.detect(trimmed) != nil {
+                                cloudURL = trimmed
+                                Task { await importCloudDrive() }
                             } else {
                                 urlText = trimmed
                                 Task { await loadURL() }
@@ -618,6 +632,13 @@ struct SourceImportSheet: View {
                     DocumentPicker(contentTypes: [.item, .json, .plainText, .data]) { url in
                         importSourceFile(url)
                     }
+                case .multiMediaFiles:
+                    MultiDocumentPicker(
+                        contentTypes: [.movie, .video, .audio, .mp3, .mpeg4Movie, .pdf, .zip, .plainText, .image, .data, .item],
+                        asCopy: true
+                    ) { urls in
+                        importPickedMediaFiles(urls)
+                    }
                 case .shareGuide(let fileURL):
                     ShareSheet(items: [fileURL])
                 }
@@ -625,36 +646,50 @@ struct SourceImportSheet: View {
         }
         .task(id: inlineError) {
             guard inlineError != nil else { return }
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(nanoseconds: 9_000_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeOut(duration: 0.22)) {
                 inlineError = nil
             }
         }
-        .onAppear { app.isSourceImportSheetPresented = true }
+        .onAppear {
+            app.isSourceImportSheetPresented = true
+            managedFolders = LocalFolderManager.existingManagedFolders()
+        }
         .onDisappear { app.isSourceImportSheetPresented = false }
+    }
+
+    private func buildLocalTemplateDesign() -> SourceDesignTheme {
+        var design = selectedTemplate.makeDesignTheme(customTagline: localSourceTagline)
+        design.accentHex = localAccentHex
+        return design
     }
 
     private func presentLocalFolderPicker(forTemplate: Bool) {
         activePicker = nil
+        inlineError = nil
         app.isPresentingSystemPicker = true
         UIKitFolderPickerPresenter.shared.presentFolderPicker(
-            onPick: { folderURL in
+            onPick: { picked in
                 app.isPresentingSystemPicker = false
-                if forTemplate {
-                    var design = selectedTemplate.makeDesignTheme(customTagline: localSourceTagline)
-                    design.accentHex = localAccentHex
-                    let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    app.importLocalFolder(
-                        folderURL,
-                        customName: cleanName.isEmpty ? nil : cleanName,
-                        templateDesign: design,
-                        filterKind: restrictToTemplateKind ? selectedTemplate.preferredMediaKind : nil
-                    )
-                } else {
-                    app.importLocalFolder(folderURL)
-                }
-                dismiss()
+                busy = true
+                let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                app.importLocalFolder(
+                    picked.url,
+                    preAccessed: picked.accessed,
+                    preBookmarkData: picked.bookmarkData,
+                    customName: (forTemplate && !cleanName.isEmpty) ? cleanName : nil,
+                    templateDesign: forTemplate ? buildLocalTemplateDesign() : nil,
+                    filterKind: (forTemplate && restrictToTemplateKind) ? selectedTemplate.preferredMediaKind : nil,
+                    completion: { ok, errMsg in
+                        busy = false
+                        if ok {
+                            dismiss()
+                        } else if let errMsg {
+                            inlineError = errMsg
+                        }
+                    }
+                )
             },
             onCancel: {
                 app.isPresentingSystemPicker = false
@@ -662,15 +697,103 @@ struct SourceImportSheet: View {
         )
     }
 
-    // MARK: - Pillar 1: Personal Local Source Creator with Fixed Templates
+    private func createAndLinkManagedMeineFolder() {
+        inlineError = nil
+        let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetName = cleanName.isEmpty ? selectedTemplate.title : cleanName
+        guard let created = LocalFolderManager.createManagedFolder(named: targetName) else {
+            inlineError = "Không tạo được thư mục trong Bộ nhớ Meine."
+            return
+        }
+        managedFolders = LocalFolderManager.existingManagedFolders()
+        busy = true
+        app.importLocalFolder(
+            created.url,
+            relativeDocumentsSubpath: created.relativeSubpath,
+            customName: targetName,
+            templateDesign: buildLocalTemplateDesign(),
+            filterKind: restrictToTemplateKind ? selectedTemplate.preferredMediaKind : nil,
+            allowEmpty: true,
+            completion: { ok, errMsg in
+                busy = false
+                if ok {
+                    app.showHUD("Đã tạo thư mục tại Tệp › Trên iPhone › Meine › \(created.relativeSubpath)")
+                    dismiss()
+                } else if let errMsg {
+                    inlineError = errMsg
+                }
+            }
+        )
+    }
+
+    private func linkExistingManagedFolder(_ folder: (name: String, url: URL, relativeSubpath: String)) {
+        inlineError = nil
+        busy = true
+        let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        app.importLocalFolder(
+            folder.url,
+            relativeDocumentsSubpath: folder.relativeSubpath,
+            customName: cleanName.isEmpty ? folder.name : cleanName,
+            templateDesign: buildLocalTemplateDesign(),
+            filterKind: restrictToTemplateKind ? selectedTemplate.preferredMediaKind : nil,
+            allowEmpty: true,
+            completion: { ok, errMsg in
+                busy = false
+                if ok {
+                    dismiss()
+                } else if let errMsg {
+                    inlineError = errMsg
+                }
+            }
+        )
+    }
+
+    private func importPickedMediaFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        inlineError = nil
+        busy = true
+        let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderName = cleanName.isEmpty ? selectedTemplate.title : cleanName
+        let design = buildLocalTemplateDesign()
+        let filter = restrictToTemplateKind ? selectedTemplate.preferredMediaKind : nil
+
+        Task {
+            let copied = await Task.detached(priority: .userInitiated) {
+                LocalFolderManager.copyPickedFiles(urls, intoFolderNamed: folderName)
+            }.value
+            guard let copied, copied.copiedCount > 0 else {
+                busy = false
+                inlineError = "Không thể sao chép tệp đã chọn vào thư mục Meine."
+                return
+            }
+            managedFolders = LocalFolderManager.existingManagedFolders()
+            app.importLocalFolder(
+                copied.url,
+                relativeDocumentsSubpath: copied.relativeSubpath,
+                customName: folderName,
+                templateDesign: design,
+                filterKind: filter,
+                allowEmpty: false,
+                completion: { ok, errMsg in
+                    busy = false
+                    if ok {
+                        dismiss()
+                    } else if let errMsg {
+                        inlineError = errMsg
+                    }
+                }
+            )
+        }
+    }
+
+    // MARK: - Pillar 1: Personal Local Source Creator with Fixed Templates & Managed Folders
 
     private var localTemplateCreatorBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 Text("Thư mục trên máy")
-                    .font(.system(.title3, design: .serif).weight(.semibold))
-                    .foregroundStyle(app.theme.inkColor)
-                    .progressiveReveal(index: 0)
+                    .font(.system(.title3, design: app.theme.displayFontDesign).weight(.semibold))
+                    .foregroundStyle(.primary)
 
                 // Live Preview Card
                 let accent = Color(hex: localAccentHex)
@@ -680,15 +803,15 @@ struct SourceImportSheet: View {
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(.white)
                             .frame(width: 44, height: 44)
-                            .background(accent, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .background(accent, in: app.theme.controlShape())
                         VStack(alignment: .leading, spacing: 2) {
                             Text(localSourceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? selectedTemplate.title : localSourceName)
                                 .font(.headline)
-                                .foregroundStyle(app.theme.inkColor)
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
                             Text(localSourceTagline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? selectedTemplate.subtitle : localSourceTagline)
                                 .font(.caption)
-                                .foregroundStyle(app.theme.secondaryInkColor)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(2)
                         }
                         Spacer()
@@ -699,28 +822,100 @@ struct SourceImportSheet: View {
                             .foregroundStyle(app.theme.filledAccentColor)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(app.theme.chipUnselectedFill, in: Capsule())
+                            .background(app.theme.chipUnselectedFill, in: app.theme.pillShape())
                         if restrictToTemplateKind, let kind = selectedTemplate.preferredMediaKind {
                             Label("Chỉ lọc \(kind.accessibilityName)", systemImage: "line.3.horizontal.decrease.circle")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(app.theme.inkColor)
+                                .foregroundStyle(.primary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(app.theme.chipUnselectedFill, in: Capsule())
+                                .background(app.theme.chipUnselectedFill, in: app.theme.pillShape())
                         }
                     }
                 }
                 .padding(16)
-                .liquidGlassCard(cornerRadius: 22, border: accent.opacity(0.35))
-                .progressiveReveal(index: 1)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: accent.opacity(0.35))
+
+                // Quick Primary Local Folder & Direct Media Import Actions (Top-reachable!)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Chọn nguồn trên thiết bị")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    Button {
+                        HapticTap.medium()
+                        presentLocalFolderPicker(forTemplate: true)
+                    } label: {
+                        Label(busy ? "Đang quét thư mục…" : "Chọn thư mục từ Tệp (Files)", systemImage: "folder.badge.plus")
+                    }
+                    .buttonStyle(MeineButtonStyle(.primary))
+                    .disabled(busy)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            HapticTap.light()
+                            createAndLinkManagedMeineFolder()
+                        } label: {
+                            Label("Tạo thư mục Meine", systemImage: "iphone.gen3")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                        .disabled(busy)
+
+                        Button {
+                            HapticTap.light()
+                            activePicker = .multiMediaFiles
+                        } label: {
+                            Label("Chọn nhiều tệp", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                        .disabled(busy)
+                    }
+
+                    if !managedFolders.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Thư mục sẵn có trong Tệp › Trên iPhone › Meine")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(managedFolders, id: \.relativeSubpath) { folder in
+                                        Button {
+                                            HapticTap.selection()
+                                            linkExistingManagedFolder(folder)
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "folder.fill")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(accent)
+                                                Text(folder.name)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                            }
+                                            .padding(.horizontal, 12)
+                                            .frame(minHeight: 44)
+                                            .background(app.theme.chipUnselectedFill, in: app.theme.pillShape())
+                                            .overlay(app.theme.pillShape().strokeBorder(app.theme.chipBorderColor, lineWidth: 0.7))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(busy)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(14)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
                 // 5 Curated Fixed Templates
                 VStack(alignment: .leading, spacing: 10) {
                     Text("1. Chọn mẫu giao diện")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
+                        .foregroundStyle(.primary)
 
-                    ForEach(Array(LocalSourceTemplate.allCases.enumerated()), id: \.element.id) { idx, tpl in
+                    ForEach(LocalSourceTemplate.allCases) { tpl in
                         let picked = selectedTemplate == tpl
                         let tplAccent = Color(hex: tpl.accentHex)
                         Button {
@@ -734,31 +929,31 @@ struct SourceImportSheet: View {
                                 Image(systemName: tpl.symbol)
                                     .font(.body.weight(.semibold))
                                     .foregroundStyle(picked ? .white : tplAccent)
-                                    .frame(width: 42, height: 42)
-                                    .background(picked ? tplAccent : tplAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .frame(width: 44, height: 44)
+                                    .background(picked ? tplAccent : tplAccent.opacity(0.14), in: app.theme.controlShape())
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(tpl.title)
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(app.theme.inkColor)
+                                        .foregroundStyle(.primary)
                                     Text(tpl.subtitle)
                                         .font(.caption)
-                                        .foregroundStyle(app.theme.secondaryInkColor)
+                                        .foregroundStyle(.secondary)
                                         .lineLimit(2)
                                 }
                                 Spacer(minLength: 4)
                                 Image(systemName: picked ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(picked ? tplAccent : app.theme.secondaryInkColor.opacity(0.5))
+                                    .foregroundStyle(picked ? tplAccent : .secondary.opacity(0.5))
                             }
                             .padding(12)
                             .frame(minHeight: 62)
-                            .liquidGlassCard(
-                                cornerRadius: 18,
+                            .meineSurface(
+                                .scrollCard,
+                                cornerRadius: app.theme.cardCornerRadius,
                                 border: picked ? tplAccent.opacity(0.65) : app.theme.hairlineBorderColor
                             )
                         }
                         .buttonStyle(.plain)
-                        .catalogReveal(index: idx + 2)
                     }
                 }
 
@@ -766,15 +961,15 @@ struct SourceImportSheet: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("2. Tuỳ chỉnh nhanh")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
+                        .foregroundStyle(.primary)
 
                     TextField("Tên nguồn cá nhân (để trống sẽ lấy tên thư mục)", text: $localSourceName)
                         .padding(12)
-                        .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
 
                     TextField("Mô tả ngắn (tuỳ chọn)", text: $localSourceTagline)
                         .padding(12)
-                        .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
@@ -791,15 +986,15 @@ struct SourceImportSheet: View {
                                         Text(choice.name)
                                             .font(.caption.weight(picked ? .bold : .medium))
                                     }
-                                    .foregroundStyle(picked ? .white : app.theme.inkColor)
+                                    .foregroundStyle(picked ? Color.contrastingInk(forHex: choice.hex) : .primary)
                                     .padding(.horizontal, 12)
                                     .frame(minHeight: 44)
                                     .background(
                                         picked ? Color(hex: choice.hex) : app.theme.chipUnselectedFill,
-                                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                        in: app.theme.pillShape()
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                        app.theme.pillShape()
                                             .strokeBorder(picked ? Color(hex: choice.hex) : app.theme.hairlineBorderColor, lineWidth: picked ? 1 : 0.65)
                                     )
                                 }
@@ -815,15 +1010,7 @@ struct SourceImportSheet: View {
                     }
                 }
                 .padding(14)
-                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
-
-                Button {
-                    HapticTap.medium()
-                    presentLocalFolderPicker(forTemplate: true)
-                } label: {
-                    Label("Chọn thư mục & Tạo nguồn", systemImage: "folder.badge.plus")
-                }
-                .buttonStyle(MeineButtonStyle(.primary))
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
             }
             .padding(16)
         }
@@ -836,8 +1023,8 @@ struct SourceImportSheet: View {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Tài liệu tạo nguồn (.md)")
-                        .font(.system(.title3, design: .serif).weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
+                        .font(.system(.title3, design: app.theme.displayFontDesign).weight(.semibold))
+                        .foregroundStyle(.primary)
 
                     HStack(spacing: 10) {
                         Button {
@@ -869,8 +1056,7 @@ struct SourceImportSheet: View {
                     .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                 }
                 .padding(16)
-                .liquidGlassCard(cornerRadius: 22, border: app.theme.hairlineBorderColor)
-                .progressiveReveal(index: 0)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
                 // Structured Markdown Sections rendered natively with copyable code blocks
                 guideSectionCard(
@@ -911,15 +1097,31 @@ struct SourceImportSheet: View {
                 guideSectionCard(
                     index: 3,
                     icon: "externaldrive.badge.icloud",
-                    title: "3. Google Drive, OneDrive & Quy ước ghép Lời / Bìa",
+                    title: "3. 11 Dịch vụ Cloud Drive, NAS WebDAV, Alist & S3",
                     summary: """
-                    • Google Drive: Chia sẻ thư mục Công khai rồi dán thẳng link vào tab "Nạp nhanh".
-                    • Ghép lời tự động: Đặt trùng tên với file nhạc (ví dụ `01 - Song.flac` + `01 - Song.yrc` + `Song.vi.lrc` + `Song.ttml`). Hỗ trợ đầy đủ LRC, ELRC, YRC, KRC, QRC, TTML, ASS, SRT.
-                    • Ảnh bìa chung: Đặt `cover.jpg` / `folder.jpg` cùng thư mục hoặc nhúng trực tiếp vào thẻ ID3/MP4/FLAC.
-                    • Tự do thiết kế (SDUI JSON): Dùng nút "Thiết kế" ở đầu nguồn để chỉnh trực quan rồi xuất Manifest JSON chia sẻ qua URL hoặc mã QR!
+                    • Hỗ trợ tự nhận diện 11 nền tảng lưu trữ: Google Drive, OneDrive / SharePoint, Dropbox, WebDAV / NAS (Synology, QNAP, InfiniCLOUD, Koofr, TeraCloud), Nextcloud / OwnCloud, Alist / OpenList, S3 / Cloudflare R2 / Backblaze B2 / MinIO, HTTP Autoindex, pCloud, Pixeldrain và Gofile.
+                    • Dán thẳng bất kỳ link chia sẻ hoặc địa chỉ NAS/WebDAV/Alist nào vào mục "Cloud Drive & Lưu trữ đám mây" trong tab "Nạp nhanh" (tự động lưu tài khoản/token bảo mật trong Keychain).
+                    • Ghép lời tự động: Đặt trùng tên file nhạc (`Song.flac` + `Song.yrc` / `Song.ttml` / `Song.vi.lrc`). Hỗ trợ LRC, ELRC, YRC, KRC, QRC, TTML, ASS, SRT.
+                    • Các mã `kind` hợp lệ trong JSON: `googleDrivePublic`, `oneDrive`, `dropbox`, `webdav`, `nextcloud`, `alist`, `s3Public`, `httpIndex`, `pcloud`, `pixeldrain`, `gofile`.
                     """,
-                    codeTitle: "Xem toàn văn MEINE_SOURCE_GUIDE.md",
-                    code: nil
+                    codeTitle: "cloud-source.json (WebDAV / Alist / S3 / OneDrive)",
+                    code: """
+                    {
+                      "id": "cloud.my-nas",
+                      "name": "NAS Gia Đình",
+                      "version": "1.0",
+                      "upstreams": [{
+                        "id": "nas",
+                        "kind": "webdav",
+                        "config": {
+                          "url": "https://nas.example.com/dav/Media",
+                          "path": "/Movies",
+                          "maxDepth": 2
+                        }
+                      }],
+                      "catalog": []
+                    }
+                    """
                 )
 
                 // Collapsed raw Markdown source (avoids duplicating the 3 summary cards above)
@@ -1391,18 +1593,193 @@ struct SourceImportSheet: View {
         dismiss()
     }
 
-    // MARK: - Tab 4: Quick Import Existing Source (URL / Drive / JSON / QR / File)
+    // MARK: - Tab 4: Universal Cloud Drives & Quick Import (11 Cloud Storage Providers + URL / JSON / QR / File)
+
+    private var liveDetectedCloud: CloudDriveDetection? {
+        let trimmed = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let override = cloudProviderOverride {
+            let norm = CloudDriveDetector.normalizedHTTPURL(from: trimmed)?.absoluteString ?? trimmed
+            return CloudDriveDetection(kind: override, canonicalURL: norm, suggestedName: override.displayName)
+        }
+        return CloudDriveDetector.detect(trimmed)
+    }
+
+    private func currentCloudCredentials() -> CloudAuthCredentials {
+        var creds = CloudAuthCredentials()
+        let u = cloudUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let p = cloudPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = cloudToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !u.isEmpty { creds.username = u }
+        if !p.isEmpty { creds.password = p }
+        if !t.isEmpty { creds.token = t }
+        return creds
+    }
 
     private var quickImportBody: some View {
         let hasPayload = rawLargeJSONPayload != nil || !jsonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let detected = liveDetectedCloud
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // 1) URL Import
+                // 1) Universal Cloud Drive & Network Storage (11 Providers + Custom Domain Auto-Probe)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Nạp qua URL")
+                    HStack(spacing: 8) {
+                        Image(systemName: detected?.kind.symbol ?? "externaldrive.badge.icloud")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        Text("Cloud & NAS")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Menu {
+                            Button {
+                                cloudProviderOverride = nil
+                                cloudTestSummary = nil
+                            } label: {
+                                Label("Tự nhận diện", systemImage: cloudProviderOverride == nil ? "checkmark" : "wand.and.stars")
+                            }
+                            Divider()
+                            ForEach(UpstreamKind.cloudStorageKinds, id: \.self) { kind in
+                                Button {
+                                    cloudProviderOverride = kind
+                                    cloudTestSummary = nil
+                                } label: {
+                                    Label(kind.displayName, systemImage: cloudProviderOverride == kind ? "checkmark" : kind.symbol)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(cloudProviderOverride?.displayName ?? "Tự nhận")
+                                    .font(.caption.weight(.bold))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(app.theme.filledAccentColor.opacity(0.14), in: app.theme.pillShape())
+                            .contentShape(Rectangle())
+                        }
+                    }
+
+                    Text("Dán liên kết thư mục đám mây hoặc địa chỉ NAS để tự nhận diện.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    TextField("Dán liên kết Cloud / WebDAV / NAS…", text: $cloudURL)
+                        .padding(11)
+                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: cloudURL) { _, _ in
+                            cloudTestSummary = nil
+                        }
+
+                    if let detected {
+                        HStack(spacing: 6) {
+                            Image(systemName: detected.kind.symbol)
+                                .font(.caption2.weight(.bold))
+                            Text("Đã nhận diện: \(detected.kind.displayName)")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(app.theme.filledAccentColor.opacity(0.12), in: app.theme.pillShape())
+                    }
+
+                    TextField("Tên nguồn riêng (tuỳ chọn)", text: $cloudSourceName)
+                        .padding(11)
+                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+
+                    DisclosureGroup(isExpanded: $showCloudAdvanced) {
+                        VStack(spacing: 8) {
+                            TextField("Tên đăng nhập", text: $cloudUsername)
+                                .padding(11)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            SecureField("Mật khẩu", text: $cloudPassword)
+                                .padding(11)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                            SecureField("Mã truy cập (Token)", text: $cloudToken)
+                                .padding(11)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                            TextField("Thư mục con (VD: /Music)", text: $cloudSubpath)
+                                .padding(11)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        Label("Xác thực & Thư mục con", systemImage: "key.horizontal")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+
+                    if let summary = cloudTestSummary {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: cloudTestSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(cloudTestSucceeded ? app.theme.successColor : app.theme.warningColor)
+                            Text(summary)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                        }
+                        .padding(10)
+                        .background(
+                            (cloudTestSucceeded ? app.theme.successColor : app.theme.warningColor).opacity(0.12),
+                            in: app.theme.controlShape()
+                        )
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await testCloudDrive() }
+                        } label: {
+                            if cloudTesting {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Kiểm tra", systemImage: "antenna.radiowaves.left.and.right")
+                            }
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        .disabled(busy || cloudTesting || cloudURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        Button {
+                            Task { await importCloudDrive() }
+                        } label: {
+                            Label(busy ? "Đang kết nối…" : "Tạo nguồn", systemImage: "cloud.fill")
+                        }
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                        .disabled(busy || cloudTesting || cloudURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(14)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+
+                // 2) URL Import (Manifest JSON/YAML or Any Cloud URL)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Liên kết tệp nguồn (.json / .yaml)")
                         .font(.subheadline.weight(.semibold))
                     TextField("https://…/source.json", text: $urlText)
-                        .textFieldStyle(.roundedBorder)
+                        .padding(11)
+                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button {
@@ -1410,32 +1787,11 @@ struct SourceImportSheet: View {
                     } label: {
                         Label(busy ? "Đang tải…" : "Tải & Nạp nguồn", systemImage: "arrow.down.circle.fill")
                     }
-                    .buttonStyle(MeineButtonStyle(.primary))
+                    .buttonStyle(MeineButtonStyle(.secondary))
                     .disabled(busy || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(14)
-                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
-
-                // 2) Google Drive Public Folder
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Google Drive")
-                        .font(.subheadline.weight(.semibold))
-                    TextField("Tên nguồn riêng", text: $driveSourceName)
-                        .textFieldStyle(.roundedBorder)
-                    TextField("https://drive.google.com/drive/folders/…", text: $driveFolderLink)
-                        .textFieldStyle(.roundedBorder)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button {
-                        importDrivePublic()
-                    } label: {
-                        Label("Tạo nguồn Google Drive", systemImage: "cloud.fill")
-                    }
-                    .buttonStyle(MeineButtonStyle(.secondary))
-                    .disabled(driveFolderLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                .padding(14)
-                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
                 // 3) Paste JSON / YAML (TextKit 1 fixed-height editor — zero Form layout hang!)
                 VStack(alignment: .leading, spacing: 10) {
@@ -1487,7 +1843,7 @@ struct SourceImportSheet: View {
                     }
                 }
                 .padding(14)
-                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
                 // 4) Local File & QR (Personal folder creation lives in Tab 1 "Local")
                 VStack(alignment: .leading, spacing: 10) {
@@ -1513,7 +1869,7 @@ struct SourceImportSheet: View {
                     }
                 }
                 .padding(14)
-                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
             }
             .padding(16)
         }
@@ -1533,14 +1889,20 @@ struct SourceImportSheet: View {
     private func loadURL() async {
         inlineError = nil
         let raw = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: raw) else {
+        if let detected = CloudDriveDetector.detect(raw) {
+            let manifest = CloudDriveDetector.makeManifest(detection: detected, customName: nil)
+            app.importManifest(manifest)
+            dismiss()
+            return
+        }
+        guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
             inlineError = "URL không hợp lệ."
             return
         }
         busy = true
         defer { busy = false }
         do {
-            let (data, response) = try await URLSession.shared.data(from: url)
+            let (data, response) = try await MeineNetwork.apiSession.data(from: url)
             let http = response as? HTTPURLResponse
             let code = http?.statusCode ?? 200
             guard (200..<300).contains(code) else {
@@ -1548,45 +1910,103 @@ struct SourceImportSheet: View {
                 return
             }
             let etag = http?.value(forHTTPHeaderField: "ETag")
-            var manifest = try await Task.detached(priority: .userInitiated) {
+            if var manifest = try? await Task.detached(priority: .userInitiated, operation: {
                 try SourceImporter.decode(data: data)
-            }.value
-            if manifest.updateURL == nil { manifest.updateURL = url }
-            manifest.etag = etag
-            app.importManifest(manifest)
-            dismiss()
+            }).value {
+                if manifest.updateURL == nil { manifest.updateURL = url }
+                manifest.etag = etag
+                app.importManifest(manifest)
+                dismiss()
+                return
+            }
+            if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
+                let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
+                app.importManifest(manifest)
+                dismiss()
+                return
+            }
+            inlineError = "URL không phải tệp Manifest Meine JSON/YAML hoặc thư mục Cloud được hỗ trợ."
         } catch {
             inlineError = "Không tải được nguồn từ URL: \(error.localizedDescription)"
         }
     }
 
-    private func importDrivePublic() {
+    private func resolveCloudDetection(raw: String, creds: CloudAuthCredentials) async -> CloudDriveDetection? {
+        if let override = cloudProviderOverride {
+            guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
+                if override == .googleDrivePublic, raw.count > 10 {
+                    return CloudDriveDetection(kind: .googleDrivePublic, canonicalURL: raw, suggestedName: "Google Drive \(raw.prefix(6))")
+                }
+                return nil
+            }
+            let name = url.lastPathComponent.isEmpty || url.lastPathComponent == "/" ? (url.host ?? override.displayName) : url.lastPathComponent
+            return CloudDriveDetection(kind: override, canonicalURL: url.absoluteString, suggestedName: name)
+        }
+        if let direct = CloudDriveDetector.detect(raw) {
+            return direct
+        }
+        return await CloudDriveDetector.probeUnknownURL(raw, credentials: creds)
+    }
+
+    private func testCloudDrive() async {
         inlineError = nil
-        let raw = driveFolderLink.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let folderID = DrivePublicResolver.folderID(from: raw) ?? (raw.count > 10 ? raw : nil) else {
-            inlineError = "Liên kết Google Drive không hợp lệ."
+        cloudTestSummary = nil
+        let raw = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        cloudTesting = true
+        defer { cloudTesting = false }
+
+        let creds = currentCloudCredentials()
+        guard let detection = await resolveCloudDetection(raw: raw, creds: creds) else {
+            cloudTestSucceeded = false
+            cloudTestSummary = "Không tự nhận diện được máy chủ. Hãy chọn thủ công dịch vụ (WebDAV / Alist / S3 / HTTP Index…) ở góc trên và nhập thông tin xác thực nếu cần."
             return
         }
-        let customTitle = driveSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = customTitle.isEmpty ? "Drive \(folderID.prefix(6))" : customTitle
-        let manifest = SourceManifest(
-            id: SourceID(rawValue: "gdrive.\(folderID.prefix(12))"),
-            name: title,
-            version: "1.0",
-            updateURL: nil,
-            passwordProtected: false,
-            design: SourceDesignTheme(
-                eyebrow: nil,
-                iconSymbol: "cloud.fill",
-                accentHex: "#5A67D8",
-                fontStyle: "editorialSerif",
-                cardStyle: "glass",
-                defaultLayout: "auto"
-            ),
-            upstreams: [UpstreamDescriptor(id: "drive", kind: .googleDrivePublic, config: .object(["folderID": .string(folderID)]))],
-            mirrors: [],
-            home: nil,
-            catalog: []
+
+        var cfgObj: [String: JSONValue] = [
+            "url": .string(detection.canonicalURL),
+            "maxDepth": .number(1)
+        ]
+        if detection.kind == .googleDrivePublic, let fid = DrivePublicResolver.folderID(from: detection.canonicalURL) {
+            cfgObj["folderID"] = .string(fid)
+        }
+        if let u = creds.username { cfgObj["username"] = .string(u) }
+        if let p = creds.password { cfgObj["password"] = .string(p) }
+        if let t = creds.token { cfgObj["token"] = .string(t) }
+        let sub = cloudSubpath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sub.isEmpty {
+            cfgObj["path"] = .string(sub)
+            if detection.kind == .s3Public { cfgObj["prefix"] = .string(sub) }
+        }
+
+        let fetched = await CloudDriveResolver.fetchItems(kind: detection.kind, config: .object(cfgObj))
+        if fetched.items.isEmpty {
+            cloudTestSucceeded = false
+            cloudTestSummary = "Kết nối được \(detection.kind.displayName) nhưng chưa thấy tệp media (phim, nhạc, truyện, sách). Kiểm tra quyền chia sẻ Công khai hoặc tài khoản/mật khẩu."
+        } else {
+            cloudTestSucceeded = true
+            let sample = fetched.items.prefix(3).map(\.title).joined(separator: ", ")
+            cloudTestSummary = "\(detection.kind.displayName): Tìm thấy \(fetched.items.count) mục (\(sample))."
+        }
+    }
+
+    private func importCloudDrive() async {
+        inlineError = nil
+        let raw = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+
+        let creds = currentCloudCredentials()
+        guard let detection = await resolveCloudDetection(raw: raw, creds: creds) else {
+            inlineError = "Không nhận diện được liên kết Cloud/NAS. Hãy chọn đúng dịch vụ ở góc trên hoặc kiểm tra lại URL."
+            return
+        }
+        let manifest = CloudDriveDetector.makeManifest(
+            detection: detection,
+            customName: cloudSourceName,
+            credentials: creds,
+            subpath: cloudSubpath
         )
         app.importManifest(manifest)
         dismiss()
@@ -1651,9 +2071,9 @@ struct SourceImportSheet: View {
             return
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-            if DrivePublicResolver.folderID(from: trimmed) != nil {
-                driveFolderLink = trimmed
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.lowercased().hasPrefix("webdav") {
+            if CloudDriveDetector.detect(trimmed) != nil {
+                cloudURL = trimmed
             } else {
                 urlText = trimmed
             }

@@ -129,14 +129,16 @@ actor AudioMetadataHarvester {
 
         let asset: AVURLAsset
         if assetURL.isFileURL {
+            guard await LocalFileAccessHelper.ensureLocalReady(assetURL, timeoutSeconds: 6) else { return nil }
             asset = AVURLAsset(url: assetURL)
         } else {
-            var opts: [String: Any] = [
+            var baseOpts: [String: Any] = [
                 AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
             ]
             if let mime = AudioFormatSupport.mimeType(forBadge: item.badge, url: assetURL) {
-                opts[AVURLAssetOverrideMIMETypeKey] = mime
+                baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
             }
+            let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: assetURL, base: baseOpts)
             asset = AVURLAsset(url: assetURL, options: opts)
         }
 

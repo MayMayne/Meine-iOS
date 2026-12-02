@@ -558,9 +558,20 @@ enum LocalFolderScanner {
         }
     }
 
+    struct FolderScanReport: Sendable {
+        var manifest: SourceManifest
+        var totalFilesSeen: Int
+        var unsupportedExtensions: [String]
+        var permissionDenied: Bool
+    }
+
     /// Fast, non-blocking folder scanner safe for On My iPhone, iCloud Drive, and external FileProviders.
     /// Pre-indexes all directories once (O(N)) and defers heavy book/PDF extraction until open time.
     static func scanFolder(_ folderURL: URL) -> SourceManifest {
+        scanFolderDetailed(folderURL).manifest
+    }
+
+    static func scanFolderDetailed(_ folderURL: URL, customSourceID: SourceID? = nil) -> FolderScanReport {
         let accessing = folderURL.startAccessingSecurityScopedResource()
         defer { if accessing { folderURL.stopAccessingSecurityScopedResource() } }
 
@@ -568,6 +579,15 @@ enum LocalFolderScanner {
         let rootName = folderURL.lastPathComponent
         var rawFiles: [(url: URL, isEvictedICloud: Bool)] = []
         var seenFilePaths = Set<String>()
+        var permissionDenied = false
+
+        func checkPermissionError(_ error: Error) {
+            let ns = error as NSError
+            if (ns.domain == NSCocoaErrorDomain && (ns.code == 257 || ns.code == 513))
+                || (ns.domain == NSPOSIXErrorDomain && (ns.code == Int(EACCES) || ns.code == Int(EPERM))) {
+                permissionDenied = true
+            }
+        }
 
         func recordFile(_ url: URL) {
             let resolved = resolveICloudPlaceholder(url)
@@ -579,12 +599,18 @@ enum LocalFolderScanner {
         }
 
         func collectRecursively(from dir: URL, depth: Int) {
-            guard depth <= 6 else { return }
-            guard let entries = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-                options: []
-            ) else { return }
+            guard depth <= 10 else { return }
+            let entries: [URL]
+            do {
+                entries = try fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                    options: []
+                )
+            } catch {
+                checkPermissionError(error)
+                return
+            }
             for entry in entries {
                 let name = entry.lastPathComponent
                 if name.hasPrefix("."), !name.lowercased().hasSuffix(".icloud") { continue }
@@ -602,8 +628,11 @@ enum LocalFolderScanner {
             if let enumerator = fm.enumerator(
                 at: targetURL,
                 includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-                options: [.skipsPackageDescendants],
-                errorHandler: { _, _ in true }
+                options: [],
+                errorHandler: { _, err in
+                    checkPermissionError(err)
+                    return true
+                }
             ) {
                 for case let fileURL as URL in enumerator {
                     let name = fileURL.lastPathComponent
@@ -612,6 +641,9 @@ enum LocalFolderScanner {
                         continue
                     }
                     if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
+                        if name.hasSuffix(".app") || name.hasSuffix(".bundle") {
+                            enumerator.skipDescendants()
+                        }
                         continue
                     }
                     recordFile(fileURL)
@@ -622,31 +654,63 @@ enum LocalFolderScanner {
             }
         }
 
-        // Enumerate directly FIRST to avoid blocking on iCloud/FileProvider full-tree materialization!
+        // Enumerate directly FIRST to avoid blocking on iCloud/FileProvider full-tree materialization.
         enumerateDirectory(folderURL)
 
-        // Only use NSFileCoordinator (.withoutChanges — never blocking downloads) as fallback if direct enumeration found nothing.
+        // Fallback: coordinate the directory URL (refreshes unmaterialized FileProvider directory listings without downloading file bodies).
         if rawFiles.isEmpty {
             var coordError: NSError?
             NSFileCoordinator(filePresenter: nil).coordinate(
                 readingItemAt: folderURL,
-                options: [.withoutChanges],
+                options: [],
                 error: &coordError
             ) { coordinatedURL in
                 enumerateDirectory(coordinatedURL)
             }
+            if let coordError { checkPermissionError(coordError) }
         }
 
         // Pass 1 (O(N)): Index all sibling covers, posters, lyrics, and subtitles once.
         var sidecarIndex = FolderSidecarIndex()
+        var audioStrictByDir: [String: Set<String>] = [:]
+        var audioFuzzyByDir: [String: Set<String>] = [:]
+        var hasTxtFiles = false
         for entry in rawFiles {
             sidecarIndex.indexSidecar(entry.url)
+            let ext = entry.url.pathExtension.lowercased()
+            if ext == "txt" { hasTxtFiles = true }
+        }
+        if hasTxtFiles {
+            for entry in rawFiles {
+                let ext = entry.url.pathExtension.lowercased()
+                guard audioExts.contains(ext) else { continue }
+                let key = FolderSidecarIndex.dirKey(entry.url.deletingLastPathComponent())
+                let mk = MediaFolderGrouper.matchKeys(for: entry.url.lastPathComponent)
+                audioStrictByDir[key, default: []].formUnion(mk.strict)
+                audioFuzzyByDir[key, default: []].formUnion(mk.fuzzy)
+            }
+            // Pair `.txt` files matching an audio track in the same folder as lyrics instead of novels
+            for entry in rawFiles where entry.url.pathExtension.lowercased() == "txt" {
+                let parent = entry.url.deletingLastPathComponent()
+                let key = FolderSidecarIndex.dirKey(parent)
+                guard let strictSet = audioStrictByDir[key] else { continue }
+                let fuzzySet = audioFuzzyByDir[key] ?? []
+                let mk = MediaFolderGrouper.matchKeys(for: entry.url.lastPathComponent)
+                if mk.strict.contains(where: strictSet.contains) || mk.fuzzy.contains(where: fuzzySet.contains) {
+                    let baseLower = entry.url.deletingPathExtension().lastPathComponent
+                        .precomposedStringWithCanonicalMapping.lowercased()
+                    sidecarIndex.lyricsByDir[key, default: []].append(
+                        (entry.url, "txt", baseLower, Set(mk.strict), Set(mk.fuzzy))
+                    )
+                }
+            }
         }
 
         // Pass 2 (O(N)): Build lightweight CatalogItems with O(1) sidecar matching & deferred heavy parsing.
         var items: [CatalogItem] = []
         items.reserveCapacity(rawFiles.count)
         var imageBuckets: [URL: [URL]] = [:]
+        var unsupportedExtCounts: [String: Int] = [:]
 
         for entry in rawFiles {
             let fileURL = entry.url
@@ -747,6 +811,13 @@ enum LocalFolderScanner {
             }
 
             if comicArchiveExts.contains(ext) {
+                if ext == "zip", !entry.isEvictedICloud {
+                    let hasImages = (try? ZIPStreamArchive.sortedImageEntries(at: fileURL).isEmpty == false) ?? true
+                    if !hasImages {
+                        unsupportedExtCounts["zip (không chứa ảnh)", default: 0] += 1
+                        continue
+                    }
+                }
                 items.append(CatalogItem(
                     id: "local-cbz-\(stableID(fileURL))",
                     title: parsed.title,
@@ -761,6 +832,17 @@ enum LocalFolderScanner {
             }
 
             if novelExts.contains(ext) {
+                if ext == "txt" {
+                    let lowerName = fileURL.lastPathComponent.lowercased()
+                    if lowerName == "readme.txt" || lowerName == "huong_dan.txt" { continue }
+                    if let strictSet = audioStrictByDir[dirKey] {
+                        let fuzzySet = audioFuzzyByDir[dirKey] ?? []
+                        let mk = MediaFolderGrouper.matchKeys(for: fileURL.lastPathComponent)
+                        if mk.strict.contains(where: strictSet.contains) || mk.fuzzy.contains(where: fuzzySet.contains) {
+                            continue // Already paired as song lyrics
+                        }
+                    }
+                }
                 items.append(CatalogItem(
                     id: "local-nov-\(stableID(fileURL))",
                     title: parsed.title,
@@ -771,6 +853,10 @@ enum LocalFolderScanner {
                     localArchivePath: fileURL.path
                 ))
                 continue
+            }
+
+            if !allLyricSidecarExts.contains(ext) && !subtitleExts.contains(ext) && !ext.isEmpty {
+                unsupportedExtCounts[ext, default: 0] += 1
             }
         }
 
@@ -790,17 +876,27 @@ enum LocalFolderScanner {
         }
 
         items.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        let sourceID = SourceID(rawValue: "local.\(stableID(folderURL))")
-        return SourceManifest(
+        let sourceID = customSourceID ?? SourceID(rawValue: "local.\(stableID(folderURL))")
+        let manifest = SourceManifest(
             id: sourceID,
             name: folderURL.lastPathComponent,
-            version: "local-4",
+            version: "local-5",
             updateURL: nil,
             passwordProtected: false,
             upstreams: [UpstreamDescriptor(id: "local-folder", kind: .local, config: .object(["path": .string(folderURL.path)]))],
             mirrors: [],
             home: nil,
             catalog: items
+        )
+        let sortedUnsupported = unsupportedExtCounts
+            .sorted { $0.value > $1.value }
+            .prefix(4)
+            .map { $0.key }
+        return FolderScanReport(
+            manifest: manifest,
+            totalFilesSeen: rawFiles.count,
+            unsupportedExtensions: sortedUnsupported,
+            permissionDenied: permissionDenied && rawFiles.isEmpty
         )
     }
 
@@ -1410,4 +1506,127 @@ enum DocumentTextExtractor {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
+// MARK: - Managed Meine Local Folders (`Files › Trên iPhone của tôi › Meine`) & iCloud Materialization
+
+enum LocalFolderManager {
+    /// Ensures `Documents/` and a default `Thư viện Meine` folder exist so Apple's Files app immediately shows
+    /// `Trên iPhone của tôi › Meine` (iOS hides an app's Documents folder until at least one item exists inside).
+    @discardableResult
+    static func ensureMeineDocumentsRoot() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let defaultSub = docs.appendingPathComponent("Thư viện Meine", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: defaultSub.path) {
+            try? FileManager.default.createDirectory(at: defaultSub, withIntermediateDirectories: true)
+        }
+        return docs
+    }
+
+    static func sanitizeFolderName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
+        let cleaned = trimmed.components(separatedBy: forbidden).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Thư viện Meine" : String(cleaned.prefix(64))
+    }
+
+    static func createManagedFolder(named rawName: String) -> (url: URL, relativeSubpath: String)? {
+        let docs = ensureMeineDocumentsRoot()
+        let safe = sanitizeFolderName(rawName)
+        let target = docs.appendingPathComponent(safe, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+            return (target, safe)
+        } catch {
+            return nil
+        }
+    }
+
+    static func resolveManagedFolder(relativeSubpath: String) -> URL? {
+        let docs = ensureMeineDocumentsRoot()
+        let cleaned = relativeSubpath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !cleaned.isEmpty, !cleaned.contains("..") else { return nil }
+        let target = docs.appendingPathComponent(cleaned, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: target.path) else { return nil }
+        return target
+    }
+
+    static func existingManagedFolders() -> [(name: String, url: URL, relativeSubpath: String)] {
+        let docs = ensureMeineDocumentsRoot()
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: docs,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return items.compactMap { url in
+            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
+            let name = url.lastPathComponent
+            return (name, url, name)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// Copies user-picked media files into `Documents/<FolderName>/` (guaranteed fallback when a third-party FileProvider grays out folders).
+    static func copyPickedFiles(_ urls: [URL], intoFolderNamed rawName: String) -> (url: URL, relativeSubpath: String, copiedCount: Int)? {
+        guard !urls.isEmpty, let dest = createManagedFolder(named: rawName) else { return nil }
+        let fm = FileManager.default
+        var copied = 0
+        for src in urls {
+            let accessed = src.startAccessingSecurityScopedResource()
+            defer { if accessed { src.stopAccessingSecurityScopedResource() } }
+            let baseName = src.lastPathComponent
+            guard !baseName.isEmpty else { continue }
+            var target = dest.url.appendingPathComponent(baseName)
+            if fm.fileExists(atPath: target.path) {
+                let stem = src.deletingPathExtension().lastPathComponent
+                let ext = src.pathExtension
+                let suffix = UUID().uuidString.prefix(4)
+                let altName = ext.isEmpty ? "\(stem)-\(suffix)" : "\(stem)-\(suffix).\(ext)"
+                target = dest.url.appendingPathComponent(altName)
+            }
+            if (try? fm.copyItem(at: src, to: target)) != nil {
+                copied += 1
+            } else if let data = try? Data(contentsOf: src), (try? data.write(to: target, options: .atomic)) != nil {
+                copied += 1
+            }
+        }
+        return (dest.url, dest.relativeSubpath, copied)
+    }
+}
+
+/// Ensures evicted iCloud Drive placeholder files are materialized before playback or reading.
+enum LocalFileAccessHelper {
+    static func ensureLocalReady(_ url: URL, timeoutSeconds: Double = 15) async -> Bool {
+        guard url.isFileURL else { return true }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            if let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
+               let status = values.ubiquitousItemDownloadingStatus,
+               status == .notDownloaded {
+                try? fm.startDownloadingUbiquitousItem(at: url)
+            } else {
+                return true
+            }
+        } else {
+            let placeholder = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
+            if fm.fileExists(atPath: placeholder.path) {
+                try? fm.startDownloadingUbiquitousItem(at: url)
+            } else {
+                return false
+            }
+        }
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline && !Task.isCancelled {
+            if fm.fileExists(atPath: url.path) {
+                let status = (try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus)
+                if status == nil || status == .current || status == .downloaded {
+                    return true
+                }
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return fm.fileExists(atPath: url.path)
+    }
+}
+
 

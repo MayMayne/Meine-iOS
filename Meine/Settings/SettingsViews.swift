@@ -39,6 +39,12 @@ struct SettingsRootView: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
+            .onScrollPhaseChange { _, phase in
+                ScrollMotionGate.shared.isScrolling = phase.isScrolling
+            }
+            .onDisappear {
+                ScrollMotionGate.shared.isScrolling = false
+            }
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.large)
         }
@@ -115,9 +121,13 @@ struct SourceManagerView: View {
                     activeSheet = nil
                     app.isPresentingSystemPicker = true
                     UIKitFolderPickerPresenter.shared.presentFolderPicker(
-                        onPick: { folderURL in
+                        onPick: { picked in
                             app.isPresentingSystemPicker = false
-                            app.importLocalFolder(folderURL)
+                            app.importLocalFolder(
+                                picked.url,
+                                preAccessed: picked.accessed,
+                                preBookmarkData: picked.bookmarkData
+                            )
                         },
                         onCancel: {
                             app.isPresentingSystemPicker = false
@@ -227,10 +237,40 @@ struct SourceManagerView: View {
             if !app.localBookmarks.isEmpty {
                 Section("Thư mục cục bộ") {
                     ForEach(app.localBookmarks) { bm in
-                        HStack {
-                            Image(systemName: "folder.fill").foregroundStyle(app.theme.filledAccentColor)
-                            Text(bm.name).font(.subheadline)
+                        HStack(spacing: 10) {
+                            Image(systemName: bm.relativeDocumentsSubpath != nil ? "iphone.gen3" : "folder.fill")
+                                .foregroundStyle(app.theme.filledAccentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(bm.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                if let sub = bm.relativeDocumentsSubpath {
+                                    Text("Tệp › Trên iPhone › Meine › \(sub)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
                             Spacer()
+                            if let sidRaw = bm.sourceIDRaw {
+                                Button {
+                                    HapticTap.light()
+                                    Task { _ = await app.rescanLocalSource(SourceID(rawValue: sidRaw)) }
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Quét lại \(bm.name)")
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("Xóa", role: .destructive) {
+                                app.deleteLocalBookmark(bm.id)
+                            }
                         }
                     }
                 }
@@ -286,10 +326,17 @@ struct SourceManagerView: View {
     private func handleQRCode(_ code: String) {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"), let url = URL(string: trimmed) {
+            if let detected = CloudDriveDetector.detect(trimmed) {
+                let manifest = CloudDriveDetector.makeManifest(detection: detected, customName: nil)
+                app.importManifest(manifest)
+                return
+            }
             Task {
-                if let (data, _) = try? await URLSession.shared.data(from: url),
-                   let text = String(data: data, encoding: .utf8),
-                   let manifest = try? SourceImporter.decode(text) {
+                if let (data, _) = try? await MeineNetwork.apiSession.data(from: url),
+                   let manifest = try? SourceImporter.decode(data: data) {
+                    app.importManifest(manifest)
+                } else if let probed = await CloudDriveDetector.probeUnknownURL(trimmed) {
+                    let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
                     app.importManifest(manifest)
                 } else {
                     app.showError("Không tải được nguồn từ mã QR.")

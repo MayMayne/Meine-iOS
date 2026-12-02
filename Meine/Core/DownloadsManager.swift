@@ -57,29 +57,32 @@ private struct QueuedDownloadRequest {
     var onNotice: ((String) -> Void)?
 }
 
-/// Thread-safe, leak-free URLSessionDownloadDelegate with race-proof cancellation handoff.
+/// Thread-safe, leak-free URLSessionDownloadDelegate sharing ONE tuned URLSession via iOS 15+ per-task delegates.
 private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 600
+        config.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: config)
+    }()
+
     private let lock = NSLock()
     private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
     private var onProgress: (@Sendable (Double) -> Void)?
     private var lastReported: Double = -1
     private var cancelled = false
     private var activeTask: URLSessionDownloadTask?
-    private var activeSession: URLSession?
 
     init(onProgress: @escaping @Sendable (Double) -> Void) {
         self.onProgress = onProgress
     }
 
     func perform(request: URLRequest) async throws -> (URL, URLResponse) {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 600
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        let task = session.downloadTask(with: request)
+        let task = Self.sharedSession.downloadTask(with: request)
+        task.delegate = self
 
         lock.lock()
-        self.activeSession = session
         self.activeTask = task
         lock.unlock()
 
@@ -89,7 +92,6 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
                 if cancelled {
                     lock.unlock()
                     task.cancel()
-                    session.invalidateAndCancel()
                     cont.resume(throwing: CancellationError())
                     return
                 }
@@ -104,13 +106,10 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
             self.continuation = nil
             self.onProgress = nil
             let t = self.activeTask
-            let s = self.activeSession
             self.activeTask = nil
-            self.activeSession = nil
             lock.unlock()
 
             t?.cancel()
-            s?.invalidateAndCancel()
             cont?.resume(throwing: CancellationError())
         }
     }
@@ -146,13 +145,11 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         } catch {
             resumeOnce(.failure(error))
         }
-        session.finishTasksAndInvalidate()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         // Always ensure continuation resolves even if `didFinishDownloadingTo` was never invoked.
         resumeOnce(.failure(error ?? URLError(.unknown)))
-        session.finishTasksAndInvalidate()
     }
 
     private func resumeOnce(_ result: Result<(URL, URLResponse), Error>) {
@@ -161,7 +158,6 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         continuation = nil
         onProgress = nil
         activeTask = nil
-        activeSession = nil
         lock.unlock()
         if let cont {
             cont.resume(with: result)
@@ -187,22 +183,53 @@ final class OfflineDownloadManager {
     private(set) var activeJobs: [String: ActiveDownloadJob] = [:]
     private(set) var failedMessages: [String: String] = [:]
 
-    private var activeTasks: [String: Task<Void, Never>] = [:]
-    private var activeTokens: [String: UUID] = [:]
-    private var queuedRequests: [QueuedDownloadRequest] = []
-    private let maxConcurrentDownloads = 3
-    private let baseDirectory: URL
+    @ObservationIgnored private var activeTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var activeTokens: [String: UUID] = [:]
+    @ObservationIgnored private var queuedRequests: [QueuedDownloadRequest] = []
+    @ObservationIgnored private let maxConcurrentDownloads = 3
+    @ObservationIgnored private let baseDirectory: URL
 
     init(directory: URL? = nil) {
         if let directory {
             self.baseDirectory = directory
+            try? FileManager.default.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
+            loadIndex()
         } else {
             let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSTemporaryDirectory())
             self.baseDirectory = support.appendingPathComponent("Meine/Downloads", isDirectory: true)
+            loadIndexAsync()
         }
-        try? FileManager.default.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
-        loadIndex()
+    }
+
+    private func loadIndexAsync() {
+        let dir = filesDirectory
+        let idxURL = indexURL
+        Task.detached(priority: .userInitiated) { [weak self] in
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            guard let data = try? Data(contentsOf: idxURL),
+                  let decoded = try? JSONDecoder().decode([DownloadedMediaRecord].self, from: data) else {
+                return
+            }
+            let valid = decoded.filter {
+                FileManager.default.fileExists(atPath: dir.appendingPathComponent($0.localMediaFile).path)
+            }
+            let needsPrune = valid.count != decoded.count
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.records.isEmpty {
+                    self.records = valid
+                } else {
+                    var merged = self.records
+                    let existingKeys = Set(merged.map(\.key))
+                    for rec in valid where !existingKeys.contains(rec.key) {
+                        merged.append(rec)
+                    }
+                    self.records = merged
+                }
+                if needsPrune { self.persistIndex() }
+            }
+        }
     }
 
     private var filesDirectory: URL {
@@ -241,6 +268,7 @@ final class OfflineDownloadManager {
     }
 
     func status(sourceID: SourceID, itemID: String) -> DownloadItemStatus {
+        _ = records
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
         if let job = activeJobs[key] {
             return .downloading(job.progress)
@@ -255,12 +283,14 @@ final class OfflineDownloadManager {
     }
 
     func isDownloaded(sourceID: SourceID, itemID: String) -> Bool {
+        _ = records
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
         return recordByKey[key] != nil
     }
 
     func record(forKey key: String) -> DownloadedMediaRecord? {
-        recordByKey[key]
+        _ = records
+        return recordByKey[key]
     }
 
     func localMediaURL(sourceID: SourceID, itemID: String) -> URL? {
@@ -280,6 +310,7 @@ final class OfflineDownloadManager {
     }
 
     func localCoverURL(sourceID: SourceID, itemID: String) -> URL? {
+        _ = records
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
         guard let rec = recordByKey[key], let file = rec.localCoverFile else { return nil }
         return filesDirectory.appendingPathComponent(file)
@@ -428,6 +459,7 @@ final class OfflineDownloadManager {
                     guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
                     var req = URLRequest(url: candidate)
                     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                    CloudHTTPAuthRegistry.shared.apply(to: &req)
                     let delegate = DownloadProgressDelegate { [weak self] progress in
                         Task { @MainActor [weak self] in
                             guard let self, self.activeTokens[key] == jobToken else { return }
@@ -436,23 +468,37 @@ final class OfflineDownloadManager {
                     }
                     do {
                         let (tmpURL, resp) = try await delegate.perform(request: req)
-                        defer { try? FileManager.default.removeItem(at: tmpURL) }
-                        guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
+                        guard !Task.isCancelled, self.activeTokens[key] == jobToken else {
+                            try? FileManager.default.removeItem(at: tmpURL)
+                            return
+                        }
                         if let http = resp as? HTTPURLResponse {
-                            guard (200..<300).contains(http.statusCode) else { continue }
+                            guard (200..<300).contains(http.statusCode) else {
+                                try? FileManager.default.removeItem(at: tmpURL)
+                                continue
+                            }
                             if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(), ct.contains("text/html") {
+                                try? FileManager.default.removeItem(at: tmpURL)
                                 continue
                             }
                         }
-                        if Self.looksLikeHTMLFile(at: tmpURL) { continue }
-                        let tmpAttrs = try? FileManager.default.attributesOfItem(atPath: tmpURL.path)
-                        let tmpSize = (tmpAttrs?[.size] as? Int64) ?? 0
-                        guard tmpSize > 512 else { continue }
-
-                        try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
-                        try? FileManager.default.removeItem(at: mediaDest)
-                        try FileManager.default.moveItem(at: tmpURL, to: mediaDest)
-                        downloadedBytes = tmpSize
+                        let moveResult: (ok: Bool, bytes: Int64) = await Task.detached(priority: .utility) {
+                            defer { try? FileManager.default.removeItem(at: tmpURL) }
+                            if Self.looksLikeHTMLFile(at: tmpURL) { return (false, 0) }
+                            let tmpAttrs = try? FileManager.default.attributesOfItem(atPath: tmpURL.path)
+                            let tmpSize = (tmpAttrs?[.size] as? Int64) ?? 0
+                            guard tmpSize > 512 else { return (false, 0) }
+                            try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+                            try? FileManager.default.removeItem(at: mediaDest)
+                            do {
+                                try FileManager.default.moveItem(at: tmpURL, to: mediaDest)
+                                return (true, tmpSize)
+                            } catch {
+                                return (false, 0)
+                            }
+                        }.value
+                        guard moveResult.ok else { continue }
+                        downloadedBytes = moveResult.bytes
                         succeeded = true
                         break
                     } catch {
@@ -462,7 +508,7 @@ final class OfflineDownloadManager {
             }
 
             guard !Task.isCancelled, self.activeTokens[key] == jobToken else {
-                try? FileManager.default.removeItem(at: mediaDest)
+                await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: mediaDest) }.value
                 return
             }
             guard succeeded else {
@@ -471,13 +517,17 @@ final class OfflineDownloadManager {
                 return
             }
 
-            // Companion synced lyric file (optional, best-effort so offline playback keeps exact lyrics!)
+            // Companion synced lyric & cover writes performed completely off MainActor
             var savedLyricFile: String?
             var savedLyricExt: String?
             if let inline = item.lyrics, !inline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let lName = "\(hash).\(lyricFormatExt)"
                 let lDest = filesDir.appendingPathComponent(lName)
-                if let data = inline.data(using: .utf8), (try? data.write(to: lDest, options: .atomic)) != nil {
+                let wrote = await Task.detached(priority: .utility) { () -> Bool in
+                    guard let data = inline.data(using: .utf8) else { return false }
+                    return (try? data.write(to: lDest, options: .atomic)) != nil
+                }.value
+                if wrote {
                     savedLyricFile = lName
                     savedLyricExt = lyricFormatExt
                 }
@@ -486,32 +536,43 @@ final class OfflineDownloadManager {
                     guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
                     let lName = "\(hash).\(lyricFormatExt)"
                     let lDest = filesDir.appendingPathComponent(lName)
-                    if (try? data.write(to: lDest, options: .atomic)) != nil {
+                    let wrote = await Task.detached(priority: .utility) {
+                        (try? data.write(to: lDest, options: .atomic)) != nil
+                    }.value
+                    if wrote {
                         savedLyricFile = lName
                         savedLyricExt = lyricFormatExt
                     }
                 }
             }
 
-            // Companion cover artwork (optional, best-effort)
             var savedCoverFile: String?
             if let coverURLString, let cURL = MediaLocator.url(for: coverURLString) {
                 if let data = await Self.fetchAuxiliaryData(from: cURL), !data.isEmpty {
                     guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
                     let cName = "\(hash)_cover.jpg"
                     let cDest = filesDir.appendingPathComponent(cName)
-                    if (try? data.write(to: cDest, options: .atomic)) != nil {
-                        savedCoverFile = cName
-                    }
+                    let wrote = await Task.detached(priority: .utility) {
+                        (try? data.write(to: cDest, options: .atomic)) != nil
+                    }.value
+                    if wrote { savedCoverFile = cName }
                 }
             }
+
+            let mediaStillExists = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: mediaDest.path)
+            }.value
 
             // Final atomic guard: prevent ghost records if cancelled or `deleteAll()` ran during auxiliary fetches!
             guard !Task.isCancelled,
                   self.activeTokens[key] == jobToken,
-                  FileManager.default.fileExists(atPath: mediaDest.path) else {
-                if let savedLyricFile { try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(savedLyricFile)) }
-                if let savedCoverFile { try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(savedCoverFile)) }
+                  mediaStillExists else {
+                let lyricToClean = savedLyricFile
+                let coverToClean = savedCoverFile
+                await Task.detached(priority: .utility) {
+                    if let lyricToClean { try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(lyricToClean)) }
+                    if let coverToClean { try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(coverToClean)) }
+                }.value
                 return
             }
 
@@ -571,12 +632,10 @@ final class OfflineDownloadManager {
     func delete(key: String) {
         cancel(key: key)
         if let rec = records.first(where: { $0.key == key }) {
-            try? FileManager.default.removeItem(at: filesDirectory.appendingPathComponent(rec.localMediaFile))
-            if let lf = rec.localLyricFile {
-                try? FileManager.default.removeItem(at: filesDirectory.appendingPathComponent(lf))
-            }
-            if let cf = rec.localCoverFile {
-                try? FileManager.default.removeItem(at: filesDirectory.appendingPathComponent(cf))
+            let dir = filesDirectory
+            let files = [rec.localMediaFile, rec.localLyricFile, rec.localCoverFile].compactMap { $0 }
+            Self.indexIOQueue.async {
+                for f in files { try? FileManager.default.removeItem(at: dir.appendingPathComponent(f)) }
             }
         }
         records.removeAll { $0.key == key }
@@ -591,8 +650,11 @@ final class OfflineDownloadManager {
         activeTasks.removeAll()
         activeJobs.removeAll()
         failedMessages.removeAll()
-        if let files = try? FileManager.default.contentsOfDirectory(at: filesDirectory, includingPropertiesForKeys: nil) {
-            for f in files { try? FileManager.default.removeItem(at: f) }
+        let dir = filesDirectory
+        Self.indexIOQueue.async {
+            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for f in files { try? FileManager.default.removeItem(at: f) }
+            }
         }
         records.removeAll()
         persistIndex()
@@ -667,7 +729,8 @@ final class OfflineDownloadManager {
             var req = URLRequest(url: candidate)
             req.timeoutInterval = 15
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                let http = resp as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
                !data.isEmpty,
@@ -706,15 +769,11 @@ struct DownloadsManagerSectionView: View {
     var filterKind: MediaKind? = nil
     @State private var confirmClearAll = false
 
-    private var filteredActive: [ActiveDownloadJob] {
-        app.downloads.activeList.filter { filterKind == nil || $0.kind == filterKind }
-    }
-
-    private var filteredRecords: [DownloadedMediaRecord] {
-        app.downloads.records.filter { filterKind == nil || $0.kind == filterKind }
-    }
-
     var body: some View {
+        let active = app.downloads.activeList.filter { filterKind == nil || $0.kind == filterKind }
+        let recs = app.downloads.records.filter { filterKind == nil || $0.kind == filterKind }
+        let totalFormatted = app.downloads.formattedTotalSize
+
         VStack(alignment: .leading, spacing: 14) {
             // Clean storage header bar
             HStack(spacing: 12) {
@@ -725,7 +784,7 @@ struct DownloadsManagerSectionView: View {
                     Text("\(app.downloads.records.count) tệp đã lưu offline")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
-                    Text("Dung lượng: \(app.downloads.formattedTotalSize)")
+                    Text("Dung lượng: \(totalFormatted)")
                         .font(.caption)
                         .foregroundStyle(app.theme.secondaryInkColor)
                 }
@@ -740,22 +799,22 @@ struct DownloadsManagerSectionView: View {
                             .foregroundStyle(.red)
                             .padding(.horizontal, 14)
                             .frame(minWidth: 44, minHeight: 44)
-                            .background(Color.red.opacity(0.12), in: Capsule())
+                            .background(Color.red.opacity(0.12), in: app.theme.pillShape())
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(14)
-            .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+            .meineSurface(.scrollCard, cornerRadius: 20, border: app.theme.hairlineBorderColor)
 
             // Active progress rows
-            if !filteredActive.isEmpty {
+            if !active.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Đang tải (\(filteredActive.count))")
+                    Text("Đang tải (\(active.count))")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(app.theme.secondaryInkColor)
 
-                    ForEach(filteredActive) { job in
+                    ForEach(active) { job in
                         HStack(spacing: 12) {
                             DownloadProgressRing(progress: job.progress, tint: app.theme.filledAccentColor)
                             VStack(alignment: .leading, spacing: 4) {
@@ -787,13 +846,13 @@ struct DownloadsManagerSectionView: View {
                         .padding(.leading, 14)
                         .padding(.trailing, 4)
                         .padding(.vertical, 8)
-                        .liquidGlassCard(cornerRadius: 18, border: app.theme.hairlineBorderColor)
+                        .meineSurface(.scrollCard, cornerRadius: 18, border: app.theme.hairlineBorderColor)
                     }
                 }
             }
 
             // Completed offline items
-            if filteredRecords.isEmpty && filteredActive.isEmpty {
+            if recs.isEmpty && active.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "arrow.down.circle")
                         .font(.system(size: 38, weight: .ultraLight))
@@ -808,19 +867,19 @@ struct DownloadsManagerSectionView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 36)
-            } else if !filteredRecords.isEmpty {
+            } else if !recs.isEmpty {
                 LazyVStack(spacing: 9) {
-                    ForEach(filteredRecords) { rec in
+                    ForEach(recs) { rec in
                         HStack(spacing: 12) {
                             NavigationLink(value: Route.item(rec.sourceID.rawValue, rec.itemID)) {
                                 HStack(spacing: 12) {
                                     let coverURL = app.downloads.localCoverURL(sourceID: rec.sourceID, itemID: rec.itemID)?.absoluteString
                                         ?? app.item(sourceID: rec.sourceID, itemID: rec.itemID)?.coverURL
                                     ZStack {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        app.theme.controlShape()
                                             .fill(app.theme.filledAccentColor.opacity(0.20))
-                                        CachedCoverImage(urlString: coverURL, fallbackSymbol: rec.symbol)
-                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        CachedCoverImage(urlString: coverURL, fallbackSymbol: rec.symbol, maxPixelSize: 144)
+                                            .clipShape(app.theme.controlShape())
                                     }
                                     .frame(width: 46, height: 46)
 
@@ -857,7 +916,7 @@ struct DownloadsManagerSectionView: View {
                         .padding(.leading, 12)
                         .padding(.trailing, 4)
                         .padding(.vertical, 8)
-                        .liquidGlassCard(cornerRadius: 18, border: app.theme.hairlineBorderColor)
+                        .meineSurface(.scrollCard, cornerRadius: 18, border: app.theme.hairlineBorderColor)
                     }
                 }
             }
@@ -869,7 +928,7 @@ struct DownloadsManagerSectionView: View {
             }
             Button("Huỷ", role: .cancel) {}
         } message: {
-            Text("Giải phóng \(app.downloads.formattedTotalSize) dữ liệu lưu ngoại tuyến trên thiết bị.")
+            Text("Giải phóng \(totalFormatted) dữ liệu lưu ngoại tuyến trên thiết bị.")
         }
     }
 }

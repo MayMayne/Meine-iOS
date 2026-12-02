@@ -1,17 +1,26 @@
 import CommonCrypto
+import CoreGraphics
 import CryptoKit
 import Foundation
 import Security
 
 enum KeychainStore {
     static func set(_ data: Data, account: String) {
-        let query: [String: Any] = [
+        let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "app.meine.ios",
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
-        var next = query
+        let attrsToUpdate: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attrsToUpdate as CFDictionary)
+        if updateStatus == errSecSuccess { return }
+        if updateStatus != errSecItemNotFound {
+            SecItemDelete(baseQuery as CFDictionary)
+        }
+        var next = baseQuery
         next[kSecValueData as String] = data
         next[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         SecItemAdd(next as CFDictionary, nil)
@@ -108,6 +117,66 @@ enum StableHash {
     }
 }
 
+/// Concurrent, actor-free disk cache for pre-downsampled cover thumbnails (`Caches/MeineThumbs/`).
+/// Eliminates single-actor disk serialization and multi-MB re-downsampling on cold launches.
+enum ThumbnailDiskCache {
+    static let root: URL = {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = caches.appendingPathComponent("MeineThumbs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    static func bucketSize(for maxPixelSize: CGFloat) -> Int {
+        if maxPixelSize <= 180 { return 160 }
+        if maxPixelSize <= 420 { return 384 }
+        return 720
+    }
+
+    static func fileURL(for urlString: String, bucket: Int) -> URL {
+        let hash = StableHash.sha256Hex(of: urlString)
+        return root.appendingPathComponent("\(hash)_\(bucket).jpg")
+    }
+
+    static func read(urlString: String, bucket: Int) -> Data? {
+        try? Data(contentsOf: fileURL(for: urlString, bucket: bucket), options: .mappedIfSafe)
+    }
+
+    static func write(_ data: Data, urlString: String, bucket: Int) {
+        let url = fileURL(for: urlString, bucket: bucket)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func clearAll() {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        for f in files { try? FileManager.default.removeItem(at: f) }
+    }
+
+    static func trimIfNeeded(maxBytes: Int = 180 * 1024 * 1024) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) else { return }
+        var total = 0
+        var meta: [(URL, Int, Date)] = []
+        meta.reserveCapacity(files.count)
+        for u in files {
+            let rv = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let sz = rv?.fileSize ?? 0
+            let dt = rv?.contentModificationDate ?? .distantPast
+            total += sz
+            meta.append((u, sz, dt))
+        }
+        guard total > maxBytes else { return }
+        for (u, sz, _) in meta.sorted(by: { $0.2 < $1.2 }) {
+            guard total > maxBytes else { break }
+            try? FileManager.default.removeItem(at: u)
+            total = max(0, total - sz)
+        }
+    }
+}
+
 actor LRUDiskCache {
     static let shared: LRUDiskCache = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -145,9 +214,11 @@ actor LRUDiskCache {
         }
     }
 
-    func setQuota(gigabytes: Double) {
+    func setQuota(gigabytes: Double, enforceImmediately: Bool = false) {
         quotaBytes = max(64 * 1024 * 1024, Int(gigabytes * 1024 * 1024 * 1024))
-        try? enforceQuota()
+        if enforceImmediately || hydrated {
+            try? enforceQuota()
+        }
     }
 
     func put(key: String, data: Data) throws {
@@ -182,6 +253,7 @@ actor LRUDiskCache {
     }
 
     func clearAll() {
+        ThumbnailDiskCache.clearAll()
         guard let files = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
         for file in files {
             try? FileManager.default.removeItem(at: file)

@@ -2776,6 +2776,12 @@ struct CinemaPlayerView: View {
             }
             guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
 
+            // Materialize iCloud Drive stub if this is an evicted local file
+            if playable.isFileURL {
+                _ = await LocalFileAccessHelper.ensureLocalReady(playable, timeoutSeconds: 15)
+                guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
+            }
+
             // Tier 1: Transparently route HLS .m3u8 playlists through our deterministic in-stream Ad Cleaner Proxy
             var effectiveURL = playable
             if app.cinemaHLSAdBlockEnabled && HLSAdCleaner.isHLSURL(playable) {
@@ -2810,6 +2816,7 @@ struct CinemaPlayerView: View {
 
     private static func fetchSubtitleText(from url: URL) async -> String? {
         if url.isFileURL {
+            _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 8)
             guard let data = try? Data(contentsOf: url) else { return nil }
             return TextEncodingDecoder.decode(data)
         }
@@ -2829,7 +2836,8 @@ struct CinemaPlayerView: View {
             var req = URLRequest(url: candidate)
             req.timeoutInterval = 18
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                let http = resp as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
                !(http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false),
@@ -3297,19 +3305,19 @@ final class CinemaPlaybackHost {
     var isPlaying = false
     var hasLiveAudioTap = false
     var hasLiveVideoComposition = false
-    private var loadedURLIsHLS = false
-    private var desiredRate: Float = 1.0
-    private var baseVolume: Float = 0.85
-    private var sleepGain: Float = 1.0
-    private var transitionGain: Float = 1.0
-    private var currentAudioMode: CinemaAudioMode = .standard
-    private var currentVolumeBoost: Double = 1.0
-    private(set) var pip: AVPictureInPictureController?
-    private weak var boundLayer: AVPlayerLayer?
-    private var imageGenerator: AVAssetImageGenerator?
+    @ObservationIgnored private var loadedURLIsHLS = false
+    @ObservationIgnored private var desiredRate: Float = 1.0
+    @ObservationIgnored private var baseVolume: Float = 0.85
+    @ObservationIgnored private var sleepGain: Float = 1.0
+    @ObservationIgnored private var transitionGain: Float = 1.0
+    @ObservationIgnored private var currentAudioMode: CinemaAudioMode = .standard
+    @ObservationIgnored private var currentVolumeBoost: Double = 1.0
+    @ObservationIgnored private(set) var pip: AVPictureInPictureController?
+    @ObservationIgnored private weak var boundLayer: AVPlayerLayer?
+    @ObservationIgnored private var imageGenerator: AVAssetImageGenerator?
     @ObservationIgnored let ocrBox = CinemaOCRGeneratorBox()
     #if canImport(VLCKitSPM)
-    let vlcPlayer = VLCMediaPlayer()
+    @ObservationIgnored let vlcPlayer = VLCMediaPlayer()
     #endif
 
     func load(url: URL, preferVLC: Bool) {
@@ -3322,14 +3330,23 @@ final class CinemaPlaybackHost {
             usingVLC = true
             imageGenerator = nil
             ocrBox.set(nil)
-            vlcPlayer.media = VLCMedia(url: url)
+            let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: url)
+            let media = VLCMedia(url: vlcResolved.url)
+            for opt in vlcResolved.options { media.addOption(opt) }
+            vlcPlayer.media = media
             applyEffectiveVolume()
             applyVLCModeEQ()
             return
         }
         #endif
         usingVLC = false
-        let asset = AVURLAsset(url: url)
+        let asset: AVURLAsset
+        if url.isFileURL {
+            asset = AVURLAsset(url: url)
+        } else {
+            let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: url)
+            asset = AVURLAsset(url: url, options: opts.isEmpty ? nil : opts)
+        }
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 320, height: 180)

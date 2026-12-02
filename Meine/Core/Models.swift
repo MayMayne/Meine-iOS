@@ -156,6 +156,16 @@ struct SourceDesignTheme: Codable, Hashable, Sendable {
         self.heroBannerURL = heroBannerURL
         self.cornerRadius = cornerRadius
     }
+
+    /// Trimmed accent hex rejecting empty values and legacy neutral placeholder `#1E1E1E`.
+    var usableAccentHex: String? {
+        guard let raw = accentHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw.caseInsensitiveCompare("#1E1E1E") != .orderedSame else {
+            return nil
+        }
+        return raw
+    }
 }
 
 enum MergedHomeTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -1030,6 +1040,8 @@ struct LocalFolderBookmark: Codable, Hashable, Sendable, Identifiable {
     var addedAt: Date
     var filterKindRaw: String? = nil
     var sourceIDRaw: String? = nil
+    /// When set, resolves directly inside `Documents/<relativeDocumentsSubpath>` so iOS app-update container UUID rotation never breaks access.
+    var relativeDocumentsSubpath: String? = nil
 }
 
 enum MeineError: Error, Equatable {

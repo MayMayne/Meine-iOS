@@ -461,7 +461,8 @@ static inline float meineHash21(float2 p) {
     float2 uv = position / safeSize;
     float aspect = safeSize.x / safeSize.y;
 
-    float3 col = mix(float3(0.016, 0.028, 0.052), float3(0.010, 0.016, 0.030), uv.y);
+    float3 baseTint = mix(float3(0.016, 0.028, 0.052), clamp(float3(currentColor.rgb) * 0.42, float3(0.0), float3(0.14)), 0.45);
+    float3 col = mix(baseTint, baseTint * 0.58, uv.y);
 
     float2 cell = fract(position / 44.0);
     float lineX = 1.0 - smoothstep(0.0, 0.032, min(cell.x, 1.0 - cell.x));
@@ -688,5 +689,56 @@ static inline float meineHash21(float2 p) {
     return half4(half3(clamp(col, 0.006, 0.95)), 1.0h);
 }
 
+/// Zero-clock Static Anodized Brushed Aluminum Shader for Studio Hi-Fi (horizontal micro-grain + studio bevel light).
+[[ stitchable ]] half4 meineBrushedAluminum(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    half4 baseMetal,
+    half4 sheenCol
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
 
+    // Fine horizontal anodized brush grain (~1px vertical rows with subtle longitudinal variation)
+    float rowHash = meineHash21(float2(floor(position.y * 0.95), 7.31));
+    float longStreak = meineHash21(float2(floor(position.x * 0.035), floor(position.y * 0.95)));
+    float brush = (rowHash * 0.65 + longStreak * 0.35 - 0.5) * 0.065;
 
+    // Soft studio overhead reflection band across upper-left -> lower-right
+    float diag = exp(-pow(max(abs((uv.x * 0.75 + uv.y * 0.55) - 0.52) / 0.34, 1e-4), 2.0));
+    float3 col = mix(float3(baseMetal.rgb) * 1.12, float3(baseMetal.rgb) * 0.82, uv.y);
+    col += float3(sheenCol.rgb) * (diag * 0.14 + brush);
+
+    // Subtle machined edge vignette
+    float vig = 1.0 - smoothstep(0.45, 1.15, length((uv - 0.5) * float2(1.0, 1.08)));
+    col *= (0.86 + 0.14 * vig);
+
+    return half4(half3(clamp(col, 0.01, 0.98)), 1.0h);
+}
+
+/// Zero-clock Static Swiss Archival Paper & Fine Editorial Grid Shader for Minimal Ink.
+[[ stitchable ]] half4 meinePaperGrain(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    half4 paperBase,
+    half4 fiberTint
+) {
+    float2 safeSize = max(size, float2(1.0, 1.0));
+    float2 uv = position / safeSize;
+
+    // Tactile cotton-rag fiber grain + hairline Swiss editorial registration rule every 48pt
+    float grain = (meineHash21(floor(position * 0.85)) - 0.5) * 0.032;
+    float2 gridCell = fract(position / 48.0);
+    float ruleX = 1.0 - smoothstep(0.0, 0.024, min(gridCell.x, 1.0 - gridCell.x));
+    float ruleY = 1.0 - smoothstep(0.0, 0.024, min(gridCell.y, 1.0 - gridCell.y));
+    float rule = max(ruleX, ruleY);
+
+    float3 col = float3(paperBase.rgb) + grain;
+    col = mix(col, float3(fiberTint.rgb), rule * 0.038);
+    // Warm top-to-bottom subtle archival press tone
+    col *= (1.01 - 0.02 * uv.y);
+
+    return half4(half3(clamp(col, 0.01, 0.99)), 1.0h);
+}

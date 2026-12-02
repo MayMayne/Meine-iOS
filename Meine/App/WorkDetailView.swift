@@ -20,7 +20,7 @@ struct WorkDetailView: View {
     @State private var selectedSeason: Int? = nil
 
     private var source: SourceManifest? {
-        app.sources.first(where: { $0.id == sourceID })
+        app.source(byID: sourceID)
     }
 
     private var baseWork: CatalogWork? {
@@ -39,35 +39,39 @@ struct WorkDetailView: View {
     }
 
     private var sourceAccent: Color {
-        if let hex = source?.design?.accentHex, !hex.isEmpty {
-            let clean = hex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            if clean != "#1E1E1E" && clean != "1E1E1E" {
-                return Color(hex: hex)
-            }
+        if let hex = source?.design?.usableAccentHex {
+            return Color(hex: hex)
         }
         return app.theme.filledAccentColor
     }
 
     private var sourceAccentInk: Color {
-        if let hex = source?.design?.accentHex, !hex.isEmpty {
-            let clean = hex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            if clean != "#1E1E1E" && clean != "1E1E1E" {
-                return Color.contrastingInk(forHex: hex)
-            }
+        if let hex = source?.design?.usableAccentHex {
+            return Color.contrastingInk(forHex: hex)
         }
         return app.theme.filledAccentInkColor
     }
 
+    private var resolvedScheme: ColorScheme {
+        app.canvasIsDark(for: source?.design) ? .dark : .light
+    }
+
     private var sourceCanvasColor: Color {
-        if let bgHex = source?.design?.backgroundHex, !bgHex.isEmpty {
+        if !app.theme.homeBackdropMode.forcesDarkCanvas,
+           let bgHex = source?.design?.backgroundHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bgHex.isEmpty {
             return Color(hex: bgHex)
+        }
+        if resolvedScheme == .dark {
+            return app.theme.isDarkHSBCanvas ? app.theme.backgroundColor : Color(hex: "#090D16")
         }
         return app.theme.backgroundColor
     }
 
     var body: some View {
+        let scheme = resolvedScheme
         ZStack(alignment: .topLeading) {
-            sourceCanvasColor.ignoresSafeArea()
+            Color.clear.ignoresSafeArea()
 
             if let work {
                 ScrollView {
@@ -104,6 +108,9 @@ struct WorkDetailView: View {
                         .padding(.bottom, 42)
                     }
                 }
+                .onScrollPhaseChange { _, phase in
+                    ScrollMotionGate.shared.isScrolling = phase.isScrolling
+                }
                 .ignoresSafeArea(edges: .top)
             } else {
                 ContentUnavailableView("Không tìm thấy tác phẩm", systemImage: "film.stack")
@@ -111,23 +118,19 @@ struct WorkDetailView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .preferredColorScheme(resolvedSourceColorScheme)
+        .toolbarColorScheme(scheme, for: .navigationBar)
+        .environment(\.colorScheme, scheme)
+        .onAppear {
+            app.presentedDetailSourceID = sourceID
+        }
+        .onDisappear {
+            ScrollMotionGate.shared.isScrolling = false
+            if app.presentedDetailSourceID == sourceID {
+                app.presentedDetailSourceID = nil
+            }
+        }
         .task(id: workID) {
             await hydrateIfNeeded()
-        }
-    }
-
-    private var resolvedSourceColorScheme: ColorScheme? {
-        switch source?.design?.colorScheme {
-        case "dark": return .dark
-        case "light": return .light
-        default:
-            if let bgHex = source?.design?.backgroundHex, !bgHex.isEmpty {
-                let rgb = HexColor.parse(bgHex)
-                let lum = RelativeLuminance.value(r: rgb.r, g: rgb.g, b: rgb.b)
-                return RelativeLuminance.ink(luminance: lum) == .light ? .dark : .light
-            }
-            return app.theme.uiTemplate.forcesDarkCanvas ? .dark : nil
         }
     }
 
@@ -139,21 +142,29 @@ struct WorkDetailView: View {
         ZStack(alignment: .bottomLeading) {
             CachedCoverImage(
                 urlString: work.backdropURL ?? work.coverURL,
-                fallbackSymbol: work.kind.symbol
+                fallbackSymbol: work.kind.symbol,
+                maxPixelSize: 720
             )
-            .frame(height: 360)
+            .frame(height: 340)
             .frame(maxWidth: .infinity)
-            .scaleEffect(backdropDuplicatesCover ? 1.12 : 1.0)
-            .blur(radius: backdropDuplicatesCover ? 18 : 0)
+            .scaleEffect(backdropDuplicatesCover ? 1.06 : 1.0)
+            .opacity(backdropDuplicatesCover ? 0.52 : 0.88)
             .clipped()
             .overlay(
                 LinearGradient(
                     colors: [
-                        Color.black.opacity(0.48),
-                        Color.black.opacity(0.18),
-                        sourceCanvasColor.opacity(0.86),
-                        sourceCanvasColor
+                        Color.black.opacity(0.54),
+                        Color.black.opacity(0.24),
+                        sourceCanvasColor.opacity(0.84),
+                        sourceCanvasColor.opacity(0.0)
                     ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .mask(
+                LinearGradient(
+                    colors: [.white, .white, .white.opacity(0.65), .clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -162,14 +173,11 @@ struct WorkDetailView: View {
             HStack(alignment: .bottom, spacing: 14) {
                 CachedCoverImage(
                     urlString: work.coverURL ?? work.backdropURL,
-                    fallbackSymbol: work.kind.symbol
+                    fallbackSymbol: work.kind.symbol,
+                    maxPixelSize: 360
                 )
                 .frame(width: 102, height: 148)
-                .clipShape(RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8)
-                )
+                .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
                 .shadow(color: .black.opacity(0.32), radius: 14, y: 8)
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -216,6 +224,7 @@ struct WorkDetailView: View {
     private func primaryActionRow(_ work: CatalogWork) -> some View {
         let resumeTarget = resolveResumeTarget(for: work)
         let isBookmarked = app.inVault(sourceID: sourceID, item: work.primaryItem)
+        let controlShape = app.theme.controlShape()
         let actionLabel: String = {
             if resumeTarget.hasProgress {
                 return work.kind == .cinema || work.kind == .shortFilm ? "Xem tiếp" : "Đọc tiếp"
@@ -237,9 +246,9 @@ struct WorkDetailView: View {
                 }
                 .foregroundStyle(sourceAccentInk)
                 .frame(maxWidth: .infinity, minHeight: 48)
-                .background(sourceAccent, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                .background(sourceAccent, in: controlShape)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
 
             Button {
                 HapticTap.selection()
@@ -249,13 +258,9 @@ struct WorkDetailView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(isBookmarked ? sourceAccent : .primary)
                     .frame(width: 48, height: 48)
-                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                            .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75)
-                    )
+                    .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
             .accessibilityLabel(isBookmarked ? "Bỏ lưu" : "Lưu vào Kho")
 
             if work.primaryItem.streamURL != nil {
@@ -272,13 +277,9 @@ struct WorkDetailView: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(downloaded ? app.theme.successColor : .primary)
                         .frame(width: 48, height: 48)
-                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75)
-                        )
+                        .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
                 .accessibilityLabel(downloaded ? "Đã tải về" : "Tải về")
             }
         }
@@ -287,15 +288,17 @@ struct WorkDetailView: View {
     // MARK: - Genres, Synopsis & Cast
 
     private func genreStrip(_ genres: [String]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let pillShape = app.theme.pillShape()
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(genres, id: \.self) { genre in
                     Text(genre)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(app.theme.chipUnselectedInk)
+                        .foregroundStyle(.primary.opacity(0.86))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(app.theme.chipUnselectedFill, in: Capsule())
+                        .background(.primary.opacity(0.08), in: pillShape)
+                        .overlay(pillShape.strokeBorder(.primary.opacity(0.14), lineWidth: 0.65))
                 }
             }
         }
@@ -327,7 +330,8 @@ struct WorkDetailView: View {
     }
 
     private func creditsBlock(_ work: CatalogWork) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let pillShape = app.theme.pillShape()
+        return VStack(alignment: .leading, spacing: 10) {
             if let director = work.director, !director.isEmpty {
                 HStack(spacing: 6) {
                     Text("Đạo diễn")
@@ -369,7 +373,8 @@ struct WorkDetailView: View {
                                 .padding(.leading, 6)
                                 .padding(.trailing, 12)
                                 .padding(.vertical, 6)
-                                .background(app.theme.chipUnselectedFill, in: Capsule())
+                                .background(.primary.opacity(0.08), in: pillShape)
+                                .overlay(pillShape.strokeBorder(.primary.opacity(0.12), lineWidth: 0.6))
                             }
                         }
                     }
@@ -378,19 +383,18 @@ struct WorkDetailView: View {
         }
     }
 
-    // MARK: - Episodes / Chapters Section
+    // MARK: - Episodes / Chapters Section (LazyVStack + Zero Repeated Thumbnail Spam)
 
     @ViewBuilder
     private func episodesOrChaptersSection(_ work: CatalogWork) -> some View {
         if work.kind == .novel, work.episodes.count == 1, !work.primaryItem.chapters.isEmpty {
             let chapters = work.primaryItem.chapters
-            let ordered: [(Int, TextChapter)] = sortAscending
-                ? Array(chapters.enumerated())
-                : Array(chapters.enumerated().reversed())
+            let indices = sortAscending ? Array(chapters.indices) : Array(chapters.indices.reversed())
 
-            VStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: 10) {
                 sectionBar(title: "Chương (\(chapters.count))")
-                ForEach(ordered, id: \.1.id) { idx, chapter in
+                ForEach(indices, id: \.self) { idx in
+                    let chapter = chapters[idx]
                     Button {
                         HapticTap.light()
                         onOpenItem(sourceID, work.primaryItem, idx)
@@ -400,7 +404,7 @@ struct WorkDetailView: View {
                                 .font(.caption.weight(.bold).monospacedDigit())
                                 .foregroundStyle(sourceAccent)
                                 .frame(width: 28, height: 28)
-                                .background(sourceAccent.opacity(0.12), in: Circle())
+                                .background(sourceAccent.opacity(0.14), in: app.theme.pillShape())
                             Text(chapter.title)
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.primary)
@@ -413,11 +417,7 @@ struct WorkDetailView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                         .frame(minHeight: 48)
-                        .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.6)
-                        )
+                        .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
                     }
                     .buttonStyle(.plain)
                 }
@@ -431,11 +431,13 @@ struct WorkDetailView: View {
                     : work.episodes
                 return sortAscending ? base : base.reversed()
             }()
+            // Only show episode thumbnails when episodes actually have distinct artwork (avoid stamping 1 poster 60x!).
+            let hasDistinctCovers = Set(work.episodes.compactMap(\.coverURL).filter { !$0.isEmpty }).count > 1
             let sectionTitle = (work.kind == .manga || work.kind == .novel)
                 ? "Chương (\(work.episodes.count))"
                 : "Tập phim (\(work.episodes.count))"
 
-            VStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: 10) {
                 sectionBar(title: sectionTitle)
 
                 if seasons.count > 1 {
@@ -451,7 +453,7 @@ struct WorkDetailView: View {
                 }
 
                 ForEach(filteredEpisodes) { ep in
-                    episodeRow(ep, work: work)
+                    episodeRow(ep, work: work, showThumbnail: hasDistinctCovers)
                 }
             }
         }
@@ -482,29 +484,42 @@ struct WorkDetailView: View {
         }
     }
 
-    private func episodeRow(_ ep: CatalogItem, work: CatalogWork) -> some View {
+    private func cleanedEpisodeTitle(_ ep: CatalogItem, work: CatalogWork) -> String {
+        if work.episodes.count == 1 { return ep.title }
+        if !ep.subtitle.isEmpty && ep.subtitle != work.subtitle && ep.subtitle != work.title {
+            if let n = ep.episode {
+                return work.kind == .manga ? "Chương \(n) · \(ep.subtitle)" : "Tập \(n) · \(ep.subtitle)"
+            }
+        }
+        // Strip redundant leading series title (e.g. "One Piece - Tập 12" -> "Tập 12") safely across NFC/NFD Unicode
+        let baseTitle = work.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = ep.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !baseTitle.isEmpty,
+           let prefixRange = cleaned.range(of: baseTitle, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) {
+            let tail = String(cleaned[prefixRange.upperBound...])
+                .trimmingCharacters(in: CharacterSet(charactersIn: " -–—·:|"))
+            if !tail.isEmpty {
+                cleaned = tail
+            }
+        }
+        return cleaned
+    }
+
+    private func episodeRow(_ ep: CatalogItem, work: CatalogWork, showThumbnail: Bool) -> some View {
         let ref = app.mediaRef(sourceID: sourceID, item: ep)
         let frac = app.progress(for: ref)?.completionFraction ?? 0
         let epNumber = ep.episode.map { "\($0)" }
-        let displayTitle: String = {
-            if work.episodes.count == 1 { return ep.title }
-            if !ep.subtitle.isEmpty && ep.subtitle != work.subtitle && ep.subtitle != work.title {
-                if let n = ep.episode {
-                    return work.kind == .manga ? "Chương \(n) · \(ep.subtitle)" : "Tập \(n) · \(ep.subtitle)"
-                }
-            }
-            return ep.title
-        }()
+        let displayTitle = cleanedEpisodeTitle(ep, work: work)
 
         return Button {
             HapticTap.light()
             onOpenItem(sourceID, ep, nil)
         } label: {
             HStack(spacing: 12) {
-                if ep.coverURL != nil && (work.kind == .cinema || work.kind == .shortFilm) {
-                    CachedCoverImage(urlString: ep.coverURL, fallbackSymbol: ep.kind.symbol)
+                if showThumbnail, ep.coverURL != nil, (work.kind == .cinema || work.kind == .shortFilm) {
+                    CachedCoverImage(urlString: ep.coverURL, fallbackSymbol: ep.kind.symbol, maxPixelSize: 360)
                         .frame(width: 92, height: 54)
-                        .clipShape(RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                        .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
                         .overlay(alignment: .bottomLeading) {
                             if frac > 0.02 {
                                 GeometryReader { bar in
@@ -519,9 +534,10 @@ struct WorkDetailView: View {
                 } else {
                     Text(epNumber ?? "•")
                         .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(sourceAccent)
-                        .frame(width: 30, height: 30)
-                        .background(sourceAccent.opacity(0.12), in: Circle())
+                        .foregroundStyle(frac > 0.02 ? sourceAccentInk : sourceAccent)
+                        .frame(minWidth: 34, minHeight: 34)
+                        .padding(.horizontal, 4)
+                        .background(frac > 0.02 ? sourceAccent : sourceAccent.opacity(0.14), in: app.theme.pillShape())
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -554,11 +570,7 @@ struct WorkDetailView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(minHeight: 54)
-            .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                    .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.6)
-            )
+            .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
         }
         .buttonStyle(.plain)
     }
