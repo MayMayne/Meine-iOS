@@ -730,7 +730,7 @@ final class ThemeStore {
     var lyricFontName: String
 
     @ObservationIgnored private var wallpaperBlurTask: Task<Void, Never>?
-    private nonisolated(unsafe) static let blurCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    private nonisolated static let blurCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
     // Static template-independent dynamic colors (zero closure allocations per body read)
     private static let sharedSuccessColor = Color(uiColor: UIColor { traits in

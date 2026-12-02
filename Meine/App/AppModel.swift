@@ -350,6 +350,11 @@ final class AppModel {
         return workGroupCache[source.id.rawValue]?.byID[workID]
     }
 
+    func workByItemID(for source: SourceManifest) -> [String: CatalogWork] {
+        _ = groupedWorks(for: source)
+        return workGroupCache[source.id.rawValue]?.byID ?? [:]
+    }
+
     func itemByID(for source: SourceManifest) -> [String: CatalogItem] {
         let key = source.id.rawValue
         let stamp = catalogStamp(for: source)
@@ -446,7 +451,7 @@ final class AppModel {
                 }
             case .mediaCard(let itemID):
                 if let w = workByID[itemID], w.kind == .shorts { hasShorts = true }
-            case .deckCarousel(let itemIDs, _):
+            case .deckCarousel(let itemIDs):
                 for rawID in itemIDs {
                     if let w = workByID[rawID], w.kind == .shorts { hasShorts = true }
                 }
