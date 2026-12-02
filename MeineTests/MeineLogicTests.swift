@@ -3409,7 +3409,9 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(respBody["store"], .bool(false))
         XCTAssertEqual(respBody["stream"], .bool(true))
         XCTAssertFalse((respBody["instructions"]?.string ?? "").isEmpty)
-        XCTAssertTrue((respBody["input"]?.string ?? "").contains("[0] Hello world"))
+        let firstInputMsg = respBody["input"]?.array?.first
+        XCTAssertEqual(firstInputMsg?["role"]?.string, "user")
+        XCTAssertTrue((firstInputMsg?["content"]?.string ?? "").contains("[0] Hello world"))
 
         // 2) Antigravity Cloud Code Assist payload
         let agBody = AIRequestBuilder.antigravityBody(
