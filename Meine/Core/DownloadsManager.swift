@@ -632,10 +632,9 @@ final class OfflineDownloadManager {
     func delete(key: String) {
         cancel(key: key)
         if let rec = records.first(where: { $0.key == key }) {
-            let dir = filesDirectory
             let files = [rec.localMediaFile, rec.localLyricFile, rec.localCoverFile].compactMap { $0 }
-            Self.indexIOQueue.async {
-                for f in files { try? FileManager.default.removeItem(at: dir.appendingPathComponent(f)) }
+            for f in files {
+                try? FileManager.default.removeItem(at: filesDirectory.appendingPathComponent(f))
             }
         }
         records.removeAll { $0.key == key }
