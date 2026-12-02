@@ -52,7 +52,7 @@ struct SettingsRootView: View {
         @ViewBuilder dest: () -> Dest
     ) -> some View {
         let iconShape = app.theme.controlShape()
-        NavigationLink {
+        return NavigationLink {
             dest()
         } label: {
             HStack(spacing: 14) {
