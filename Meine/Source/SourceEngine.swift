@@ -5931,10 +5931,9 @@ enum DynamicAPIMapper {
         func finalizeHTTP(_ candidate: String) -> String? {
             let lower = candidate.lowercased()
             guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return nil }
-            if URL(string: candidate) != nil { return candidate }
-            let encoded = candidate.replacingOccurrences(of: " ", with: "%20")
-            if URL(string: encoded) != nil { return encoded }
-            return candidate.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
+            let spaceSafe = candidate.replacingOccurrences(of: " ", with: "%20")
+            if let parsed = URL(string: spaceSafe) { return parsed.absoluteString }
+            return spaceSafe.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
         }
 
         let lower = trimmed.lowercased()
