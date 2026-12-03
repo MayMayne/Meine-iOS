@@ -841,7 +841,7 @@ enum OIDCDiscoveryClient {
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code), let cfg = parse(data) else {
             throw AIGatewayError.transport("Không tải được cấu hình OIDC (HTTP \(code)).")
@@ -1050,10 +1050,10 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
                 let low = name.lowercased()
                 return low == "localhost" || low == "127.0.0.1" || low == "::1"
             @unknown default:
-                return true
+                return false
             }
         default:
-            return true
+            return false
         }
     }
 
@@ -1416,7 +1416,7 @@ enum AIDeviceFlowClient {
             URLQueryItem(name: "scope", value: scope)
         ]
         req.httpBody = Data((comps.percentEncodedQuery ?? "").utf8)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
             throw AIGatewayError.transport("Yêu cầu mã đăng nhập thất bại (HTTP \(code)).")
@@ -1440,7 +1440,7 @@ enum AIDeviceFlowClient {
             URLQueryItem(name: "grant_type", value: "urn:ietf:params:oauth:grant-type:device_code")
         ]
         req.httpBody = Data((comps.percentEncodedQuery ?? "").utf8)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         return classifyPoll(data: data, httpStatus: status)
     }
@@ -2089,7 +2089,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
                 "code_verifier": session.codeVerifier,
                 "code_challenge_method": "S256"
             ])
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
             let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(httpCode),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2109,7 +2109,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
                 "redirect_uri": session.redirectURI,
                 "code_verifier": session.codeVerifier
             ])
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
             let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(httpCode),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2148,7 +2148,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         form.queryItems = formItems
         req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(httpCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2249,7 +2249,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         req.setValue("copilot-chat/0.26.7", forHTTPHeaderField: "Editor-Plugin-Version")
         req.setValue("GitHubCopilotChat/0.26.7", forHTTPHeaderField: "User-Agent")
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2330,7 +2330,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
                 req.httpBody = Data((form.percentEncodedQuery ?? "").utf8)
             }
 
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 400 || code == 401 {
                 throw AIGatewayError.httpError(code, "Phiên \(instance.vendor.displayName) đã hết hạn hoặc bị thu hồi — hãy đăng nhập lại.")
@@ -2401,7 +2401,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         var req = URLRequest(url: url)
         req.timeoutInterval = 12
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.ephemeralSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return obj["email"] as? String
@@ -2417,7 +2417,7 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
         req.setValue("antigravity", forHTTPHeaderField: "User-Agent")
         req.setValue("google-cloud-sdk vscode_cloudshelleditor/0.1", forHTTPHeaderField: "X-Goog-Api-Client")
         req.httpBody = Data(#"{"metadata":{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}"#.utf8)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.ephemeralSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return obj["cloudaicompanionProject"] as? String
@@ -2442,11 +2442,7 @@ enum AIModelDiscovery {
         let endpointString: String
         switch instance.vendor {
         case .gemini:
-            var urlStr = "\(base)/v1beta/models"
-            if instance.authMode == .apiKey && !credential.isEmpty {
-                urlStr += "?key=\(credential)"
-            }
-            endpointString = urlStr
+            endpointString = "\(base)/v1beta/models"
         case .anthropic:
             endpointString = "\(base)/v1/models"
         default:
@@ -2474,7 +2470,9 @@ enum AIModelDiscovery {
                 }
                 req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             case .gemini, .antigravity:
-                if instance.authMode != .apiKey {
+                if instance.authMode == .apiKey {
+                    req.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
+                } else {
                     req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
                 }
             case .githubCopilot:
@@ -2491,7 +2489,7 @@ enum AIModelDiscovery {
             }
         }
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 || code == 403 { throw AIGatewayError.unauthorized(http: code) }
         if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
@@ -2530,7 +2528,7 @@ enum AIModelDiscovery {
         req.setValue("antigravity", forHTTPHeaderField: "User-Agent")
         req.setValue("google-cloud-sdk vscode_cloudshelleditor/0.1", forHTTPHeaderField: "X-Goog-Api-Client")
         req.httpBody = try JSONEncoder().encode(["project": projectID])
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 || code == 403 { throw AIGatewayError.unauthorized(http: code) }
         if code == 429 { throw AIGatewayError.rateLimited(http: 429) }

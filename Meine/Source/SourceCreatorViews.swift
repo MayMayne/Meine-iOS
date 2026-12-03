@@ -1005,6 +1005,23 @@ struct SourceImportSheet: View {
                         .disabled(busy)
                     }
 
+                    Button {
+                        HapticTap.light()
+                        busy = true
+                        Task {
+                            let count = await app.syncDocumentsLibrarySources(force: true)
+                            managedFolders = LocalFolderManager.existingManagedFolders()
+                            busy = false
+                            if count > 0 {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Label("Quét tự động Thư viện Meine (Tệp › Meine)", systemImage: "arrow.triangle.2.circlepath.doc.on.clipboard")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    .disabled(busy)
+
                     if !managedFolders.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Thư mục sẵn có trong Tệp › Trên iPhone › Meine")

@@ -80,6 +80,18 @@ struct AIPresetTemplate: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+struct SourceBrowseState: Sendable {
+    var sort: SourceBrowseSort = .popular
+    var selectedGenre: SourceGenre? = nil
+    var genres: [SourceGenre] = []
+    var items: [CatalogItem] = []
+    var currentPage: Int = 1
+    var hasNextPage: Bool = false
+    var isLoading: Bool = false
+    var isLoadingGenres: Bool = false
+    var errorMessage: String? = nil
+}
+
 @MainActor
 @Observable
 final class AppModel {
@@ -100,6 +112,15 @@ final class AppModel {
     var phoneticRules: [PhoneticRule] = []
     var customFonts: [CustomFontRecord] = []
     var localBookmarks: [LocalFolderBookmark] = []
+    var linkedStorageProfiles: [LinkedStorageProfile] = []
+    var activeLinkedStorageID: String? = nil
+    var dismissedDocumentsSubpaths: Set<String> = []
+    var browseStates: [String: SourceBrowseState] = [:]
+
+    var activeLinkedStorageProfile: LinkedStorageProfile? {
+        guard let id = activeLinkedStorageID else { return nil }
+        return linkedStorageProfiles.first(where: { $0.id == id })
+    }
 
     var passwords: [String: PasswordHash] = [:]
     var unlocked: Set<String> = []
@@ -254,6 +275,8 @@ final class AppModel {
     @ObservationIgnored private var lastCloudHydrationAt: [String: Date] = [:]
     @ObservationIgnored private var activeHydrationTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeHydrationRunIDs: [String: UUID] = [:]
+    @ObservationIgnored private var activeBrowseTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var isSyncingDocumentsSources = false
     @ObservationIgnored private var hydratedWorkEpisodes: [String: [CatalogItem]] = [:]
     @ObservationIgnored private var hydratedWorkEpisodeLookup: [String: [String: CatalogItem]] = [:]
     @ObservationIgnored private var hydratedWorkOrder: [String] = []
@@ -827,6 +850,54 @@ final class AppModel {
     init() {
         sources = [SampleCatalog.bundledManifest()]
         presets = AIPresetTemplate.defaultLibrary()
+        downloads.activeLinkedProfileProvider = { [weak self] in
+            self?.activeLinkedStorageProfile
+        }
+        downloads.linkedProfileLookup = { [weak self] id in
+            self?.linkedStorageProfiles.first(where: { $0.id == id })
+        }
+        downloads.sourceNameLookup = { [weak self] sid in
+            self?.source(byID: sid)?.name ?? "Meine"
+        }
+    }
+
+    // MARK: - Linked Download Storage Vault Management
+
+    func saveLinkedStorageProfile(
+        _ profile: LinkedStorageProfile,
+        secret: LinkedStorageSecret?,
+        activate: Bool = true
+    ) {
+        if let idx = linkedStorageProfiles.firstIndex(where: { $0.id == profile.id }) {
+            linkedStorageProfiles[idx] = profile
+        } else {
+            linkedStorageProfiles.append(profile)
+        }
+        if let secret, !secret.isEmpty {
+            LinkedStorageVault.save(secret, for: profile.id)
+        }
+        if activate {
+            activeLinkedStorageID = profile.id
+        }
+        persistSoon()
+    }
+
+    func removeLinkedStorageProfile(_ id: String) {
+        linkedStorageProfiles.removeAll { $0.id == id }
+        LinkedStorageVault.remove(for: id)
+        if activeLinkedStorageID == id {
+            activeLinkedStorageID = linkedStorageProfiles.first?.id
+        }
+        persistSoon()
+    }
+
+    func setActiveLinkedStorage(_ id: String?) {
+        if let id, linkedStorageProfiles.contains(where: { $0.id == id }) {
+            activeLinkedStorageID = id
+        } else {
+            activeLinkedStorageID = nil
+        }
+        persistSoon()
     }
 
     var visibleSources: [SourceManifest] {
@@ -1072,9 +1143,12 @@ final class AppModel {
 
     func registerTransientSearchItem(sourceID: SourceID, item: CatalogItem) {
         transientSearchItems["\(sourceID.rawValue)::\(item.id)"] = item
-        // Bound transient cache cleanly at 300 entries
-        if transientSearchItems.count > 300 {
-            let overflow = transientSearchItems.count - 200
+        if let sid = item.seriesID, !sid.isEmpty {
+            transientSearchItems["\(sourceID.rawValue)::\(sid)"] = item
+        }
+        // Bound transient cache cleanly at 400 entries
+        if transientSearchItems.count > 400 {
+            let overflow = transientSearchItems.count - 260
             for key in transientSearchItems.keys.prefix(overflow) {
                 transientSearchItems.removeValue(forKey: key)
             }
@@ -1083,9 +1157,46 @@ final class AppModel {
 
     // MARK: - Sources, ETag Refresh, Local Bookmarks & Biometric Lock
 
+    private static func scrubInlineCredentials(from manifest: SourceManifest) -> SourceManifest {
+        var cleaned = manifest
+        let secretKeys = ["username", "user", "password", "pass", "token", "apiKey", "accessToken", "bearer"]
+        let sourceKey = manifest.id.rawValue
+        var extractedCreds = CloudHTTPAuthRegistry.loadCredentials(forKey: sourceKey) ?? CloudAuthCredentials()
+        var foundAny = false
+
+        for idx in cleaned.upstreams.indices {
+            guard case .object(var dict) = cleaned.upstreams[idx].config else { continue }
+            var modified = false
+            if let u = (dict["username"]?.string ?? dict["user"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+                extractedCreds.username = u
+                foundAny = true
+            }
+            if let p = dict["password"]?.string ?? dict["pass"]?.string, !p.isEmpty {
+                extractedCreds.password = p
+                foundAny = true
+            }
+            if let t = (dict["token"]?.string ?? dict["accessToken"]?.string ?? dict["bearer"]?.string ?? dict["apiKey"]?.string)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                extractedCreds.token = t
+                foundAny = true
+            }
+            for k in secretKeys where dict[k] != nil {
+                dict.removeValue(forKey: k)
+                modified = true
+            }
+            if modified {
+                cleaned.upstreams[idx].config = .object(dict)
+            }
+        }
+        if foundAny && !extractedCreds.isEmpty {
+            CloudHTTPAuthRegistry.saveCredentials(extractedCreds, forKey: sourceKey)
+        }
+        return cleaned
+    }
+
     func importManifest(_ manifest: SourceManifest) {
-        var cleanManifest = manifest
-        cleanManifest.catalog = MediaFolderGrouper.repairLegacyCatalog(manifest.catalog, sourceID: manifest.id.rawValue)
+        var cleanManifest = Self.scrubInlineCredentials(from: manifest)
+        cleanManifest.catalog = MediaFolderGrouper.repairLegacyCatalog(cleanManifest.catalog, sourceID: cleanManifest.id.rawValue)
         CloudHTTPAuthRegistry.shared.registerFromManifest(cleanManifest)
 
         let manifestID = cleanManifest.id
@@ -1671,7 +1782,9 @@ final class AppModel {
         let resolved: (url: URL, accessed: Bool, report: LocalFolderScanner.FolderScanReport, freshBookmark: Data?)? = await Task.detached(priority: .userInitiated) {
             if let rel = bookmark.relativeDocumentsSubpath,
                let managed = LocalFolderManager.resolveManagedFolder(relativeSubpath: rel) {
-                let report = LocalFolderScanner.scanFolderDetailed(managed, customSourceID: targetSourceID)
+                let cleanedRel = rel.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                let scanRecursive = cleanedRel != "." && cleanedRel != "Thư viện Meine"
+                let report = LocalFolderScanner.scanFolderDetailed(managed, customSourceID: targetSourceID, recursive: scanRecursive)
                 return (managed, false, report, nil)
             }
             var stale = false
@@ -1800,7 +1913,123 @@ final class AppModel {
         persistSoon()
     }
 
-    /// Handles `meine://` OAuth deep links AND files opened from iOS Files, Safari Downloads, AirDrop, or Share Sheet ("Mở bằng Meine").
+    /// Auto-discovers folders and loose media dropped by the user into `Files › Trên iPhone của tôi › Meine`
+    /// (including `Thư viện Meine/Mây`, `Thư viện Meine/*`, `MeineSources/*`, and top-level `Documents/*`).
+    @discardableResult
+    func syncDocumentsLibrarySources(force: Bool = false) async -> Int {
+        guard !isSyncingDocumentsSources else { return 0 }
+        isSyncingDocumentsSources = true
+        defer { isSyncingDocumentsSources = false }
+
+        if force {
+            dismissedDocumentsSubpaths.removeAll()
+        }
+        let dismissedSnapshot = dismissedDocumentsSubpaths
+
+        // Snapshot existing bookmark/source mappings to avoid duplicate sources
+        let existingBySubpath: [String: SourceID] = Dictionary(
+            localBookmarks.compactMap { bm -> (String, SourceID)? in
+                guard let sub = bm.relativeDocumentsSubpath,
+                      let rawID = bm.sourceIDRaw else { return nil }
+                return (sub, SourceID(rawValue: rawID))
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        struct ScannedDocSource: Sendable {
+            var folder: LocalFolderManager.DiscoveredDocumentsFolder
+            var sourceID: SourceID
+            var manifest: SourceManifest
+        }
+
+        let scanned: [ScannedDocSource] = await Task.detached(priority: .utility) {
+            let discovered = LocalFolderManager.discoverDocumentsSources()
+            var out: [ScannedDocSource] = []
+            for folder in discovered {
+                if !force && dismissedSnapshot.contains(folder.relativeSubpath) {
+                    continue
+                }
+                let sid = existingBySubpath[folder.relativeSubpath]
+                    ?? SourceID(rawValue: "local.docs.\(StableHash.sha256Hex(of: folder.relativeSubpath).prefix(16))")
+                let report = LocalFolderScanner.scanFolderDetailed(
+                    folder.url,
+                    customSourceID: sid,
+                    recursive: folder.recursive
+                )
+                guard !report.permissionDenied, !report.manifest.catalog.isEmpty else { continue }
+                var manifest = report.manifest
+                manifest.name = folder.name
+                out.append(ScannedDocSource(folder: folder, sourceID: sid, manifest: manifest))
+            }
+            return out
+        }.value
+
+        var changedCount = 0
+        for entry in scanned {
+            let sid = entry.sourceID
+            let sub = entry.folder.relativeSubpath
+
+            // Ensure bookmark exists so rescan & persistence track this Documents folder cleanly
+            if !localBookmarks.contains(where: { $0.relativeDocumentsSubpath == sub || $0.sourceIDRaw == sid.rawValue }) {
+                localBookmarks.append(
+                    LocalFolderBookmark(
+                        id: "docs-\(StableHash.sha256Hex(of: sub).prefix(12))",
+                        name: entry.folder.name,
+                        bookmarkData: Data(),
+                        addedAt: Date(),
+                        sourceIDRaw: sid.rawValue,
+                        relativeDocumentsSubpath: sub
+                    )
+                )
+                bookmarksDirty = true
+            }
+
+            if let idx = sources.firstIndex(where: { $0.id == sid }) {
+                let existingIDs = Set(sources[idx].catalog.map(\.id))
+                let incomingIDs = Set(entry.manifest.catalog.map(\.id))
+                if existingIDs != incomingIDs || sources[idx].catalog.count != entry.manifest.catalog.count {
+                    var merged = entry.manifest
+                    merged.name = sources[idx].name
+                    merged.passwordProtected = sources[idx].passwordProtected
+                    if merged.design == nil { merged.design = sources[idx].design }
+                    merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[idx].catalog)
+                    invalidateSourceCaches(for: sid)
+                    sources[idx] = merged
+                    changedCount += 1
+                }
+            } else {
+                var fresh = entry.manifest
+                if fresh.design == nil {
+                    fresh.design = SourceDesignTheme(
+                        tagline: "Thư viện trên iPhone · \(entry.folder.name)",
+                        iconSymbol: "folder.fill",
+                        accentHex: "#38BDF8"
+                    )
+                }
+                invalidateSourceCaches(for: sid)
+                removedSourceIDs.remove(sid.rawValue)
+                sources.append(fresh)
+                rebuildSourceIndex()
+                changedCount += 1
+            }
+        }
+
+        if changedCount > 0 || (force && !scanned.isEmpty) {
+            if activeHomeSourceID == nil || selectedHomeSource?.id.rawValue == SampleCatalog.bundledManifest().id.rawValue,
+               let firstNew = scanned.first {
+                activeHomeSourceID = firstNew.sourceID.rawValue
+            }
+            persistSoon()
+            if force {
+                showHUD("Đã quét thấy \(scanned.count) thư mục trong Thư viện Meine")
+            }
+        } else if force {
+            showHUD("Không thấy tệp media mới trong Thư viện Meine")
+        }
+        return scanned.count
+    }
+
+    /// Handles `meine://` OAuth deep links AND files/folders opened from iOS Files, Safari Downloads, AirDrop, or Share Sheet ("Mở bằng Meine").
     func handleIncomingExternalURL(_ url: URL) {
         if !url.isFileURL {
             if url.scheme?.lowercased() == "meine" {
@@ -1809,6 +2038,22 @@ final class AppModel {
                     showHUD("Đã nhận phản hồi đăng nhập OAuth")
                 }
             }
+            return
+        }
+
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if isDir {
+            let accessed = url.startAccessingSecurityScopedResource()
+            let rel = LocalFolderManager.relativeSubpathIfInsideDocuments(url)
+            let bm = rel == nil
+                ? (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+                : nil
+            importLocalFolder(
+                url,
+                preAccessed: accessed,
+                preBookmarkData: bm,
+                relativeDocumentsSubpath: rel
+            )
             return
         }
 
@@ -1942,7 +2187,9 @@ final class AppModel {
                 let resolved: (url: URL, accessed: Bool, report: LocalFolderScanner.FolderScanReport, freshBookmark: Data?)? = await Task.detached(priority: .utility) {
                     if let rel = bookmark.relativeDocumentsSubpath,
                        let managed = LocalFolderManager.resolveManagedFolder(relativeSubpath: rel) {
-                        let report = LocalFolderScanner.scanFolderDetailed(managed, customSourceID: targetSourceID)
+                        let cleanedRel = rel.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                        let scanRecursive = cleanedRel != "." && cleanedRel != "Thư viện Meine"
+                        let report = LocalFolderScanner.scanFolderDetailed(managed, customSourceID: targetSourceID, recursive: scanRecursive)
                         return (managed, false, report, nil)
                     }
                     guard !bookmark.bookmarkData.isEmpty else { return nil }
@@ -2059,8 +2306,13 @@ final class AppModel {
         activeHydrationTasks[id.rawValue]?.cancel()
         activeHydrationTasks.removeValue(forKey: id.rawValue)
         activeHydrationRunIDs.removeValue(forKey: id.rawValue)
+        activeBrowseTasks[id.rawValue]?.cancel()
+        activeBrowseTasks.removeValue(forKey: id.rawValue)
+        browseStates.removeValue(forKey: id.rawValue)
         hydratingSourceIDs.remove(id.rawValue)
         sourceHydrationErrors.removeValue(forKey: id.rawValue)
+        CloudHTTPAuthRegistry.shared.clear(forSourceID: id.rawValue)
+        CloudHTTPAuthRegistry.removeCredentials(forKey: id.rawValue)
         let workPrefix = "\(id.rawValue)::"
         hydratedWorkOrder.removeAll { $0.hasPrefix(workPrefix) }
         for k in hydratedWorkEpisodes.keys where k.hasPrefix(workPrefix) {
@@ -2072,6 +2324,14 @@ final class AppModel {
         metadataHarvestVersions.removeValue(forKey: id.rawValue)
         lastCloudHydrationAt.removeValue(forKey: id.rawValue)
         let removedNames = Set(sources.filter { $0.id == id }.map(\.name))
+        let removedBookmarks = localBookmarks.filter { bm in
+            bm.sourceIDRaw == id.rawValue || (bm.sourceIDRaw == nil && removedNames.contains(bm.name))
+        }
+        for bm in removedBookmarks {
+            if let rel = bm.relativeDocumentsSubpath, !rel.isEmpty {
+                dismissedDocumentsSubpaths.insert(rel)
+            }
+        }
         let beforeBM = localBookmarks.count
         localBookmarks.removeAll { bm in
             bm.sourceIDRaw == id.rawValue || (bm.sourceIDRaw == nil && removedNames.contains(bm.name))
@@ -2105,8 +2365,7 @@ final class AppModel {
 
     func unlock(sourceID: SourceID, password: String) -> Bool {
         guard let stored = passwords[sourceID.rawValue] else {
-            unlocked.insert(sourceID.rawValue)
-            return true
+            return false
         }
         let ok = SourcePasswordHasher.verify(password: password, stored: stored)
         if ok { unlocked.insert(sourceID.rawValue) }
@@ -2420,7 +2679,9 @@ final class AppModel {
         entries.reserveCapacity(works.count)
         for work in works {
             let item = work.primaryItem
-            var parts = "\(work.title) \(work.subtitle) \(item.artist ?? "") \(item.album ?? "") \(item.badge ?? "") \(item.tags.joined(separator: " ")) \(foldedSource)"
+            let genresText = work.genres.joined(separator: " ")
+            let castText = work.cast.prefix(12).joined(separator: " ")
+            var parts = "\(work.title) \(work.subtitle) \(item.artist ?? "") \(item.album ?? "") \(item.badge ?? "") \(item.tags.joined(separator: " ")) \(genresText) \(work.author ?? "") \(work.director ?? "") \(castText) \(foldedSource)"
             if work.episodes.count > 1 {
                 for ep in work.episodes.prefix(24) {
                     parts.append(" ")
@@ -2445,12 +2706,221 @@ final class AppModel {
         var rows: [(SourceID, CatalogItem)] = []
         for source in pool {
             for item in source.catalog {
-                let hay = "\(item.title) \(item.subtitle) \(item.artist ?? "") \(item.badge ?? "") \(source.name) \(item.tags.joined(separator: " "))"
+                let hay = "\(item.title) \(item.subtitle) \(item.artist ?? "") \(item.badge ?? "") \(item.author ?? "") \(item.director ?? "") \(item.genres.joined(separator: " ")) \(source.name) \(item.tags.joined(separator: " "))"
                     .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
                 if hay.contains(needle) { rows.append((source.id, item)) }
             }
         }
         return rows
+    }
+
+    // MARK: - Genre Exploration & Discovery (Cinema, Manga, Novel)
+
+    func availableGenres(for kind: MediaKind? = nil, sourceID: SourceID? = nil) -> [(name: String, count: Int)] {
+        let pool: [SourceManifest]
+        if let sourceID, let src = source(byID: sourceID) {
+            pool = [src]
+        } else {
+            pool = visibleSources
+        }
+        var counts: [String: (display: String, count: Int)] = [:]
+        for src in pool {
+            for work in groupedWorks(for: src) {
+                if let kind, work.kind != kind { continue }
+                let rawGenres = work.genres.isEmpty ? work.primaryItem.tags : work.genres
+                var seenInWork = Set<String>()
+                for g in rawGenres {
+                    let trimmed = g.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let key = GenreSlugHelper.canonicalKey(trimmed)
+                    guard !key.isEmpty, trimmed.count <= 32, seenInWork.insert(key).inserted else { continue }
+                    if var existing = counts[key] {
+                        existing.count += 1
+                        counts[key] = existing
+                    } else {
+                        counts[key] = (trimmed, 1)
+                    }
+                }
+            }
+        }
+        return counts.values
+            .sorted { lhs, rhs in
+                if lhs.count != rhs.count { return lhs.count > rhs.count }
+                return lhs.display.localizedCaseInsensitiveCompare(rhs.display) == .orderedAscending
+            }
+            .map { (name: $0.display, count: $0.count) }
+    }
+
+    func worksMatchingGenre(
+        _ genre: String,
+        kind: MediaKind? = nil,
+        sourceID: SourceID? = nil
+    ) -> [(sourceID: SourceID, work: CatalogWork)] {
+        let trimmed = genre.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let pool: [SourceManifest]
+        if let sourceID, let src = source(byID: sourceID) {
+            pool = [src]
+        } else {
+            pool = visibleSources
+        }
+        var out: [(sourceID: SourceID, work: CatalogWork)] = []
+        for src in pool {
+            for work in groupedWorks(for: src) {
+                if let kind, work.kind != kind { continue }
+                let candidates = work.genres + work.primaryItem.tags
+                if candidates.contains(where: { GenreSlugHelper.matches($0, query: trimmed) }) {
+                    out.append((sourceID: src.id, work: work))
+                }
+            }
+        }
+        return out
+    }
+
+    func liveBrowseGenre(
+        _ genre: String,
+        kind: MediaKind? = nil,
+        sourceID: SourceID? = nil
+    ) async -> [(sourceID: SourceID, work: CatalogWork)] {
+        let trimmed = genre.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let candidates: [SourceManifest]
+        if let sourceID, let src = source(byID: sourceID) {
+            candidates = UpstreamRunner.supportsBrowseTabs(for: src) ? [src] : []
+        } else {
+            candidates = visibleSources.filter { UpstreamRunner.supportsBrowseTabs(for: $0) }
+        }
+        guard !candidates.isEmpty else { return [] }
+
+        let fetched: [(SourceID, [CatalogItem])] = await withTaskGroup(of: (SourceID, [CatalogItem]).self) { group in
+            for src in candidates.prefix(5) {
+                group.addTask {
+                    let page = await UpstreamRunner.browseByGenre(source: src, genreName: trimmed, page: 1)
+                    return (src.id, page.items)
+                }
+            }
+            var list: [(SourceID, [CatalogItem])] = []
+            for await pair in group where !pair.1.isEmpty {
+                list.append(pair)
+            }
+            return list
+        }
+
+        var works: [(sourceID: SourceID, work: CatalogWork)] = []
+        for (sid, items) in fetched {
+            let filtered = kind == nil ? items : items.filter { $0.kind == kind }
+            let grouped = CatalogWorkGrouper.group(items: filtered, sourceID: sid)
+            for w in grouped {
+                registerTransientSearchItem(sourceID: sid, item: w.primaryItem)
+                works.append((sourceID: sid, work: w))
+            }
+        }
+        return works
+    }
+
+    // MARK: - Tachimanga-Inspired Per-Source Browse Tabs & Pagination
+
+    func browseState(for sourceID: SourceID) -> SourceBrowseState {
+        browseStates[sourceID.rawValue] ?? SourceBrowseState()
+    }
+
+    func loadGenresIfNeeded(sourceID: SourceID) {
+        let key = sourceID.rawValue
+        guard let src = source(byID: sourceID),
+              UpstreamRunner.supportsBrowseTabs(for: src) else { return }
+        var state = browseStates[key] ?? SourceBrowseState()
+        guard state.genres.isEmpty && !state.isLoadingGenres else { return }
+        state.isLoadingGenres = true
+        browseStates[key] = state
+        Task { [weak self] in
+            let fetched = await UpstreamRunner.fetchGenres(for: src)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var st = self.browseStates[key] ?? SourceBrowseState()
+                st.isLoadingGenres = false
+                if !fetched.isEmpty {
+                    st.genres = fetched
+                } else {
+                    // Fall back to local genres extracted from loaded catalog
+                    let local = self.availableGenres(sourceID: sourceID)
+                    st.genres = local.map { SourceGenre(id: GenreSlugHelper.slugify($0.name), name: $0.name, slug: GenreSlugHelper.slugify($0.name)) }
+                }
+                self.browseStates[key] = st
+            }
+        }
+    }
+
+    func loadBrowseTab(
+        sourceID: SourceID,
+        sort: SourceBrowseSort? = nil,
+        genre: SourceGenre? = nil,
+        clearGenre: Bool = false,
+        reset: Bool = true
+    ) {
+        let key = sourceID.rawValue
+        guard let src = source(byID: sourceID),
+              UpstreamRunner.supportsBrowseTabs(for: src) else { return }
+        activeBrowseTasks[key]?.cancel()
+
+        var state = browseStates[key] ?? SourceBrowseState()
+        if let sort { state.sort = sort }
+        if clearGenre {
+            state.selectedGenre = nil
+        } else if let genre {
+            state.selectedGenre = genre
+        }
+        let targetPage = reset ? 1 : (state.currentPage + 1)
+        if reset {
+            state.items = []
+            state.currentPage = 1
+            state.hasNextPage = false
+        }
+        state.isLoading = true
+        state.errorMessage = nil
+        browseStates[key] = state
+
+        let chosenSort = state.sort
+        let chosenGenre = state.selectedGenre
+
+        activeBrowseTasks[key] = Task { [weak self] in
+            let result = await UpstreamRunner.fetchCatalogPage(
+                source: src,
+                sort: chosenSort,
+                page: targetPage,
+                genre: chosenGenre
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var st = self.browseStates[key] ?? SourceBrowseState()
+                st.isLoading = false
+                if let err = result.error, result.items.isEmpty {
+                    st.errorMessage = err
+                } else {
+                    if reset {
+                        st.items = result.items
+                    } else {
+                        var seen = Set(st.items.map(\.id))
+                        for item in result.items where seen.insert(item.id).inserted {
+                            st.items.append(item)
+                        }
+                    }
+                    for item in result.items {
+                        self.registerTransientSearchItem(sourceID: sourceID, item: item)
+                    }
+                    st.currentPage = targetPage
+                    st.hasNextPage = result.hasNextPage
+                    st.errorMessage = nil
+                }
+                self.browseStates[key] = st
+                self.activeBrowseTasks.removeValue(forKey: key)
+            }
+        }
+    }
+
+    func loadNextBrowsePage(sourceID: SourceID) {
+        let st = browseState(for: sourceID)
+        guard st.hasNextPage, !st.isLoading else { return }
+        loadBrowseTab(sourceID: sourceID, reset: false)
     }
 
     /// High-speed off-MainActor work search backed by per-source pre-folded search indexes.
@@ -2878,6 +3348,9 @@ final class AppModel {
             if let am = blob.audioAutomixEnabled { audioAutomixEnabled = am }
             if let amd = blob.audioAutomixDuration { audioAutomixDuration = amd }
             if let ltl = blob.lyricTranslationLanguage { lyricTranslationLanguage = ltl }
+            if let linked = blob.linkedStorageProfiles { linkedStorageProfiles = linked }
+            activeLinkedStorageID = blob.activeLinkedStorageID
+            if let dismissed = blob.dismissedDocumentsSubpaths { dismissedDocumentsSubpaths = Set(dismissed) }
             audioEngine.apply(bands: audioBands, bass: audioBassBoost)
             audioEngine.applyAudioMode(
                 spatial: audioSpatialMode,
@@ -2960,6 +3433,7 @@ final class AppModel {
                 CustomFontManager.registerAllSaved(fontsSnapshot)
                 Task.detached(priority: .background) {
                     ThumbnailDiskCache.trimIfNeeded()
+                    MangaPageDiskCache.trimIfNeeded()
                 }
 
                 return Phase2Payload(
@@ -3035,6 +3509,9 @@ final class AppModel {
                 self.rescanLocalBookmarksAsync()
             }
 
+            // Auto-discover user folders & media dropped into `Files › Trên iPhone của tôi › Meine › Thư viện Meine`
+            await self.syncDocumentsLibrarySources(force: false)
+
             self.sanitizeStaleCacheCovers()
 
             // Silently rehydrate cloud sources whose download/stream URLs expire (Google Drive, OneDrive, Alist, pCloud, Gofile, etc.) in parallel.
@@ -3070,8 +3547,19 @@ final class AppModel {
             return true
         }
         guard let sealed = try? Data(contentsOf: sealedURL),
-              let plain = try? VaultCrypto.open(combined: sealed, key: VaultCrypto.devicePrivateVaultKey()),
-              let decoded = try? JSONDecoder().decode([VaultCollection].self, from: plain) else {
+              let key = try? VaultCrypto.devicePrivateVaultKey() else {
+            return false
+        }
+        let plain: Data
+        if let v2 = try? VaultCrypto.open(combined: sealed, key: key, authenticating: VaultCrypto.privateVaultAAD) {
+            plain = v2
+        } else if let legacy = try? VaultCrypto.open(combined: sealed, key: key) {
+            plain = legacy
+            privateVaultDirty = true // Seamlessly upgrade legacy unauthenticated seal to v2 AAD on next persist
+        } else {
+            return false
+        }
+        guard let decoded = try? JSONDecoder().decode([VaultCollection].self, from: plain) else {
             return false
         }
         privateCollections = decoded
@@ -3166,7 +3654,10 @@ final class AppModel {
             novelSystemVoiceID: novelSystemVoiceID,
             novelAIVoiceOverride: novelAIVoiceOverride,
             audioLyricEffectColorMode: audioLyricEffectColorMode,
-            audioLyricEffectColorHex: audioLyricEffectColorHex
+            audioLyricEffectColorHex: audioLyricEffectColorHex,
+            linkedStorageProfiles: linkedStorageProfiles,
+            activeLinkedStorageID: activeLinkedStorageID,
+            dismissedDocumentsSubpaths: Array(dismissedDocumentsSubpaths)
         )
 
         let dir = supportDir()
@@ -3216,7 +3707,41 @@ final class AppModel {
     }
 
     func makeBackup(pin: String) throws -> Data {
-        _ = ensureSealedPrivateCollectionsLoaded()
+        // Security: Only export Private Vault collections when explicitly unlocked by the user.
+        let exportedCollections: [VaultCollection]
+        if privateVaultUnlocked {
+            _ = ensureSealedPrivateCollectionsLoaded()
+            exportedCollections = publicCollections + privateCollections
+        } else {
+            exportedCollections = publicCollections
+        }
+
+        var exportedAISecrets: [String: AIProviderSecret]? = nil
+        var exportedCloudSecrets: [String: CloudAuthCredentials]? = nil
+        var exportedStorageSecrets: [String: LinkedStorageSecret]? = nil
+
+        if includeSecretsInBackup {
+            var aiMap: [String: AIProviderSecret] = [:]
+            for provider in aiProviders {
+                let sec = AIProviderSecretVault.load(instanceID: provider.id)
+                if !sec.apiKey.isEmpty || !sec.accessToken.isEmpty || !sec.refreshToken.isEmpty {
+                    aiMap[provider.id] = sec
+                }
+            }
+            if !aiMap.isEmpty { exportedAISecrets = aiMap }
+
+            var cloudMap: [String: CloudAuthCredentials] = [:]
+            for src in sources {
+                if let creds = CloudHTTPAuthRegistry.loadCredentials(forKey: src.id.rawValue), !creds.isEmpty {
+                    cloudMap[src.id.rawValue] = creds
+                }
+            }
+            if !cloudMap.isEmpty { exportedCloudSecrets = cloudMap }
+
+            let storageMap = LinkedStorageVault.exportSecrets(for: linkedStorageProfiles.map(\.id))
+            if !storageMap.isEmpty { exportedStorageSecrets = storageMap }
+        }
+
         let payload = MeineBackupPayload(
             schema: BackupCodec.schema,
             sources: sources,
@@ -3228,8 +3753,12 @@ final class AppModel {
             includeSecrets: includeSecretsInBackup,
             apiKeyNote: includeSecretsInBackup ? aiConfig.apiKey : "",
             vault: vault,
-            collections: publicCollections + privateCollections,
-            phoneticRules: phoneticRules
+            collections: exportedCollections,
+            phoneticRules: phoneticRules,
+            aiProviderSecrets: exportedAISecrets,
+            cloudSecrets: exportedCloudSecrets,
+            linkedStorageProfiles: linkedStorageProfiles.isEmpty ? nil : linkedStorageProfiles,
+            linkedStorageSecrets: exportedStorageSecrets
         )
         return try BackupCodec.export(payload: payload, pin: pin)
     }
@@ -3255,11 +3784,18 @@ final class AppModel {
                     }
                 }
             }
+            if let profiles = payload.linkedStorageProfiles {
+                for p in profiles where !linkedStorageProfiles.contains(where: { $0.id == p.id }) {
+                    linkedStorageProfiles.append(p)
+                }
+            }
         } else {
             let oldIDs = Set(sources.map(\.id.rawValue))
             let newIDs = Set(payload.sources.map(\.id.rawValue))
             for removed in oldIDs.subtracting(newIDs) {
                 removedSourceIDs.insert(removed)
+                CloudHTTPAuthRegistry.shared.clear(forSourceID: removed)
+                CloudHTTPAuthRegistry.removeCredentials(forKey: removed)
             }
             workGroupCache.removeAll()
             itemLookupCache.removeAll()
@@ -3268,7 +3804,7 @@ final class AppModel {
             sourceCatalogVersions.removeAll()
             lastPersistedSourceVersion.removeAll()
             pendingSplitCatalogIDs.removeAll()
-            sources = payload.sources
+            sources = payload.sources.map { Self.scrubInlineCredentials(from: $0) }
             rebuildSourceIndex()
             for src in sources {
                 CloudHTTPAuthRegistry.shared.registerFromManifest(src)
@@ -3278,15 +3814,42 @@ final class AppModel {
             contexts = Dictionary(uniqueKeysWithValues: payload.contexts.map { ($0.storyID, $0) })
             vault = payload.vault ?? []
             publicCollections = (payload.collections ?? []).filter { !$0.isPrivate }
-            privateCollections = (payload.collections ?? []).filter { $0.isPrivate }
-            privateVaultLoaded = true
-            privateVaultDirty = true
+            let restoredPrivate = (payload.collections ?? []).filter { $0.isPrivate }
+            if !restoredPrivate.isEmpty {
+                privateCollections = restoredPrivate
+                privateVaultLoaded = true
+                privateVaultDirty = true
+            }
+            if let profiles = payload.linkedStorageProfiles {
+                linkedStorageProfiles = profiles
+                activeLinkedStorageID = profiles.first?.id
+            }
         }
         if let rules = payload.phoneticRules { phoneticRules = rules }
         theme.background = HSBColor(baseHex: payload.themeHex, saturation: payload.saturation, brightness: payload.brightness)
-        if payload.includeSecrets, !payload.apiKeyNote.isEmpty {
-            aiConfig.apiKey = payload.apiKeyNote
-            applyAIConfig()
+        if payload.includeSecrets {
+            if !payload.apiKeyNote.isEmpty {
+                aiConfig.apiKey = payload.apiKeyNote
+                applyAIConfig()
+            }
+            if let aiSecrets = payload.aiProviderSecrets {
+                for (id, sec) in aiSecrets {
+                    AIProviderSecretVault.save(sec, instanceID: id)
+                }
+            }
+            if let cloudSecrets = payload.cloudSecrets {
+                for (key, creds) in cloudSecrets {
+                    CloudHTTPAuthRegistry.saveCredentials(creds, forKey: key)
+                }
+                for src in sources {
+                    CloudHTTPAuthRegistry.shared.registerFromManifest(src)
+                }
+            }
+            if let storageSecrets = payload.linkedStorageSecrets {
+                for (id, sec) in storageSecrets {
+                    LinkedStorageVault.save(sec, for: id)
+                }
+            }
         }
         persistSoon(immediate: true)
     }
@@ -3318,6 +3881,8 @@ private actor PersistenceActor {
     func write(_ snap: PersistenceSnapshot) {
         let encoder = JSONEncoder()
         let sourcesDir = snap.dir.appendingPathComponent("sources", isDirectory: true)
+        let standardProtection: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        let strictProtection: Data.WritingOptions = [.atomic, .completeFileProtection]
 
         // Crash-safe ordering: persist dirty split source catalog files BEFORE updating library.json stub manifest.
         if !snap.dirtySourceCatalogs.isEmpty || !snap.removedSourceIDs.isEmpty {
@@ -3325,7 +3890,7 @@ private actor PersistenceActor {
             for (sourceID, items) in snap.dirtySourceCatalogs {
                 if let catData = try? encoder.encode(items) {
                     let fileURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: sourceID)).json")
-                    try? catData.write(to: fileURL, options: .atomic)
+                    try? catData.write(to: fileURL, options: standardProtection)
                 }
             }
             for removedID in snap.removedSourceIDs {
@@ -3335,16 +3900,17 @@ private actor PersistenceActor {
         }
 
         if let data = try? encoder.encode(snap.blob) {
-            try? data.write(to: snap.dir.appendingPathComponent("library.json"), options: .atomic)
+            try? data.write(to: snap.dir.appendingPathComponent("library.json"), options: standardProtection)
         }
         if let translated = snap.translatedChapters,
            let tData = try? encoder.encode(translated) {
-            try? tData.write(to: snap.dir.appendingPathComponent("translated_chapters.json"), options: .atomic)
+            try? tData.write(to: snap.dir.appendingPathComponent("translated_chapters.json"), options: standardProtection)
         }
         if let priv = snap.privateCollections,
            let plain = try? encoder.encode(priv),
-           let sealed = try? VaultCrypto.seal(plaintext: plain, key: VaultCrypto.devicePrivateVaultKey()) {
-            try? sealed.write(to: snap.dir.appendingPathComponent("private_vault.sealed"), options: .atomic)
+           let vaultKey = try? VaultCrypto.devicePrivateVaultKey(),
+           let sealed = try? VaultCrypto.seal(plaintext: plain, key: vaultKey, authenticating: VaultCrypto.privateVaultAAD) {
+            try? sealed.write(to: snap.dir.appendingPathComponent("private_vault.sealed"), options: strictProtection)
         }
         if let passwords = snap.passwords, let data = try? encoder.encode(passwords) {
             KeychainStore.set(data, account: "source.passwords")
@@ -3353,7 +3919,7 @@ private actor PersistenceActor {
             KeychainStore.set(data, account: "vault.pin")
         }
         if let bookmarks = snap.localBookmarks, let data = try? encoder.encode(bookmarks) {
-            try? data.write(to: snap.dir.appendingPathComponent("local_bookmarks.json"), options: .atomic)
+            try? data.write(to: snap.dir.appendingPathComponent("local_bookmarks.json"), options: standardProtection)
         }
     }
 }
@@ -3428,6 +3994,9 @@ struct LibraryBlob: Codable, Sendable {
     var novelAIVoiceOverride: String?
     var audioLyricEffectColorMode: LyricEffectColorMode?
     var audioLyricEffectColorHex: String?
+    var linkedStorageProfiles: [LinkedStorageProfile]?
+    var activeLinkedStorageID: String?
+    var dismissedDocumentsSubpaths: [String]?
 }
 
 @MainActor

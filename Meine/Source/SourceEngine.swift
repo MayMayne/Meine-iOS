@@ -2,27 +2,102 @@ import Foundation
 
 // MARK: - Tuned High-Throughput Network Pools & Cloud Drive Auth Registry
 
+/// Prevents sensitive credentials (`Authorization`, `Cookie`, API keys) from leaking across origins
+/// or over HTTPS -> HTTP downgrades during HTTP 30x redirects.
+final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = SafeRedirectDelegate()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let oldURL = task.currentRequest?.url ?? task.originalRequest?.url,
+              let newURL = request.url else {
+            completionHandler(request)
+            return
+        }
+        let oldScheme = oldURL.scheme?.lowercased() ?? ""
+        let newScheme = newURL.scheme?.lowercased() ?? ""
+        guard newScheme == "https" || newScheme == "http" else {
+            completionHandler(nil)
+            return
+        }
+        let sameOrigin = oldScheme == newScheme
+            && oldURL.host?.lowercased() == newURL.host?.lowercased()
+            && Self.effectivePort(of: oldURL) == Self.effectivePort(of: newURL)
+        let isDowngrade = (oldScheme == "https" && newScheme == "http")
+        if sameOrigin && !isDowngrade {
+            completionHandler(request)
+            return
+        }
+        var sanitized = request
+        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        sanitized.setValue(nil, forHTTPHeaderField: "x-goog-api-key")
+        sanitized.setValue(nil, forHTTPHeaderField: "x-api-key")
+        completionHandler(sanitized)
+    }
+
+    private static func effectivePort(of url: URL) -> Int {
+        if let port = url.port { return port }
+        return url.scheme?.lowercased() == "https" ? 443 : 80
+    }
+}
+
 enum MeineNetwork {
-    /// Dedicated API / Cloud Drive / Source session with 32 MB RAM + 150 MB disk URLCache and 12 concurrent connections/host.
+    /// Dedicated API / Cloud Drive / Source session with shared cookie jar (synced with in-app WebView for Cloudflare clearance).
     static let apiSession: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 150 * 1024 * 1024)
+        cfg.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024)
         cfg.requestCachePolicy = .useProtocolCachePolicy
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
         cfg.httpMaximumConnectionsPerHost = 12
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 60
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 
-    /// Isolated image session so cover downloads never contend with live API / search / source hydration traffic.
+    /// Isolated cover image session (`urlCache = nil` because `ThumbnailDiskCache` handles disk caching without double SQLite writes).
     static let imageSession: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.urlCache = URLCache(memoryCapacity: 24 * 1024 * 1024, diskCapacity: 120 * 1024 * 1024)
-        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
         cfg.httpMaximumConnectionsPerHost = 12
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 30
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
+    }()
+
+    /// Dedicated Manga page download pool (`urlCache = nil`, backed by actor-free `MangaPageDiskCache`, synced cookies for WebView bypass).
+    static let mangaPageSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 45
+        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
+    }()
+
+    /// Zero-disk, zero-cookie ephemeral session for AI APIs, OAuth tokens, Alist login, and Linked Cloud Storage uploads.
+    static let ephemeralSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 }
 
@@ -56,37 +131,102 @@ struct CloudAuthCredentials: Codable, Sendable, Equatable {
     }
 }
 
-/// Thread-safe registry mapping cloud storage URL prefixes to runtime HTTP auth headers (Basic/Bearer/Cookie/Custom).
-/// Keeps sensitive credentials out of exported JSON manifests & per-item catalogs while supplying `URLRequest`, `AVURLAsset`, & `VLCMedia`.
+/// Thread-safe registry mapping exact `(scheme, host, port)` origins and path-segment prefixes to runtime HTTP auth headers.
+/// Prevents subdomain/host prefix spoofing (`https://nas.me` never matches `https://nas.me.evil.com`) and keeps secrets out of catalogs.
 final class CloudHTTPAuthRegistry: @unchecked Sendable {
     static let shared = CloudHTTPAuthRegistry()
 
-    private let lock = NSLock()
-    private var entries: [(prefix: String, headers: [String: String])] = []
+    private struct Entry {
+        let prefixKey: String
+        let scheme: String
+        let host: String
+        let port: Int
+        let pathPrefix: String // "" for origin-wide, or normalized "/a/b" (no trailing slash)
+        let sourceID: String?
+        let headers: [String: String]
+    }
 
-    func register(urlPrefix: String, headers: [String: String]) {
-        let norm = Self.normalizePrefix(urlPrefix)
-        guard !norm.isEmpty, !headers.isEmpty else { return }
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    func register(urlPrefix: String, headers: [String: String], sourceID: String? = nil) {
+        guard !headers.isEmpty, let parsed = Self.parsePrefix(urlPrefix) else { return }
         lock.lock()
-        entries.removeAll { $0.prefix == norm }
-        entries.append((norm, headers))
-        entries.sort { $0.prefix.count > $1.prefix.count }
+        var mergedHeaders: [String: String] = [:]
+        var preservedSourceID = sourceID
+        if let existing = entries.first(where: { $0.prefixKey == parsed.key }) {
+            mergedHeaders = existing.headers
+            if preservedSourceID == nil {
+                preservedSourceID = existing.sourceID
+            }
+        }
+        for (k, v) in headers {
+            // Replace case-insensitively to prevent duplicate Cookie/Authorization keys
+            if let oldKey = mergedHeaders.keys.first(where: { $0.caseInsensitiveCompare(k) == .orderedSame }) {
+                mergedHeaders.removeValue(forKey: oldKey)
+            }
+            mergedHeaders[k] = v
+        }
+        let newEntry = Entry(
+            prefixKey: parsed.key,
+            scheme: parsed.scheme,
+            host: parsed.host,
+            port: parsed.port,
+            pathPrefix: parsed.pathPrefix,
+            sourceID: preservedSourceID,
+            headers: mergedHeaders
+        )
+        entries.removeAll { $0.prefixKey == newEntry.prefixKey }
+        entries.append(newEntry)
+        entries.sort {
+            if $0.pathPrefix.count != $1.pathPrefix.count {
+                return $0.pathPrefix.count > $1.pathPrefix.count
+            }
+            return $0.prefixKey.count > $1.prefixKey.count
+        }
         lock.unlock()
     }
 
-    func register(host: String, headers: [String: String]) {
+    func register(host: String, headers: [String: String], allowHTTP: Bool = false, sourceID: String? = nil) {
         let clean = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !clean.isEmpty, !headers.isEmpty else { return }
-        register(urlPrefix: "https://\(clean)", headers: headers)
-        register(urlPrefix: "http://\(clean)", headers: headers)
+        register(urlPrefix: "https://\(clean)", headers: headers, sourceID: sourceID)
+        if allowHTTP {
+            register(urlPrefix: "http://\(clean)", headers: headers, sourceID: sourceID)
+        }
+    }
+
+    func unregister(urlPrefix: String) {
+        guard let parsed = Self.parsePrefix(urlPrefix) else { return }
+        lock.lock()
+        entries.removeAll { $0.prefixKey == parsed.key }
+        lock.unlock()
+    }
+
+    func clear(forSourceID sourceID: String) {
+        lock.lock()
+        entries.removeAll { $0.sourceID == sourceID }
+        lock.unlock()
     }
 
     func headers(for url: URL) -> [String: String] {
-        let target = url.absoluteString.lowercased()
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return [:]
+        }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        let targetPath = Self.normalizePath(url.path)
+
         lock.lock()
         defer { lock.unlock() }
-        for entry in entries where target.hasPrefix(entry.prefix) {
-            return entry.headers
+        for entry in entries {
+            guard entry.scheme == scheme, entry.host == host, entry.port == port else { continue }
+            if entry.pathPrefix.isEmpty
+                || targetPath == entry.pathPrefix
+                || targetPath.hasPrefix(entry.pathPrefix + "/") {
+                return entry.headers
+            }
         }
         return [:]
     }
@@ -155,17 +295,22 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         return try? JSONDecoder().decode(CloudAuthCredentials.self, from: data)
     }
 
+    static func removeCredentials(forKey key: String) {
+        KeychainStore.remove(account: "cloud.auth.\(key)")
+    }
+
     func registerFromManifest(_ source: SourceManifest) {
+        let srcID = source.id.rawValue
         for up in source.upstreams where up.kind.isCloudStorage {
             let rawURL = up.config["url"]?.string ?? up.config["baseURL"]?.string ?? ""
-            let creds = Self.resolveCredentials(from: up.config, fallbackKey: source.id.rawValue)
+            let creds = Self.resolveCredentials(from: up.config, fallbackKey: srcID)
             let hdrs = creds.resolvedHTTPHeaders(preferBearer: up.kind != .alist)
             guard !hdrs.isEmpty else { continue }
             if let norm = CloudDriveDetector.normalizedHTTPURL(from: rawURL) {
                 if let origin = Self.originString(of: norm) {
-                    register(urlPrefix: origin, headers: hdrs)
+                    register(urlPrefix: origin, headers: hdrs, sourceID: srcID)
                 }
-                register(urlPrefix: norm.absoluteString, headers: hdrs)
+                register(urlPrefix: norm.absoluteString, headers: hdrs, sourceID: srcID)
             }
         }
     }
@@ -195,8 +340,23 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         return "\(scheme)://\(host)"
     }
 
-    private static func normalizePrefix(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private static func normalizePath(_ rawPath: String) -> String {
+        let lower = rawPath.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return lower.isEmpty ? "" : "/\(lower)"
+    }
+
+    private static func parsePrefix(_ raw: String) -> (key: String, scheme: String, host: String, port: Int, pathPrefix: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return nil
+        }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        let pathPrefix = normalizePath(url.path)
+        let key = "\(scheme)://\(host):\(port)\(pathPrefix)"
+        return (key, scheme, host, port, pathPrefix)
     }
 }
 
@@ -2760,7 +2920,10 @@ enum CloudDriveDetector {
 
         // OneDrive & SharePoint
         if host == "1drv.ms" || host.hasSuffix(".1drv.ms")
+            || host == "1drv.com" || host.hasSuffix(".1drv.com")
             || host.contains("onedrive.live.com")
+            || host.contains("skydrive.live.com")
+            || host.contains("microsoftpersonalcontent.com")
             || host == "onedrive.com" || host.hasSuffix(".onedrive.com")
             || host.hasSuffix(".sharepoint.com") {
             return CloudDriveDetection(kind: .oneDrive, canonicalURL: url.absoluteString, suggestedName: "OneDrive")
@@ -3291,21 +3454,31 @@ enum CloudDriveResolver {
         return nil
     }
 
-    /// Resolves HTTP redirects for short links (`1drv.ms`, `db.tt`, `pc.cd`) cleanly.
+    private static let desktopSafariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+    /// Resolves HTTP redirects for short links (`1drv.ms`, `db.tt`, `pc.cd`) cleanly without `Range: bytes=0-0`.
     private static func expandShortRedirectURL(_ url: URL) async -> URL {
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 12
-        req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
-        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        if let (_, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        var headReq = URLRequest(url: url)
+        headReq.httpMethod = "HEAD"
+        headReq.timeoutInterval = 12
+        headReq.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
+        if let (_, resp) = try? await MeineNetwork.apiSession.data(for: headReq),
+           let finalURL = resp.url,
+           finalURL.absoluteString != url.absoluteString {
+            return finalURL
+        }
+        var getReq = URLRequest(url: url)
+        getReq.httpMethod = "GET"
+        getReq.timeoutInterval = 12
+        getReq.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
+        if let (_, resp) = try? await MeineNetwork.apiSession.data(for: getReq),
            let finalURL = resp.url {
             return finalURL
         }
         return url
     }
 
-    // MARK: 2) OneDrive / SharePoint Public Share (Badger v2.0 + SharePoint Tenant + Legacy v1.0)
+    // MARK: 2) OneDrive / SharePoint Public Share (Badger v2.0 + SharePoint Tenant + Legacy v1.0 + HTML Fallback)
 
     static func encodeOneDriveShareToken(_ urlString: String) -> String {
         let b64 = Data(urlString.utf8).base64EncodedString()
@@ -3315,6 +3488,14 @@ enum CloudDriveResolver {
         return "u!\(b64)"
     }
 
+    private static func decodeBase64URLString(_ raw: String) -> String? {
+        var b64 = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     private static func fetchOneDriveBadgerToken() async -> String? {
         guard let url = URL(string: "https://api-badgerp.svc.ms/v1.0/token") else { return nil }
         var req = URLRequest(url: url)
@@ -3322,12 +3503,35 @@ enum CloudDriveResolver {
         req.timeoutInterval = 10
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
         req.httpBody = Data(#"{"appId":"5cbed6ac-a083-4e14-b191-b4ba07653de2"}"#.utf8)
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.ephemeralSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let json = JSONValue.decodeFast(from: data) else { return nil }
         return json["token"]?.string
+    }
+
+    private static func probeOneDriveSharePage(_ url: URL) async -> (finalURL: URL, html: String?, cookieHeader: String?) {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 14
+        req.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
+            return (url, nil, nil)
+        }
+        let finalURL = resp.url ?? url
+        var cookieHeader: String? = nil
+        if let http = resp as? HTTPURLResponse,
+           let fields = http.allHeaderFields as? [String: String],
+           let respURL = http.url {
+            let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: respURL)
+            if !cookies.isEmpty {
+                cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            }
+        }
+        let snippet = data.count <= 1_500_000 ? String(data: data, encoding: .utf8) : String(data: data.prefix(512_000), encoding: .utf8)
+        return (finalURL, snippet, cookieHeader)
     }
 
     private static func fetchOneDriveEntries(
@@ -3337,90 +3541,174 @@ enum CloudDriveResolver {
         onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
     ) async -> [MediaFolderGrouper.RemoteFileEntry] {
         guard let initialURL = CloudDriveDetector.normalizedHTTPURL(from: shareURLString) else { return [] }
-        let hostLower = (initialURL.host ?? "").lowercased()
-        let canonicalURL: URL = (hostLower == "1drv.ms" || hostLower.hasSuffix(".1drv.ms"))
-            ? await expandShortRedirectURL(initialURL)
-            : initialURL
-
+        let probe = await probeOneDriveSharePage(initialURL)
+        let canonicalURL = probe.finalURL
         let canonicalString = canonicalURL.absoluteString
         let canonicalHost = (canonicalURL.host ?? "").lowercased()
-        let token = encodeOneDriveShareToken(canonicalString)
-        let originalToken = encodeOneDriveShareToken(shareURLString)
-        var authHeaders = creds.resolvedHTTPHeaders()
 
-        // Obtain anonymous OneDrive Badger token when no user Bearer token is set (required for modern OneDrive personal shares!).
-        if authHeaders["Authorization"] == nil, !canonicalHost.hasSuffix(".sharepoint.com"),
-           let badger = await fetchOneDriveBadgerToken() {
-            authHeaders["Authorization"] = "Badger \(badger)"
+        // Collect all candidate share tokens (expanded URL, original URL, decoded `redeem` param if present).
+        var candidateTokens: [String] = []
+        func appendToken(_ tok: String) {
+            if !tok.isEmpty && !candidateTokens.contains(tok) { candidateTokens.append(tok) }
         }
+        appendToken(encodeOneDriveShareToken(canonicalString))
+        appendToken(encodeOneDriveShareToken(shareURLString))
 
-        // For SharePoint public links, perform an initial GET to capture FedAuth cookies in the shared cookie jar.
-        var spCookieHeader: String? = nil
-        if canonicalHost.hasSuffix(".sharepoint.com") {
-            var warmReq = URLRequest(url: canonicalURL)
-            warmReq.timeoutInterval = 12
-            warmReq.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
-            if let (_, resp) = try? await MeineNetwork.apiSession.data(for: warmReq),
-               let http = resp as? HTTPURLResponse,
-               let fields = http.allHeaderFields as? [String: String],
-               let respURL = http.url {
-                let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: respURL)
-                if !cookies.isEmpty {
-                    spCookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        var queryCID: String? = nil
+        var queryResid: String? = nil
+        var queryAuthKey: String? = nil
+        if let comps = URLComponents(url: canonicalURL, resolvingAgainstBaseURL: false) {
+            for item in comps.queryItems ?? [] {
+                let lower = item.name.lowercased()
+                guard let val = item.value, !val.isEmpty else { continue }
+                if lower == "redeem" {
+                    if let decodedURL = decodeBase64URLString(val), decodedURL.hasPrefix("http") {
+                        appendToken(encodeOneDriveShareToken(decodedURL))
+                    }
+                    let trimmedRedeem = val.trimmingCharacters(in: CharacterSet(charactersIn: "="))
+                    appendToken("u!\(trimmedRedeem)")
+                } else if lower == "cid" {
+                    queryCID = val
+                } else if lower == "resid" || lower == "id" {
+                    if queryResid == nil || lower == "resid" { queryResid = val }
+                } else if lower == "authkey" {
+                    queryAuthKey = val
                 }
             }
         }
 
-        func getJSON(_ url: URL, extraHeaders: [String: String] = [:]) async -> JSONValue? {
+        // User-supplied headers ONLY (never leak Badger token into legacy `api.onedrive.com/v1.0`!).
+        let userHeaders = creds.resolvedHTTPHeaders()
+        let badgerToken: String? = (userHeaders["Authorization"] == nil && !canonicalHost.hasSuffix(".sharepoint.com"))
+            ? await fetchOneDriveBadgerToken()
+            : nil
+
+        enum OneDriveAuthMode {
+            case sharePoint
+            case badgerV2
+            case legacyV1
+        }
+
+        func buildHeaders(for mode: OneDriveAuthMode) -> [String: String] {
+            var hdrs: [String: String] = [
+                "Accept": "application/json",
+                "User-Agent": desktopSafariUA
+            ]
+            for (k, v) in userHeaders { hdrs[k] = v }
+            switch mode {
+            case .sharePoint:
+                hdrs["Prefer"] = "autoredeem"
+                if let cookie = probe.cookieHeader, hdrs["Cookie"] == nil {
+                    hdrs["Cookie"] = cookie
+                }
+            case .badgerV2:
+                hdrs["Prefer"] = "autoredeem"
+                if let badgerToken, hdrs["Authorization"] == nil {
+                    hdrs["Authorization"] = "Badger \(badgerToken)"
+                }
+            case .legacyV1:
+                // Legacy v1.0 rejects `Authorization: Badger ...` with HTTP 401 — send user headers only.
+                break
+            }
+            return hdrs
+        }
+
+        func getJSON(_ url: URL, mode: OneDriveAuthMode) async -> JSONValue? {
             var req = URLRequest(url: url)
             req.timeoutInterval = 15
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            req.setValue("autoredeem", forHTTPHeaderField: "Prefer")
-            req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
-            for (k, v) in authHeaders { req.setValue(v, forHTTPHeaderField: k) }
-            if let spCookieHeader { req.setValue(spCookieHeader, forHTTPHeaderField: "Cookie") }
-            for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            for (k, v) in buildHeaders(for: mode) {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
             guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else { return nil }
             return JSONValue.decodeFast(from: data)
         }
 
-        // Candidate API roots in priority order: SharePoint tenant -> Microsoft Personal v2.0 (Badger) -> Legacy api.onedrive.com v1.0
-        var candidateBases: [(base: String, tok: String)] = []
+        // Candidate API strategies in priority order.
+        var strategies: [(base: String, tok: String, mode: OneDriveAuthMode)] = []
         if canonicalHost.hasSuffix(".sharepoint.com") {
-            candidateBases.append(("https://\(canonicalHost)/_api/v2.0", token))
+            for tok in candidateTokens {
+                strategies.append(("https://\(canonicalHost)/_api/v2.0", tok, .sharePoint))
+            }
         }
-        candidateBases.append(("https://my.microsoftpersonalcontent.com/_api/v2.0", token))
-        if originalToken != token {
-            candidateBases.append(("https://my.microsoftpersonalcontent.com/_api/v2.0", originalToken))
+        for tok in candidateTokens {
+            strategies.append(("https://my.microsoftpersonalcontent.com/_api/v2.0", tok, .badgerV2))
         }
-        candidateBases.append(("https://api.onedrive.com/v1.0", token))
-        if originalToken != token {
-            candidateBases.append(("https://api.onedrive.com/v1.0", originalToken))
+        for tok in candidateTokens {
+            strategies.append(("https://api.onedrive.com/v1.0", tok, .legacyV1))
         }
 
         var activeBase = ""
-        var activeTok = token
+        var activeTok = candidateTokens.first ?? encodeOneDriveShareToken(canonicalString)
+        var activeMode: OneDriveAuthMode = .badgerV2
         var rootJSON: JSONValue? = nil
+        var explicitRootChildren: [JSONValue]? = nil
+        var explicitRootNextLink: String? = nil
 
-        for cand in candidateBases {
-            if let u = URL(string: "\(cand.base)/shares/\(cand.tok)/driveItem?$expand=children($expand=thumbnails)"),
-               let json = await getJSON(u) {
-                activeBase = cand.base
-                activeTok = cand.tok
+        for strat in strategies {
+            // Strategy A: Single-call expanded children + thumbnails
+            if let u = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem?$expand=children($top=200;$expand=thumbnails)"),
+               let json = await getJSON(u, mode: strat.mode) {
+                activeBase = strat.base
+                activeTok = strat.tok
+                activeMode = strat.mode
                 rootJSON = json
                 break
             }
-            if let u = URL(string: "\(cand.base)/shares/\(cand.tok)/driveItem?$expand=children"),
-               let json = await getJSON(u) {
-                activeBase = cand.base
-                activeTok = cand.tok
+            // Strategy B: Single-call expanded children without nested thumbnails
+            if let u = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem?$expand=children"),
+               let json = await getJSON(u, mode: strat.mode) {
+                activeBase = strat.base
+                activeTok = strat.tok
+                activeMode = strat.mode
                 rootJSON = json
+                break
+            }
+            // Strategy C: 2-step `/driveItem` then `/driveItem/children?$top=200` (required on migrated Personal SPO links!)
+            if let u = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem"),
+               let json = await getJSON(u, mode: strat.mode) {
+                activeBase = strat.base
+                activeTok = strat.tok
+                activeMode = strat.mode
+                rootJSON = json
+                if json["folder"] != nil {
+                    if let chURL = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem/children?$top=200"),
+                       let chJSON = await getJSON(chURL, mode: strat.mode),
+                       let vals = chJSON["value"]?.array {
+                        explicitRootChildren = vals
+                        explicitRootNextLink = chJSON["@odata.nextLink"]?.string
+                    } else if let itemID = json["id"]?.string,
+                              let driveID = json["parentReference"]?["driveId"]?.string,
+                              let chURL = URL(string: "\(strat.base)/drives/\(driveID)/items/\(itemID)/children?$top=200"),
+                              let chJSON = await getJSON(chURL, mode: strat.mode),
+                              let vals = chJSON["value"]?.array {
+                        explicitRootChildren = vals
+                        explicitRootNextLink = chJSON["@odata.nextLink"]?.string
+                    }
+                }
                 break
             }
         }
 
+        // Strategy D: Direct `cid` + `resid` + `authkey` query fallback against legacy `api.onedrive.com/v1.0`
+        if rootJSON == nil, let cid = queryCID, let resid = queryResid {
+            let authQuery = queryAuthKey.flatMap { ak in
+                ak.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).map { "&authkey=\($0)" }
+            } ?? ""
+            if let u = URL(string: "https://api.onedrive.com/v1.0/drives/\(cid)/items/\(resid)?$expand=children\(authQuery)"),
+               let json = await getJSON(u, mode: .legacyV1) {
+                activeBase = "https://api.onedrive.com/v1.0"
+                activeMode = .legacyV1
+                rootJSON = json
+            }
+        }
+
+        // Strategy E: Parse OneDrive / SharePoint HTML embedded `g_listData` or direct download links if APIs were blocked
         guard let rootJSON else {
+            if let html = probe.html, !html.isEmpty {
+                let htmlEntries = parseOneDriveHTMLFallback(html: html, canonicalURL: canonicalURL)
+                if !htmlEntries.isEmpty { return htmlEntries }
+            }
             // Direct single-file OneDrive / SharePoint download fallback
             if var comps = URLComponents(url: canonicalURL, resolvingAgainstBaseURL: false) {
                 var items = comps.queryItems ?? []
@@ -3433,7 +3721,7 @@ enum CloudDriveResolver {
                     var headReq = URLRequest(url: dl)
                     headReq.httpMethod = "HEAD"
                     headReq.timeoutInterval = 10
-                    headReq.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
+                    headReq.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
                     if let (_, resp) = try? await MeineNetwork.apiSession.data(for: headReq),
                        let http = resp as? HTTPURLResponse {
                         if let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
@@ -3456,9 +3744,22 @@ enum CloudDriveResolver {
             return []
         }
 
+        // Register required headers for `/content` fallback streams if activeMode uses Badger/cookies
+        let contentHeaders = buildHeaders(for: activeMode)
+        if !contentHeaders.isEmpty, let originURL = URL(string: activeBase),
+           let scheme = originURL.scheme, let host = originURL.host {
+            var regHeaders: [String: String] = [:]
+            if let auth = contentHeaders["Authorization"] { regHeaders["Authorization"] = auth }
+            if let cookie = contentHeaders["Cookie"] { regHeaders["Cookie"] = cookie }
+            if !regHeaders.isEmpty {
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: "\(scheme)://\(host)", headers: regHeaders)
+            }
+        }
+
         var entries: [MediaFolderGrouper.RemoteFileEntry] = []
         var visitedIDs = Set<String>()
-        var folderQueue: [(id: String, path: String?, depth: Int)] = []
+        var folderQueue: [(id: String, driveID: String?, path: String?, depth: Int)] = []
+        let rootDriveID = rootJSON["parentReference"]?["driveId"]?.string
 
         func extractThumb(_ node: JSONValue) -> String? {
             if let arr = node["thumbnails"]?.array, let first = arr.first {
@@ -3470,6 +3771,7 @@ enum CloudDriveResolver {
         func ingestNode(_ node: JSONValue, subfolderPath: String?, depth: Int) {
             let itemID = node["id"]?.string ?? UUID().uuidString
             let name = node["name"]?.string ?? ""
+            let nodeDriveID = node["parentReference"]?["driveId"]?.string ?? rootDriveID
             if node["folder"] != nil {
                 if depth < maxDepth, visitedIDs.insert(itemID).inserted {
                     let nextPath: String? = {
@@ -3477,12 +3779,19 @@ enum CloudDriveResolver {
                         if let existing = subfolderPath, !existing.isEmpty { return "\(existing)/\(name)" }
                         return name
                     }()
-                    folderQueue.append((itemID, nextPath, depth + 1))
+                    folderQueue.append((itemID, nodeDriveID, nextPath, depth + 1))
                 }
                 return
             }
-            let dl = node["@content.downloadUrl"]?.string
+            var dl = node["@content.downloadUrl"]?.string
                 ?? node["@microsoft.graph.downloadUrl"]?.string
+            if (dl == nil || dl?.isEmpty == true), !activeBase.isEmpty, !itemID.isEmpty {
+                if let dID = nodeDriveID, !dID.isEmpty {
+                    dl = "\(activeBase)/drives/\(dID)/items/\(itemID)/content"
+                } else {
+                    dl = "\(activeBase)/shares/\(activeTok)/items/\(itemID)/content"
+                }
+            }
             if let dl, !name.isEmpty, !dl.isEmpty {
                 entries.append(MediaFolderGrouper.RemoteFileEntry(
                     id: "od-\(itemID)",
@@ -3495,14 +3804,14 @@ enum CloudDriveResolver {
             }
         }
 
-        if let children = rootJSON["children"]?.array, !children.isEmpty {
+        let initialChildren = explicitRootChildren ?? rootJSON["children"]?.array
+        if let children = initialChildren, !children.isEmpty {
             for child in children { ingestNode(child, subfolderPath: nil, depth: 0) }
-            // Follow root pagination (`children@odata.nextLink`)
-            var nextRootPage = rootJSON["children@odata.nextLink"]?.string.flatMap(URL.init(string:))
+            var nextRootPage = (explicitRootNextLink ?? rootJSON["children@odata.nextLink"]?.string).flatMap(URL.init(string:))
             var rootPageGuard = 0
             while let pageURL = nextRootPage, rootPageGuard < 6 {
                 rootPageGuard += 1
-                guard let pageJSON = await getJSON(pageURL) else { break }
+                guard let pageJSON = await getJSON(pageURL, mode: activeMode) else { break }
                 for child in pageJSON["value"]?.array ?? [] {
                     ingestNode(child, subfolderPath: nil, depth: 0)
                 }
@@ -3520,23 +3829,74 @@ enum CloudDriveResolver {
         while !folderQueue.isEmpty && scannedFolders < 32 {
             let next = folderQueue.removeFirst()
             scannedFolders += 1
-            let childEndpoint = URL(string: "\(activeBase)/shares/\(activeTok)/items/\(next.id)/children?$expand=thumbnails")
-                ?? URL(string: "\(activeBase)/shares/\(activeTok)/items/\(next.id)/children")
-            var nextPageURL = childEndpoint
+
+            let legacyAuthSuffix: String = (activeMode == .legacyV1)
+                ? (queryAuthKey.flatMap { ak in
+                    ak.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).map { "&authkey=\($0)" }
+                } ?? "")
+                : ""
+            var candidateEndpoints: [URL] = []
+            if let u1 = URL(string: "\(activeBase)/shares/\(activeTok)/items/\(next.id)/children?$top=200&$expand=thumbnails") {
+                candidateEndpoints.append(u1)
+            }
+            if let u2 = URL(string: "\(activeBase)/shares/\(activeTok)/items/\(next.id)/children?$top=200") {
+                candidateEndpoints.append(u2)
+            }
+            if let dID = next.driveID, !dID.isEmpty,
+               let u3 = URL(string: "\(activeBase)/drives/\(dID)/items/\(next.id)/children?$top=200\(legacyAuthSuffix)") {
+                candidateEndpoints.append(u3)
+            }
+
+            var firstPageJSON: JSONValue? = nil
+            for ep in candidateEndpoints {
+                if let json = await getJSON(ep, mode: activeMode) {
+                    firstPageJSON = json
+                    break
+                }
+            }
+
+            var currentPageJSON = firstPageJSON
             var pageGuard = 0
-            while let pageURL = nextPageURL, pageGuard < 5 {
+            while let pageJSON = currentPageJSON, pageGuard < 5 {
                 pageGuard += 1
-                guard let pageJSON = await getJSON(pageURL) else { break }
                 for child in pageJSON["value"]?.array ?? [] {
                     ingestNode(child, subfolderPath: next.path, depth: next.depth)
                 }
-                nextPageURL = pageJSON["@odata.nextLink"]?.string.flatMap(URL.init(string:))
+                if let nextLink = pageJSON["@odata.nextLink"]?.string.flatMap(URL.init(string:)) {
+                    currentPageJSON = await getJSON(nextLink, mode: activeMode)
+                } else {
+                    currentPageJSON = nil
+                }
             }
             if scannedFolders % 4 == 0, !entries.isEmpty, !folderQueue.isEmpty, let onEntriesBatch {
                 await onEntriesBatch(entries)
             }
         }
         return entries
+    }
+
+    private static func parseOneDriveHTMLFallback(html: String, canonicalURL: URL) -> [MediaFolderGrouper.RemoteFileEntry] {
+        // Look for SharePoint/OneDrive inline JSON rows containing downloadUrl + name or FileLeafRef
+        guard let pairRegex = try? NSRegularExpression(
+            pattern: #""name"\s*:\s*"([^"]{2,180}\.[A-Za-z0-9]{2,5})"[^\}]{0,600}"(?:@content\.downloadUrl|@microsoft\.graph\.downloadUrl|downloadUrl)"\s*:\s*"(https?:\\?/\\?/[^"]+)""#
+        ) else { return [] }
+        let ns = html as NSString
+        var out: [MediaFolderGrouper.RemoteFileEntry] = []
+        var seen = Set<String>()
+        for m in pairRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 3 {
+            let name = ns.substring(with: m.range(at: 1))
+            let rawURL = ns.substring(with: m.range(at: 2))
+                .replacingOccurrences(of: "\\/", with: "/")
+                .replacingOccurrences(of: "\\u0026", with: "&")
+            guard !name.isEmpty, !rawURL.isEmpty, seen.insert(rawURL).inserted else { continue }
+            out.append(MediaFolderGrouper.RemoteFileEntry(
+                id: "od-html-\(StableHash.sha256Hex(of: rawURL).prefix(12))",
+                filename: name,
+                url: rawURL,
+                mirrorURL: nil
+            ))
+        }
+        return out
     }
 
     // MARK: 3) Dropbox Public Links (CSRF Folder Listing API + HTML Fallback + API v2)
@@ -3984,6 +4344,15 @@ enum CloudDriveResolver {
 
                         for item in parsedItems {
                             guard let resolved = resolveHrefURL(item.href, relativeTo: effectiveBase) else { continue }
+                            // Enforce same-origin boundary so malicious `<d:href>` cannot exfiltrate Basic Auth to another host
+                            let rootScheme = normalizedRoot.scheme?.lowercased()
+                            let rootHost = normalizedRoot.host?.lowercased()
+                            let rootPort = normalizedRoot.port ?? (rootScheme == "https" ? 443 : 80)
+                            let resScheme = resolved.scheme?.lowercased()
+                            let resHost = resolved.host?.lowercased()
+                            let resPort = resolved.port ?? (resScheme == "https" ? 443 : 80)
+                            guard resScheme == rootScheme, resHost == rootHost, resPort == rootPort else { continue }
+
                             let itemPathNorm = resolved.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
                             let isDir = item.isCollection || item.href.hasSuffix("/")
                             // Only skip self entry if it's a directory (allows single-file Nextcloud/WebDAV shares to work!)
@@ -4043,14 +4412,14 @@ enum CloudDriveResolver {
 
     // MARK: 6) Alist / OpenList API (`/api/auth/login` + paginated `/api/fs/list`)
 
-    private static func fetchAlistJWT(origin: String, username: String, password: String) async -> String? {
+    static func fetchAlistJWT(origin: String, username: String, password: String) async -> String? {
         guard let loginURL = URL(string: "\(origin)/api/auth/login") else { return nil }
         var req = URLRequest(url: loginURL)
         req.httpMethod = "POST"
         req.timeoutInterval = 10
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["username": username, "password": password])
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.ephemeralSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let json = JSONValue.decodeFast(from: data),
               json["code"]?.int == 200 else { return nil }
@@ -5069,7 +5438,7 @@ enum JSONPathResolver {
     }
 }
 
-/// Declarative configuration for mapping ANY REST/JSON API (catalog listing + live search + detail resolver) into Meine CatalogItems.
+/// Declarative configuration for mapping ANY REST/JSON API (catalog listing + live search + browse tabs + genres + detail resolver) into Meine CatalogItems.
 struct DynamicAPIConfig: Sendable, Equatable {
     var listURL: String?
     var searchURL: String?
@@ -5083,6 +5452,11 @@ struct DynamicAPIConfig: Sendable, Equatable {
     var coverBaseURL: String?
     var streamBaseURL: String?
     var mapping: [String: String]
+    var popularURL: String? = nil
+    var latestURL: String? = nil
+    var genreURL: String? = nil
+    var genresURL: String? = nil
+    var webURL: String? = nil
 
     static func parse(from config: JSONValue) -> DynamicAPIConfig {
         let listURL = config["listURL"]?.string
@@ -5096,6 +5470,24 @@ struct DynamicAPIConfig: Sendable, Equatable {
         let detailURL = config["detailURL"]?.string
             ?? config["detailUrl"]?.string
             ?? config["detail_url"]?.string
+        let popularURL = config["popularURL"]?.string
+            ?? config["popularUrl"]?.string
+            ?? config["popular_url"]?.string
+        let latestURL = config["latestURL"]?.string
+            ?? config["latestUrl"]?.string
+            ?? config["latest_url"]?.string
+        let genreURL = config["genreURL"]?.string
+            ?? config["genreUrl"]?.string
+            ?? config["genre_url"]?.string
+            ?? config["categoryURL"]?.string
+        let genresURL = config["genresURL"]?.string
+            ?? config["genresUrl"]?.string
+            ?? config["genres_url"]?.string
+            ?? config["categoriesURL"]?.string
+        let webURL = config["webURL"]?.string
+            ?? config["webUrl"]?.string
+            ?? config["web_url"]?.string
+            ?? config["siteURL"]?.string
         let method = (config["method"]?.string ?? "GET").uppercased()
 
         var headers: [String: String] = [:]
@@ -5146,7 +5538,12 @@ struct DynamicAPIConfig: Sendable, Equatable {
             defaultKind: defaultKind,
             coverBaseURL: coverBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
             streamBaseURL: streamBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-            mapping: mapping
+            mapping: mapping,
+            popularURL: popularURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            latestURL: latestURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            genreURL: genreURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            genresURL: genresURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+            webURL: webURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
 
@@ -5158,6 +5555,11 @@ struct DynamicAPIConfig: Sendable, Equatable {
         if let listURL, !listURL.isEmpty { dict["listURL"] = .string(listURL) }
         if let searchURL, !searchURL.isEmpty { dict["searchURL"] = .string(searchURL) }
         if let detailURL, !detailURL.isEmpty { dict["detailURL"] = .string(detailURL) }
+        if let popularURL, !popularURL.isEmpty { dict["popularURL"] = .string(popularURL) }
+        if let latestURL, !latestURL.isEmpty { dict["latestURL"] = .string(latestURL) }
+        if let genreURL, !genreURL.isEmpty { dict["genreURL"] = .string(genreURL) }
+        if let genresURL, !genresURL.isEmpty { dict["genresURL"] = .string(genresURL) }
+        if let webURL, !webURL.isEmpty { dict["webURL"] = .string(webURL) }
         if !itemsPath.isEmpty { dict["itemsPath"] = .string(itemsPath) }
         if let searchItemsPath, !searchItemsPath.isEmpty { dict["searchItemsPath"] = .string(searchItemsPath) }
         if let coverBaseURL, !coverBaseURL.isEmpty { dict["coverBaseURL"] = .string(coverBaseURL) }
@@ -5188,47 +5590,89 @@ enum DynamicAPIMapper {
         return set
     }()
 
-    /// Expands `{query}`, `{q}`, `{keyword}`, `{page}`, `{id}`, `{slug}` cleanly into an HTTP URL.
-    static func expandURLTemplate(_ template: String, query: String? = nil, page: Int = 1, id: String? = nil) -> URL? {
+    /// Expands `{query}`, `{q}`, `{keyword}`, `{page}`, `{offset}`, `{limit}`, `{id}`, `{slug}`, `{genre}`, `{genreSlug}`, `{sort}` cleanly into an HTTP URL.
+    static func expandURLTemplate(
+        _ template: String,
+        query: String? = nil,
+        page: Int = 1,
+        id: String? = nil,
+        genre: String? = nil,
+        sort: String? = nil,
+        limit: Int = 24
+    ) -> URL? {
         var expanded = template.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expanded.isEmpty else { return nil }
+        let safePage = max(1, page)
+        let safeLimit = max(1, limit)
+        let offset = (safePage - 1) * safeLimit
         let encodedQuery = (query ?? "").addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? (query ?? "")
         let encodedID = (id ?? "").addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? (id ?? "")
+        let encodedGenre = (genre ?? "").addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? (genre ?? "")
+        let genreSlug = GenreSlugHelper.slugify(genre ?? "")
+        let encodedSort = (sort ?? "").addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? (sort ?? "")
 
         expanded = expanded
             .replacingOccurrences(of: "{query}", with: encodedQuery)
             .replacingOccurrences(of: "{q}", with: encodedQuery)
             .replacingOccurrences(of: "{keyword}", with: encodedQuery)
-            .replacingOccurrences(of: "{page}", with: String(max(1, page)))
+            .replacingOccurrences(of: "{page}", with: String(safePage))
+            .replacingOccurrences(of: "{offset}", with: String(offset))
+            .replacingOccurrences(of: "{limit}", with: String(safeLimit))
             .replacingOccurrences(of: "{id}", with: encodedID)
             .replacingOccurrences(of: "{slug}", with: encodedID)
+            .replacingOccurrences(of: "{genre}", with: encodedGenre)
+            .replacingOccurrences(of: "{genreSlug}", with: genreSlug)
+            .replacingOccurrences(of: "{sort}", with: encodedSort)
 
-        if let url = URL(string: expanded) { return url }
-        if let safe = expanded.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) {
-            return URL(string: safe)
+        if let url = URL(string: expanded),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return url
+        }
+        if let safe = expanded.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+           let url = URL(string: safe),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return url
         }
         return nil
     }
 
+    /// Resolves remote asset URLs strictly to HTTP/HTTPS (blocks `file://`, `javascript:`, `data:` from untrusted remote payloads).
     static func resolveAssetURL(_ raw: String?, baseURL: String?, fallbackOrigin: URL?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.hasPrefix("file://") {
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             return trimmed
         }
-        if trimmed.hasPrefix("//") {
+        if lower.hasPrefix("//") {
             return "https:\(trimmed)"
+        }
+        // Reject explicit non-HTTP schemes (`file://`, `javascript:`, `data:`, etc.)
+        if let colon = trimmed.firstIndex(of: ":") {
+            let prefix = String(trimmed[..<colon])
+            if !prefix.isEmpty && !prefix.contains("/") {
+                return nil
+            }
         }
         if let baseURL, !baseURL.isEmpty {
             let cleanBase = baseURL.hasSuffix("/") ? baseURL : "\(baseURL)/"
             let cleanRel = trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : trimmed
-            return cleanBase + cleanRel
+            let joined = cleanBase + cleanRel
+            if joined.lowercased().hasPrefix("http://") || joined.lowercased().hasPrefix("https://") {
+                return joined
+            }
+            return nil
         }
-        if let fallbackOrigin, let resolved = URL(string: trimmed, relativeTo: fallbackOrigin)?.absoluteString {
-            return resolved
+        if let fallbackOrigin,
+           let resolved = URL(string: trimmed, relativeTo: fallbackOrigin)?.absoluteURL,
+           let scheme = resolved.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return resolved.absoluteString
         }
-        return trimmed
+        return nil
     }
 
     /// Locates the array of raw JSON item objects using explicit `itemsPath` or intelligent auto-detection.
@@ -5793,6 +6237,18 @@ enum UpstreamRunner {
 
     /// Resolves rich work metadata (synopsis, cast, director, episodes/chapters) from Manga engines, Stremio, or dynamic REST `detailURL`.
     static func fetchWorkDetail(source: SourceManifest, work: CatalogWork) async -> CatalogWork? {
+        let cacheKey = "\(source.id.rawValue)|\(work.detailURL ?? work.id)"
+        if let cached = await WorkDetailCache.shared.get(cacheKey) {
+            return cached
+        }
+        let resolved = await fetchWorkDetailUncached(source: source, work: work)
+        if let resolved {
+            await WorkDetailCache.shared.set(cacheKey, work: resolved)
+        }
+        return resolved
+    }
+
+    private static func fetchWorkDetailUncached(source: SourceManifest, work: CatalogWork) async -> CatalogWork? {
         // 1) Native Manga Engines (`mangadex://`, `otruyen://`, `cuutruyen://`, `wpmanga://`)
         if let detail = work.detailURL,
            (detail.hasPrefix("mangadex://") || detail.hasPrefix("otruyen://") || detail.hasPrefix("cuutruyen://") || detail.hasPrefix("wpmanga://")) {
@@ -5917,6 +6373,284 @@ enum UpstreamRunner {
             updated.episodes = resolvedEpisodes
         }
         return updated
+    }
+
+    // MARK: - Tachimanga-Style Per-Source Paginated Browse, Genres & In-App WebView URLs
+
+    /// Returns true if the source has a network upstream that supports Popular/Latest/Genre pagination.
+    static func supportsBrowseTabs(for source: SourceManifest) -> Bool {
+        source.upstreams.contains { up in
+            switch up.kind {
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Fetches a single paginated slice for Popular / Latest (or an optional Genre) across a source's upstreams.
+    static func fetchCatalogPage(
+        source: SourceManifest,
+        sort: SourceBrowseSort,
+        page: Int,
+        genre: SourceGenre? = nil
+    ) async -> CatalogPageResult {
+        let safePage = max(1, page)
+        CloudHTTPAuthRegistry.shared.registerFromManifest(source)
+
+        for upstream in source.upstreams {
+            switch upstream.kind {
+            case .mangadex, .otruyen, .cuutruyen, .wpManga:
+                return await LiveMangaSourceEngine.fetchCatalogPage(
+                    kind: upstream.kind,
+                    upstreamID: upstream.id,
+                    config: upstream.config,
+                    sort: sort,
+                    page: safePage,
+                    genre: genre
+                )
+
+            case .stremioAddon:
+                return await StremioAddonEngine.fetchCatalogPage(
+                    upstreamID: upstream.id,
+                    config: upstream.config,
+                    sort: sort,
+                    page: safePage,
+                    genre: genre
+                )
+
+            case .rest, .graphql:
+                let cfg = DynamicAPIConfig.parse(from: upstream.config)
+                let template: String? = {
+                    if let genre {
+                        if let gTpl = cfg.genreURL, !gTpl.isEmpty { return gTpl }
+                        // Fallback: search by genre name if searchURL exists
+                        if let sTpl = cfg.searchURL, !sTpl.isEmpty { return sTpl }
+                    }
+                    switch sort {
+                    case .popular:
+                        return cfg.popularURL ?? cfg.listURL
+                    case .latest:
+                        return cfg.latestURL ?? cfg.listURL
+                    }
+                }()
+                guard let tpl = template, !tpl.isEmpty,
+                      let url = DynamicAPIMapper.expandURLTemplate(
+                        tpl,
+                        query: genre?.name,
+                        page: safePage,
+                        genre: genre?.name,
+                        sort: sort.rawValue
+                      ) else {
+                    continue
+                }
+                // Avoid looping identical pages when the URL template doesn't support pagination
+                let supportsPaging = tpl.contains("{page}") || tpl.contains("{offset}") || tpl.contains("page=")
+                if safePage > 1 && !supportsPaging {
+                    return CatalogPageResult(items: [], hasNextPage: false, nextPage: safePage, error: nil)
+                }
+                let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, query: genre?.name, page: safePage)
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
+                      let json = JSONValue.decodeFast(from: data) else {
+                    return CatalogPageResult(items: [], hasNextPage: false, nextPage: safePage, error: "Không thể tải trang \(safePage) từ nguồn \(source.name).")
+                }
+                let items = DynamicAPIMapper.mapResponse(
+                    json,
+                    config: cfg,
+                    isSearch: genre != nil && cfg.genreURL == nil,
+                    sourceIDPrefix: "\(upstream.id)-p\(safePage)",
+                    originURL: url
+                )
+                return CatalogPageResult(
+                    items: items,
+                    hasNextPage: supportsPaging && items.count >= 8,
+                    nextPage: safePage + 1,
+                    error: nil
+                )
+
+            default:
+                continue
+            }
+        }
+
+        // Local/static catalog fallback (filter by genre if provided)
+        if let genre {
+            let matching = source.catalog.filter { item in
+                item.genres.contains { GenreSlugHelper.matches($0, query: genre.name) }
+                    || item.tags.contains { GenreSlugHelper.matches($0, query: genre.name) }
+            }
+            return CatalogPageResult(items: matching, hasNextPage: false, nextPage: safePage, error: nil)
+        }
+        return CatalogPageResult(items: safePage == 1 ? source.catalog : [], hasNextPage: false, nextPage: safePage, error: nil)
+    }
+
+    /// Fetches available genres for a source (combining live upstream genre lists with locally cached catalog genres).
+    static func fetchGenres(for source: SourceManifest) async -> [SourceGenre] {
+        var collected: [SourceGenre] = []
+        var seenKeys = Set<String>()
+        func add(_ genre: SourceGenre) {
+            let key = GenreSlugHelper.canonicalKey(genre.name)
+            guard !key.isEmpty, seenKeys.insert(key).inserted else { return }
+            collected.append(genre)
+        }
+
+        for upstream in source.upstreams {
+            switch upstream.kind {
+            case .mangadex, .otruyen, .cuutruyen, .wpManga:
+                let live = await LiveMangaSourceEngine.fetchGenres(kind: upstream.kind, config: upstream.config)
+                for g in live { add(g) }
+            case .stremioAddon:
+                let live = StremioAddonEngine.genres(from: upstream.config)
+                for g in live { add(g) }
+            case .rest, .graphql:
+                let cfg = DynamicAPIConfig.parse(from: upstream.config)
+                if let genresTpl = cfg.genresURL, !genresTpl.isEmpty,
+                   let url = DynamicAPIMapper.expandURLTemplate(genresTpl) {
+                    let req = DynamicAPIMapper.buildRequest(url: url, config: cfg)
+                    if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                       (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
+                       let json = JSONValue.decodeFast(from: data) {
+                        let arr = json["data"]?["items"]?.array ?? json["data"]?.array ?? json["genres"]?.array ?? json.array ?? []
+                        for row in arr {
+                            let name = row["name"]?.string ?? row["title"]?.string ?? row.string ?? ""
+                            let slug = row["slug"]?.string ?? row["id"]?.stringified ?? GenreSlugHelper.slugify(name)
+                            if !name.isEmpty {
+                                add(SourceGenre(id: slug, name: name, slug: slug))
+                            }
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        // Always enrich with genres already present on the source's catalog items
+        for item in source.catalog {
+            for raw in item.genres {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { continue }
+                let slug = GenreSlugHelper.slugify(clean)
+                add(SourceGenre(id: slug, name: clean, slug: slug))
+            }
+        }
+
+        return collected.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    static func browseByGenre(source: SourceManifest, genreName: String, page: Int = 1) async -> CatalogPageResult {
+        let trimmed = genreName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: nil)
+        }
+        // Resolve source-specific genre ID/slug when available (e.g. MangaDex tag UUID or OTruyen slug)
+        let genres = await fetchGenres(for: source)
+        let matched = genres.first { GenreSlugHelper.matches($0.name, query: trimmed) || GenreSlugHelper.matches($0.slug, query: trimmed) }
+            ?? SourceGenre(id: GenreSlugHelper.slugify(trimmed), name: trimmed, slug: GenreSlugHelper.slugify(trimmed))
+        return await fetchCatalogPage(source: source, sort: .popular, page: page, genre: matched)
+    }
+
+    /// Resolves a real `https://` web URL for opening a source inside the in-app `WKWebView` (for Cloudflare bypass or direct browsing).
+    static func webURL(forSource source: SourceManifest) -> URL? {
+        for up in source.upstreams {
+            switch up.kind {
+            case .mangadex:
+                return URL(string: "https://mangadex.org")
+            case .otruyen:
+                return URL(string: "https://otruyen.cc")
+            case .cuutruyen:
+                let raw = up.config["baseURL"]?.string ?? "https://cuutruyen.net"
+                let clean = raw.replacingOccurrences(of: "/api/v2", with: "")
+                return URL(string: clean) ?? URL(string: "https://cuutruyen.net")
+            case .wpManga:
+                if let raw = up.config["baseURL"]?.string, let u = URL(string: raw) { return u }
+            case .stremioAddon:
+                if let raw = up.config["baseURL"]?.string, let u = URL(string: raw) { return u }
+            case .rest, .graphql:
+                let cfg = DynamicAPIConfig.parse(from: up.config)
+                if let explicit = cfg.webURL, let u = URL(string: explicit) { return u }
+                if let listStr = cfg.listURL, let u = URL(string: listStr),
+                   let scheme = u.scheme, let host = u.host {
+                    return URL(string: "\(scheme)://\(host)")
+                }
+            case .scraper:
+                if let raw = up.config["url"]?.string ?? up.config["listURL"]?.string, let u = URL(string: raw) { return u }
+            default:
+                if let raw = up.config["url"]?.string ?? up.config["baseURL"]?.string,
+                   let u = CloudDriveDetector.normalizedHTTPURL(from: raw),
+                   let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    return u
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Resolves a real `https://` web URL for opening a specific work (manga, movie, or novel) in the in-app `WKWebView`.
+    static func webURL(forWork work: CatalogWork, in source: SourceManifest?) -> URL? {
+        if let detail = work.detailURL {
+            if detail.hasPrefix("http://") || detail.hasPrefix("https://") {
+                return URL(string: detail)
+            }
+            if detail.hasPrefix("mangadex://manga/") {
+                let id = String(detail.dropFirst("mangadex://manga/".count)).split(separator: "?").first.map(String.init) ?? ""
+                if !id.isEmpty { return URL(string: "https://mangadex.org/title/\(id)") }
+            }
+            if detail.hasPrefix("otruyen://manga/") {
+                let slug = String(detail.dropFirst("otruyen://manga/".count))
+                if !slug.isEmpty { return URL(string: "https://otruyen.cc/truyen-tranh/\(slug)") }
+            }
+            if detail.hasPrefix("cuutruyen://manga/") {
+                let rest = String(detail.dropFirst("cuutruyen://manga/".count))
+                let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
+                let id = parts.last ?? ""
+                let base = (parts.count == 2 ? parts[0] : "https://cuutruyen.net").replacingOccurrences(of: "/api/v2", with: "")
+                if !id.isEmpty { return URL(string: "\(base)/mangas/\(id)") }
+            }
+            if detail.hasPrefix("wpmanga://manga|") {
+                let page = String(detail.dropFirst("wpmanga://manga|".count))
+                return URL(string: page)
+            }
+        }
+        if let stream = work.primaryItem.streamURL,
+           (stream.hasPrefix("http://") || stream.hasPrefix("https://")),
+           let u = URL(string: stream) {
+            return u
+        }
+        return source.flatMap { webURL(forSource: $0) }
+    }
+
+    /// Resolves a real `https://` web URL for opening a specific chapter/episode in the in-app `WKWebView`.
+    static func webURL(forChapter item: CatalogItem, in source: SourceManifest?) -> URL? {
+        if let detail = item.detailURL {
+            if detail.hasPrefix("http://") || detail.hasPrefix("https://") {
+                return URL(string: detail)
+            }
+            if detail.hasPrefix("mangadex://chapter/") {
+                let cid = String(detail.dropFirst("mangadex://chapter/".count))
+                if !cid.isEmpty { return URL(string: "https://mangadex.org/chapter/\(cid)") }
+            }
+            if detail.hasPrefix("wpmanga://chapter|") {
+                let page = String(detail.dropFirst("wpmanga://chapter|".count))
+                return URL(string: page)
+            }
+            if detail.hasPrefix("cuutruyen://chapter|") {
+                let rest = String(detail.dropFirst("cuutruyen://chapter|".count))
+                let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
+                if parts.count == 2 {
+                    let base = parts[0].replacingOccurrences(of: "/api/v2", with: "")
+                    return URL(string: "\(base)/chapters/\(parts[1])")
+                }
+            }
+        }
+        if let stream = item.streamURL,
+           (stream.hasPrefix("http://") || stream.hasPrefix("https://")),
+           let u = URL(string: stream) {
+            return u
+        }
+        return source.flatMap { webURL(forSource: $0) }
     }
 }
 
@@ -6378,34 +7112,348 @@ enum MihonRepoParser {
 
 // MARK: - Native Live Manga Source Engine (MangaDex v5, OTruyen VI, CuuTruyen VI, Universal WP-Manga/HTML)
 
+// MARK: - Tachimanga-Style Browse Models, Genre Matching & Fast TTL Caches
+
+enum SourceBrowseSort: String, CaseIterable, Sendable, Identifiable {
+    case popular
+    case latest
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .popular: return "Phổ biến"
+        case .latest: return "Mới nhất"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .popular: return "flame.fill"
+        case .latest: return "clock.arrow.trianglehead.counterclockwise.rotate.90"
+        }
+    }
+}
+
+struct SourceGenre: Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var slug: String
+}
+
+struct CatalogPageResult: Sendable {
+    var items: [CatalogItem]
+    var hasNextPage: Bool
+    var nextPage: Int
+    var error: String?
+}
+
+enum GenreSlugHelper {
+    private static let synonymGroups: [[String]] = [
+        ["action", "hanh dong", "hanh-dong"],
+        ["adventure", "phieu luu", "phieu-luu"],
+        ["romance", "tinh cam", "tinh-cam", "lang man", "ngon tinh"],
+        ["comedy", "hai huoc", "hai-huoc", "hai"],
+        ["drama", "chinh kich", "tam ly tinh cam"],
+        ["fantasy", "gia tuong", "gia-tuong", "huyen huyen", "ky ao"],
+        ["horror", "kinh di", "kinh-di"],
+        ["mystery", "trinh tham", "trinh-tham", "bi an"],
+        ["sci-fi", "sci fi", "science fiction", "khoa hoc vien tuong", "vien tuong", "khoa huyen"],
+        ["slice of life", "doi thuong", "doi-thuong"],
+        ["psychological", "tam ly", "tam-ly"],
+        ["school life", "hoc duong", "hoc-duong"],
+        ["sports", "the thao", "the-thao"],
+        ["historical", "lich su", "co trang", "co-trang"],
+        ["supernatural", "sieu nhien", "sieu-nhien"],
+        ["martial arts", "vo thuat", "vo-thuat", "kiem hiep"],
+        ["isekai", "xuyen khong", "xuyen-khong", "chuyen sinh"],
+        ["animation", "hoat hinh", "hoat-hinh", "anime"],
+        ["thriller", "giat gan", "giat-gan", "hinh su"],
+        ["crime", "toi pham", "hinh su"],
+        ["family", "gia dinh", "gia-dinh"],
+        ["documentary", "tai lieu", "tai-lieu"],
+        ["war", "chien tranh", "chien-tranh"],
+        ["music", "am nhac", "am-nhac"],
+        ["shounen", "shonen"],
+        ["shoujo", "shojo"],
+        ["seinen", "seinen"],
+        ["josei", "josei"],
+        ["manhwa", "manhwa"],
+        ["manhua", "manhua"],
+        ["webtoon", "webtoon"]
+    ]
+
+    static func fold(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "Đ", with: "D")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9\s-]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func slugify(_ raw: String) -> String {
+        fold(raw)
+            .replacingOccurrences(of: " ", with: "-")
+            .replacingOccurrences(of: #"-+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    }
+
+    static func canonicalKey(_ raw: String) -> String {
+        let folded = fold(raw).replacingOccurrences(of: "-", with: " ")
+        guard !folded.isEmpty else { return "" }
+        for group in synonymGroups {
+            if group.contains(where: { $0.replacingOccurrences(of: "-", with: " ") == folded }) {
+                return group[0]
+            }
+        }
+        return folded
+    }
+
+    static func matches(_ candidate: String, query: String) -> Bool {
+        let qFold = fold(query)
+        let cFold = fold(candidate)
+        guard !qFold.isEmpty, !cFold.isEmpty else { return false }
+        if cFold == qFold || cFold.contains(qFold) || qFold.contains(cFold) { return true }
+        return canonicalKey(candidate) == canonicalKey(query)
+    }
+}
+
+actor WorkDetailCache {
+    static let shared = WorkDetailCache()
+    private var entries: [String: (work: CatalogWork, expiresAt: Date)] = [:]
+    private let ttl: TimeInterval = 5 * 60
+
+    func get(_ key: String) -> CatalogWork? {
+        guard let hit = entries[key], hit.expiresAt > Date() else {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        return hit.work
+    }
+
+    func set(_ key: String, work: CatalogWork) {
+        if entries.count > 120 {
+            let now = Date()
+            entries = entries.filter { $0.value.expiresAt > now }
+        }
+        entries[key] = (work, Date().addingTimeInterval(ttl))
+    }
+
+    func clearAll() {
+        entries.removeAll()
+    }
+}
+
+actor MangaChapterPageCache {
+    static let shared = MangaChapterPageCache()
+    private var entries: [String: (pages: [String], expiresAt: Date)] = [:]
+    private let ttl: TimeInterval = 12 * 60
+
+    func get(_ key: String) -> [String]? {
+        guard let hit = entries[key], hit.expiresAt > Date() else {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        return hit.pages
+    }
+
+    func set(_ key: String, pages: [String]) {
+        guard !pages.isEmpty else { return }
+        if entries.count > 160 {
+            let now = Date()
+            entries = entries.filter { $0.value.expiresAt > now }
+        }
+        entries[key] = (pages, Date().addingTimeInterval(ttl))
+    }
+
+    func clearAll() {
+        entries.removeAll()
+    }
+}
+
+actor CuuTruyenMirrorCache {
+    static let shared = CuuTruyenMirrorCache()
+    private var cachedWinner: (base: String, expiresAt: Date)?
+
+    func winner(for candidates: [String]) -> String? {
+        guard let hit = cachedWinner, hit.expiresAt > Date(), candidates.contains(hit.base) else {
+            return nil
+        }
+        return hit.base
+    }
+
+    func recordWinner(_ base: String) {
+        cachedWinner = (base, Date().addingTimeInterval(30 * 60))
+    }
+
+    func invalidate(_ base: String) {
+        if cachedWinner?.base == base { cachedWinner = nil }
+    }
+}
+
+actor MangaDexTagCache {
+    static let shared = MangaDexTagCache()
+    private var cachedGenres: [SourceGenre] = []
+    private var expiresAt: Date = .distantPast
+
+    func genres() async -> [SourceGenre] {
+        if !cachedGenres.isEmpty && expiresAt > Date() {
+            return cachedGenres
+        }
+        guard let url = URL(string: "https://api.mangadex.org/manga/tag") else { return cachedGenres }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue("MeineiOS/5.4", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let json = JSONValue.decodeFast(from: data),
+              let rows = json["data"]?.array else {
+            return cachedGenres
+        }
+        var parsed: [SourceGenre] = []
+        for row in rows {
+            guard let id = row["id"]?.string, !id.isEmpty,
+                  let attrs = row["attributes"],
+                  let group = attrs["group"]?.string,
+                  group == "genre" || group == "theme" else { continue }
+            let nameObj = attrs["name"]?.object ?? [:]
+            let name = nameObj["vi"]?.string ?? nameObj["en"]?.string ?? nameObj.values.compactMap(\.string).first ?? ""
+            guard !name.isEmpty else { continue }
+            parsed.append(SourceGenre(id: id, name: name, slug: GenreSlugHelper.slugify(name)))
+        }
+        if !parsed.isEmpty {
+            cachedGenres = parsed.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            expiresAt = Date().addingTimeInterval(24 * 60 * 60)
+        }
+        return cachedGenres
+    }
+}
+
+actor OTruyenGenreCache {
+    static let shared = OTruyenGenreCache()
+    private var cachedGenres: [SourceGenre] = []
+    private var expiresAt: Date = .distantPast
+
+    func genres() async -> [SourceGenre] {
+        if !cachedGenres.isEmpty && expiresAt > Date() {
+            return cachedGenres
+        }
+        guard let url = URL(string: "https://otruyenapi.com/v1/api/the-loai") else { return cachedGenres }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let json = JSONValue.decodeFast(from: data),
+              let rows = json["data"]?["items"]?.array else {
+            return cachedGenres
+        }
+        let parsed: [SourceGenre] = rows.compactMap { row in
+            guard let name = row["name"]?.string, !name.isEmpty,
+                  let slug = row["slug"]?.string, !slug.isEmpty else { return nil }
+            return SourceGenre(id: slug, name: name, slug: slug)
+        }
+        if !parsed.isEmpty {
+            cachedGenres = parsed.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            expiresAt = Date().addingTimeInterval(24 * 60 * 60)
+        }
+        return cachedGenres
+    }
+}
+
 enum LiveMangaSourceEngine {
-    private static let browserUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    static let browserUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    private static let mangaDexUA = "MeineiOS/5.4"
 
     static func fetchCatalog(kind: UpstreamKind, upstreamID: String, config: JSONValue) async -> (items: [CatalogItem], error: String?) {
+        let res = await fetchCatalogPage(kind: kind, upstreamID: upstreamID, config: config, sort: .popular, page: 1, genre: nil)
+        return (res.items, res.error)
+    }
+
+    static func fetchCatalogPage(
+        kind: UpstreamKind,
+        upstreamID: String,
+        config: JSONValue,
+        sort: SourceBrowseSort,
+        page: Int,
+        genre: SourceGenre?
+    ) async -> CatalogPageResult {
         switch kind {
         case .mangadex:
-            return await fetchMangaDexList(upstreamID: upstreamID, lang: config["lang"]?.string ?? "vi", query: nil)
+            return await fetchMangaDexList(
+                upstreamID: upstreamID,
+                lang: config["lang"]?.string ?? "vi",
+                query: nil,
+                sort: sort,
+                page: page,
+                genreTagID: genre?.id
+            )
         case .otruyen:
-            return await fetchOTruyenList(upstreamID: upstreamID, query: nil)
+            return await fetchOTruyenList(
+                upstreamID: upstreamID,
+                query: nil,
+                sort: sort,
+                page: page,
+                genreSlug: genre?.slug
+            )
         case .cuutruyen:
-            return await fetchCuuTruyenList(upstreamID: upstreamID, config: config, query: nil)
+            return await fetchCuuTruyenList(
+                upstreamID: upstreamID,
+                config: config,
+                query: nil,
+                sort: sort,
+                page: page,
+                genre: genre
+            )
         case .wpManga:
-            return await fetchWPMangaList(upstreamID: upstreamID, config: config, query: nil)
+            return await fetchWPMangaList(
+                upstreamID: upstreamID,
+                config: config,
+                query: nil,
+                sort: sort,
+                page: page,
+                genre: genre
+            )
         default:
-            return ([], nil)
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: nil)
+        }
+    }
+
+    static func fetchGenres(kind: UpstreamKind, config: JSONValue) async -> [SourceGenre] {
+        switch kind {
+        case .mangadex:
+            return await MangaDexTagCache.shared.genres()
+        case .otruyen:
+            return await OTruyenGenreCache.shared.genres()
+        case .cuutruyen, .wpManga:
+            return [
+                "Action", "Adventure", "Comedy", "Drama", "Fantasy",
+                "Romance", "Horror", "Mystery", "Slice of Life",
+                "School Life", "Psychological", "Historical", "Isekai", "Manhwa", "Manhua"
+            ].map { SourceGenre(id: GenreSlugHelper.slugify($0), name: $0, slug: GenreSlugHelper.slugify($0)) }
+        default:
+            return []
         }
     }
 
     static func search(kind: UpstreamKind, upstreamID: String, config: JSONValue, query: String) async -> (items: [CatalogItem], error: String?) {
         switch kind {
         case .mangadex:
-            return await fetchMangaDexList(upstreamID: upstreamID, lang: config["lang"]?.string ?? "vi", query: query)
+            let res = await fetchMangaDexList(upstreamID: upstreamID, lang: config["lang"]?.string ?? "vi", query: query, sort: .popular, page: 1, genreTagID: nil)
+            return (res.items, res.error)
         case .otruyen:
-            return await fetchOTruyenList(upstreamID: upstreamID, query: query)
+            let res = await fetchOTruyenList(upstreamID: upstreamID, query: query, sort: .latest, page: 1, genreSlug: nil)
+            return (res.items, res.error)
         case .cuutruyen:
-            return await fetchCuuTruyenList(upstreamID: upstreamID, config: config, query: query)
+            let res = await fetchCuuTruyenList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: nil)
+            return (res.items, res.error)
         case .wpManga:
-            return await fetchWPMangaList(upstreamID: upstreamID, config: config, query: query)
+            let res = await fetchWPMangaList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: nil)
+            return (res.items, res.error)
         default:
             return ([], nil)
         }
@@ -6437,12 +7485,24 @@ enum LiveMangaSourceEngine {
         return nil
     }
 
-    // MARK: MangaDex v5 REST API
+    // MARK: MangaDex v5 REST API (Fast `.256.jpg` grid thumbnails, pagination, sort & tags)
 
-    private static func fetchMangaDexList(upstreamID: String, lang: String, query: String?) async -> (items: [CatalogItem], error: String?) {
+    private static func fetchMangaDexList(
+        upstreamID: String,
+        lang: String,
+        query: String?,
+        sort: SourceBrowseSort,
+        page: Int,
+        genreTagID: String?
+    ) async -> CatalogPageResult {
+        CloudHTTPAuthRegistry.shared.register(host: "uploads.mangadex.org", headers: ["User-Agent": mangaDexUA])
+
+        let limit = 24
+        let offset = max(0, (max(1, page) - 1) * limit)
         var comps = URLComponents(string: "https://api.mangadex.org/manga")
         var qItems: [URLQueryItem] = [
-            URLQueryItem(name: "limit", value: "24"),
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "offset", value: String(offset)),
             URLQueryItem(name: "includes[]", value: "cover_art"),
             URLQueryItem(name: "includes[]", value: "author"),
             URLQueryItem(name: "contentRating[]", value: "safe"),
@@ -6451,26 +7511,40 @@ enum LiveMangaSourceEngine {
         if !lang.isEmpty && lang != "all" {
             qItems.append(URLQueryItem(name: "availableTranslatedLanguage[]", value: lang))
         }
+        if let tagID = genreTagID, !tagID.isEmpty {
+            guard tagID.count >= 32 else {
+                return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: nil)
+            }
+            qItems.append(URLQueryItem(name: "includedTags[]", value: tagID))
+        }
         if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             qItems.append(URLQueryItem(name: "title", value: query))
             qItems.append(URLQueryItem(name: "order[relevance]", value: "desc"))
         } else {
-            qItems.append(URLQueryItem(name: "order[followedCount]", value: "desc"))
+            switch sort {
+            case .popular:
+                qItems.append(URLQueryItem(name: "order[followedCount]", value: "desc"))
+            case .latest:
+                qItems.append(URLQueryItem(name: "order[latestUploadedChapter]", value: "desc"))
+            }
         }
         comps?.queryItems = qItems
-        guard let url = comps?.url else { return ([], "URL MangaDex không hợp lệ.") }
+        guard let url = comps?.url else {
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "URL MangaDex không hợp lệ.")
+        }
 
         var req = URLRequest(url: url)
-        req.timeoutInterval = 15
-        req.setValue("MeineiOS/5.3", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 12
+        req.setValue(mangaDexUA, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let json = JSONValue.decodeFast(from: data),
               let rows = json["data"]?.array else {
-            return ([], "Không thể kết nối MangaDex API.")
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không thể kết nối MangaDex API.")
         }
 
+        let total = json["total"]?.int ?? (offset + rows.count)
         let items: [CatalogItem] = rows.compactMap { row in
             guard let id = row["id"]?.string, !id.isEmpty,
                   let attrs = row["attributes"] else { return nil }
@@ -6497,7 +7571,9 @@ enum LiveMangaSourceEngine {
                     authorName = an
                 }
             }
-            let coverURL = coverFile.map { "https://uploads.mangadex.org/covers/\(id)/\($0).512.jpg" }
+            // `.256.jpg` thumbnails are 4x smaller than `.512.jpg` and render instantaneously in grids!
+            let coverURL = coverFile.map { "https://uploads.mangadex.org/covers/\(id)/\($0).256.jpg" }
+            let backdropURL = coverFile.map { "https://uploads.mangadex.org/covers/\(id)/\($0).512.jpg" }
             let genres = (attrs["tags"]?.array ?? []).compactMap { $0["attributes"]?["name"]?["en"]?.string }
             let year = attrs["year"]?.int.map(String.init)
             let status = attrs["status"]?.string?.capitalized
@@ -6509,6 +7585,7 @@ enum LiveMangaSourceEngine {
                 kind: .manga,
                 symbol: MediaKind.manga.symbol,
                 coverURL: coverURL,
+                backdropURL: backdropURL,
                 synopsis: synopsis,
                 year: year,
                 status: status,
@@ -6521,14 +7598,20 @@ enum LiveMangaSourceEngine {
                 detailURL: "mangadex://manga/\(id)?lang=\(lang)"
             )
         }
-        return (items, items.isEmpty ? "Không tìm thấy truyện trên MangaDex." : nil)
+        let hasNext = (offset + rows.count) < total && !rows.isEmpty
+        return CatalogPageResult(
+            items: items,
+            hasNextPage: hasNext,
+            nextPage: page + 1,
+            error: items.isEmpty ? "Không tìm thấy truyện trên MangaDex." : nil
+        )
     }
 
     private static func fetchMangaDexDetail(work: CatalogWork, mangaID: String, lang: String) async -> CatalogWork? {
         guard !mangaID.isEmpty else { return nil }
         var comps = URLComponents(string: "https://api.mangadex.org/manga/\(mangaID)/feed")
         var qItems: [URLQueryItem] = [
-            URLQueryItem(name: "limit", value: "250"),
+            URLQueryItem(name: "limit", value: "500"),
             URLQueryItem(name: "order[volume]", value: "asc"),
             URLQueryItem(name: "order[chapter]", value: "asc"),
             URLQueryItem(name: "contentRating[]", value: "safe"),
@@ -6541,8 +7624,8 @@ enum LiveMangaSourceEngine {
         guard let url = comps?.url else { return nil }
 
         var req = URLRequest(url: url)
-        req.timeoutInterval = 15
-        req.setValue("MeineiOS/5.3", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 12
+        req.setValue(mangaDexUA, forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let json = JSONValue.decodeFast(from: data),
@@ -6553,7 +7636,6 @@ enum LiveMangaSourceEngine {
         var seenChapterNums = Set<String>()
         for (idx, row) in rows.enumerated() {
             guard let cid = row["id"]?.string, let attrs = row["attributes"] else { continue }
-            // Skip external-only chapters (no pages on MangaDex at-home)
             if let ext = attrs["externalUrl"]?.string, !ext.isEmpty { continue }
             let chStr = attrs["chapter"]?.string ?? "\(idx + 1)"
             let dedupKey = "\(chStr)|\(attrs["translatedLanguage"]?.string ?? lang)"
@@ -6587,23 +7669,36 @@ enum LiveMangaSourceEngine {
 
     // MARK: OTruyen Vietnamese Manga REST API (`https://otruyenapi.com/v1/api`)
 
-    private static func fetchOTruyenList(upstreamID: String, query: String?) async -> (items: [CatalogItem], error: String?) {
+    private static func fetchOTruyenList(
+        upstreamID: String,
+        query: String?,
+        sort: SourceBrowseSort,
+        page: Int,
+        genreSlug: String?
+    ) async -> CatalogPageResult {
+        let safePage = max(1, page)
         let endpoint: String
         if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-            endpoint = "https://otruyenapi.com/v1/api/tim-kiem?keyword=\(encoded)"
+            endpoint = "https://otruyenapi.com/v1/api/tim-kiem?keyword=\(encoded)&page=\(safePage)"
+        } else if let genreSlug, !genreSlug.isEmpty,
+                  let encoded = genreSlug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
+            endpoint = "https://otruyenapi.com/v1/api/the-loai/\(encoded)?page=\(safePage)"
         } else {
-            endpoint = "https://otruyenapi.com/v1/api/danh-sach/truyen-moi?page=1"
+            let listSlug = sort == .popular ? "dang-phat-hanh" : "truyen-moi"
+            endpoint = "https://otruyenapi.com/v1/api/danh-sach/\(listSlug)?page=\(safePage)"
         }
-        guard let url = URL(string: endpoint) else { return ([], "URL OTruyen không hợp lệ.") }
+        guard let url = URL(string: endpoint) else {
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: safePage, error: "URL OTruyen không hợp lệ.")
+        }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 15
+        req.timeoutInterval = 12
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let json = JSONValue.decodeFast(from: data),
               let rows = json["data"]?["items"]?.array else {
-            return ([], "Không thể kết nối OTruyen API.")
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: safePage, error: "Không thể kết nối OTruyen API.")
         }
 
         let cdnBase = json["data"]?["APP_DOMAIN_CDN_IMAGE"]?.string ?? "https://img.otruyenapi.com"
@@ -6635,13 +7730,21 @@ enum LiveMangaSourceEngine {
                 detailURL: "otruyen://manga/\(slug)"
             )
         }
-        return (items, items.isEmpty ? "Không tìm thấy truyện trên OTruyen." : nil)
+        let totalItems = json["data"]?["params"]?["pagination"]?["totalItems"]?.int ?? 0
+        let perPage = max(1, json["data"]?["params"]?["pagination"]?["totalItemsPerPage"]?.int ?? 24)
+        let hasNext = totalItems > 0 ? (safePage * perPage < totalItems) : (items.count >= 20)
+        return CatalogPageResult(
+            items: items,
+            hasNextPage: hasNext,
+            nextPage: safePage + 1,
+            error: items.isEmpty ? "Không tìm thấy truyện trên OTruyen." : nil
+        )
     }
 
     private static func fetchOTruyenDetail(work: CatalogWork, slug: String) async -> CatalogWork? {
         guard !slug.isEmpty, let url = URL(string: "https://otruyenapi.com/v1/api/truyen-tranh/\(slug)") else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 15
+        req.timeoutInterval = 12
         req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
@@ -6694,7 +7797,7 @@ enum LiveMangaSourceEngine {
         return updated
     }
 
-    // MARK: CuuTruyen Vietnamese Manga REST API (`cuutruyen.net` / `cuutruyen.moe`)
+    // MARK: CuuTruyen Vietnamese Manga REST API (Concurrent 6s Mirror Race + Cached Winner)
 
     private static func cuuTruyenBaseCandidates(from config: JSONValue) -> [String] {
         var bases: [String] = []
@@ -6713,63 +7816,141 @@ enum LiveMangaSourceEngine {
         return bases
     }
 
-    private static func fetchCuuTruyenList(upstreamID: String, config: JSONValue, query: String?) async -> (items: [CatalogItem], error: String?) {
-        let bases = cuuTruyenBaseCandidates(from: config)
-        for base in bases {
-            let endpoint: String
-            if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                endpoint = "\(base)/mangas/search?q=\(enc)&page=1&per_page=24"
-            } else {
-                endpoint = "\(base)/mangas/recently_updated?page=1&per_page=24"
-            }
-            guard let url = URL(string: endpoint) else { continue }
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 12
-            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                  let json = JSONValue.decodeFast(from: data),
-                  let rows = json["data"]?.array else { continue }
-
-            let items: [CatalogItem] = rows.compactMap { row in
-                guard let id = row["id"]?.stringified, let name = row["name"]?.string, !name.isEmpty else { return nil }
-                let cover = row["cover_url"]?.string ?? row["cover_mobile_url"]?.string
-                let author = row["author_name"]?.string
-                let chNum = row["newest_chapter_number"]?.stringified
-                return CatalogItem(
-                    id: "\(upstreamID)-ct-\(id)",
-                    title: name,
-                    subtitle: author ?? "Cứu Truyện",
-                    kind: .manga,
-                    symbol: MediaKind.manga.symbol,
-                    coverURL: cover,
-                    author: author,
-                    badge: chNum.map { "Ch.\($0)" } ?? "CT",
-                    tags: ["Manga", "Cứu Truyện", "VI"],
-                    seriesID: "ct-\(id)",
-                    seriesTitle: name,
-                    detailURL: "cuutruyen://manga/\(base)|\(id)"
-                )
-            }
-            if !items.isEmpty { return (items, nil) }
+    private static func fetchCuuTruyenSingleBase(
+        base: String,
+        upstreamID: String,
+        query: String?,
+        sort: SourceBrowseSort,
+        page: Int,
+        genre: SourceGenre?
+    ) async -> CatalogPageResult? {
+        let safePage = max(1, page)
+        let endpoint: String
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            endpoint = "\(base)/mangas/search?q=\(enc)&page=\(safePage)&per_page=24"
+        } else if let genre, !genre.slug.isEmpty,
+                  let enc = genre.slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
+            endpoint = "\(base)/tags/\(enc)?page=\(safePage)&per_page=24"
+        } else if sort == .popular {
+            endpoint = "\(base)/mangas/top?duration=week&page=\(safePage)&per_page=24"
+        } else {
+            endpoint = "\(base)/mangas/recently_updated?page=\(safePage)&per_page=24"
         }
-        return ([], "Không thể kết nối Cứu Truyện API.")
+        guard let url = URL(string: endpoint) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 6
+        req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let json = JSONValue.decodeFast(from: data) else { return nil }
+        let rows = json["data"]?["mangas"]?.array ?? json["data"]?.array ?? []
+        guard !rows.isEmpty else { return nil }
+
+        let items: [CatalogItem] = rows.compactMap { row in
+            guard let id = row["id"]?.stringified, let name = row["name"]?.string, !name.isEmpty else { return nil }
+            let cover = row["cover_mobile_url"]?.string ?? row["cover_url"]?.string
+            let author = row["author_name"]?.string
+            let chNum = row["newest_chapter_number"]?.stringified
+            return CatalogItem(
+                id: "\(upstreamID)-ct-\(id)",
+                title: name,
+                subtitle: author ?? "Cứu Truyện",
+                kind: .manga,
+                symbol: MediaKind.manga.symbol,
+                coverURL: cover,
+                author: author,
+                badge: chNum.map { "Ch.\($0)" } ?? "CT",
+                tags: ["Manga", "Cứu Truyện", "VI"],
+                seriesID: "ct-\(id)",
+                seriesTitle: name,
+                detailURL: "cuutruyen://manga/\(base)|\(id)"
+            )
+        }
+        guard !items.isEmpty else { return nil }
+        return CatalogPageResult(items: items, hasNextPage: items.count >= 18, nextPage: safePage + 1, error: nil)
+    }
+
+    private static func fetchCuuTruyenList(
+        upstreamID: String,
+        config: JSONValue,
+        query: String?,
+        sort: SourceBrowseSort,
+        page: Int,
+        genre: SourceGenre?
+    ) async -> CatalogPageResult {
+        let bases = cuuTruyenBaseCandidates(from: config)
+        // 1) Try cached fast mirror first
+        if let winner = await CuuTruyenMirrorCache.shared.winner(for: bases) {
+            if let hit = await fetchCuuTruyenSingleBase(base: winner, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre) {
+                return hit
+            }
+            await CuuTruyenMirrorCache.shared.invalidate(winner)
+        }
+        // 2) Race all mirrors concurrently (max 6s instead of serial 12–24s stalls!)
+        let raced: (base: String, result: CatalogPageResult)? = await withTaskGroup(of: (String, CatalogPageResult?).self) { group in
+            for base in bases {
+                group.addTask {
+                    let res = await fetchCuuTruyenSingleBase(base: base, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre)
+                    return (base, res)
+                }
+            }
+            for await (base, res) in group {
+                if let res, !res.items.isEmpty {
+                    group.cancelAll()
+                    return (base, res)
+                }
+            }
+            return nil
+        }
+        if let raced {
+            await CuuTruyenMirrorCache.shared.recordWinner(raced.base)
+            return raced.result
+        }
+        return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không thể kết nối Cứu Truyện API.")
     }
 
     private static func fetchCuuTruyenDetail(work: CatalogWork, baseAPI: String, mangaID: String) async -> CatalogWork? {
         guard !mangaID.isEmpty,
               let chURL = URL(string: "\(baseAPI)/mangas/\(mangaID)/chapters") else { return nil }
-        var req = URLRequest(url: chURL)
-        req.timeoutInterval = 15
-        req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        let infoURL = URL(string: "\(baseAPI)/mangas/\(mangaID)")
+
+        async let chaptersData: (Data, URLResponse)? = {
+            var req = URLRequest(url: chURL)
+            req.timeoutInterval = 12
+            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+            return try? await MeineNetwork.apiSession.data(for: req)
+        }()
+        async let infoData: (Data, URLResponse)? = {
+            guard let infoURL else { return nil }
+            var req = URLRequest(url: infoURL)
+            req.timeoutInterval = 8
+            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+            return try? await MeineNetwork.apiSession.data(for: req)
+        }()
+
+        guard let (data, resp) = await chaptersData,
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let json = JSONValue.decodeFast(from: data),
               let rows = json["data"]?.array else { return nil }
 
         var updated = work
+        if let (iData, iResp) = await infoData,
+           (200..<300).contains((iResp as? HTTPURLResponse)?.statusCode ?? 0),
+           let iJSON = JSONValue.decodeFast(from: iData),
+           let mangaNode = iJSON["data"] {
+            if let desc = mangaNode["full_description"]?.string ?? mangaNode["description"]?.string, !desc.isEmpty {
+                updated.synopsis = desc.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let author = mangaNode["author"]?["name"]?.string, !author.isEmpty {
+                updated.author = author
+            }
+            let tags = (mangaNode["tags"]?.array ?? []).compactMap { $0["name"]?.string }
+            if !tags.isEmpty { updated.genres = tags }
+        }
+
         let ordered = rows.reversed()
         let chapters: [CatalogItem] = ordered.enumerated().compactMap { idx, row in
             guard let cid = row["id"]?.stringified else { return nil }
@@ -6796,13 +7977,34 @@ enum LiveMangaSourceEngine {
         return updated
     }
 
-    // MARK: Universal WP-Manga / Madara / NetTruyen / HTML Manga Engine
+    // MARK: Universal WP-Manga / Madara / NetTruyen / HTML Manga Engine (Fast Linear Parse + Pagination)
 
-    private static func fetchWPMangaList(upstreamID: String, config: JSONValue, query: String?) async -> (items: [CatalogItem], error: String?) {
+    private static let fastAnchorRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?is)<a\b([^>]*)>(.*?)</a>"#
+    )
+    private static let hrefAttrRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?is)\bhref=["']([^"']+)["']"#
+    )
+    private static let imgSrcAttrRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?is)<img\b[^>]*?(?:data-src|data-original|data-lazy-src|data-cdn|src)=["']([^"']+)["']"#
+    )
+    private static let titleAttrRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?is)\b(?:title|alt)=["']([^"']{2,160})["']"#
+    )
+
+    private static func fetchWPMangaList(
+        upstreamID: String,
+        config: JSONValue,
+        query: String?,
+        sort: SourceBrowseSort,
+        page: Int,
+        genre: SourceGenre?
+    ) async -> CatalogPageResult {
         guard let rawBase = config["baseURL"]?.string?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
               let originURL = URL(string: rawBase) else {
-            return ([], "Thiếu baseURL nguồn truyện.")
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Thiếu baseURL nguồn truyện.")
         }
+        let safePage = max(1, page)
         let sourceName = config["sourceName"]?.string ?? originURL.host ?? "Keiyoushi Manga"
         if let host = originURL.host {
             CloudHTTPAuthRegistry.shared.register(host: host, headers: ["Referer": "\(rawBase)/", "User-Agent": browserUA])
@@ -6812,42 +8014,65 @@ enum LiveMangaSourceEngine {
         if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
             candidateURLs = [
-                URL(string: "\(rawBase)/?s=\(enc)&post_type=wp-manga"),
-                URL(string: "\(rawBase)/tim-truyen?keyword=\(enc)"),
+                URL(string: "\(rawBase)/?s=\(enc)&post_type=wp-manga&paged=\(safePage)"),
+                URL(string: "\(rawBase)/tim-truyen?keyword=\(enc)&page=\(safePage)"),
                 URL(string: "\(rawBase)/?s=\(enc)")
             ].compactMap { $0 }
-        } else {
+        } else if let genre, !genre.slug.isEmpty {
+            let slug = genre.slug
             candidateURLs = [
-                originURL,
-                URL(string: "\(rawBase)/manga/"),
-                URL(string: "\(rawBase)/truyen-tranh/")
+                URL(string: "\(rawBase)/manga-genre/\(slug)/page/\(safePage)/"),
+                URL(string: "\(rawBase)/the-loai/\(slug)?page=\(safePage)"),
+                URL(string: "\(rawBase)/genre/\(slug)/page/\(safePage)/")
             ].compactMap { $0 }
+        } else {
+            let order = sort == .popular ? "views" : "latest"
+            if safePage == 1 {
+                candidateURLs = [
+                    URL(string: "\(rawBase)/manga/?m_orderby=\(order)"),
+                    originURL,
+                    URL(string: "\(rawBase)/truyen-tranh/")
+                ].compactMap { $0 }
+            } else {
+                candidateURLs = [
+                    URL(string: "\(rawBase)/manga/page/\(safePage)/?m_orderby=\(order)"),
+                    URL(string: "\(rawBase)/page/\(safePage)/"),
+                    URL(string: "\(rawBase)/truyen-tranh?page=\(safePage)")
+                ].compactMap { $0 }
+            }
         }
-
-        // Match anchor tags wrapping an image or title pointing to a manga page
-        let cardRegex = try? NSRegularExpression(
-            pattern: #"(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>(?:(?!</a>).)*?<img\b[^>]*?(?:data-src|data-original|data-lazy-src|src)=["']([^"']+)["'][^>]*>(?:(?!</a>).)*?</a>"#
-        )
-        let titleAttrRegex = try? NSRegularExpression(pattern: #"(?is)\b(?:title|alt)=["']([^"']{2,160})["']"#)
 
         for targetURL in candidateURLs {
             var req = URLRequest(url: targetURL)
-            req.timeoutInterval = 15
+            req.timeoutInterval = 10
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
             req.setValue("\(rawBase)/", forHTTPHeaderField: "Referer")
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
             guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                   let html = String(data: data, encoding: .utf8),
-                  let cardRegex else { continue }
+                  let fastAnchorRegex else { continue }
 
             let ns = html as NSString
             var items: [CatalogItem] = []
             var seenURLs = Set<String>()
 
-            for m in cardRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 3 {
-                let rawHref = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: m.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
-                let rawImg = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: m.range(at: 2))).trimmingCharacters(in: .whitespacesAndNewlines)
-                let fullAnchor = ns.substring(with: m.range)
+            for m in fastAnchorRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 3 {
+                let attrs = ns.substring(with: m.range(at: 1))
+                let inner = ns.substring(with: m.range(at: 2))
+                guard inner.contains("<img") || inner.contains("<IMG") else { continue }
+
+                let attrsNS = attrs as NSString
+                guard let hrefAttrRegex,
+                      let hm = hrefAttrRegex.firstMatch(in: attrs, range: NSRange(location: 0, length: attrsNS.length)),
+                      hm.numberOfRanges >= 2 else { continue }
+                let rawHref = MediaFolderGrouper.decodeHTMLEntities(attrsNS.substring(with: hm.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
+
+                let innerNS = inner as NSString
+                guard let imgSrcAttrRegex,
+                      let im = imgSrcAttrRegex.firstMatch(in: inner, range: NSRange(location: 0, length: innerNS.length)),
+                      im.numberOfRanges >= 2 else { continue }
+                let rawImg = MediaFolderGrouper.decodeHTMLEntities(innerNS.substring(with: im.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
 
                 guard let absLink = URL(string: rawHref, relativeTo: targetURL)?.absoluteURL else { continue }
                 let linkStr = absLink.absoluteString
@@ -6863,15 +8088,17 @@ enum LiveMangaSourceEngine {
                     continue
                 }
 
+                let fullAnchor = attrs + " " + inner
+                let fullNS = fullAnchor as NSString
                 var title = ""
                 if let titleAttrRegex,
-                   let tm = titleAttrRegex.firstMatch(in: fullAnchor, range: NSRange(location: 0, length: (fullAnchor as NSString).length)),
+                   let tm = titleAttrRegex.firstMatch(in: fullAnchor, range: NSRange(location: 0, length: fullNS.length)),
                    tm.numberOfRanges >= 2 {
-                    title = MediaFolderGrouper.decodeHTMLEntities((fullAnchor as NSString).substring(with: tm.range(at: 1)))
+                    title = MediaFolderGrouper.decodeHTMLEntities(fullNS.substring(with: tm.range(at: 1)))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                 }
                 if title.isEmpty {
-                    let stripped = fullAnchor.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+                    let stripped = inner.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     title = MediaFolderGrouper.decodeHTMLEntities(stripped)
                 }
@@ -6893,39 +8120,20 @@ enum LiveMangaSourceEngine {
                 ))
                 if items.count >= 40 { break }
             }
-            if !items.isEmpty { return (items, nil) }
-        }
-        return ([], "Trang \(sourceName) chặn truy cập trực tiếp (Cloudflare) hoặc cấu trúc HTML chưa được hỗ trợ.")
-    }
-
-    private static func fetchWPMangaDetail(work: CatalogWork, pageURLString: String) async -> CatalogWork? {
-        guard let url = URL(string: pageURLString) else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 15
-        req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-        if let scheme = url.scheme, let host = url.host {
-            req.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
-        }
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-              var html = String(data: data, encoding: .utf8) else { return nil }
-
-        // Madara WP-Manga AJAX chapters endpoint fallback
-        let ajaxURLStr = pageURLString.hasSuffix("/") ? "\(pageURLString)ajax/chapters/" : "\(pageURLString)/ajax/chapters/"
-        if let ajaxURL = URL(string: ajaxURLStr) {
-            var ajaxReq = URLRequest(url: ajaxURL)
-            ajaxReq.httpMethod = "POST"
-            ajaxReq.timeoutInterval = 10
-            ajaxReq.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-            ajaxReq.setValue(pageURLString, forHTTPHeaderField: "Referer")
-            if let (aData, aResp) = try? await MeineNetwork.apiSession.data(for: ajaxReq),
-               (200..<300).contains((aResp as? HTTPURLResponse)?.statusCode ?? 0),
-               let ajaxHTML = String(data: aData, encoding: .utf8), ajaxHTML.contains("<a") {
-                html = ajaxHTML + "\n" + html
+            if !items.isEmpty {
+                return CatalogPageResult(items: items, hasNextPage: items.count >= 12, nextPage: safePage + 1, error: nil)
             }
         }
+        return CatalogPageResult(
+            items: [],
+            hasNextPage: false,
+            nextPage: safePage,
+            error: "Trang \(sourceName) chặn truy cập trực tiếp (Cloudflare). Hãy mở WebView để xác thực rồi tải lại."
+        )
+    }
 
-        guard let linkRegex = try? NSRegularExpression(pattern: #"(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"#) else { return nil }
+    private static func parseWPMangaChapters(from html: String, baseURL: URL, work: CatalogWork) -> [CatalogItem] {
+        guard let linkRegex = try? NSRegularExpression(pattern: #"(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"#) else { return [] }
         let ns = html as NSString
         var chapters: [CatalogItem] = []
         var seen = Set<String>()
@@ -6940,7 +8148,7 @@ enum LiveMangaSourceEngine {
             let looksLikeChapter = lowerHref.contains("chapter") || lowerHref.contains("chap-") || lowerHref.contains("chuong-")
                 || lowerText.contains("chapter") || lowerText.contains("chap ") || lowerText.contains("chương ")
             guard looksLikeChapter, !rawText.isEmpty, rawText.count <= 80,
-                  let absURL = URL(string: rawHref, relativeTo: url)?.absoluteURL,
+                  let absURL = URL(string: rawHref, relativeTo: baseURL)?.absoluteURL,
                   seen.insert(absURL.absoluteString).inserted else { continue }
 
             let parsed = LocalFolderScanner.parseFilename(rawText)
@@ -6948,7 +8156,7 @@ enum LiveMangaSourceEngine {
             chapters.append(CatalogItem(
                 id: "wp-ch-\(chHash)",
                 title: rawText,
-                subtitle: url.host ?? "Manga Web",
+                subtitle: baseURL.host ?? "Manga Web",
                 kind: .manga,
                 symbol: MediaKind.manga.symbol,
                 coverURL: work.coverURL,
@@ -6960,10 +8168,58 @@ enum LiveMangaSourceEngine {
                 detailURL: "wpmanga://chapter|\(absURL.absoluteString)"
             ))
         }
-
-        guard !chapters.isEmpty else { return nil }
         chapters.sort { ($0.episode ?? Int.max) < ($1.episode ?? Int.max) }
+        return chapters
+    }
+
+    private static func fetchWPMangaDetail(work: CatalogWork, pageURLString: String) async -> CatalogWork? {
+        guard let url = URL(string: pageURLString) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+        if let scheme = url.scheme, let host = url.host {
+            req.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
+        }
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let html = String(data: data, encoding: .utf8) else { return nil }
+
+        // Parse chapters directly from HTML FIRST — skip slow `ajax/chapters/` POST when HTML already has chapters!
+        var chapters = parseWPMangaChapters(from: html, baseURL: url, work: work)
+        if chapters.count < 2 {
+            let ajaxURLStr = pageURLString.hasSuffix("/") ? "\(pageURLString)ajax/chapters/" : "\(pageURLString)/ajax/chapters/"
+            if let ajaxURL = URL(string: ajaxURLStr) {
+                var ajaxReq = URLRequest(url: ajaxURL)
+                ajaxReq.httpMethod = "POST"
+                ajaxReq.timeoutInterval = 8
+                ajaxReq.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+                ajaxReq.setValue(pageURLString, forHTTPHeaderField: "Referer")
+                CloudHTTPAuthRegistry.shared.apply(to: &ajaxReq)
+                if let (aData, aResp) = try? await MeineNetwork.apiSession.data(for: ajaxReq),
+                   (200..<300).contains((aResp as? HTTPURLResponse)?.statusCode ?? 0),
+                   let ajaxHTML = String(data: aData, encoding: .utf8), ajaxHTML.contains("<a") {
+                    let ajaxChapters = parseWPMangaChapters(from: ajaxHTML, baseURL: url, work: work)
+                    if ajaxChapters.count > chapters.count {
+                        chapters = ajaxChapters
+                    }
+                }
+            }
+        }
+
         var updated = work
+        // Extract genres from genre anchor tags when present
+        if let genreRegex = try? NSRegularExpression(pattern: #"(?is)<a\b[^>]*href=["'][^"']*(?:manga-genre|the-loai|genre)/[^"']*["'][^>]*>([^<]{2,40})</a>"#) {
+            let ns = html as NSString
+            var foundGenres: [String] = []
+            for m in genreRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 2 {
+                let g = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: m.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !g.isEmpty && !foundGenres.contains(g) { foundGenres.append(g) }
+                if foundGenres.count >= 8 { break }
+            }
+            if !foundGenres.isEmpty { updated.genres = foundGenres }
+        }
+        guard !chapters.isEmpty else { return nil }
         updated.episodes = chapters
         return updated
     }
@@ -6971,27 +8227,43 @@ enum LiveMangaSourceEngine {
 
 /// On-demand chapter page resolver invoked by `MangaReaderView` when opening a lazy-loaded chapter from MangaDex, OTruyen, CuuTruyen, or Keiyoushi WP-Manga.
 enum MangaChapterPageResolver {
-    private static let browserUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    private static let browserUA = LiveMangaSourceEngine.browserUA
+    private static let mangaDexUA = "MeineiOS/5.4"
 
     static func resolvePages(for item: CatalogItem) async -> [String] {
         if !item.pageURLs.isEmpty { return item.pageURLs }
         guard let detail = item.detailURL else { return [] }
+        if let cached = await MangaChapterPageCache.shared.get(detail) {
+            return cached
+        }
+        let resolved = await resolvePagesUncached(detail: detail)
+        if !resolved.isEmpty {
+            await MangaChapterPageCache.shared.set(detail, pages: resolved)
+        }
+        return resolved
+    }
 
-        // 1) MangaDex at-home server (`mangadex://chapter/<id>`)
+    private static func resolvePagesUncached(detail: String) async -> [String] {
+        // 1) MangaDex at-home server (`mangadex://chapter/<id>`) with `?forcePort443=true` and empty-dataSaver fix
         if detail.hasPrefix("mangadex://chapter/") {
             let cid = String(detail.dropFirst("mangadex://chapter/".count))
-            guard let url = URL(string: "https://api.mangadex.org/at-home/server/\(cid)") else { return [] }
+            guard let url = URL(string: "https://api.mangadex.org/at-home/server/\(cid)?forcePort443=true") else { return [] }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 15
-            req.setValue("MeineiOS/5.3", forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 12
+            req.setValue(mangaDexUA, forHTTPHeaderField: "User-Agent")
             guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                   let json = JSONValue.decodeFast(from: data),
                   let baseURL = json["baseUrl"]?.string,
                   let hash = json["chapter"]?["hash"]?.string else { return [] }
-            let files = json["chapter"]?["dataSaver"]?.array?.compactMap(\.string)
-                ?? json["chapter"]?["data"]?.array?.compactMap(\.string) ?? []
-            let mode = (json["chapter"]?["dataSaver"]?.array?.isEmpty == false) ? "data-saver" : "data"
+            if let cdnHost = URL(string: baseURL)?.host {
+                CloudHTTPAuthRegistry.shared.register(host: cdnHost, headers: ["User-Agent": mangaDexUA])
+            }
+            let saverFiles = json["chapter"]?["dataSaver"]?.array?.compactMap(\.string).filter { !$0.isEmpty } ?? []
+            let fullFiles = json["chapter"]?["data"]?.array?.compactMap(\.string).filter { !$0.isEmpty } ?? []
+            let useSaver = !saverFiles.isEmpty
+            let files = useSaver ? saverFiles : fullFiles
+            let mode = useSaver ? "data-saver" : "data"
             return files.map { "\(baseURL)/\(mode)/\(hash)/\($0)" }
         }
 
@@ -7000,7 +8272,7 @@ enum MangaChapterPageResolver {
             let apiURLStr = String(detail.dropFirst("otruyen://chapter|".count))
             guard let url = URL(string: apiURLStr) else { return [] }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 15
+            req.timeoutInterval = 12
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
             guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
@@ -7021,7 +8293,7 @@ enum MangaChapterPageResolver {
             let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
             guard parts.count == 2, let url = URL(string: "\(parts[0])/chapters/\(parts[1])") else { return [] }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 15
+            req.timeoutInterval = 12
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
             guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
@@ -7039,9 +8311,10 @@ enum MangaChapterPageResolver {
                 CloudHTTPAuthRegistry.shared.register(host: host, headers: ["Referer": referer, "User-Agent": browserUA])
             }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 15
+            req.timeoutInterval = 12
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
             req.setValue(referer, forHTTPHeaderField: "Referer")
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
             guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                   let html = String(data: data, encoding: .utf8),
@@ -7089,6 +8362,34 @@ enum StremioAddonEngine {
         let addonID = json["id"]?.string ?? StableHash.sha256Hex(of: baseStr).prefix(10).description
         let desc = json["description"]?.string ?? "Stremio Addon"
 
+        // Extract all declared genres across catalogs' `extra` definitions (or top-level `genres`)
+        var declaredGenres: [String] = []
+        for cat in catalogs {
+            for g in cat["genres"]?.array?.compactMap(\.string) ?? [] where !declaredGenres.contains(g) {
+                declaredGenres.append(g)
+            }
+            for ex in cat["extra"]?.array ?? [] where ex["name"]?.string == "genre" {
+                for opt in ex["options"]?.array?.compactMap(\.string) ?? [] where !declaredGenres.contains(opt) {
+                    declaredGenres.append(opt)
+                }
+            }
+        }
+        let latestCatID = catalogs.first(where: {
+            let id = ($0["id"]?.string ?? "").lowercased()
+            let nm = ($0["name"]?.string ?? "").lowercased()
+            return id.contains("new") || id.contains("latest") || id.contains("recent") || nm.contains("new")
+        })?["id"]?.string ?? catID
+
+        var cfgDict: [String: JSONValue] = [
+            "baseURL": .string(baseStr),
+            "catalogType": .string(catType),
+            "catalogID": .string(catID),
+            "latestCatalogID": .string(latestCatID)
+        ]
+        if !declaredGenres.isEmpty {
+            cfgDict["genres"] = .array(declaredGenres.map { .string($0) })
+        }
+
         return SourceManifest(
             id: SourceID(rawValue: "stremio.\(addonID.replacingOccurrences(of: " ", with: "-").lowercased())"),
             name: name,
@@ -7108,11 +8409,7 @@ enum StremioAddonEngine {
                 UpstreamDescriptor(
                     id: "stremio-main",
                     kind: .stremioAddon,
-                    config: .object([
-                        "baseURL": .string(baseStr),
-                        "catalogType": .string(catType),
-                        "catalogID": .string(catID)
-                    ])
+                    config: .object(cfgDict)
                 )
             ],
             mirrors: [],
@@ -7121,12 +8418,57 @@ enum StremioAddonEngine {
         )
     }
 
+    static func genres(from config: JSONValue) -> [SourceGenre] {
+        let declared = config["genres"]?.array?.compactMap(\.string) ?? []
+        let list = declared.isEmpty
+            ? ["Action", "Adventure", "Animation", "Comedy", "Crime", "Drama", "Fantasy", "Horror", "Mystery", "Romance", "Sci-Fi", "Thriller"]
+            : declared
+        return list.map { SourceGenre(id: $0, name: $0, slug: GenreSlugHelper.slugify($0)) }
+    }
+
     static func fetchCatalog(upstreamID: String, config: JSONValue) async -> (items: [CatalogItem], error: String?) {
-        guard let base = config["baseURL"]?.string else { return ([], "Thiếu baseURL Stremio Addon.") }
+        let res = await fetchCatalogPage(upstreamID: upstreamID, config: config, sort: .popular, page: 1, genre: nil)
+        return (res.items, res.error)
+    }
+
+    static func fetchCatalogPage(
+        upstreamID: String,
+        config: JSONValue,
+        sort: SourceBrowseSort,
+        page: Int,
+        genre: SourceGenre?
+    ) async -> CatalogPageResult {
+        guard let base = config["baseURL"]?.string else {
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Thiếu baseURL Stremio Addon.")
+        }
         let type = config["catalogType"]?.string ?? "movie"
-        let catID = config["catalogID"]?.string ?? "top"
-        guard let url = URL(string: "\(base)/catalog/\(type)/\(catID).json") else { return ([], "URL Stremio catalog không hợp lệ.") }
-        return await loadMetas(url: url, base: base, upstreamID: upstreamID, defaultType: type)
+        let catID = sort == .latest
+            ? (config["latestCatalogID"]?.string ?? config["catalogID"]?.string ?? "top")
+            : (config["catalogID"]?.string ?? "top")
+        let safePage = max(1, page)
+        let skip = (safePage - 1) * 24
+
+        var extras: [String] = []
+        if let genre, !genre.name.isEmpty,
+           let enc = genre.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
+            extras.append("genre=\(enc)")
+        }
+        if skip > 0 {
+            extras.append("skip=\(skip)")
+        }
+        let path = extras.isEmpty
+            ? "\(base)/catalog/\(type)/\(catID).json"
+            : "\(base)/catalog/\(type)/\(catID)/\(extras.joined(separator: "&")).json"
+        guard let url = URL(string: path) else {
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: safePage, error: "URL Stremio catalog không hợp lệ.")
+        }
+        let res = await loadMetas(url: url, base: base, upstreamID: "\(upstreamID)-p\(safePage)", defaultType: type)
+        return CatalogPageResult(
+            items: res.items,
+            hasNextPage: res.items.count >= 16,
+            nextPage: safePage + 1,
+            error: res.error
+        )
     }
 
     static func search(upstreamID: String, config: JSONValue, query: String) async -> (items: [CatalogItem], error: String?) {

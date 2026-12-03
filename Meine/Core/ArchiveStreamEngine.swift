@@ -269,6 +269,7 @@ enum ZIPStreamArchive {
         var totalUncompressed: UInt64 = 0
         var encryptedCount = 0
 
+        let maxTotalExtractedBytes: UInt64 = 16 * 1024 * 1024 * 1024 // 16 GB hard ceiling against ZIP bombs
         for entry in entries {
             if entry.isSystemJunk || entry.isSymlink {
                 skippedJunk += 1
@@ -288,7 +289,11 @@ enum ZIPStreamArchive {
             // Validate against Zip Slip BEFORE single-root folder detection so `../evil` can never be unwrapped!
             let safePath = try sanitizeRelativePath(entry.name)
             fileEntries.append((entry: entry, safePath: safePath))
-            totalUncompressed = totalUncompressed &+ entry.uncompressedSize
+            let (nextTotal, overflow) = totalUncompressed.addingReportingOverflow(entry.uncompressedSize)
+            if overflow || nextTotal > maxTotalExtractedBytes {
+                throw ZIPArchiveError.archiveTooLarge
+            }
+            totalUncompressed = nextTotal
         }
 
         if fileEntries.isEmpty && encryptedCount > 0 {
@@ -296,14 +301,22 @@ enum ZIPStreamArchive {
         }
 
         // Verify disk capacity before writing large media folders.
-        if totalUncompressed > 0,
-           let values = try? destinationDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+        var maxAllowedActualBytes = maxTotalExtractedBytes
+        if let values = try? destinationDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let availInt = values.volumeAvailableCapacityForImportantUsage,
            availInt >= 0 {
             let available = UInt64(availInt)
-            let required = totalUncompressed &+ (32 * 1024 * 1024)
-            if available < required {
-                throw ZIPArchiveError.insufficientDiskSpace(required: totalUncompressed, available: available)
+            let headroom: UInt64 = 32 * 1024 * 1024
+            if totalUncompressed > 0 {
+                let (required, reqOverflow) = totalUncompressed.addingReportingOverflow(headroom)
+                if reqOverflow || available < required {
+                    throw ZIPArchiveError.insufficientDiskSpace(required: totalUncompressed, available: available)
+                }
+            }
+            if available > headroom {
+                maxAllowedActualBytes = min(maxTotalExtractedBytes, available - headroom)
+            } else {
+                maxAllowedActualBytes = min(maxTotalExtractedBytes, available)
             }
         }
 
@@ -376,15 +389,23 @@ enum ZIPStreamArchive {
             let payloadOffset = entry.localHeaderOffset + 30 + nameLen + extraLen
             try inHandle.seek(toOffset: payloadOffset)
 
+            // Guard against deceptive ZIP headers claiming tiny uncompressedSize while inflating to gigabytes
+            let remainingBudget = maxAllowedActualBytes > bytesWrittenTotal ? (maxAllowedActualBytes - bytesWrittenTotal) : 0
+            let declaredAllowance: UInt64 = entry.uncompressedSize > 0
+                ? max(entry.uncompressedSize.saturatingAdd(64 * 1024 * 1024), entry.uncompressedSize.saturatingMul(4))
+                : remainingBudget
+            let entryMaxOutput = min(remainingBudget, declaredAllowance)
+
             let fileWritten = try streamExtractPayload(
                 from: inHandle,
                 to: outHandle,
                 method: entry.compressionMethod,
                 compressedSize: entry.compressedSize,
+                maxOutputBytes: entryMaxOutput,
                 srcBuf: srcBuf,
                 dstBuf: dstBuf
             ) { deltaBytes in
-                bytesWrittenTotal &+= deltaBytes
+                bytesWrittenTotal = bytesWrittenTotal.saturatingAdd(deltaBytes)
                 let now = Date()
                 if let onProgress, now.timeIntervalSince(lastProgressEmit) >= 0.04 {
                     lastProgressEmit = now
@@ -462,6 +483,7 @@ enum ZIPStreamArchive {
         to outHandle: FileHandle,
         method: UInt16,
         compressedSize: UInt64,
+        maxOutputBytes: UInt64,
         srcBuf: UnsafeMutablePointer<UInt8>,
         dstBuf: UnsafeMutablePointer<UInt8>,
         onBytesWritten: (UInt64) -> Void
@@ -478,10 +500,14 @@ enum ZIPStreamArchive {
                 guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
                     break
                 }
-                try outHandle.write(contentsOf: chunk)
                 let written = UInt64(chunk.count)
+                let (nextOut, overflow) = totalOut.addingReportingOverflow(written)
+                if overflow || nextOut > maxOutputBytes {
+                    throw ZIPArchiveError.archiveTooLarge
+                }
+                try outHandle.write(contentsOf: chunk)
                 remaining -= written
-                totalOut += written
+                totalOut = nextOut
                 onBytesWritten(written)
             }
             return totalOut
@@ -525,10 +551,14 @@ enum ZIPStreamArchive {
 
                 let produced = streamChunkSize - streamPtr.pointee.dst_size
                 if produced > 0 {
+                    let written = UInt64(produced)
+                    let (nextOut, overflow) = totalOut.addingReportingOverflow(written)
+                    if overflow || nextOut > maxOutputBytes {
+                        throw ZIPArchiveError.archiveTooLarge
+                    }
                     let view = Data(bytesNoCopy: UnsafeMutableRawPointer(dstBuf), count: produced, deallocator: .none)
                     try outHandle.write(contentsOf: view)
-                    let written = UInt64(produced)
-                    totalOut += written
+                    totalOut = nextOut
                     onBytesWritten(written)
                 }
 
@@ -1221,7 +1251,11 @@ enum LocalFolderScanner {
         scanFolderDetailed(folderURL).manifest
     }
 
-    static func scanFolderDetailed(_ folderURL: URL, customSourceID: SourceID? = nil) -> FolderScanReport {
+    static func scanFolderDetailed(
+        _ folderURL: URL,
+        customSourceID: SourceID? = nil,
+        recursive: Bool = true
+    ) -> FolderScanReport {
         let accessing = folderURL.startAccessingSecurityScopedResource()
         defer { if accessing { folderURL.stopAccessingSecurityScopedResource() } }
 
@@ -1265,7 +1299,7 @@ enum LocalFolderScanner {
                 let name = entry.lastPathComponent
                 if name.hasPrefix("."), !name.lowercased().hasSuffix(".icloud") { continue }
                 if let isDir = try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
-                    if !name.hasSuffix(".app"), !name.hasSuffix(".bundle") {
+                    if recursive, !name.hasSuffix(".app"), !name.hasSuffix(".bundle") {
                         collectRecursively(from: entry, depth: depth + 1)
                     }
                 } else {
@@ -1275,6 +1309,10 @@ enum LocalFolderScanner {
         }
 
         func enumerateDirectory(_ targetURL: URL) {
+            if !recursive {
+                collectRecursively(from: targetURL, depth: 0)
+                return
+            }
             if let enumerator = fm.enumerator(
                 at: targetURL,
                 includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
@@ -1307,8 +1345,19 @@ enum LocalFolderScanner {
         // Enumerate directly FIRST to avoid blocking on iCloud/FileProvider full-tree materialization.
         enumerateDirectory(folderURL)
 
-        // Fallback: coordinate the directory URL (refreshes unmaterialized FileProvider directory listings without downloading file bodies).
+        // Fallback: coordinate the directory URL without triggering file-body downloads first.
         if rawFiles.isEmpty {
+            var coordError: NSError?
+            NSFileCoordinator(filePresenter: nil).coordinate(
+                readingItemAt: folderURL,
+                options: [.withoutChanges],
+                error: &coordError
+            ) { coordinatedURL in
+                enumerateDirectory(coordinatedURL)
+            }
+            if let coordError { checkPermissionError(coordError) }
+        }
+        if rawFiles.isEmpty && !permissionDenied {
             var coordError: NSError?
             NSFileCoordinator(filePresenter: nil).coordinate(
                 readingItemAt: folderURL,
@@ -2211,10 +2260,14 @@ enum LocalFolderManager {
 
     /// Returns the relative subpath inside Meine's `Documents/` container if `url` resides inside it,
     /// allowing bookmark-free permanent access that survives container UUID rotations & sideload re-signs.
+    /// Returns `"."` when `url` is the `Documents/` root itself.
     static func relativeSubpathIfInsideDocuments(_ url: URL) -> String? {
         guard url.isFileURL else { return nil }
         let docs = ensureMeineDocumentsRoot().standardizedFileURL.resolvingSymlinksInPath()
         let target = url.standardizedFileURL.resolvingSymlinksInPath()
+        if target.path == docs.path {
+            return "."
+        }
         let docsPath = docs.path.hasSuffix("/") ? docs.path : docs.path + "/"
         guard target.path.hasPrefix(docsPath) else { return nil }
         let rel = String(target.path.dropFirst(docsPath.count))
@@ -2239,9 +2292,154 @@ enum LocalFolderManager {
         let docs = ensureMeineDocumentsRoot()
         let cleaned = relativeSubpath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !cleaned.isEmpty, !cleaned.contains("..") else { return nil }
+        if cleaned == "." {
+            return FileManager.default.fileExists(atPath: docs.path) ? docs : nil
+        }
         let target = docs.appendingPathComponent(cleaned, isDirectory: true)
         guard FileManager.default.fileExists(atPath: target.path) else { return nil }
         return target
+    }
+
+    struct DiscoveredDocumentsFolder: Equatable, Sendable {
+        var name: String
+        var url: URL
+        var relativeSubpath: String
+        var recursive: Bool
+    }
+
+    private static let excludedInternalDocumentsFolders: Set<String> = [
+        "Inbox",
+        "MeineDownloads",
+        "StudioExports"
+    ]
+
+    /// Auto-discovers folders and media dropped by the user into `Files › Trên iPhone của tôi › Meine`
+    /// (`Documents/Thư viện Meine/<Subfolder>`, `Documents/MeineSources/<Subfolder>`, top-level `Documents/<Folder>`,
+    /// and loose media files directly inside `Thư viện Meine/` or `Documents/`).
+    static func discoverDocumentsSources() -> [DiscoveredDocumentsFolder] {
+        let docs = ensureMeineDocumentsRoot()
+        let fm = FileManager.default
+        guard let topEntries = try? fm.contentsOfDirectory(
+            at: docs,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        var found: [DiscoveredDocumentsFolder] = []
+        var hasRootLooseMedia = false
+
+        func folderHasAnyVisibleContent(_ dir: URL) -> Bool {
+            guard let items = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else { return false }
+            return !items.isEmpty
+        }
+
+        func isSupportedLooseMedia(_ fileURL: URL) -> Bool {
+            let ext = fileURL.pathExtension.lowercased()
+            return LocalFolderScanner.videoExts.contains(ext)
+                || LocalFolderScanner.audioExts.contains(ext)
+                || LocalFolderScanner.comicArchiveExts.contains(ext)
+                || LocalFolderScanner.novelExts.contains(ext)
+                || LocalFolderScanner.imageExts.contains(ext)
+        }
+
+        for entry in topEntries {
+            let name = entry.lastPathComponent
+            let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+            let isDir = values?.isDirectory == true
+
+            if !isDir {
+                if isSupportedLooseMedia(entry) {
+                    hasRootLooseMedia = true
+                }
+                continue
+            }
+
+            if excludedInternalDocumentsFolders.contains(name) {
+                continue
+            }
+
+            if name == "MeineSources" {
+                if let subItems = try? fm.contentsOfDirectory(
+                    at: entry,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for sub in subItems {
+                        guard (try? sub.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                        if folderHasAnyVisibleContent(sub) {
+                            let subName = sub.lastPathComponent
+                            found.append(DiscoveredDocumentsFolder(
+                                name: subName,
+                                url: sub,
+                                relativeSubpath: "MeineSources/\(subName)",
+                                recursive: true
+                            ))
+                        }
+                    }
+                }
+                continue
+            }
+
+            if name == "Thư viện Meine" {
+                if let subItems = try? fm.contentsOfDirectory(
+                    at: entry,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    var hasDirectMedia = false
+                    for sub in subItems {
+                        let subIsDir = (try? sub.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                        if subIsDir {
+                            if folderHasAnyVisibleContent(sub) {
+                                let subName = sub.lastPathComponent
+                                found.append(DiscoveredDocumentsFolder(
+                                    name: subName,
+                                    url: sub,
+                                    relativeSubpath: "Thư viện Meine/\(subName)",
+                                    recursive: true
+                                ))
+                            }
+                        } else if isSupportedLooseMedia(sub) {
+                            hasDirectMedia = true
+                        }
+                    }
+                    if hasDirectMedia {
+                        found.append(DiscoveredDocumentsFolder(
+                            name: "Thư viện Meine",
+                            url: entry,
+                            relativeSubpath: "Thư viện Meine",
+                            recursive: false
+                        ))
+                    }
+                }
+                continue
+            }
+
+            // Any other folder dropped directly into `Trên iPhone của tôi › Meine/`
+            if folderHasAnyVisibleContent(entry) {
+                found.append(DiscoveredDocumentsFolder(
+                    name: name,
+                    url: entry,
+                    relativeSubpath: name,
+                    recursive: true
+                ))
+            }
+        }
+
+        if hasRootLooseMedia {
+            found.append(DiscoveredDocumentsFolder(
+                name: "Tệp trong Meine",
+                url: docs,
+                relativeSubpath: ".",
+                recursive: false
+            ))
+        }
+
+        return found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     static func existingManagedFolders() -> [(name: String, url: URL, relativeSubpath: String)] {
@@ -2256,7 +2454,7 @@ enum LocalFolderManager {
         for url in items {
             guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
             let name = url.lastPathComponent
-            if name == "Inbox" { continue }
+            if excludedInternalDocumentsFolders.contains(name) { continue }
             if name == "MeineSources" {
                 if let subItems = try? fm.contentsOfDirectory(
                     at: url,
@@ -2267,6 +2465,21 @@ enum LocalFolderManager {
                         guard (try? sub.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
                         let subName = sub.lastPathComponent
                         results.append((subName, sub, "MeineSources/\(subName)"))
+                    }
+                }
+                continue
+            }
+            if name == "Thư viện Meine" {
+                results.append((name, url, name))
+                if let subItems = try? fm.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for sub in subItems {
+                        guard (try? sub.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                        let subName = sub.lastPathComponent
+                        results.append((subName, sub, "Thư viện Meine/\(subName)"))
                     }
                 }
                 continue
@@ -2336,6 +2549,18 @@ enum LocalFileAccessHelper {
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         return fm.fileExists(atPath: url.path)
+    }
+}
+
+private extension UInt64 {
+    func saturatingAdd(_ rhs: UInt64) -> UInt64 {
+        let (sum, overflow) = addingReportingOverflow(rhs)
+        return overflow ? UInt64.max : sum
+    }
+
+    func saturatingMul(_ rhs: UInt64) -> UInt64 {
+        let (prod, overflow) = multipliedReportingOverflow(by: rhs)
+        return overflow ? UInt64.max : prod
     }
 }
 

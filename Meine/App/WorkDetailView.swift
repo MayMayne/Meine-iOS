@@ -2,8 +2,8 @@ import SwiftUI
 
 /// Rich Work Detail Screen (Apple TV+ / Infuse / Tachimanga aesthetic):
 /// Displays a single grouped Movie, Series, Manga, or Novel with hero artwork,
-/// metadata, synopsis, cast/creators, primary Play/Continue CTA, bookmark/download,
-/// and all episodes or chapters cleanly nested inside.
+/// interactive clickable genre pills, in-app WebView bridge, primary Play/Continue CTA,
+/// bookmark/download (including Manga CBZ & Novel TXT), and all episodes or chapters cleanly nested inside.
 struct WorkDetailView: View {
     let sourceID: SourceID
     let workID: String
@@ -18,6 +18,13 @@ struct WorkDetailView: View {
     @State private var expandSynopsis = false
     @State private var sortAscending = true
     @State private var selectedSeason: Int? = nil
+    @State private var webViewTarget: WebSheetTarget?
+
+    private struct WebSheetTarget: Identifiable {
+        let id = UUID()
+        let url: URL
+        let title: String
+    }
 
     private var source: SourceManifest? {
         app.source(byID: sourceID)
@@ -82,7 +89,7 @@ struct WorkDetailView: View {
                             primaryActionRow(work)
 
                             if !work.genres.isEmpty {
-                                genreStrip(work.genres)
+                                genreStrip(work.genres, kind: work.kind)
                             }
 
                             if let synopsis = work.synopsis, !synopsis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -119,6 +126,28 @@ struct WorkDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbarColorScheme(scheme, for: .navigationBar)
+        .toolbar {
+            if let work, let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        HapticTap.light()
+                        webViewTarget = WebSheetTarget(url: webURL, title: work.title)
+                    } label: {
+                        Image(systemName: "globe")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .accessibilityLabel("Mở trang gốc trong WebView")
+                }
+            }
+        }
+        .sheet(item: $webViewTarget) { target in
+            SourceWebViewSheet(url: target.url, title: target.title) {
+                Task { await hydrateIfNeeded() }
+            }
+        }
+        .hidesMeineTabBar()
         .environment(\.colorScheme, scheme)
         .onAppear {
             app.presentedDetailSourceID = sourceID
@@ -239,6 +268,10 @@ struct WorkDetailView: View {
             return work.kind == .cinema || work.kind == .shortFilm ? "Xem ngay" : "Đọc ngay"
         }()
 
+        let downloadTarget = resumeTarget.item
+        let canDownload = app.downloads.isDownloadable(downloadTarget)
+        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: downloadTarget.id)
+
         return HStack(spacing: 10) {
             Button {
                 HapticTap.medium()
@@ -270,42 +303,67 @@ struct WorkDetailView: View {
             .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
             .accessibilityLabel(isBookmarked ? "Bỏ lưu" : "Lưu vào Kho")
 
-            if work.primaryItem.streamURL != nil {
-                let downloaded = app.downloads.isDownloaded(sourceID: sourceID, itemID: work.primaryItem.id)
+            if canDownload {
                 Button {
                     HapticTap.light()
-                    if !downloaded {
-                        app.downloads.download(sourceID: sourceID, item: work.primaryItem) { msg in
+                    switch dlStatus {
+                    case .completed:
+                        app.showHUD("Đã tải sẵn trên máy")
+                    case .downloading:
+                        app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: downloadTarget.id))
+                        app.showHUD("Đã hủy tải")
+                    case .idle, .failed:
+                        app.downloads.download(sourceID: sourceID, item: downloadTarget) { msg in
                             app.showHUD(msg)
                         }
                     }
                 } label: {
-                    Image(systemName: downloaded ? "checkmark.circle.fill" : "arrow.down.circle")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(downloaded ? app.theme.successColor : .primary)
-                        .frame(width: 48, height: 48)
-                        .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
+                    Group {
+                        switch dlStatus {
+                        case .downloading(let prog):
+                            DownloadProgressRing(progress: prog, tint: sourceAccent, size: 22, lineWidth: 2.5)
+                        case .completed:
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(app.theme.successColor)
+                        default:
+                            Image(systemName: "arrow.down.circle")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .frame(width: 48, height: 48)
+                    .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
                 }
                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
-                .accessibilityLabel(downloaded ? "Đã tải về" : "Tải về")
+                .accessibilityLabel(dlStatus == .completed ? "Đã tải về" : "Tải về offline")
             }
         }
     }
 
-    // MARK: - Genres, Synopsis & Cast
+    // MARK: - Interactive 1-Tap Clickable Genres, Synopsis & Cast
 
-    private func genreStrip(_ genres: [String]) -> some View {
+    private func genreStrip(_ genres: [String], kind: MediaKind) -> some View {
         let pillShape = app.theme.pillShape()
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(genres, id: \.self) { genre in
-                    Text(genre)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.primary.opacity(0.86))
+                    NavigationLink(value: Route.genre(genre, kind, sourceID.rawValue)) {
+                        HStack(spacing: 5) {
+                            Text(genre)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary.opacity(0.90))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(sourceAccent.opacity(0.85))
+                        }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.primary.opacity(0.08), in: pillShape)
-                        .overlay(pillShape.strokeBorder(.primary.opacity(0.14), lineWidth: 0.65))
+                        .padding(.vertical, 7)
+                        .background(sourceAccent.opacity(0.10), in: pillShape)
+                        .overlay(pillShape.strokeBorder(sourceAccent.opacity(0.28), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Tìm thêm thể loại \(genre)")
                 }
             }
         }
@@ -390,7 +448,7 @@ struct WorkDetailView: View {
         }
     }
 
-    // MARK: - Episodes / Chapters Section (LazyVStack + Zero Repeated Thumbnail Spam)
+    // MARK: - Episodes / Chapters Section (LazyVStack + Per-Episode Download + Batch Download)
 
     @ViewBuilder
     private func episodesOrChaptersSection(_ work: CatalogWork) -> some View {
@@ -399,7 +457,7 @@ struct WorkDetailView: View {
             let indices = sortAscending ? Array(chapters.indices) : Array(chapters.indices.reversed())
 
             LazyVStack(alignment: .leading, spacing: 10) {
-                sectionBar(title: "Chương (\(chapters.count))")
+                sectionBar(title: "Chương (\(chapters.count))", batchDownloadItems: [work.primaryItem])
                 ForEach(indices, id: \.self) { idx in
                     let chapter = chapters[idx]
                     Button {
@@ -438,14 +496,13 @@ struct WorkDetailView: View {
                     : work.episodes
                 return sortAscending ? base : base.reversed()
             }()
-            // Only show episode thumbnails when episodes actually have distinct artwork (avoid stamping 1 poster 60x!).
             let hasDistinctCovers = Set(work.episodes.compactMap(\.coverURL).filter { !$0.isEmpty }).count > 1
             let sectionTitle = (work.kind == .manga || work.kind == .novel)
                 ? "Chương (\(work.episodes.count))"
                 : "Tập phim (\(work.episodes.count))"
 
             LazyVStack(alignment: .leading, spacing: 10) {
-                sectionBar(title: sectionTitle)
+                sectionBar(title: sectionTitle, batchDownloadItems: filteredEpisodes)
 
                 if seasons.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -466,11 +523,33 @@ struct WorkDetailView: View {
         }
     }
 
-    private func sectionBar(title: String) -> some View {
-        HStack {
+    private func sectionBar(title: String, batchDownloadItems: [CatalogItem]) -> some View {
+        let downloadableItems = batchDownloadItems.filter { app.downloads.isDownloadable($0) }
+        return HStack(spacing: 10) {
             Text(title)
                 .font(.headline)
             Spacer()
+            if !downloadableItems.isEmpty {
+                Button {
+                    HapticTap.light()
+                    let entries = downloadableItems.map { (sourceID: sourceID, item: $0) }
+                    app.downloads.downloadPlaylist(entries: entries) { msg in
+                        app.showHUD(msg)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.caption.weight(.semibold))
+                        Text("Tải tất cả")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(sourceAccent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(sourceAccent.opacity(0.12), in: app.theme.pillShape())
+                }
+                .buttonStyle(.plain)
+            }
             Button {
                 HapticTap.selection()
                 withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
@@ -512,7 +591,6 @@ struct WorkDetailView: View {
                 return work.kind == .manga ? "Chương \(n) · \(subTrimmed)" : "Tập \(n) · \(subTrimmed)"
             }
         }
-        // Strip redundant leading series title (e.g. "One Piece - Tập 12" -> "Tập 12") safely across NFC/NFD Unicode
         let baseTitle = work.title.trimmingCharacters(in: .whitespacesAndNewlines)
         var cleaned = ep.title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !baseTitle.isEmpty,
@@ -535,90 +613,133 @@ struct WorkDetailView: View {
             let low = displayTitle.lowercased()
             return low.contains("ngoại truyện") || low.contains("movie") || low.contains("ova") || low.contains("special") || low.contains("sp")
         }()
+        let canDownload = app.downloads.isDownloadable(ep)
+        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: ep.id)
 
-        return Button {
-            HapticTap.light()
-            onOpenItem(sourceID, ep, nil)
-        } label: {
-            HStack(spacing: 12) {
-                if showThumbnail, ep.coverURL != nil, (work.kind == .cinema || work.kind == .shortFilm) {
-                    ZStack {
-                        LinearGradient(
-                            colors: [sourceAccent.opacity(0.24), sourceAccent.opacity(0.08)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                        CachedCoverImage(urlString: ep.coverURL, fallbackSymbol: ep.kind.symbol, maxPixelSize: 360)
-                    }
-                    .frame(width: 92, height: 54)
-                    .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
-                    .overlay(alignment: .bottomLeading) {
-                        if frac > 0.02 {
-                            GeometryReader { bar in
-                                Capsule()
-                                    .fill(sourceAccent)
-                                    .frame(width: bar.size.width * min(1, max(0.05, frac)), height: 3)
+        return HStack(spacing: 6) {
+            Button {
+                HapticTap.light()
+                onOpenItem(sourceID, ep, nil)
+            } label: {
+                HStack(spacing: 12) {
+                    if showThumbnail, ep.coverURL != nil, (work.kind == .cinema || work.kind == .shortFilm) {
+                        ZStack {
+                            LinearGradient(
+                                colors: [sourceAccent.opacity(0.24), sourceAccent.opacity(0.08)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            CachedCoverImage(urlString: ep.coverURL, fallbackSymbol: ep.kind.symbol, maxPixelSize: 360)
+                        }
+                        .frame(width: 92, height: 54)
+                        .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
+                        .overlay(alignment: .bottomLeading) {
+                            if frac > 0.02 {
+                                GeometryReader { bar in
+                                    Capsule()
+                                        .fill(sourceAccent)
+                                        .frame(width: bar.size.width * min(1, max(0.05, frac)), height: 3)
+                                }
+                                .frame(height: 3)
+                                .padding(4)
                             }
-                            .frame(height: 3)
-                            .padding(4)
                         }
-                    }
-                } else {
-                    Group {
-                        if let epNumber {
-                            Text(epNumber)
-                                .font(.caption.weight(.bold).monospacedDigit())
-                        } else if isSpecialTitle {
-                            Text("SP")
-                                .font(.caption2.weight(.bold))
-                        } else {
-                            Image(systemName: work.kind == .cinema || work.kind == .shortFilm ? "play.fill" : "book.pages.fill")
-                                .font(.caption2.weight(.bold))
+                    } else {
+                        Group {
+                            if let epNumber {
+                                Text(epNumber)
+                                    .font(.caption.weight(.bold).monospacedDigit())
+                            } else if isSpecialTitle {
+                                Text("SP")
+                                    .font(.caption2.weight(.bold))
+                            } else {
+                                Image(systemName: work.kind == .cinema || work.kind == .shortFilm ? "play.fill" : "book.pages.fill")
+                                    .font(.caption2.weight(.bold))
+                            }
                         }
+                        .foregroundStyle(frac > 0.02 ? sourceAccentInk : sourceAccent)
+                        .frame(minWidth: 34, minHeight: 34)
+                        .padding(.horizontal, 4)
+                        .background(frac > 0.02 ? sourceAccent : sourceAccent.opacity(0.14), in: app.theme.pillShape())
                     }
-                    .foregroundStyle(frac > 0.02 ? sourceAccentInk : sourceAccent)
-                    .frame(minWidth: 34, minHeight: 34)
-                    .padding(.horizontal, 4)
-                    .background(frac > 0.02 ? sourceAccent : sourceAccent.opacity(0.14), in: app.theme.pillShape())
-                }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(displayTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        if let dur = ep.duration, dur > 0 {
-                            Text(TimeCodes.format(dur))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else if !ep.pageURLs.isEmpty {
-                            Text("\(ep.pageURLs.count) trang")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        } else if let badge = ep.badge, !badge.isEmpty, work.kind == .cinema {
-                            Text(badge)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        }
-                        if frac > 0.02 {
-                            Text("\(Int(frac * 100))%")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(sourceAccent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            if let dur = ep.duration, dur > 0 {
+                                Text(TimeCodes.format(dur))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            } else if !ep.pageURLs.isEmpty {
+                                Text("\(ep.pageURLs.count) trang")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            } else if let badge = ep.badge, !badge.isEmpty, work.kind == .cinema {
+                                Text(badge)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if frac > 0.02 {
+                                Text("\(Int(frac * 100))%")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(sourceAccent)
+                            }
                         }
                     }
+                    Spacer(minLength: 4)
+                    if !canDownload {
+                        Image(systemName: work.kind == .cinema || work.kind == .shortFilm ? "play.circle.fill" : "chevron.right")
+                            .font(work.kind == .cinema || work.kind == .shortFilm ? .title3 : .caption.weight(.semibold))
+                            .foregroundStyle(work.kind == .cinema || work.kind == .shortFilm ? sourceAccent : Color.secondary)
+                    }
                 }
-                Spacer(minLength: 4)
-                Image(systemName: work.kind == .cinema || work.kind == .shortFilm ? "play.circle.fill" : "chevron.right")
-                    .font(work.kind == .cinema || work.kind == .shortFilm ? .title3 : .caption.weight(.semibold))
-                    .foregroundStyle(work.kind == .cinema || work.kind == .shortFilm ? sourceAccent : Color.secondary)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(minHeight: 54)
-            .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
+            .buttonStyle(.plain)
+
+            if canDownload {
+                Button {
+                    HapticTap.light()
+                    switch dlStatus {
+                    case .completed:
+                        app.showHUD("Đã có bản offline")
+                    case .downloading:
+                        app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: ep.id))
+                    case .idle, .failed:
+                        app.downloads.download(sourceID: sourceID, item: ep) { msg in
+                            app.showHUD(msg)
+                        }
+                    }
+                } label: {
+                    Group {
+                        switch dlStatus {
+                        case .downloading(let prog):
+                            DownloadProgressRing(progress: prog, tint: sourceAccent, size: 18, lineWidth: 2.2)
+                        case .completed:
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(app.theme.successColor)
+                        default:
+                            Image(systemName: "arrow.down.circle")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Tải \(displayTitle)")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.leading, 12)
+        .padding(.trailing, canDownload ? 4 : 12)
+        .padding(.vertical, 10)
+        .frame(minHeight: 54)
+        .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
     }
 
     // MARK: - Helpers
@@ -652,12 +773,25 @@ struct WorkDetailView: View {
         let needsDetail = (current.detailURL != nil) || src.upstreams.contains(where: {
             DynamicAPIConfig.parse(from: $0.config).detailURL?.isEmpty == false
         })
-        guard needsDetail else { return }
-        loadingDetail = true
-        defer { loadingDetail = false }
-        if let enriched = await UpstreamRunner.fetchWorkDetail(source: src, work: current) {
-            hydratedWork = enriched
-            app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
+        if needsDetail {
+            loadingDetail = true
+            defer { loadingDetail = false }
+            if let enriched = await UpstreamRunner.fetchWorkDetail(source: src, work: current) {
+                hydratedWork = enriched
+                app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
+                // Warm the resume/first manga chapter page list in background so opening Reader is instant!
+                if enriched.kind == .manga {
+                    let targetChapter = resolveResumeTarget(for: enriched).item
+                    Task.detached(priority: .utility) {
+                        _ = await MangaChapterPageResolver.resolvePages(for: targetChapter)
+                    }
+                }
+            }
+        } else if current.kind == .manga {
+            let targetChapter = resolveResumeTarget(for: current).item
+            Task.detached(priority: .utility) {
+                _ = await MangaChapterPageResolver.resolvePages(for: targetChapter)
+            }
         }
     }
 }

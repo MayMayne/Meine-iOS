@@ -1,11 +1,46 @@
 import SwiftUI
 import UIKit
 
+enum MangaReaderBackground: String, CaseIterable, Identifiable {
+    case theme
+    case black
+    case darkGray
+    case white
+    case sepia
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .theme: return "Theo chủ đề"
+        case .black: return "Đen tuyền"
+        case .darkGray: return "Xám tối"
+        case .white: return "Giấy trắng"
+        case .sepia: return "Sepia"
+        }
+    }
+
+    func color(fallback: Color) -> Color {
+        switch self {
+        case .theme: return fallback
+        case .black: return Color(red: 0.02, green: 0.02, blue: 0.03)
+        case .darkGray: return Color(red: 0.11, green: 0.12, blue: 0.14)
+        case .white: return Color(red: 0.97, green: 0.97, blue: 0.98)
+        case .sepia: return Color(red: 0.95, green: 0.91, blue: 0.83)
+        }
+    }
+
+    var prefersDarkStatusBarText: Bool {
+        self == .white || self == .sepia
+    }
+}
+
 struct MangaReaderView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
     let sourceID: SourceID
     let item: CatalogItem
@@ -20,9 +55,21 @@ struct MangaReaderView: View {
         var hasExternalMedia: Bool { resolvedPageCount > 0 }
     }
 
-    private enum MangaModal: String, Identifiable {
-        case mode, zone, filter, scroll, chapters
-        var id: String { rawValue }
+    private enum MangaModal: Identifiable {
+        case mode, zone, filter, scroll, chapters, translate
+        case webView(URL)
+
+        var id: String {
+            switch self {
+            case .mode: return "mode"
+            case .zone: return "zone"
+            case .filter: return "filter"
+            case .scroll: return "scroll"
+            case .chapters: return "chapters"
+            case .translate: return "translate"
+            case .webView(let url): return "web:\(url.absoluteString)"
+            }
+        }
     }
 
     // Tachimanga Continuous Multi-Chapter State
@@ -34,13 +81,15 @@ struct MangaReaderView: View {
     @State private var chapterListDescending = false
 
     @State private var mode: ReadingMode = .webtoon
-    @State private var zonePreset: TapZonePreset = .kindle
+    @State private var zonePreset: TapZonePreset = .outerEdges
+    @State private var readerBackground: MangaReaderBackground = .black
     @State private var pageIndex = 0
     @State private var pageScrubPreview: Int?
     @State private var isScrubbing = false
     @State private var suppressWebtoonAppearUntil: Date = .distantPast
     @State private var webtoonJumpID: MangaChapterPageID?
     @State private var webtoonOffset: CGFloat = 0
+    @State private var scrollAnchorAtChromeShow: CGFloat = 0
     @State private var scrollPosition = ScrollPosition(edge: .top)
     @State private var webtoonGap: Double = 0
     @State private var horizontalPadding: Double = 0
@@ -50,11 +99,22 @@ struct MangaReaderView: View {
     // Unified Modal Router (Zero sibling sheet collisions)
     @State private var activeModal: MangaModal?
 
-    // Metal GPU Filters & Auto-Crop
+    // Metal GPU Filters, Auto-Crop & Tachimanga Reader QoL
     @State private var smartInvert = false
     @State private var enhanceUnsharp = false
     @State private var autoCrop = false
+    @State private var keepScreenAwake = false
     @State private var orientation: MangaOrientationLock = .sensor
+
+    // Lightweight On-Device OCR + Color-Matched Bubble Mask AI Translator
+    @State private var bubbleTranslateEnabled = false
+    @State private var translateBackend: MangaTranslateBackend = .aiGateway
+    @State private var ocrSpeed: MangaOCRSpeed = .accurate
+    @State private var targetLanguageCode: String = "vi"
+    @State private var lookaheadTranslate = true
+    @State private var peekOriginal = false
+    @State private var translateRevision = 0
+    @State private var translateErrorBanner: String?
 
     // Auto-scroll & Timer & Hold-to-fast-scroll
     @State private var autoscroll = false
@@ -75,6 +135,10 @@ struct MangaReaderView: View {
         return activeChapter?.item ?? item
     }
 
+    private var activeSource: SourceManifest? {
+        app.sources.first(where: { $0.id == sourceID })
+    }
+
     private var pageCount: Int {
         activeChapter?.pageCount ?? MangaPageSynth.placeholderCount
     }
@@ -87,6 +151,25 @@ struct MangaReaderView: View {
         activeChapterIndex + 1 < seriesChapters.count
     }
 
+    private var resolvedCanvasColor: Color {
+        readerBackground.color(fallback: app.theme.backgroundColor)
+    }
+
+    private var resolvedColorScheme: ColorScheme {
+        switch readerBackground {
+        case .theme:
+            return app.theme.hsbInk == .light ? .dark : .light
+        case .white, .sepia:
+            return .light
+        case .black, .darkGray:
+            return .dark
+        }
+    }
+
+    private var resolvedTargetLanguage: MangaTargetLanguage {
+        MangaTargetLanguage.forCode(targetLanguageCode)
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let insets = proxy.safeAreaInsets
@@ -95,36 +178,10 @@ struct MangaReaderView: View {
                 height: proxy.size.height + insets.top + insets.bottom
             )
             ZStack {
-                app.theme.backgroundColor.ignoresSafeArea()
+                resolvedCanvasColor.ignoresSafeArea()
 
                 stage(in: size)
                     .coordinateSpace(name: "mangaStage")
-                    .simultaneousGesture(
-                        LongPressGesture(minimumDuration: 0.42).onEnded { _ in
-                            HapticTap.medium()
-                            fastScrollActive.toggle()
-                        }
-                    )
-                    .simultaneousGesture(
-                        SpatialTapGesture(coordinateSpace: .named("mangaStage")).onEnded { value in
-                            if fastScrollActive {
-                                fastScrollActive = false
-                                return
-                            }
-                            let x = value.location.x
-                            // Preserve 24pt left/right edge deadzones for iOS Back & Control Center
-                            guard x >= EdgeDeadzone.margin, x <= size.width - EdgeDeadzone.margin else { return }
-                            let action = TapZoneMap.action(
-                                preset: zonePreset,
-                                x: x,
-                                y: value.location.y,
-                                width: size.width,
-                                height: size.height
-                            )
-                            HapticTap.light()
-                            handleTap(action, width: size.width)
-                        }
-                    )
 
                 if fastScrollActive {
                     let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
@@ -157,6 +214,71 @@ struct MangaReaderView: View {
                     }
                 }
 
+                // Floating Hold-to-Peek Original pill when Bubble Translation is active & HUD is hidden
+                if bubbleTranslateEnabled && !chromeVisible {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Button {
+                                HapticTap.light()
+                                peekOriginal.toggle()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: peekOriginal ? "eye.slash.fill" : "eye.fill")
+                                    Text(peekOriginal ? "Bản gốc" : "Bản dịch")
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .frame(minHeight: 34)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.black.opacity(0.68))
+                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.leading, 14)
+                            .padding(.bottom, max(insets.bottom, 10) + 6)
+                            Spacer()
+                        }
+                    }
+                    .transition(.opacity)
+                }
+
+                if let translateErrorBanner, chromeVisible {
+                    VStack {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.yellow)
+                            Text(translateErrorBanner)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            Button {
+                                self.translateErrorBanner = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white.opacity(0.8))
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color(hex: "#1A1216").opacity(0.92))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.yellow.opacity(0.35), lineWidth: 0.8))
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.top, max(insets.top, 12) + 70)
+                        Spacer()
+                    }
+                }
+
                 if chromeVisible {
                     chrome(safeInsets: insets)
                         .transition(.opacity)
@@ -165,7 +287,6 @@ struct MangaReaderView: View {
                         Spacer()
                         HStack(spacing: 8) {
                             Spacer()
-                            // In paged modes, offer 1-tap Next Chapter button on the final page (just like Tachimanga!)
                             if mode != .webtoon && pageIndex >= max(pageCount - 1, 0) && hasNextChapter {
                                 Button {
                                     HapticTap.medium()
@@ -217,15 +338,16 @@ struct MangaReaderView: View {
                     timerBadge(minutes: stopMinutes, safeTop: insets.top)
                 }
             }
-            .ignoresSafeArea()
             .onChange(of: size.width) { _, w in viewportWidth = w }
             .onAppear { viewportWidth = size.width }
         }
-        .preferredColorScheme(app.theme.hsbInk == .light ? .dark : .light)
-        .background(app.theme.backgroundColor.ignoresSafeArea())
+        .ignoresSafeArea()
+        .preferredColorScheme(resolvedColorScheme)
+        .background(resolvedCanvasColor.ignoresSafeArea())
         .background(MangaOrientationHost(lock: orientation))
         .enableInteractivePopBack()
         .statusBarHidden(!chromeVisible)
+        .persistentSystemOverlays(chromeVisible ? .automatic : .hidden)
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .sheet(item: $activeModal) { modal in
@@ -254,8 +376,19 @@ struct MangaReaderView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
                     .presentationBackground(.ultraThinMaterial)
+            case .translate:
+                DrawerChrome { translateDrawerContent }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(28)
+                    .presentationBackground(.ultraThinMaterial)
             case .chapters:
                 chapterListSheet
+            case .webView(let url):
+                SourceWebViewSheet(url: url, title: activeItem.title) {
+                    // After solving Cloudflare or refreshing cookies, reload current chapter cleanly
+                    Task { await reloadActiveChapterAfterWebView() }
+                }
             }
         }
         .task { await bootstrap() }
@@ -265,6 +398,9 @@ struct MangaReaderView: View {
         .onChange(of: pageIndex) { _, newIdx in
             if let chap = activeChapter {
                 Task { await chap.cache.updateWindow(around: newIdx, autoCrop: autoCrop) }
+                if bubbleTranslateEnabled && lookaheadTranslate {
+                    triggerLookaheadTranslation(in: chap, nextPageIndex: newIdx + 1)
+                }
             }
             persist()
         }
@@ -276,12 +412,24 @@ struct MangaReaderView: View {
             }
             persist()
         }
+        .onChange(of: keepScreenAwake) { _, awake in
+            UIApplication.shared.isIdleTimerDisabled = awake
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background || phase == .inactive { persist() }
+            if phase == .background || phase == .inactive {
+                UIApplication.shared.isIdleTimerDisabled = false
+                persist()
+            } else if phase == .active {
+                UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            evictDistantChapters(around: activeChapterIndex)
         }
         .onDisappear {
             autoscroll = false
             fastScrollActive = false
+            UIApplication.shared.isIdleTimerDisabled = false
             persist()
         }
     }
@@ -312,7 +460,6 @@ struct MangaReaderView: View {
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: webtoonGap) {
-                    // Tachimanga top Previous Chapter banner if user started mid-series
                     if let first = loadedChapters.first, first.chapterIndex > 0 {
                         let prevItem = seriesChapters[first.chapterIndex - 1]
                         Button {
@@ -329,7 +476,7 @@ struct MangaReaderView: View {
                                         .foregroundStyle(.secondary)
                                     Text(prevItem.title)
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(app.theme.hsbInkColor)
+                                        .foregroundStyle(readerBackground.prefersDarkStatusBarText ? Color(hex: "#14161B") : .white)
                                         .lineLimit(1)
                                 }
                                 Spacer()
@@ -345,10 +492,10 @@ struct MangaReaderView: View {
                             .frame(maxWidth: .infinity, minHeight: 68)
                             .background(
                                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .fill(app.theme.elevatedSurfaceColor.opacity(0.65))
+                                    .fill(Color.white.opacity(readerBackground.prefersDarkStatusBarText ? 0.85 : 0.10))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.8)
+                                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
                                     )
                             )
                             .padding(.horizontal, 16)
@@ -361,14 +508,13 @@ struct MangaReaderView: View {
                     ForEach(loadedChapters) { chapter in
                         ForEach(0..<chapter.pageCount, id: \.self) { index in
                             let slotID = MangaChapterPageID(chapterID: chapter.item.id, pageIndex: index)
-                            pageSlot(chapter: chapter, index: index, width: contentWidth, height: nil)
+                            pageSlot(chapter: chapter, index: index, width: contentWidth, height: nil, stageSize: size)
                                 .id(slotID)
                                 .onAppear {
                                     handleWebtoonPageAppear(chapter: chapter, pageIndex: index)
                                 }
                         }
 
-                        // Tachimanga-style Chapter Transition Divider Card between continuous chapters
                         tachimangaChapterDivider(after: chapter)
                     }
                 }
@@ -379,7 +525,16 @@ struct MangaReaderView: View {
             .onScrollGeometryChange(for: CGFloat.self) { geo in
                 geo.contentOffset.y
             } action: { _, newY in
-                webtoonOffset = max(0, newY)
+                let clampedY = max(0, newY)
+                webtoonOffset = clampedY
+                // Auto-hide HUD naturally after scrolling down > 48pt in Webtoon mode
+                if chromeVisible && !isScrubbing && Date() >= suppressWebtoonAppearUntil {
+                    if clampedY - scrollAnchorAtChromeShow > 48 {
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                            chromeVisible = false
+                        }
+                    }
+                }
             }
             .onChange(of: webtoonJumpID) { _, target in
                 guard let target else { return }
@@ -395,6 +550,8 @@ struct MangaReaderView: View {
         let nextIndex = chapter.chapterIndex + 1
         let nextChapter: CatalogItem? = seriesChapters.indices.contains(nextIndex) ? seriesChapters[nextIndex] : nil
         let isNextAlreadyLoaded = loadedChapters.contains(where: { $0.chapterIndex == nextIndex })
+        let inkPrimary: Color = readerBackground.prefersDarkStatusBarText ? Color(hex: "#14161B") : .white
+        let inkSecondary: Color = inkPrimary.opacity(0.66)
 
         return VStack(spacing: 14) {
             VStack(spacing: 4) {
@@ -403,18 +560,18 @@ struct MangaReaderView: View {
                         .foregroundStyle(app.theme.successColor)
                     Text("Đã đọc xong")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                        .foregroundStyle(inkSecondary)
                 }
                 Text(chapter.item.title)
                     .font(.subheadline.weight(.bold))
-                    .foregroundStyle(app.theme.hsbInkColor)
+                    .foregroundStyle(inkPrimary)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
             }
 
             if let nextChapter {
                 Rectangle()
-                    .fill(app.theme.hairlineBorderColor)
+                    .fill(inkPrimary.opacity(0.14))
                     .frame(width: 120, height: 1)
 
                 VStack(spacing: 6) {
@@ -423,7 +580,7 @@ struct MangaReaderView: View {
                         .foregroundStyle(app.theme.filledAccentColor)
                     Text(nextChapter.title)
                         .font(.callout.weight(.bold))
-                        .foregroundStyle(app.theme.hsbInkColor)
+                        .foregroundStyle(inkPrimary)
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
 
@@ -433,14 +590,14 @@ struct MangaReaderView: View {
                             Text("Vuốt xuống để đọc tiếp")
                         }
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                        .foregroundStyle(inkSecondary)
                         .padding(.top, 2)
                     } else if appendingNextChapter {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Text("Đang nạp \(nextChapter.title)…")
                                 .font(.caption)
-                                .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                                .foregroundStyle(inkSecondary)
                         }
                         .padding(.top, 4)
                     } else {
@@ -463,7 +620,7 @@ struct MangaReaderView: View {
                 VStack(spacing: 8) {
                     Text("Bạn đã đọc hết chương mới nhất (\(max(seriesChapters.count, 1)) chương)")
                         .font(.caption)
-                        .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                        .foregroundStyle(inkSecondary)
                         .multilineTextAlignment(.center)
                     HStack(spacing: 10) {
                         if seriesChapters.count > 1 {
@@ -491,10 +648,10 @@ struct MangaReaderView: View {
         .padding(.horizontal, 22)
         .background(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(app.theme.elevatedSurfaceColor.opacity(0.72))
+                .fill(inkPrimary.opacity(0.08))
                 .overlay(
                     RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.9)
+                        .strokeBorder(inkPrimary.opacity(0.14), lineWidth: 0.9)
                 )
         )
         .padding(.horizontal, 16)
@@ -518,10 +675,10 @@ struct MangaReaderView: View {
         }
         Task { await chapter.cache.updateWindow(around: idx, autoCrop: autoCrop) }
 
-        // Automatically preload & append the next chapter when nearing the bottom of the last loaded chapter!
+        // Preload & append next chapter earlier (`pageCount - 6`) so chapter transitions feel instantaneous!
         if let lastLoaded = loadedChapters.last,
            chapter.chapterIndex == lastLoaded.chapterIndex,
-           idx >= max(0, chapter.pageCount - 3),
+           idx >= max(0, chapter.pageCount - 6),
            chapter.chapterIndex + 1 < seriesChapters.count {
             Task { await appendNextChapterIfNeeded() }
         }
@@ -531,7 +688,7 @@ struct MangaReaderView: View {
         ScrollView(.vertical, showsIndicators: false) {
             LazyVStack(spacing: 0) {
                 ForEach(0..<chapter.pageCount, id: \.self) { index in
-                    pageSlot(chapter: chapter, index: index, width: max(120, size.width - CGFloat(horizontalPadding * 2)), height: size.height)
+                    pageSlot(chapter: chapter, index: index, width: max(120, size.width - CGFloat(horizontalPadding * 2)), height: size.height, stageSize: size)
                         .frame(width: size.width, height: size.height)
                         .id(index)
                 }
@@ -546,14 +703,13 @@ struct MangaReaderView: View {
         ))
     }
 
-    /// Horizontal LTR & RTL pager (keeps indices 0..<pageCount unreversed and uses layoutDirection for true RTL).
     private func horizontalPagerStage(chapter: LoadedMangaChapter, size: CGSize) -> some View {
         TabView(selection: Binding(
             get: { min(max(pageIndex, 0), max(chapter.pageCount - 1, 0)) },
             set: { pageIndex = min(max($0, 0), max(chapter.pageCount - 1, 0)) }
         )) {
             ForEach(0..<chapter.pageCount, id: \.self) { index in
-                pageSlot(chapter: chapter, index: index, width: max(120, size.width - CGFloat(horizontalPadding * 2)), height: size.height)
+                pageSlot(chapter: chapter, index: index, width: max(120, size.width - CGFloat(horizontalPadding * 2)), height: size.height, stageSize: size)
                     .frame(width: size.width, height: size.height)
                     .tag(index)
             }
@@ -574,8 +730,8 @@ struct MangaReaderView: View {
                 HStack(spacing: 0) {
                     let left = mode.reversesDirection ? start + 1 : start
                     let right = mode.reversesDirection ? start : start + 1
-                    dualSlot(chapter: chapter, index: left, width: halfW, height: size.height)
-                    dualSlot(chapter: chapter, index: right, width: halfW, height: size.height)
+                    dualSlot(chapter: chapter, index: left, width: halfW, height: size.height, stageSize: size)
+                    dualSlot(chapter: chapter, index: right, width: halfW, height: size.height, stageSize: size)
                 }
                 .environment(\.layoutDirection, .leftToRight)
                 .tag(start)
@@ -586,40 +742,105 @@ struct MangaReaderView: View {
     }
 
     @ViewBuilder
-    private func dualSlot(chapter: LoadedMangaChapter, index: Int, width: CGFloat, height: CGFloat) -> some View {
+    private func dualSlot(chapter: LoadedMangaChapter, index: Int, width: CGFloat, height: CGFloat, stageSize: CGSize) -> some View {
         if index >= 0 && index < chapter.pageCount {
-            pageSlot(chapter: chapter, index: index, width: width, height: height)
+            pageSlot(chapter: chapter, index: index, width: width, height: height, stageSize: stageSize)
                 .frame(width: width, height: height)
         } else {
-            app.theme.backgroundColor.frame(width: width, height: height)
+            resolvedCanvasColor.frame(width: width, height: height)
         }
     }
 
     @ViewBuilder
-    private func pageSlot(chapter: LoadedMangaChapter, index: Int, width: CGFloat, height: CGFloat?) -> some View {
-        if chapter.hasExternalMedia {
-            MangaCachedPageView(
-                chapterID: chapter.item.id,
-                cache: chapter.cache,
-                index: index,
-                autoCrop: autoCrop,
-                smartInvert: smartInvert,
-                enhance: enhanceUnsharp,
-                width: width,
-                height: height
-            )
-        } else {
-            MangaSynthPage(index: index, total: chapter.pageCount, crop: autoCrop)
-                .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhanceUnsharp))
-                .frame(width: width, height: height ?? (width * 1.48))
-                .clipped()
+    private func pageSlot(chapter: LoadedMangaChapter, index: Int, width: CGFloat, height: CGFloat?, stageSize: CGSize) -> some View {
+        Group {
+            if chapter.hasExternalMedia {
+                MangaCachedPageView(
+                    chapterID: chapter.item.id,
+                    seriesTitle: chapter.item.seriesTitle ?? chapter.item.title,
+                    cache: chapter.cache,
+                    index: index,
+                    autoCrop: autoCrop,
+                    smartInvert: smartInvert,
+                    enhance: enhanceUnsharp,
+                    width: width,
+                    height: height,
+                    translateEnabled: bubbleTranslateEnabled,
+                    translateBackend: translateBackend,
+                    ocrSpeed: ocrSpeed,
+                    targetLanguage: resolvedTargetLanguage,
+                    peekOriginal: peekOriginal,
+                    translateRevision: translateRevision,
+                    aiConfig: app.aiConfig,
+                    onTranslateError: { msg in
+                        translateErrorBanner = msg
+                    }
+                )
+            } else {
+                MangaSynthPage(index: index, total: chapter.pageCount, crop: autoCrop)
+                    .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhanceUnsharp))
+                    .frame(width: width, height: height ?? (width * 1.48))
+                    .clipped()
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(coordinateSpace: .named("mangaStage")) { location in
+            handleStageTap(at: location, in: stageSize)
+        }
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                if bubbleTranslateEnabled {
+                    HapticTap.selection()
+                    peekOriginal.toggle()
+                    app.showHUD(peekOriginal ? "Đang xem bản gốc" : "Đang xem bản dịch")
+                } else {
+                    HapticTap.medium()
+                    fastScrollActive.toggle()
+                }
+            }
+        )
+    }
+
+    private func handleStageTap(at location: CGPoint, in size: CGSize) {
+        if fastScrollActive {
+            fastScrollActive = false
+            return
+        }
+        let x = location.x
+        // Preserve 24pt left/right edge deadzones for iOS Back & Control Center
+        guard x >= EdgeDeadzone.margin, x <= size.width - EdgeDeadzone.margin else { return }
+
+        // In Webtoon continuous scroll mode, tapping ANYWHERE on the page toggles the reader menu cleanly!
+        if mode == .webtoon {
+            HapticTap.light()
+            toggleChrome()
+            return
+        }
+
+        let action = TapZoneMap.action(
+            preset: zonePreset,
+            x: x,
+            y: location.y,
+            width: size.width,
+            height: size.height
+        )
+        HapticTap.light()
+        handleTap(action, width: size.width)
+    }
+
+    private func toggleChrome() {
+        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+            chromeVisible.toggle()
+            if chromeVisible {
+                scrollAnchorAtChromeShow = webtoonOffset
+            }
         }
     }
 
     private func handleTap(_ action: TapZoneAction, width: CGFloat) {
         switch action {
         case .menu:
-            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { chromeVisible.toggle() }
+            toggleChrome()
         case .next:
             step(forward: !mode.reversesDirection || mode == .webtoon || mode == .singleVertical, width: width)
         case .previous:
@@ -678,10 +899,10 @@ struct MangaReaderView: View {
         let hudStroke = Color.white.opacity(0.24)
         let shownPage = pageScrubPreview ?? min(pageIndex, max(pageCount - 1, 0))
         let hasActiveFilter = smartInvert || enhanceUnsharp || autoCrop
-        let statusBarScrim = app.theme.hsbInk == .light ? Color.black.opacity(0.50) : Color.white.opacity(0.56)
+        let statusBarScrim = resolvedColorScheme == .dark ? Color.black.opacity(0.50) : Color.white.opacity(0.56)
+        let chapterWebURL = UpstreamRunner.webURL(forChapter: activeItem, in: activeSource)
 
         return ZStack {
-            // Polarity-aware subtle status bar scrim + bottom depth scrim
             VStack(spacing: 0) {
                 LinearGradient(
                     colors: [statusBarScrim, statusBarScrim.opacity(0.25), .clear],
@@ -708,7 +929,8 @@ struct MangaReaderView: View {
                         systemName: "chevron.backward",
                         tooltip: "Quay lại",
                         hierarchical: false,
-                        activeColor: activeCyan
+                        activeColor: activeCyan,
+                        foregroundColor: .white
                     ) {
                         persist()
                         dismiss()
@@ -746,13 +968,25 @@ struct MangaReaderView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Chương hiện tại: \(activeItem.title), trang \(min(shownPage + 1, pageCount)) trên \(pageCount)")
 
-                    // 1-Tap Orientation Lock Cycle (Sensor -> Portrait -> Landscape) promoted directly to HUD
+                    if let chapterWebURL {
+                        IconButton(
+                            systemName: "globe",
+                            tooltip: "Mở trong WebView",
+                            hierarchical: false,
+                            activeColor: activeCyan,
+                            foregroundColor: .white
+                        ) {
+                            activeModal = .webView(chapterWebURL)
+                        }
+                    }
+
                     IconButton(
                         systemName: orientation.symbol,
                         tooltip: "Khóa hướng: \(orientation.accessibilityName)",
                         isActive: orientation != .sensor,
                         hierarchical: false,
-                        activeColor: activeCyan
+                        activeColor: activeCyan,
+                        foregroundColor: .white
                     ) {
                         HapticTap.selection()
                         let all = MangaOrientationLock.allCases
@@ -776,7 +1010,7 @@ struct MangaReaderView: View {
 
                 Spacer()
 
-                // BOTTOM TACHIMANGA READER HUD BAR (Prev Chapter · Interactive Scrubber · Next Chapter + Tool Row)
+                // BOTTOM TACHIMANGA READER HUD BAR
                 VStack(spacing: 6) {
                     if pageCount > 1 || seriesChapters.count > 1 {
                         HStack(spacing: 6) {
@@ -785,7 +1019,8 @@ struct MangaReaderView: View {
                                     systemName: "backward.end.fill",
                                     tooltip: "Chương trước",
                                     hierarchical: false,
-                                    activeColor: activeCyan
+                                    activeColor: activeCyan,
+                                    foregroundColor: .white
                                 ) {
                                     guard hasPreviousChapter else { return }
                                     Task { await switchToChapter(activeChapterIndex - 1, startAtLastPage: false) }
@@ -844,7 +1079,8 @@ struct MangaReaderView: View {
                                     systemName: "forward.end.fill",
                                     tooltip: "Chương tiếp theo",
                                     hierarchical: false,
-                                    activeColor: activeCyan
+                                    activeColor: activeCyan,
+                                    foregroundColor: .white
                                 ) {
                                     guard hasNextChapter else { return }
                                     Task { await switchToChapter(activeChapterIndex + 1, startAtLastPage: false) }
@@ -863,16 +1099,28 @@ struct MangaReaderView: View {
                             tooltip: "Bộ lọc trang",
                             isActive: hasActiveFilter,
                             hierarchical: false,
-                            activeColor: activeCyan
+                            activeColor: activeCyan,
+                            foregroundColor: .white
                         ) {
                             activeModal = .filter
+                        }
+                        IconButton(
+                            systemName: bubbleTranslateEnabled ? "character.bubble.fill" : "character.bubble",
+                            tooltip: "Dịch thoại OCR + Che màu",
+                            isActive: bubbleTranslateEnabled,
+                            hierarchical: false,
+                            activeColor: activeCyan,
+                            foregroundColor: .white
+                        ) {
+                            activeModal = .translate
                         }
                         IconButton(
                             systemName: "timer",
                             tooltip: "Tự cuộn & Hẹn giờ tắt",
                             isActive: autoscroll,
                             hierarchical: false,
-                            activeColor: activeCyan
+                            activeColor: activeCyan,
+                            foregroundColor: .white
                         ) {
                             activeModal = .scroll
                         }
@@ -918,7 +1166,8 @@ struct MangaReaderView: View {
                             tooltip: "Thư viện riêng",
                             isActive: app.inVault(sourceID: sourceID, item: activeItem),
                             hierarchical: false,
-                            activeColor: activeCyan
+                            activeColor: activeCyan,
+                            foregroundColor: .white
                         ) {
                             app.toggleVault(sourceID: sourceID, item: activeItem)
                         }
@@ -941,7 +1190,6 @@ struct MangaReaderView: View {
                 .padding(.bottom, max(safeInsets.bottom, 12) + 4)
             }
         }
-        // Force dark color scheme strictly on floating reader HUD so IconButton .primary ink is ALWAYS crisp white
         .environment(\.colorScheme, .dark)
         .foregroundStyle(.white)
     }
@@ -1070,6 +1318,142 @@ struct MangaReaderView: View {
 
     // MARK: - In-Context Drawers
 
+    private var translateDrawerContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Dịch thoại truyện tranh").font(.headline)
+                    Text("OCR trên máy · Che thoại theo màu nền · Chỉ gửi chữ cho AI")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: $bubbleTranslateEnabled)
+                    .labelsHidden()
+                    .tint(app.theme.filledAccentColor)
+            }
+
+            if bubbleTranslateEnabled {
+                Toggle("Xem tạm bản gốc (nhấn giữ trang để bật/tắt)", isOn: $peekOriginal)
+                    .tint(app.theme.filledAccentColor)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Bộ dịch văn bản").font(.subheadline.weight(.semibold))
+                ForEach(MangaTranslateBackend.allCases) { backend in
+                    let active = translateBackend == backend
+                    Button {
+                        HapticTap.selection()
+                        translateBackend = backend
+                        translateErrorBanner = nil
+                    } label: {
+                        HStack {
+                            Image(systemName: backend == .aiGateway ? "sparkles" : "globe")
+                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                            Text(backend.label)
+                                .font(.subheadline.weight(active ? .semibold : .regular))
+                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                            Spacer()
+                            Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.secondaryInkColor)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(
+                            active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                if translateBackend == .aiGateway && app.aiConfig.apiKey.isEmpty && !app.aiConfig.provider.isLocal {
+                    Text("Mẹo: Chưa cấu hình AI Gateway? Bạn có thể chọn \"Google Dịch miễn phí\" hoặc thiết lập AI trong Cài đặt › AI & Giọng nói.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Ngôn ngữ đích").font(.subheadline.weight(.semibold))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(MangaTargetLanguage.presets) { lang in
+                            let selected = targetLanguageCode == lang.code
+                            Button {
+                                HapticTap.selection()
+                                targetLanguageCode = lang.code
+                                translateErrorBanner = nil
+                            } label: {
+                                Text(lang.label)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 36)
+                                    .background(
+                                        selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Độ chính xác OCR (Apple Vision)").font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
+                    ForEach(MangaOCRSpeed.allCases) { speed in
+                        let selected = ocrSpeed == speed
+                        Button {
+                            HapticTap.selection()
+                            ocrSpeed = speed
+                        } label: {
+                            Text(speed.label)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .padding(.horizontal, 8)
+                                .background(
+                                    selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Toggle("Dịch trước 1 trang tiếp theo", isOn: $lookaheadTranslate)
+                .tint(app.theme.filledAccentColor)
+
+            if let chap = activeChapter {
+                Button {
+                    HapticTap.light()
+                    Task {
+                        let key = await chap.cache.pageCacheKey(at: pageIndex)
+                        await MangaBubbleTranslationEngine.shared.invalidate(
+                            pageKey: key,
+                            targetLang: targetLanguageCode,
+                            backend: translateBackend,
+                            ocrSpeed: ocrSpeed,
+                            autoCrop: autoCrop
+                        )
+                        translateErrorBanner = nil
+                        translateRevision &+= 1
+                        app.showHUD("Đang dịch lại trang \(pageIndex + 1)…")
+                    }
+                } label: {
+                    Label("Dịch lại trang hiện tại", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+            }
+        }
+    }
+
     private var modeDrawerContent: some View {
         @Bindable var theme = app.theme
         return VStack(alignment: .leading, spacing: 18) {
@@ -1106,6 +1490,43 @@ struct MangaReaderView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Màu nền trình đọc").font(.subheadline.weight(.semibold))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(MangaReaderBackground.allCases) { bg in
+                            let selected = readerBackground == bg
+                            Button {
+                                HapticTap.selection()
+                                readerBackground = bg
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(bg.color(fallback: app.theme.backgroundColor))
+                                        .frame(width: 14, height: 14)
+                                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.28), lineWidth: 0.7))
+                                    Text(bg.label)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 36)
+                                .background(
+                                    selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            Toggle("Giữ màn hình luôn sáng khi đọc", isOn: $keepScreenAwake)
+                .tint(app.theme.filledAccentColor)
 
             Divider()
 
@@ -1166,16 +1587,20 @@ struct MangaReaderView: View {
             }
             .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
-            Divider()
-
-            Text("Màu nền").font(.subheadline.weight(.semibold))
-            HSBColorMatrixView(color: $theme.background) { app.persistSoon() }
+            if readerBackground == .theme {
+                Divider()
+                Text("Màu nền chủ đề").font(.subheadline.weight(.semibold))
+                HSBColorMatrixView(color: $theme.background) { app.persistSoon() }
+            }
         }
     }
 
     private var zoneDrawerContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Bản đồ vùng chạm").font(.headline)
+            Text("Trong chế độ Webtoon, chạm vào giữa trang sẽ ẩn/hiện menu đọc. Các preset dưới đây áp dụng cho chế độ lật trang.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             TapZonePreviewCard(
                 preset: zonePreset,
@@ -1305,6 +1730,11 @@ struct MangaReaderView: View {
 
     private func loadChapterModel(at index: Int) async -> LoadedMangaChapter {
         var target = seriesChapters[index]
+        // Prefer offline downloaded `.cbz` archive if available!
+        if target.localArchivePath == nil,
+           let offlineURL = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id) {
+            target.localArchivePath = offlineURL.path
+        }
         if target.pageURLs.isEmpty && target.localArchivePath == nil && target.detailURL != nil {
             let resolvedPages = await MangaChapterPageResolver.resolvePages(for: target)
             if !resolvedPages.isEmpty {
@@ -1315,8 +1745,41 @@ struct MangaReaderView: View {
             }
         }
         let cache = MangaRingBufferCache()
-        let count = await cache.configure(archivePath: target.localArchivePath, pageURLs: target.pageURLs)
+        let pixelW = Int(max(viewportWidth, 390) * max(displayScale, 2.0))
+        let count = await cache.configure(archivePath: target.localArchivePath, pageURLs: target.pageURLs, screenPixelWidth: pixelW)
         return LoadedMangaChapter(chapterIndex: index, item: target, cache: cache, resolvedPageCount: count)
+    }
+
+    private func reloadActiveChapterAfterWebView() async {
+        guard seriesChapters.indices.contains(activeChapterIndex) else { return }
+        await MangaChapterPageCache.shared.clearAll()
+        seriesChapters[activeChapterIndex].pageURLs = []
+        await switchToChapter(activeChapterIndex, startAtLastPage: false)
+    }
+
+    private func triggerLookaheadTranslation(in chapter: LoadedMangaChapter, nextPageIndex: Int) {
+        guard nextPageIndex >= 0, nextPageIndex < chapter.pageCount else { return }
+        let cache = chapter.cache
+        let title = chapter.item.seriesTitle ?? chapter.item.title
+        let lang = resolvedTargetLanguage
+        let backend = translateBackend
+        let speed = ocrSpeed
+        let aiCfg = app.aiConfig
+        let crop = autoCrop
+        Task.detached(priority: .utility) {
+            guard let nextImg = await cache.image(at: nextPageIndex, autoCrop: crop) else { return }
+            let key = await cache.pageCacheKey(at: nextPageIndex)
+            _ = try? await MangaBubbleTranslationEngine.shared.translatePage(
+                image: nextImg,
+                pageKey: key,
+                seriesTitle: title,
+                targetLanguage: lang,
+                backend: backend,
+                ocrSpeed: speed,
+                autoCrop: crop,
+                aiConfig: aiCfg
+            )
+        }
     }
 
     private func appendNextChapterIfNeeded() async {
@@ -1348,7 +1811,6 @@ struct MangaReaderView: View {
         let gen = chapterStreamGeneration
         suppressWebtoonAppearUntil = Date().addingTimeInterval(0.45)
 
-        // Evict existing chapter caches cleanly before focusing target chapter
         for chap in loadedChapters {
             await chap.cache.clearDecodedImages()
         }
@@ -1363,6 +1825,7 @@ struct MangaReaderView: View {
         let startPage = startAtLastPage ? max(0, targetChap.pageCount - 1) : 0
         pageIndex = startPage
         webtoonOffset = 0
+        scrollAnchorAtChromeShow = 0
         await targetChap.cache.updateWindow(around: startPage, autoCrop: autoCrop)
         if mode == .webtoon {
             webtoonJumpID = MangaChapterPageID(chapterID: targetChap.item.id, pageIndex: startPage)
@@ -1394,6 +1857,7 @@ struct MangaReaderView: View {
         case .mangaWebtoon(let yOffset):
             mode = .webtoon
             webtoonOffset = CGFloat(yOffset)
+            scrollAnchorAtChromeShow = CGFloat(yOffset)
             Task {
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 scrollPosition.scrollTo(y: CGFloat(yOffset))
@@ -1485,10 +1949,11 @@ private struct OptionalSharpen: ViewModifier {
     }
 }
 
-// MARK: - Async Ring-Buffer Page View
+// MARK: - Async Ring-Buffer Page View with Tap-to-Retry & On-Device OCR Color-Matched Bubble Overlay
 
 private struct MangaCachedPageView: View {
     var chapterID: String
+    var seriesTitle: String
     var cache: MangaRingBufferCache
     var index: Int
     var autoCrop: Bool
@@ -1496,36 +1961,140 @@ private struct MangaCachedPageView: View {
     var enhance: Bool
     var width: CGFloat
     var height: CGFloat?
+    var translateEnabled: Bool
+    var translateBackend: MangaTranslateBackend
+    var ocrSpeed: MangaOCRSpeed
+    var targetLanguage: MangaTargetLanguage
+    var peekOriginal: Bool
+    var translateRevision: Int
+    var aiConfig: AIGatewayConfig
+    var onTranslateError: (String) -> Void
 
     @State private var uiImage: UIImage?
+    @State private var aspectHint: CGFloat = 1.42
     @State private var failed = false
+    @State private var retryNonce = 0
+    @State private var bubbles: [TranslatedBubble] = []
+    @State private var isTranslating = false
 
     var body: some View {
+        let translateTaskID = "\(chapterID)-\(index)-\(autoCrop)-\(translateEnabled)-\(translateBackend.rawValue)-\(targetLanguage.code)-\(ocrSpeed.rawValue)-\(translateRevision)-\(uiImage != nil)"
+
         Group {
             if let uiImage {
-                let aspect = uiImage.size.width > 0 ? (uiImage.size.height / uiImage.size.width) : 1.45
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhance))
-                    .frame(width: width, height: height ?? (width * aspect))
-            } else if failed {
-                VStack(spacing: 8) {
-                    Image(systemName: "photo").font(.title2)
-                    Text("Không tải được trang \(index + 1)").font(.caption)
+                let aspect = uiImage.size.width > 0 ? (uiImage.size.height / uiImage.size.width) : aspectHint
+                let frameH = height ?? (width * aspect)
+                ZStack {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhance))
+                        .overlay {
+                            if translateEnabled && !bubbles.isEmpty {
+                                MangaBubbleOverlayView(bubbles: bubbles, peekOriginal: peekOriginal)
+                            }
+                        }
+
+                    if translateEnabled && isTranslating {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                HStack(spacing: 5) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(.white)
+                                    Text("Đang dịch…")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.black.opacity(0.68)))
+                                .padding(10)
+                            }
+                            Spacer()
+                        }
+                        .allowsHitTesting(false)
+                    }
                 }
-                .foregroundStyle(.secondary)
-                .frame(width: width, height: height ?? (width * 1.35))
+                .frame(width: width, height: frameH)
+            } else if failed {
+                VStack(spacing: 10) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text("Không tải được trang \(index + 1)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        HapticTap.light()
+                        retryNonce &+= 1
+                    } label: {
+                        Label("Thử lại", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 36)
+                            .background(Color.accentColor.opacity(0.18), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(width: width, height: height ?? (width * aspectHint))
             } else {
                 ProgressView()
-                    .frame(width: width, height: height ?? (width * 1.35))
+                    .frame(width: width, height: height ?? (width * aspectHint))
             }
         }
-        .task(id: "\(chapterID)-\(index)-\(autoCrop)") {
+        .task(id: "\(chapterID)-\(index)-\(autoCrop)-\(retryNonce)") {
             failed = false
-            let img = await cache.image(at: index, autoCrop: autoCrop)
+            if let cachedAspect = await cache.cachedAspectRatio(at: index), cachedAspect > 0.2 {
+                aspectHint = cachedAspect
+            }
+            let img = await cache.image(at: index, autoCrop: autoCrop, forceReload: retryNonce > 0)
+            guard !Task.isCancelled else { return }
             uiImage = img
-            if img == nil { failed = true }
+            if let img, img.size.width > 0 {
+                aspectHint = img.size.height / img.size.width
+            } else {
+                failed = true
+            }
+        }
+        .task(id: translateTaskID) {
+            guard translateEnabled, let img = uiImage else {
+                if !translateEnabled { bubbles = [] }
+                isTranslating = false
+                return
+            }
+            let pageKey = await cache.pageCacheKey(at: index)
+            if let hit = await MangaBubbleTranslationEngine.shared.cachedBubbles(
+                pageKey: pageKey,
+                targetLang: targetLanguage.code,
+                backend: translateBackend,
+                ocrSpeed: ocrSpeed,
+                autoCrop: autoCrop
+            ) {
+                bubbles = hit
+                isTranslating = false
+                return
+            }
+            isTranslating = true
+            defer { isTranslating = false }
+            do {
+                let translated = try await MangaBubbleTranslationEngine.shared.translatePage(
+                    image: img,
+                    pageKey: pageKey,
+                    seriesTitle: seriesTitle,
+                    targetLanguage: targetLanguage,
+                    backend: translateBackend,
+                    ocrSpeed: ocrSpeed,
+                    autoCrop: autoCrop,
+                    aiConfig: aiConfig
+                )
+                guard !Task.isCancelled else { return }
+                bubbles = translated
+            } catch {
+                guard !Task.isCancelled else { return }
+                onTranslateError("Dịch trang \(index + 1): \(error.localizedDescription)")
+            }
         }
     }
 }

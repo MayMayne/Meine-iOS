@@ -57,12 +57,107 @@ struct MeineApp: App {
     }
 }
 
+// MARK: - Flexible TabBar Chrome Controller (Leaf-Isolated, Auto-Hide on Push & Compact on Scroll)
+
+@MainActor
+@Observable
+final class TabBarChromeState {
+    private(set) var hiddenTokens: Set<UUID> = []
+    var isCompactOnScroll: Bool = false
+
+    @ObservationIgnored private var lastScrollOffset: CGFloat = 0
+    @ObservationIgnored private var directionAnchorOffset: CGFloat = 0
+    @ObservationIgnored private var lastDirectionDown: Bool = true
+
+    var isHidden: Bool { !hiddenTokens.isEmpty }
+
+    func pushHidden(_ token: UUID) {
+        hiddenTokens.insert(token)
+    }
+
+    func popHidden(_ token: UUID) {
+        hiddenTokens.remove(token)
+    }
+
+    func updateScroll(offsetY: CGFloat) {
+        let clamped = max(0, offsetY)
+        let step = clamped - lastScrollOffset
+        lastScrollOffset = clamped
+
+        if clamped <= 24 {
+            directionAnchorOffset = clamped
+            if isCompactOnScroll { isCompactOnScroll = false }
+            return
+        }
+
+        if abs(step) < 0.5 { return }
+        let movingDown = step > 0
+        if movingDown != lastDirectionDown {
+            lastDirectionDown = movingDown
+            directionAnchorOffset = clamped
+        }
+
+        let cumulative = clamped - directionAnchorOffset
+        if movingDown && cumulative > 28 && clamped > 68 {
+            if !isCompactOnScroll { isCompactOnScroll = true }
+        } else if !movingDown && cumulative < -18 {
+            if isCompactOnScroll { isCompactOnScroll = false }
+        }
+    }
+
+    func resetScroll() {
+        lastScrollOffset = 0
+        directionAnchorOffset = 0
+        lastDirectionDown = true
+        if isCompactOnScroll { isCompactOnScroll = false }
+    }
+}
+
+private struct HideMeineTabBarModifier: ViewModifier {
+    @Environment(TabBarChromeState.self) private var tabBarChrome: TabBarChromeState?
+    @State private var token = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                tabBarChrome?.pushHidden(token)
+            }
+            .onDisappear {
+                tabBarChrome?.popHidden(token)
+            }
+    }
+}
+
+private struct TrackMeineTabBarScrollModifier: ViewModifier {
+    @Environment(TabBarChromeState.self) private var tabBarChrome: TabBarChromeState?
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentOffset.y + geo.contentInsets.top
+            } action: { _, newOffset in
+                tabBarChrome?.updateScroll(offsetY: newOffset)
+            }
+    }
+}
+
+extension View {
+    func hidesMeineTabBar() -> some View {
+        modifier(HideMeineTabBarModifier())
+    }
+
+    func trackTabBarScroll() -> some View {
+        modifier(TrackMeineTabBarScrollModifier())
+    }
+}
+
 // MARK: - Root 4-Tab Native iOS Shell (Single Hoisted Canvas + Leaf-Isolated Transient Overlays)
 
 struct RootTabView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
+    @State private var tabBarChrome = TabBarChromeState()
     @State private var lastClipboardChangeCount = -1
     @State private var clipboardTask: Task<Void, Never>?
 
@@ -83,21 +178,28 @@ struct RootTabView: View {
             }
             .background(Color.clear)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .overlay(alignment: .bottom) {
             BottomChromeOverlay(selection: $tab)
         }
         .overlay(alignment: .top) {
             TopBannersOverlay()
         }
+        .environment(tabBarChrome)
         .background {
             BackgroundAudioTickerHost()
             ClipboardAlertHost()
         }
         .onChange(of: tab) { _, next in
             app.activeRootTab = next
+            tabBarChrome.resetScroll()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { detectClipboard() }
+            if phase == .active {
+                detectClipboard()
+                Task(priority: .utility) {
+                    await app.syncDocumentsLibrarySources(force: false)
+                }
+            }
             if phase == .background { app.persistSoon(immediate: true) }
             else if phase == .inactive { app.persistSoon() }
         }
@@ -137,17 +239,20 @@ struct RootTabView: View {
 
 private struct BottomChromeOverlay: View {
     @Environment(AppModel.self) private var app
+    @Environment(TabBarChromeState.self) private var tabBarChrome
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selection: Int
 
     var body: some View {
-        if !app.isInMediaPlayer && !app.presentMiniPlayer {
-            VStack(spacing: 6) {
+        let shouldHide = app.isInMediaPlayer || app.presentMiniPlayer || tabBarChrome.isHidden
+        VStack(spacing: 6) {
+            if !shouldHide {
                 NowPlayingMiniBarSlot()
                 MeineFloatingTabBar(selection: $selection)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
-            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
+        .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.30, dampingFraction: 0.86), value: shouldHide)
     }
 }
 
@@ -257,10 +362,11 @@ private struct TopBannersOverlay: View {
     }
 }
 
-// MARK: - Paradigm-Morphing Floating TabBar (10 Distinct Iconic Styles, Adaptive Dark/Light Polarity)
+// MARK: - Paradigm-Morphing Floating TabBar (10 Distinct Iconic Styles, Scroll-Adaptive Compact Mode)
 
 private struct MeineFloatingTabBar: View {
     @Environment(AppModel.self) private var app
+    @Environment(TabBarChromeState.self) private var tabBarChrome
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selection: Int
@@ -281,17 +387,19 @@ private struct MeineFloatingTabBar: View {
         let inactiveInk: Color = dark ? Color.white.opacity(0.66) : Color(hex: "#1C1E26").opacity(0.62)
         let brutalStroke: Color = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141414")
         let crtAmber: Color = dark ? Color(hex: "#FFB000") : Color(hex: "#995A00")
+        let compact = tabBarChrome.isCompactOnScroll
 
-        HStack(spacing: 4) {
+        HStack(spacing: compact ? 2 : 4) {
             ForEach(items, id: \.tag) { item in
                 let isSelected = selection == item.tag
                 Button {
                     HapticTap.selection()
                     withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                        tabBarChrome.isCompactOnScroll = false
                         selection = item.tag
                     }
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: compact ? 0 : 3) {
                         let activeInk: Color = {
                             switch tpl {
                             case .y3kChrome: return dark ? Color(hex: "#090D16") : .white
@@ -304,31 +412,33 @@ private struct MeineFloatingTabBar: View {
                             }
                         }()
                         Image(systemName: isSelected ? item.activeSymbol : item.symbol)
-                            .font(.callout.weight(isSelected ? .bold : .medium))
+                            .font(compact ? .subheadline.weight(isSelected ? .bold : .medium) : .callout.weight(isSelected ? .bold : .medium))
                             .foregroundStyle(isSelected ? activeInk : inactiveInk)
-                        Text(item.title)
-                            .font(.system(.caption2, design: tpl.labelFontDesign).weight(isSelected ? .bold : .medium))
-                            .foregroundStyle(isSelected ? activeInk : inactiveInk)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.80)
+                        if !compact {
+                            Text(item.title)
+                                .font(.system(.caption2, design: tpl.labelFontDesign).weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(isSelected ? activeInk : inactiveInk)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.80)
 
-                        if tpl == .hiFiStudio {
-                            Circle()
-                                .fill(isSelected ? accent : Color.clear)
-                                .frame(width: 4, height: 4)
-                                .shadow(color: isSelected ? accent.opacity(0.85) : .clear, radius: 3)
-                        } else if tpl == .cyberpunk || tpl == .minimalInk || tpl == .retroCRT {
-                            Rectangle()
-                                .fill(isSelected ? activeInk : Color.clear)
-                                .frame(width: 18, height: 2)
-                        } else if tpl == .artDeco {
-                            Rectangle()
-                                .fill(isSelected ? Color(hex: "#D4AF37") : Color.clear)
-                                .frame(width: 5, height: 5)
-                                .rotationEffect(.degrees(45))
+                            if tpl == .hiFiStudio {
+                                Circle()
+                                    .fill(isSelected ? accent : Color.clear)
+                                    .frame(width: 4, height: 4)
+                                    .shadow(color: isSelected ? accent.opacity(0.85) : .clear, radius: 3)
+                            } else if tpl == .cyberpunk || tpl == .minimalInk || tpl == .retroCRT {
+                                Rectangle()
+                                    .fill(isSelected ? activeInk : Color.clear)
+                                    .frame(width: 18, height: 2)
+                            } else if tpl == .artDeco {
+                                Rectangle()
+                                    .fill(isSelected ? Color(hex: "#D4AF37") : Color.clear)
+                                    .frame(width: 5, height: 5)
+                                    .rotationEffect(.degrees(45))
+                            }
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .frame(maxWidth: .infinity, minHeight: compact ? 38 : 48)
                     .background {
                         if isSelected {
                             Group {
@@ -397,11 +507,13 @@ private struct MeineFloatingTabBar: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.80)
-        .padding(.horizontal, 14)
-        .padding(.bottom, 6)
+        .padding(.horizontal, compact ? 6 : 8)
+        .padding(.vertical, compact ? 4 : 6)
+        .meineSurface(.floatingChrome, cornerRadius: compact ? 22 : 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.80)
+        .frame(maxWidth: compact ? 248 : .infinity)
+        .padding(.horizontal, compact ? 44 : 14)
+        .padding(.bottom, compact ? 4 : 6)
+        .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.28, dampingFraction: 0.84), value: compact)
     }
 }
 
@@ -542,6 +654,7 @@ private enum HomeSheet: Identifiable {
     case addToPlaylist(SourceID, CatalogItem)
     case theme
     case filter
+    case webView(URL, String, SourceID)
 
     var id: String {
         switch self {
@@ -552,6 +665,7 @@ private enum HomeSheet: Identifiable {
         case .addToPlaylist(let sid, let item): return "pl-\(sid.rawValue)-\(item.id)"
         case .theme: return "theme"
         case .filter: return "filter"
+        case .webView(let url, _, let sid): return "web-\(sid.rawValue)-\(url.absoluteString)"
         }
     }
 }
@@ -570,6 +684,7 @@ struct HomeView: View {
     @State private var refreshingSourceID: SourceID?
     @State private var homeWallpaperItem: PhotosPickerItem?
     @State private var homePath = NavigationPath()
+    @State private var browseGenreExpanded = false
 
     private var navTitleText: String {
         if app.isMergedHome {
@@ -620,6 +735,21 @@ struct HomeView: View {
                     .padding(.horizontal, hPad)
                     .padding(.top, 6)
                     .padding(.bottom, 24)
+                }
+                .contentMargins(.bottom, 96, for: .scrollContent)
+                .trackTabBarScroll()
+                .refreshable {
+                    await app.syncDocumentsLibrarySources(force: false)
+                    if let active = app.selectedHomeSource {
+                        if UpstreamRunner.supportsBrowseTabs(for: active),
+                           !app.browseState(for: active.id).items.isEmpty {
+                            app.loadBrowseTab(sourceID: active.id, reset: true)
+                        } else if active.hasDynamicUpstream {
+                            await app.rehydrateSource(active.id, force: true)
+                        } else if app.localBookmarks.contains(where: { $0.sourceIDRaw == active.id.rawValue }) {
+                            _ = await app.rescanLocalSource(active.id)
+                        }
+                    }
                 }
                 .onScrollPhaseChange { _, phase in
                     ScrollMotionGate.shared.isScrolling = phase.isScrolling
@@ -682,6 +812,15 @@ struct HomeView: View {
                         .presentationDragIndicator(.visible)
                         .presentationCornerRadius(28)
                         .presentationBackground(.ultraThinMaterial)
+                case .webView(let url, let title, let sid):
+                    SourceWebViewSheet(url: url, title: title) {
+                        Task {
+                            await app.rehydrateSource(sid, force: true)
+                            if let src = app.source(byID: sid), UpstreamRunner.supportsBrowseTabs(for: src) {
+                                app.loadBrowseTab(sourceID: sid, reset: true)
+                            }
+                        }
+                    }
                 }
             }
             .task { await app.refreshSourceETags() }
@@ -761,6 +900,7 @@ struct HomeView: View {
                             app.activeHomeSourceID = src.id.rawValue
                             selectedCategory = "Tất cả"
                             activeFilterTags.removeAll()
+                            browseGenreExpanded = false
                         }
                         app.persistSoon()
                         app.prefetchLeadingCovers(for: src, limit: 12)
@@ -880,9 +1020,92 @@ struct HomeView: View {
                 shortsPosterStrip(source: source, items: shortsItems, accent: accent)
             }
 
-            SourceHydratingBanner(sourceID: source.id.rawValue, isCatalogEmpty: source.catalog.isEmpty, accent: accent)
+            SourceHydratingBanner(
+                sourceID: source.id.rawValue,
+                isCatalogEmpty: source.catalog.isEmpty && app.browseState(for: source.id).items.isEmpty,
+                accent: accent,
+                onOpenWebView: UpstreamRunner.webURL(forSource: source).map { url in
+                    { activeSheet = .webView(url, source.name, source.id) }
+                }
+            )
 
-            if let home = source.home, usesSDUI {
+            let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source)
+            let browseState = supportsBrowse ? app.browseState(for: source.id) : SourceBrowseState()
+            let usingLiveBrowse = supportsBrowse && (
+                !browseState.items.isEmpty
+                    || browseState.isLoading
+                    || browseState.errorMessage != nil
+                    || browseState.selectedGenre != nil
+            )
+
+            if supportsBrowse {
+                tachimangaBrowseBar(source: source, state: browseState, accent: accent)
+            }
+
+            if usingLiveBrowse {
+                if let err = browseState.errorMessage, browseState.items.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.title2)
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 10) {
+                            MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
+                                app.loadBrowseTab(sourceID: source.id, reset: true)
+                            }
+                            if let webURL = UpstreamRunner.webURL(forSource: source) {
+                                MeineActionButton(title: "Mở WebView", systemImage: "globe", prominent: false) {
+                                    activeSheet = .webView(webURL, source.name, source.id)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(18)
+                    .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                } else {
+                    let browseWorks = CatalogWorkGrouper.group(items: browseState.items, sourceID: source.id)
+                    let customCols = source.design?.gridColumns
+                    let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
+                    if !browseWorks.isEmpty {
+                        sourceWorkGrid(
+                            source: source,
+                            works: browseWorks,
+                            columns: adaptiveColumns(for: viewportWidth, base: baseCols),
+                            onNearEnd: browseState.hasNextPage ? {
+                                app.loadNextBrowsePage(sourceID: source.id)
+                            } : nil
+                        )
+                    }
+                    if browseState.isLoading {
+                        HStack(spacing: 8) {
+                            ProgressView().tint(accent)
+                            Text("Đang tải trang \(browseState.items.isEmpty ? 1 : browseState.currentPage + 1)…")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                    } else if browseState.hasNextPage {
+                        Button {
+                            app.loadNextBrowsePage(sourceID: source.id)
+                        } label: {
+                            Label("Tải thêm trang \(browseState.currentPage + 1)", systemImage: "arrow.down.circle")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accent)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(accent.opacity(0.12), in: app.theme.pillShape())
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                    }
+                }
+            } else if let home = source.home, usesSDUI {
                 if !source.catalog.isEmpty {
                     SDUIView(
                         node: home,
@@ -904,6 +1127,11 @@ struct HomeView: View {
                     isolatedSourceHeader(source, metrics: metrics, accent: accent, groupedCount: allWorks.count, headerStyle: headerStyle)
                 } else if let firstSong = musicItems.first {
                     musicPlaybackActionRow(source: source, musicItems: musicItems, firstSong: firstSong, accent: accent)
+                }
+
+                let localGenres = app.availableGenres(sourceID: source.id)
+                if localGenres.count >= 2 && !isMusicFocused {
+                    localGenreFilterStrip(genres: Array(localGenres.prefix(16)), source: source, accent: accent)
                 }
 
                 // Exclude `.shorts` from the grid below if `shortsPosterStrip` already displayed them above.
@@ -971,6 +1199,204 @@ struct HomeView: View {
         }
     }
 
+    // MARK: - Tachimanga-Inspired Per-Source Browse Bar & Inline Genre Strips
+
+    private func tachimangaBrowseBar(source: SourceManifest, state: SourceBrowseState, accent: Color) -> some View {
+        let pillShape = app.theme.pillShape()
+        let selectedInk = source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
+        let hasLiveBrowse = !state.items.isEmpty || state.isLoading || state.selectedGenre != nil
+
+        return VStack(alignment: .leading, spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    browsePill(
+                        title: "Phổ biến",
+                        symbol: "flame.fill",
+                        isSelected: hasLiveBrowse && state.sort == .popular && state.selectedGenre == nil,
+                        accent: accent,
+                        selectedInk: selectedInk,
+                        shape: pillShape
+                    ) {
+                        HapticTap.selection()
+                        browseGenreExpanded = false
+                        app.loadBrowseTab(sourceID: source.id, sort: .popular, clearGenre: true, reset: true)
+                    }
+
+                    browsePill(
+                        title: "Mới nhất",
+                        symbol: "clock.fill",
+                        isSelected: hasLiveBrowse && state.sort == .latest && state.selectedGenre == nil,
+                        accent: accent,
+                        selectedInk: selectedInk,
+                        shape: pillShape
+                    ) {
+                        HapticTap.selection()
+                        browseGenreExpanded = false
+                        app.loadBrowseTab(sourceID: source.id, sort: .latest, clearGenre: true, reset: true)
+                    }
+
+                    browsePill(
+                        title: state.selectedGenre.map { "Thể loại: \($0.name)" } ?? "Thể loại",
+                        symbol: "tag.fill",
+                        isSelected: browseGenreExpanded || state.selectedGenre != nil,
+                        accent: accent,
+                        selectedInk: selectedInk,
+                        shape: pillShape
+                    ) {
+                        HapticTap.selection()
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                            browseGenreExpanded.toggle()
+                        }
+                        app.loadGenresIfNeeded(sourceID: source.id)
+                    }
+
+                    if let webURL = UpstreamRunner.webURL(forSource: source) {
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .webView(webURL, source.name, source.id)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "globe")
+                                    .font(.caption.weight(.semibold))
+                                Text("WebView")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: pillShape)
+                            .overlay(pillShape.strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Mở trang nguồn trong WebView")
+                    }
+                }
+            }
+
+            if browseGenreExpanded || state.selectedGenre != nil {
+                if state.isLoadingGenres && state.genres.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.mini).tint(accent)
+                        Text("Đang tải danh sách thể loại…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                } else if !state.genres.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 7) {
+                            if state.selectedGenre != nil {
+                                Button {
+                                    HapticTap.selection()
+                                    app.loadBrowseTab(sourceID: source.id, clearGenre: true, reset: true)
+                                } label: {
+                                    Label("Xoá lọc", systemImage: "xmark.circle.fill")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(app.theme.chipUnselectedFill, in: pillShape)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            ForEach(state.genres) { genre in
+                                let picked = state.selectedGenre?.id == genre.id
+                                Button {
+                                    HapticTap.selection()
+                                    app.loadBrowseTab(sourceID: source.id, genre: genre, reset: true)
+                                } label: {
+                                    Text(genre.name)
+                                        .font(.caption.weight(picked ? .bold : .medium))
+                                        .foregroundStyle(picked ? selectedInk : .primary)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(picked ? accent : app.theme.chipUnselectedFill, in: pillShape)
+                                        .overlay(pillShape.strokeBorder(picked ? accent.opacity(0.6) : app.theme.chipBorderColor, lineWidth: 0.65))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func browsePill(
+        title: String,
+        symbol: String,
+        isSelected: Bool,
+        accent: Color,
+        selectedInk: Color,
+        shape: AnyShape,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isSelected ? selectedInk : .primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(isSelected ? accent : app.theme.chipUnselectedFill, in: shape)
+            .overlay(shape.strokeBorder(isSelected ? accent.opacity(0.6) : app.theme.chipBorderColor, lineWidth: 0.7))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func localGenreFilterStrip(
+        genres: [(name: String, count: Int)],
+        source: SourceManifest,
+        accent: Color
+    ) -> some View {
+        let pillShape = app.theme.pillShape()
+        let selectedInk = source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                if !activeFilterTags.isEmpty {
+                    Button {
+                        HapticTap.selection()
+                        activeFilterTags.removeAll()
+                    } label: {
+                        Label("Tất cả", systemImage: "xmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(app.theme.chipUnselectedFill, in: pillShape)
+                    }
+                    .buttonStyle(.plain)
+                }
+                ForEach(genres, id: \.name) { entry in
+                    let isPicked = activeFilterTags.contains(entry.name)
+                    Button {
+                        HapticTap.selection()
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                            if isPicked {
+                                activeFilterTags.remove(entry.name)
+                            } else {
+                                activeFilterTags = [entry.name]
+                            }
+                        }
+                    } label: {
+                        Text("\(entry.name) (\(entry.count))")
+                            .font(.caption.weight(isPicked ? .bold : .medium))
+                            .foregroundStyle(isPicked ? selectedInk : .primary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(isPicked ? accent : app.theme.chipUnselectedFill, in: pillShape)
+                            .overlay(pillShape.strokeBorder(isPicked ? accent.opacity(0.6) : app.theme.chipBorderColor, lineWidth: 0.65))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private func sourceOptionsMenu(source: SourceManifest, accent: Color, compactToolbar: Bool = false) -> some View {
         let isLocalBookmarked = app.localBookmarks.contains(where: { $0.sourceIDRaw == source.id.rawValue })
@@ -997,6 +1423,14 @@ struct HomeView: View {
                     }
                 } label: {
                     Label("Quét lại thư mục", systemImage: "folder.badge.gearshape")
+                }
+            }
+            if let webURL = UpstreamRunner.webURL(forSource: source) {
+                Button {
+                    HapticTap.light()
+                    activeSheet = .webView(webURL, source.name, source.id)
+                } label: {
+                    Label("Mở trang nguồn (WebView)", systemImage: "globe")
                 }
             }
             Button {
@@ -1327,7 +1761,12 @@ struct HomeView: View {
         .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
     }
 
-    private func sourceWorkGrid(source: SourceManifest, works: [CatalogWork], columns: Int) -> some View {
+    private func sourceWorkGrid(
+        source: SourceManifest,
+        works: [CatalogWork],
+        columns: Int,
+        onNearEnd: (() -> Void)? = nil
+    ) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
             ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
                 NavigationLink(value: Route.entry(for: work)) {
@@ -1344,6 +1783,9 @@ struct HomeView: View {
                             let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
                             CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
                         }
+                    }
+                    if let onNearEnd, works.count >= 4, idx >= works.count - 4 {
+                        onNearEnd()
                     }
                 }
             }
@@ -1603,7 +2045,15 @@ struct HomeView: View {
         return works.filter { work in
             let item = work.primaryItem
             let catMatch = selectedCategory == "Tất cả" || work.kind.accessibilityName == selectedCategory
-            let tagMatch = activeFilterTags.isEmpty || !activeFilterTags.isDisjoint(with: Set(item.tags + item.genres))
+            let tagMatch: Bool
+            if activeFilterTags.isEmpty {
+                tagMatch = true
+            } else {
+                let candidates = work.genres + item.tags
+                tagMatch = activeFilterTags.contains { filterTag in
+                    candidates.contains { GenreSlugHelper.matches($0, query: filterTag) }
+                }
+            }
             return catMatch && tagMatch
         }
     }
@@ -2046,6 +2496,12 @@ struct HomeView: View {
             } else {
                 MissingView()
             }
+        case .genre(let name, let kind, let sourceIDRaw):
+            GenreExploreView(
+                genreName: name,
+                initialKind: kind,
+                initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+            )
         }
     }
 }
@@ -2054,6 +2510,7 @@ enum Route: Hashable {
     case item(String, String, Int? = nil)
     case work(String, String)
     case collection(String)
+    case genre(String, MediaKind?, String?)
 
     static func entry(for work: CatalogWork) -> Route {
         work.shouldOpenDetailView
@@ -2080,6 +2537,151 @@ enum Route: Hashable {
             return .work(source.id.rawValue, work.id)
         }
         return .work(source.id.rawValue, item.seriesID ?? item.id)
+    }
+}
+
+// MARK: - 1-Tap Genre Discovery View (Phim · Truyện tranh · Truyện chữ across Local & Online Sources)
+
+struct GenreExploreView: View {
+    let genreName: String
+    let initialKind: MediaKind?
+    let initialSourceID: SourceID?
+
+    @Environment(AppModel.self) private var app
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var selectedKind: MediaKind?
+    @State private var scopeAllSources = true
+    @State private var liveResults: [(sourceID: SourceID, work: CatalogWork)] = []
+    @State private var loadingLive = false
+
+    init(genreName: String, initialKind: MediaKind?, initialSourceID: SourceID?) {
+        self.genreName = genreName
+        self.initialKind = initialKind
+        self.initialSourceID = initialSourceID
+        self._selectedKind = State(initialValue: initialKind)
+    }
+
+    private let filterKinds: [(title: String, kind: MediaKind?)] = [
+        ("Tất cả", nil),
+        ("Phim", .cinema),
+        ("Truyện tranh", .manga),
+        ("Truyện chữ", .novel)
+    ]
+
+    var body: some View {
+        let activeSourceScope = scopeAllSources ? nil : initialSourceID
+        let localHits = app.worksMatchingGenre(genreName, kind: selectedKind, sourceID: activeSourceScope)
+        let localKeys = Set(localHits.map { "\($0.sourceID.rawValue)::\($0.work.id)" })
+        let onlineOnly = liveResults.filter {
+            !localKeys.contains("\($0.sourceID.rawValue)::\($0.work.id)")
+                && (selectedKind == nil || $0.work.kind == selectedKind)
+        }
+        let sourceByID = Dictionary(app.sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let cols = sizeClass == .regular ? 4 : 2
+
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(filterKinds, id: \.title) { entry in
+                            MeineChoiceChip(title: entry.title, isSelected: selectedKind == entry.kind) {
+                                selectedKind = entry.kind
+                            }
+                        }
+                        if initialSourceID != nil {
+                            MeineChoiceChip(
+                                title: scopeAllSources ? "Mọi nguồn" : "Chỉ nguồn này",
+                                isSelected: !scopeAllSources
+                            ) {
+                                scopeAllSources.toggle()
+                            }
+                        }
+                    }
+                }
+
+                if !localHits.isEmpty {
+                    Text("Trong thư viện (\(localHits.count))")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
+                        ForEach(Array(localHits.enumerated()), id: \.offset) { _, hit in
+                            let src = sourceByID[hit.sourceID]
+                            NavigationLink(value: Route.entry(for: hit.work)) {
+                                MediaCard(
+                                    sourceID: hit.sourceID,
+                                    item: hit.work.primaryItem,
+                                    design: src?.design,
+                                    sourceNameBadge: scopeAllSources ? src?.name : nil,
+                                    workOverride: hit.work
+                                )
+                            }
+                            .buttonStyle(TactileCardButtonStyle())
+                            .id("\(hit.sourceID.rawValue)::\(hit.work.id)")
+                        }
+                    }
+                }
+
+                if loadingLive {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(app.theme.filledAccentColor)
+                        Text("Đang tìm thêm tác phẩm thể loại \"\(genreName)\" từ các nguồn trực tuyến…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                }
+
+                if !onlineOnly.isEmpty {
+                    Text("Từ nguồn trực tuyến (\(onlineOnly.count))")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
+                        ForEach(Array(onlineOnly.enumerated()), id: \.offset) { _, hit in
+                            let src = sourceByID[hit.sourceID]
+                            NavigationLink(value: Route.entry(for: hit.work)) {
+                                MediaCard(
+                                    sourceID: hit.sourceID,
+                                    item: hit.work.primaryItem,
+                                    design: src?.design,
+                                    sourceNameBadge: src?.name,
+                                    workOverride: hit.work
+                                )
+                            }
+                            .buttonStyle(TactileCardButtonStyle())
+                            .id("\(hit.sourceID.rawValue)::\(hit.work.id)")
+                        }
+                    }
+                }
+
+                if localHits.isEmpty && onlineOnly.isEmpty && !loadingLive {
+                    VStack(spacing: 10) {
+                        Image(systemName: "tag.slash")
+                            .font(.system(size: 36, weight: .ultraLight))
+                            .foregroundStyle(.secondary)
+                        Text("Chưa có thêm tác phẩm thuộc thể loại \"\(genreName)\"")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 44)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+            .padding(.bottom, 32)
+        }
+        .background(Color.clear)
+        .navigationTitle(genreName)
+        .navigationBarTitleDisplayMode(.large)
+        .hidesMeineTabBar()
+        .task(id: "\(genreName)|\(selectedKind?.rawValue ?? "all")|\(scopeAllSources)") {
+            loadingLive = true
+            let sid = scopeAllSources ? nil : initialSourceID
+            liveResults = await app.liveBrowseGenre(genreName, kind: selectedKind, sourceID: sid)
+            loadingLive = false
+        }
     }
 }
 
@@ -2171,6 +2773,7 @@ private struct SourceHydratingBanner: View {
     let sourceID: String
     let isCatalogEmpty: Bool
     let accent: Color
+    var onOpenWebView: (() -> Void)? = nil
 
     var body: some View {
         let isHydrating = app.hydratingSourceIDs.contains(sourceID) || app.loadingSplitCatalogIDs.contains(sourceID)
@@ -2215,7 +2818,7 @@ private struct SourceHydratingBanner: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 } else if isDynamic {
-                    Text("Kiểm tra quyền chia sẻ công khai, mật khẩu hoặc kết nối mạng rồi bấm Thử tải lại.")
+                    Text("Kiểm tra quyền chia sẻ công khai, mật khẩu hoặc mở WebView xác thực rồi bấm Thử tải lại.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -2226,10 +2829,17 @@ private struct SourceHydratingBanner: View {
                     }
                     .frame(maxWidth: 220)
                 } else if isDynamic {
-                    MeineActionButton(title: "Thử tải lại", systemImage: "arrow.clockwise", prominent: true) {
-                        Task { await app.rehydrateSource(sid, force: true) }
+                    HStack(spacing: 10) {
+                        MeineActionButton(title: "Thử tải lại", systemImage: "arrow.clockwise", prominent: true) {
+                            Task { await app.rehydrateSource(sid, force: true) }
+                        }
+                        if let onOpenWebView {
+                            MeineActionButton(title: "Mở WebView", systemImage: "globe", prominent: false) {
+                                onOpenWebView()
+                            }
+                        }
                     }
-                    .frame(maxWidth: 200)
+                    .frame(maxWidth: 320)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -2295,6 +2905,7 @@ private struct SourceSearchOverlayView: View {
 
     @FocusState private var fieldFocused: Bool
     @State private var query = ""
+    @State private var selectedKind: MediaKind? = nil
     @State private var localResults: [(SourceID, CatalogWork)] = []
     @State private var remoteResults: [(SourceID, CatalogItem)] = []
     @State private var localSearching = false
@@ -2304,16 +2915,32 @@ private struct SourceSearchOverlayView: View {
     @State private var apiTask: Task<Void, Never>?
     @State private var searchGen = 0
 
+    private let searchKinds: [(title: String, kind: MediaKind?)] = [
+        ("Tất cả", nil),
+        ("Phim", .cinema),
+        ("Truyện tranh", .manga),
+        ("Truyện chữ", .novel),
+        ("Nhạc", .music)
+    ]
+
     private var hasLiveAPISearchInScope: Bool {
         !app.liveSearchableSources(scopeSourceIDs: scopeSourceIDs).isEmpty
     }
 
     var body: some View {
         let sourceNameByID = Dictionary(app.sources.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        let localWorkKeys = Set(localResults.flatMap { pair in
+        let filteredLocal = selectedKind == nil ? localResults : localResults.filter { $0.1.kind == selectedKind }
+        let localWorkKeys = Set(filteredLocal.flatMap { pair in
             pair.1.episodes.map { "\(pair.0.rawValue)::\($0.id)" } + ["\(pair.0.rawValue)::\(pair.1.primaryItem.id)"]
         })
-        let remoteOnlyHits = remoteResults.filter { !localWorkKeys.contains("\($0.0.rawValue)::\($0.1.id)") }
+        let remoteOnlyHits = remoteResults.filter {
+            !localWorkKeys.contains("\($0.0.rawValue)::\($0.1.id)")
+                && (selectedKind == nil || $0.1.kind == selectedKind)
+        }
+        let scopedSourceID: SourceID? = (!isMergedHome && scopeSourceIDs?.count == 1)
+            ? scopeSourceIDs?.first.map(SourceID.init(rawValue:))
+            : nil
+        let quickGenres = Array(app.availableGenres(for: selectedKind, sourceID: scopedSourceID).prefix(18))
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
@@ -2325,7 +2952,7 @@ private struct SourceSearchOverlayView: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(app.theme.secondaryInkColor)
                 }
-                TextField("Tìm kiếm trong nguồn…", text: $query)
+                TextField("Tìm tên phim, truyện, thể loại hoặc nghệ sĩ…", text: $query)
                     .focused($fieldFocused)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -2356,6 +2983,16 @@ private struct SourceSearchOverlayView: View {
             .padding(.vertical, query.isEmpty ? 12 : 4)
             .background(app.theme.surfaceCardFill, in: app.theme.cardShape())
             .overlay(app.theme.cardShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(searchKinds, id: \.title) { entry in
+                        MeineChoiceChip(title: entry.title, isSelected: selectedKind == entry.kind) {
+                            selectedKind = entry.kind
+                        }
+                    }
+                }
+            }
 
             if hasLiveAPISearchInScope && !apiErrors.isEmpty {
                 HStack(spacing: 8) {
@@ -2388,11 +3025,48 @@ private struct SourceSearchOverlayView: View {
 
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
-                Text("Nhập tên phim, truyện, bài hát hoặc nghệ sĩ…")
-                    .font(.caption)
-                    .foregroundStyle(app.theme.secondaryInkColor)
-                    .padding(.horizontal, 4)
-            } else if localResults.isEmpty && remoteOnlyHits.isEmpty && !localSearching && !apiSearching {
+                if !quickGenres.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Khám phá nhanh theo thể loại")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .padding(.horizontal, 4)
+
+                        let pillShape = app.theme.pillShape()
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(quickGenres, id: \.name) { entry in
+                                    NavigationLink(
+                                        value: Route.genre(entry.name, selectedKind, scopedSourceID?.rawValue)
+                                    ) {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "tag.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                            Text(entry.name)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(app.theme.inkColor)
+                                            Text("\(entry.count)")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(app.theme.secondaryInkColor)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(app.theme.chipUnselectedFill, in: pillShape)
+                                        .overlay(pillShape.strokeBorder(app.theme.chipBorderColor, lineWidth: 0.7))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text("Nhập tên phim, truyện, thể loại hoặc nghệ sĩ…")
+                        .font(.caption)
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .padding(.horizontal, 4)
+                }
+            } else if filteredLocal.isEmpty && remoteOnlyHits.isEmpty && !localSearching && !apiSearching {
                 VStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 34, weight: .ultraLight))
@@ -2400,12 +3074,21 @@ private struct SourceSearchOverlayView: View {
                     Text("Không thấy kết quả")
                         .font(.subheadline)
                         .foregroundStyle(app.theme.secondaryInkColor)
+                    NavigationLink(value: Route.genre(trimmed, selectedKind, scopedSourceID?.rawValue)) {
+                        Label("Tìm theo thể loại \"\(trimmed)\"", systemImage: "tag.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(app.theme.filledAccentColor.opacity(0.14), in: app.theme.pillShape())
+                    }
+                    .buttonStyle(.plain)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
+                .padding(.vertical, 32)
             } else {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(localResults, id: \.1.id) { pair in
+                    ForEach(Array(filteredLocal.enumerated()), id: \.offset) { _, pair in
                         NavigationLink(value: Route.entry(for: pair.1)) {
                             SearchResultRowView(
                                 sourceID: pair.0,
@@ -2415,16 +3098,17 @@ private struct SourceSearchOverlayView: View {
                             )
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                        .id("\(pair.0.rawValue)::\(pair.1.id)")
                     }
 
                     if !remoteOnlyHits.isEmpty {
                         Text("Kết quả trực tuyến")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(app.theme.secondaryInkColor)
-                            .padding(.top, localResults.isEmpty ? 0 : 8)
+                            .padding(.top, filteredLocal.isEmpty ? 0 : 8)
                             .padding(.horizontal, 4)
 
-                        ForEach(remoteOnlyHits, id: \.1.id) { pair in
+                        ForEach(Array(remoteOnlyHits.enumerated()), id: \.offset) { _, pair in
                             let work = CatalogWorkGrouper.buildWork(from: [pair.1], sourceID: pair.0)
                             NavigationLink(value: Route.entry(for: work)) {
                                 SearchResultRowView(
@@ -2435,6 +3119,7 @@ private struct SourceSearchOverlayView: View {
                                 )
                             }
                             .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                            .id("\(pair.0.rawValue)::\(pair.1.id)")
                         }
                     }
                 }
@@ -4174,6 +4859,8 @@ struct VaultView: View {
                 .frame(maxWidth: sizeClass == .regular ? 820 : .infinity)
                 .frame(maxWidth: .infinity)
             }
+            .contentMargins(.bottom, 96, for: .scrollContent)
+            .trackTabBarScroll()
             .onScrollPhaseChange { _, phase in
                 ScrollMotionGate.shared.isScrolling = phase.isScrolling
             }
@@ -4242,6 +4929,12 @@ struct VaultView: View {
                     } else {
                         MissingView()
                     }
+                case .genre(let name, let kind, let sourceIDRaw):
+                    GenreExploreView(
+                        genreName: name,
+                        initialKind: kind,
+                        initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+                    )
                 }
             }
             .sheet(item: $activeVaultSheet) { sheet in
@@ -4812,6 +5505,7 @@ struct CollectionDetailView: View {
         .scrollContentBackground(.hidden)
         .background(MetallicCanvasBackground(animated: false))
         .toolbar(.hidden, for: .tabBar)
+        .hidesMeineTabBar()
         .navigationTitle(col.title)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -5115,6 +5809,8 @@ struct RecentsView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
+            .contentMargins(.bottom, 96, for: .scrollContent)
+            .trackTabBarScroll()
             .onScrollPhaseChange { _, phase in
                 ScrollMotionGate.shared.isScrolling = phase.isScrolling
             }
@@ -5160,6 +5856,12 @@ struct RecentsView: View {
                     } else {
                         MissingView()
                     }
+                case .genre(let name, let kind, let sourceIDRaw):
+                    GenreExploreView(
+                        genreName: name,
+                        initialKind: kind,
+                        initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+                    )
                 }
             }
         }

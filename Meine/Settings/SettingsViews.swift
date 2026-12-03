@@ -4,41 +4,57 @@ import UniformTypeIdentifiers
 
 // MARK: - Global Settings Root (Strictly 4 Items per Section 1.3)
 
+enum SettingsRoute: Hashable {
+    case sources
+    case ai
+    case cache
+    case backup
+    case linkedStorage
+}
+
 struct SettingsRootView: View {
     @Environment(AppModel.self) private var app
+    @State private var settingsPath: [SettingsRoute] = []
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $settingsPath) {
             List {
                 Section {
                     settingsRow(
+                        route: .sources,
                         symbol: "antenna.radiowaves.left.and.right",
                         title: "Nguồn",
                         detail: "\(app.sources.count) nguồn"
-                    ) { SourceManagerView() }
+                    )
 
                     settingsRow(
+                        route: .ai,
                         symbol: "sparkles",
                         title: "AI & Giọng nói",
                         detail: app.activeAIProviderLabel
-                    ) { ManageProvidersView() }
+                    )
 
                     settingsRow(
+                        route: .cache,
                         symbol: "internaldrive",
                         title: "Bộ nhớ đệm",
-                        detail: String(format: "%.1f GB", app.cacheQuotaGB)
-                    ) { CacheQuotaView() }
+                        detail: app.activeLinkedStorageProfile.map { "Kho: \($0.name)" }
+                            ?? String(format: "%.1f GB", app.cacheQuotaGB)
+                    )
 
                     settingsRow(
+                        route: .backup,
                         symbol: "archivebox",
                         title: "Sao lưu",
                         detail: "Xuất & Khôi phục"
-                    ) { BackupRestoreView() }
+                    )
                 }
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
+            .contentMargins(.bottom, 92, for: .scrollContent)
+            .trackTabBarScroll()
             .onScrollPhaseChange { _, phase in
                 ScrollMotionGate.shared.isScrolling = phase.isScrolling
             }
@@ -47,20 +63,33 @@ struct SettingsRootView: View {
             }
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.large)
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .sources:
+                    SourceManagerView()
+                case .ai:
+                    ManageProvidersView()
+                        .hidesMeineTabBar()
+                case .cache:
+                    CacheQuotaView()
+                case .backup:
+                    BackupRestoreView()
+                case .linkedStorage:
+                    LinkedStorageSettingsView()
+                }
+            }
         }
         .toolbar(.hidden, for: .tabBar)
     }
 
-    private func settingsRow<Dest: View>(
+    private func settingsRow(
+        route: SettingsRoute,
         symbol: String,
         title: String,
-        detail: String,
-        @ViewBuilder dest: () -> Dest
+        detail: String
     ) -> some View {
         let iconShape = app.theme.controlShape()
-        return NavigationLink {
-            dest()
-        } label: {
+        return NavigationLink(value: route) {
             HStack(spacing: 14) {
                 Image(systemName: symbol)
                     .symbolRenderingMode(.hierarchical)
@@ -111,6 +140,7 @@ struct SourceManagerView: View {
     @State private var passwordModeUnlock = false
     @State private var passwordDraft = ""
     @State private var zipProgress: ZIPExtractionProgress? = nil
+    @State private var scanningDocs = false
 
     var body: some View {
         List {
@@ -150,6 +180,22 @@ struct SourceManagerView: View {
                 } label: {
                     Label("Quét mã QR", systemImage: "qrcode.viewfinder")
                 }
+                Button {
+                    scanningDocs = true
+                    Task {
+                        _ = await app.syncDocumentsLibrarySources(force: true)
+                        scanningDocs = false
+                    }
+                } label: {
+                    HStack {
+                        Label("Quét lại Thư viện Meine (Tệp › Meine)", systemImage: "folder.badge.gearshape")
+                        Spacer()
+                        if scanningDocs {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(scanningDocs)
                 Button {
                     activeSheet = nil
                     app.isPresentingSystemPicker = true
@@ -259,122 +305,110 @@ struct SourceManagerView: View {
 
                             Spacer()
 
-                            Menu {
+                            if let bm = app.localBookmarks.first(where: { $0.sourceIDRaw == source.id.rawValue }) {
                                 Button {
-                                    passwordTarget = source.id
-                                    passwordModeUnlock = false
-                                    passwordDraft = ""
+                                    Task { _ = await app.rescanLocalSource(source.id) }
                                 } label: {
-                                    Label(source.passwordProtected ? "Đổi mật khẩu" : "Đặt mật khẩu", systemImage: "key")
+                                    Image(systemName: "arrow.clockwise")
                                 }
-                                Button(role: .destructive) {
-                                    app.removeSource(source.id)
-                                } label: {
-                                    Label("Xóa nguồn", systemImage: "trash")
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                                    .font(.title3)
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
+                                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                                .accessibilityLabel("Quét lại thư mục \(bm.name)")
                             }
-                            .accessibilityLabel("Tùy chọn nguồn \(source.name)")
+
+                            Button(role: .destructive) {
+                                app.removeSource(source.id)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(MeineButtonStyle(.destructive, fullWidth: false, compact: true))
+                            .accessibilityLabel("Xóa nguồn \(source.name)")
                         }
                     }
-                    .padding(.vertical, 6)
-                    .swipeActions(edge: .trailing) {
-                        Button("Xóa", role: .destructive) { app.removeSource(source.id) }
-                    }
+                    .padding(.vertical, 4)
                 }
             }
 
             if !app.localBookmarks.isEmpty {
-                Section("Thư mục cục bộ") {
+                Section("Thư mục cục bộ đã liên kết (\(app.localBookmarks.count))") {
                     ForEach(app.localBookmarks) { bm in
-                        HStack(spacing: 10) {
-                            Image(systemName: bm.relativeDocumentsSubpath != nil ? "iphone.gen3" : "folder.fill")
+                        HStack(spacing: 12) {
+                            Image(systemName: "folder.fill")
                                 .foregroundStyle(app.theme.filledAccentColor)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(bm.name)
                                     .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-                                if let sub = bm.relativeDocumentsSubpath {
-                                    Text("Tệp › Trên iPhone › Meine › \(sub)")
+                                if let sub = bm.relativeDocumentsSubpath, !sub.isEmpty {
+                                    Text("Tệp › Meine › \(sub)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
-                                        .lineLimit(1)
                                 }
                             }
                             Spacer()
-                            if let sidRaw = bm.sourceIDRaw {
+                            if let sid = bm.sourceIDRaw {
                                 Button {
-                                    HapticTap.light()
-                                    Task { _ = await app.rescanLocalSource(SourceID(rawValue: sidRaw)) }
+                                    Task { _ = await app.rescanLocalSource(SourceID(rawValue: sid)) }
                                 } label: {
                                     Image(systemName: "arrow.clockwise")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(app.theme.filledAccentColor)
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel("Quét lại \(bm.name)")
+                                .foregroundStyle(app.theme.filledAccentColor)
                             }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button("Xóa", role: .destructive) {
+                            Button(role: .destructive) {
                                 app.deleteLocalBookmark(bm.id)
+                            } label: {
+                                Image(systemName: "trash")
                             }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.red)
                         }
                     }
                 }
             }
         }
+        .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(MetallicCanvasBackground(animated: false))
         .navigationTitle("Nguồn")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                IconButton(systemName: "plus", tooltip: "Thêm nguồn") { activeSheet = .creator }
-            }
-        }
+        .hidesMeineTabBar()
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .creator:
                 SourceImportSheet()
             case .qr:
                 QRScannerSheet { code in
+                    activeSheet = nil
                     handleQRCode(code)
                 }
             case .keiyoushiBrowser(let repo):
-                KeiyoushiRepoBrowserSheet(repo: repo) { manifest, shouldClose in
+                KeiyoushiRepoBrowserSheet(repo: repo) { manifest, closeAll in
                     app.importManifest(manifest)
-                    if shouldClose { activeSheet = nil }
+                    if closeAll { activeSheet = nil }
                 }
             }
         }
         .alert(
-            passwordModeUnlock ? "Mở khóa nguồn" : "Đặt mật khẩu",
+            passwordModeUnlock ? "Mở khóa nguồn" : "Đặt mật khẩu nguồn",
             isPresented: Binding(
                 get: { passwordTarget != nil },
                 set: { if !$0 { passwordTarget = nil } }
             )
         ) {
-            SecureField("Mật khẩu hoặc PIN", text: $passwordDraft)
-            Button(passwordModeUnlock ? "Mở khóa" : "Lưu") {
-                guard let id = passwordTarget else { return }
-                let text = passwordDraft
+            SecureField("Nhập mật khẩu", text: $passwordDraft)
+            Button(passwordModeUnlock ? "Mở khóa" : "Lưu mật khẩu") {
+                if let target = passwordTarget {
+                    if passwordModeUnlock {
+                        if !app.unlock(sourceID: target, password: passwordDraft) {
+                            app.showError("Mật khẩu không đúng.")
+                        } else {
+                            app.showHUD("Đã mở khóa nguồn")
+                        }
+                    } else if !passwordDraft.isEmpty {
+                        app.setPassword(passwordDraft, sourceID: target)
+                        app.showHUD("Đã khóa nguồn bằng mật khẩu")
+                    }
+                }
                 passwordTarget = nil
                 passwordDraft = ""
-                if passwordModeUnlock {
-                    let ok = app.unlock(sourceID: id, password: text)
-                    if ok { app.showHUD("Đã mở khóa nguồn") }
-                    else { app.showError("Sai mật khẩu nguồn.") }
-                } else if !text.isEmpty {
-                    app.setPassword(text, sourceID: id)
-                    app.showHUD("Đã khóa nguồn")
-                }
             }
             Button("Hủy", role: .cancel) {
                 passwordTarget = nil
@@ -385,6 +419,7 @@ struct SourceManagerView: View {
 
     private func handleQRCode(_ code: String) {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         if let unsupported = CloudDriveDetector.unsupportedHostReason(for: trimmed) {
             app.showError(unsupported)
             return
@@ -431,13 +466,15 @@ struct SourceManagerView: View {
         }
         if let manifest = try? SourceImporter.importQRPayload(trimmed) {
             app.importManifest(manifest)
+        } else if app.importPublicPlaylistPayload(trimmed) {
+            app.showHUD("Đã nhập danh sách phát từ mã QR")
         } else {
             app.showError("Mã QR không đúng định dạng nguồn Meine.")
         }
     }
 }
 
-// MARK: - 2. Storage Quota & Background Translate
+// MARK: - 2. Storage Quota, Linked Download Storage Vault & Background Translate
 
 struct CacheQuotaView: View {
     @Environment(AppModel.self) private var app
@@ -446,6 +483,30 @@ struct CacheQuotaView: View {
     var body: some View {
         @Bindable var app = app
         Form {
+            Section("Kho lưu trữ tải về (Liên kết)") {
+                NavigationLink(value: SettingsRoute.linkedStorage) {
+                    HStack(spacing: 12) {
+                        Image(systemName: app.activeLinkedStorageProfile?.kind.symbol ?? "externaldrive.badge.plus")
+                            .font(.title3)
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .frame(width: 30)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.activeLinkedStorageProfile?.name ?? "Liên kết kho lưu trữ")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text(
+                                app.activeLinkedStorageProfile.map {
+                                    "\($0.kind.shortTitle) · \($0.policy == .linkedOnly ? "Chỉ lưu trên kho" : "Lưu kép")"
+                                } ?? "WebDAV, Nextcloud, Alist, S3/R2 hoặc Tệp iPhone"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+
             Section("Bộ nhớ đệm") {
                 Stepper(value: $app.cacheQuotaGB, in: 0.5...32, step: 0.5) {
                     Text("Giới hạn: \(app.cacheQuotaGB, specifier: "%.1f") GB")
@@ -468,9 +529,18 @@ struct CacheQuotaView: View {
                         await LRUDiskCache.shared.clearAll()
                         await AudioStreamCache.shared.clearAll()
                         await AudioMetadataHarvester.shared.clearAll()
+                        await MangaBubbleTranslationEngine.shared.clearAllCache()
+                        await WorkDetailCache.shared.clearAll()
+                        await MangaChapterPageCache.shared.clearAll()
+                        await Task.detached(priority: .utility) {
+                            ThumbnailDiskCache.clearAll()
+                            MangaPageDiskCache.clearAll()
+                        }.value
+                        CoverImagePipeline.clearMemory()
+                        URLCache.shared.removeAllCachedResponses()
                         app.clearHarvestedArtworkReferences()
                         usedBytes = await totalCacheUsageBytes()
-                        app.showHUD("Đã dọn bộ nhớ đệm")
+                        app.showHUD("Đã dọn sạch toàn bộ bộ nhớ đệm")
                     }
                 }
             }
@@ -488,6 +558,7 @@ struct CacheQuotaView: View {
         .scrollContentBackground(.hidden)
         .background(MetallicCanvasBackground(animated: false))
         .navigationTitle("Bộ nhớ đệm")
+        .hidesMeineTabBar()
         .task {
             usedBytes = await totalCacheUsageBytes()
         }
@@ -497,11 +568,341 @@ struct CacheQuotaView: View {
         let lru = await LRUDiskCache.shared.usageBytes()
         let audio = await AudioStreamCache.shared.usageBytes()
         let artwork = await AudioMetadataHarvester.shared.usageBytes()
-        return lru + audio + artwork
+        let mangaTrans = await MangaBubbleTranslationEngine.shared.usageBytes()
+        let diskMisc = await Task.detached(priority: .utility) {
+            ThumbnailDiskCache.usageBytes() + MangaPageDiskCache.usageBytes()
+        }.value
+        let urlCache = URLCache.shared.currentDiskUsage
+        return lru + audio + artwork + mangaTrans + diskMisc + urlCache
     }
 }
 
-// MARK: - 4. Encrypted .meinebackup Export & Restore
+// MARK: - 3. Linked Download Storage Vault Settings View
+
+struct LinkedStorageSettingsView: View {
+    @Environment(AppModel.self) private var app
+
+    @State private var showAddForm = false
+    @State private var draftKind: LinkedStorageTargetKind = .webdav
+    @State private var draftName: String = ""
+    @State private var draftPolicy: LinkedStoragePolicy = .mirror
+    @State private var draftEndpoint: String = ""
+    @State private var draftBasePath: String = "/MeineDownloads"
+    @State private var draftBucket: String = ""
+    @State private var draftRegion: String = "auto"
+    @State private var draftUsername: String = ""
+    @State private var draftPassword: String = ""
+    @State private var draftToken: String = ""
+    @State private var draftAccessKey: String = ""
+    @State private var draftSecretKey: String = ""
+    @State private var draftBookmarkBase64: String? = nil
+    @State private var draftBookmarkLabel: String? = nil
+    @State private var draftAutoUpload: Bool = true
+    @State private var testing = false
+    @State private var testFeedback: (ok: Bool, message: String)? = nil
+
+    var body: some View {
+        Form {
+            Section {
+                Text("Liên kết kho lưu trữ cá nhân để tự động đồng bộ phim, nhạc, truyện tranh (.cbz) và truyện chữ bạn tải từ nguồn về kho riêng. Mật khẩu & khóa API được mã hóa tuyệt đối trong iOS Keychain.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !app.linkedStorageProfiles.isEmpty {
+                Section("Kho đang liên kết (\(app.linkedStorageProfiles.count))") {
+                    ForEach(app.linkedStorageProfiles) { profile in
+                        let isActive = app.activeLinkedStorageID == profile.id
+                        HStack(spacing: 12) {
+                            Image(systemName: profile.kind.symbol)
+                                .font(.title3)
+                                .foregroundStyle(isActive ? app.theme.filledAccentColor : .secondary)
+                                .frame(width: 28)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(profile.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    if isActive {
+                                        Text("Mặc định")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                Text(profile.summarySubtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text(profile.policy.title)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                HapticTap.selection()
+                                app.setActiveLinkedStorage(isActive ? nil : profile.id)
+                                app.showHUD(isActive ? "Đã tắt đồng bộ kho mặc định" : "Đã đặt \(profile.name) làm kho tải về")
+                            } label: {
+                                Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(isActive ? app.theme.filledAccentColor : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("Xoá", role: .destructive) {
+                                app.removeLinkedStorageProfile(profile.id)
+                                app.showHUD("Đã gỡ kho \(profile.name)")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section {
+                Button {
+                    HapticTap.light()
+                    resetDraft()
+                    showAddForm.toggle()
+                } label: {
+                    Label(
+                        showAddForm ? "Thu gọn biểu mẫu thêm kho" : "Thêm kho lưu trữ mới",
+                        systemImage: showAddForm ? "chevron.up.circle" : "plus.circle.fill"
+                    )
+                }
+            }
+
+            if showAddForm {
+                Section("Loại kho lưu trữ") {
+                    Picker("Giao thức", selection: $draftKind) {
+                        ForEach(LinkedStorageTargetKind.allCases) { kind in
+                            Label(kind.title, systemImage: kind.symbol).tag(kind)
+                        }
+                    }
+                    TextField("Tên gợi nhớ (VD: NAS Nhà, R2 Backup)", text: $draftName)
+                    Picker("Chính sách lưu", selection: $draftPolicy) {
+                        ForEach(LinkedStoragePolicy.allCases) { pol in
+                            Text(pol.title).tag(pol)
+                        }
+                    }
+                    Text(draftPolicy.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Toggle("Tự động đẩy lên kho sau khi tải", isOn: $draftAutoUpload)
+                        .tint(app.theme.filledAccentColor)
+                }
+
+                Section("Cấu hình kết nối") {
+                    switch draftKind {
+                    case .localDocuments:
+                        TextField("Thư mục con trong Documents (mặc định: MeineDownloads)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    case .localBookmark:
+                        Button {
+                            app.isPresentingSystemPicker = true
+                            UIKitFolderPickerPresenter.shared.presentFolderPicker(
+                                onPick: { picked in
+                                    app.isPresentingSystemPicker = false
+                                    defer {
+                                        if picked.accessed {
+                                            picked.url.stopAccessingSecurityScopedResource()
+                                        }
+                                    }
+                                    if let bm = picked.bookmarkData ?? (try? picked.url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)) {
+                                        draftBookmarkBase64 = bm.base64EncodedString()
+                                        draftBookmarkLabel = picked.url.lastPathComponent
+                                        if draftName.isEmpty { draftName = picked.url.lastPathComponent }
+                                    } else {
+                                        testFeedback = (false, "Không lấy được quyền lưu thư mục này.")
+                                    }
+                                },
+                                onCancel: {
+                                    app.isPresentingSystemPicker = false
+                                }
+                            )
+                        } label: {
+                            Label(
+                                draftBookmarkLabel.map { "Đã chọn: \($0)" } ?? "Chọn thư mục trong Tệp / iCloud / USB",
+                                systemImage: "folder.badge.plus"
+                            )
+                        }
+                    case .webdav, .nextcloud:
+                        TextField("URL máy chủ (VD: https://nas.domain/dav)", text: $draftEndpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Thư mục đích (VD: /MeineDownloads)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Tên đăng nhập", text: $draftUsername)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Mật khẩu ứng dụng", text: $draftPassword)
+                        SecureField("Hoặc Bearer Token (tuỳ chọn)", text: $draftToken)
+                    case .alist:
+                        TextField("URL Alist / OpenList (VD: https://drive.example.com)", text: $draftEndpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Thư mục đích trên Alist (VD: /MeineDownloads)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Alist Token (hoặc điền tài khoản bên dưới)", text: $draftToken)
+                        TextField("Tài khoản Alist", text: $draftUsername)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Mật khẩu Alist", text: $draftPassword)
+                    case .s3:
+                        TextField("Endpoint (VD: https://<id>.r2.cloudflarestorage.com)", text: $draftEndpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Tên Bucket", text: $draftBucket)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Region (mặc định: auto / us-east-1)", text: $draftRegion)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Tiền tố thư mục (VD: /MeineDownloads)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Access Key ID", text: $draftAccessKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Secret Access Key", text: $draftSecretKey)
+                    }
+
+                    if let feedback = testFeedback {
+                        HStack(spacing: 8) {
+                            Image(systemName: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(feedback.ok ? .green : .orange)
+                            Text(feedback.message)
+                                .font(.caption)
+                                .foregroundStyle(feedback.ok ? .green : .orange)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            testDraftConnection()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if testing { ProgressView().controlSize(.small) }
+                                Text("Kiểm tra ghi")
+                            }
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                        .disabled(testing)
+
+                        Button {
+                            saveDraftProfile()
+                        } label: {
+                            Text("Lưu & Kích hoạt")
+                        }
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                        .disabled(testing)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(MetallicCanvasBackground(animated: false))
+        .navigationTitle("Kho lưu trữ liên kết")
+        .hidesMeineTabBar()
+    }
+
+    private func buildDraft() -> (LinkedStorageProfile, LinkedStorageSecret) {
+        let cleanName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = LinkedStorageProfile(
+            name: cleanName.isEmpty ? draftKind.shortTitle : cleanName,
+            kind: draftKind,
+            policy: draftPolicy,
+            endpointURL: draftKind.requiresEndpoint ? draftEndpoint.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            remoteBasePath: draftBasePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "/MeineDownloads" : draftBasePath,
+            bucket: draftKind == .s3 ? draftBucket.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            region: draftKind == .s3 ? (draftRegion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "auto" : draftRegion) : nil,
+            relativeDocumentsSubpath: draftKind == .localDocuments ? draftBasePath.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) : nil,
+            bookmarkBase64: draftKind == .localBookmark ? draftBookmarkBase64 : nil,
+            autoUploadOnDownload: draftAutoUpload
+        )
+        let secret = LinkedStorageSecret(
+            username: draftUsername.isEmpty ? nil : draftUsername,
+            password: draftPassword.isEmpty ? nil : draftPassword,
+            token: draftToken.isEmpty ? nil : draftToken,
+            accessKeyID: draftAccessKey.isEmpty ? nil : draftAccessKey,
+            secretAccessKey: draftSecretKey.isEmpty ? nil : draftSecretKey
+        )
+        return (profile, secret)
+    }
+
+    private func testDraftConnection() {
+        let (profile, secret) = buildDraft()
+        testing = true
+        testFeedback = nil
+        Task {
+            do {
+                let msg = try await LinkedStorageExporter.shared.testConnection(profile: profile, secret: secret)
+                testing = false
+                testFeedback = (true, msg)
+            } catch {
+                testing = false
+                testFeedback = (false, error.localizedDescription)
+            }
+        }
+    }
+
+    private func saveDraftProfile() {
+        let (profile, secret) = buildDraft()
+        if profile.kind.requiresEndpoint, (profile.endpointURL ?? "").isEmpty {
+            testFeedback = (false, "Vui lòng nhập URL máy chủ kho lưu trữ.")
+            return
+        }
+        if profile.kind == .localBookmark, profile.bookmarkBase64 == nil {
+            testFeedback = (false, "Vui lòng chọn một thư mục trong Tệp trước khi lưu.")
+            return
+        }
+        if profile.kind == .s3 {
+            if (profile.bucket ?? "").isEmpty {
+                testFeedback = (false, "Vui lòng nhập tên Bucket S3/R2.")
+                return
+            }
+            if (secret.accessKeyID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || (secret.secretAccessKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                testFeedback = (false, "Vui lòng nhập Access Key ID và Secret Access Key.")
+                return
+            }
+        }
+        app.saveLinkedStorageProfile(profile, secret: secret, activate: true)
+        app.showHUD("Đã liên kết kho \(profile.name)")
+        showAddForm = false
+        resetDraft()
+    }
+
+    private func resetDraft() {
+        draftName = ""
+        draftEndpoint = ""
+        draftBasePath = "/MeineDownloads"
+        draftBucket = ""
+        draftRegion = "auto"
+        draftUsername = ""
+        draftPassword = ""
+        draftToken = ""
+        draftAccessKey = ""
+        draftSecretKey = ""
+        draftBookmarkBase64 = nil
+        draftBookmarkLabel = nil
+        draftAutoUpload = true
+        testFeedback = nil
+    }
+}
+
+// MARK: - 4. Encrypted .meinebackup Export & Restore (MEINE2 AES-256-GCM + AAD + PBKDF2 600k)
 
 private enum BackupSheet: Identifiable {
     case share(URL)
@@ -519,15 +920,20 @@ struct BackupRestoreView: View {
     @Environment(AppModel.self) private var app
     @State private var pin = ""
     @State private var activeSheet: BackupSheet?
+    @State private var lastExportedURL: URL?
     @State private var incomingData: Data?
     @State private var showRestoreChoice = false
 
     var body: some View {
         Form {
-            Section("Bảo vệ bản sao lưu") {
-                SecureField("Mã PIN (tối thiểu 4 ký tự)", text: $pin)
-                Toggle("Kèm khóa API", isOn: Bindable(app).includeSecretsInBackup)
+            Section {
+                SecureField("Mã PIN bảo vệ (tối thiểu 6 ký tự khi xuất)", text: $pin)
+                Toggle("Kèm khóa API & thông tin đăng nhập kho", isOn: Bindable(app).includeSecretsInBackup)
                     .tint(app.theme.filledAccentColor)
+            } header: {
+                Text("Bảo vệ bản sao lưu (AES-256-GCM · 600k vòng)")
+            } footer: {
+                Text("Kho riêng tư chỉ được đóng gói vào bản sao lưu khi bạn đã mở khóa Kho riêng trước đó.")
             }
 
             Section {
@@ -547,7 +953,13 @@ struct BackupRestoreView: View {
         .scrollContentBackground(.hidden)
         .background(MetallicCanvasBackground(animated: false))
         .navigationTitle("Sao lưu")
-        .sheet(item: $activeSheet) { sheet in
+        .hidesMeineTabBar()
+        .sheet(item: $activeSheet, onDismiss: {
+            if let tmp = lastExportedURL {
+                try? FileManager.default.removeItem(at: tmp)
+                lastExportedURL = nil
+            }
+        }) { sheet in
             switch sheet {
             case .share(let url):
                 ShareSheet(items: [url])
@@ -578,15 +990,16 @@ struct BackupRestoreView: View {
     }
 
     private func exportNow() {
-        guard pin.count >= 4 else {
-            app.showError("Mã PIN sao lưu cần tối thiểu 4 ký tự.")
+        guard pin.count >= 6 else {
+            app.showError("Mã PIN sao lưu cần tối thiểu 6 ký tự để đảm bảo an toàn.")
             return
         }
         do {
             let data = try app.makeBackup(pin: pin)
             let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("Meine-v2-\(Int(Date().timeIntervalSince1970)).meinebackup")
-            try data.write(to: url)
+                .appendingPathComponent("Meine-v3-\(Int(Date().timeIntervalSince1970)).meinebackup")
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            lastExportedURL = url
             activeSheet = .share(url)
         } catch {
             app.showError("Không xuất được bản sao lưu .meinebackup.")

@@ -1049,6 +1049,14 @@ actor AudioStreamCache {
 
     private let maxBytes: Int64 = 450 * 1024 * 1024 // 450 MB rolling audio cache
     private var inFlightTasks: [String: Task<URL?, Never>] = [:]
+    private let downloadSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 300
+        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
+    }()
 
     private var directoryURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -1095,6 +1103,7 @@ actor AudioStreamCache {
         let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: primaryURL)
         let destination = fileURL(cacheKey: key, ext: ext)
         let candidates: [URL] = [primaryURL] + item.mirrors.compactMap(MediaLocator.url).filter { !$0.isFileURL && $0 != primaryURL }
+        let session = downloadSession
 
         let downloadTask = Task<URL?, Never> {
             for candidate in candidates {
@@ -1105,7 +1114,7 @@ actor AudioStreamCache {
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
 
                 do {
-                    let (tmpURL, response) = try await URLSession.shared.download(for: req)
+                    let (tmpURL, response) = try await session.download(for: req)
                     defer { try? FileManager.default.removeItem(at: tmpURL) }
                     guard !Task.isCancelled else { return nil }
                     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {

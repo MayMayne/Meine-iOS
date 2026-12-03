@@ -1,5 +1,27 @@
 import SwiftUI
 import UIKit
+import AVKit
+
+// MARK: - Native AirPlay / Audio Route Picker Button
+
+struct AirPlayRoutePickerButton: UIViewRepresentable {
+    var tintColor: UIColor = .white
+    var activeTintColor: UIColor = .systemBlue
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.backgroundColor = .clear
+        picker.prioritizesVideoDevices = false
+        picker.tintColor = tintColor
+        picker.activeTintColor = activeTintColor
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = tintColor
+        uiView.activeTintColor = activeTintColor
+    }
+}
 
 // MARK: - Smooth 120Hz Continuous Turntable Rotation Clock (Never Jumps or Resets on Pause!)
 
@@ -99,9 +121,9 @@ struct AppleMusicStageView: View {
     var onOpenAudioMode: () -> Void
 
     var body: some View {
-        let artSize = min(max(min(availableWidth - 16, availableHeight - 134), 172), 320)
+        let artSize = min(max(min(availableWidth - 8, availableHeight - 104), 192), 352)
 
-        VStack(spacing: 20) {
+        VStack(spacing: 22) {
             Spacer(minLength: 4)
 
             PlayerCoverArtView(
@@ -109,13 +131,13 @@ struct AppleMusicStageView: View {
                 fallbackSymbol: fallbackSymbol,
                 palette: palette,
                 size: artSize,
-                cornerRadius: 20
+                cornerRadius: 18
             )
-            .scaleEffect(isPlaying ? 1.0 : 0.86)
+            .scaleEffect(isPlaying ? 1.0 : 0.87)
             .shadow(
-                color: Color.black.opacity(isPlaying ? 0.44 : 0.24),
-                radius: isPlaying ? 34 : 16,
-                y: isPlaying ? 18 : 8
+                color: Color.black.opacity(isPlaying ? 0.48 : 0.24),
+                radius: isPlaying ? 38 : 18,
+                y: isPlaying ? 20 : 10
             )
             .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.48, dampingFraction: 0.74), value: isPlaying)
             .onTapGesture {
@@ -125,7 +147,7 @@ struct AppleMusicStageView: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel("Mở lời bài hát")
 
-            HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title)
                         .font(.title3.weight(.bold))
@@ -149,8 +171,9 @@ struct AppleMusicStageView: View {
                     Image(systemName: isBookmarked ? "star.fill" : "star")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(isBookmarked ? accent : stageInk)
-                        .frame(width: 44, height: 44)
-                        .background(stageInk.opacity(0.12), in: Circle())
+                        .frame(width: 40, height: 40)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.65))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Lưu vào thư viện riêng")
@@ -159,11 +182,12 @@ struct AppleMusicStageView: View {
                     HapticTap.light()
                     onOpenAudioMode()
                 } label: {
-                    Image(systemName: "waveform.and.magnifyingglass")
+                    Image(systemName: "waveform")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(stageInk)
-                        .frame(width: 44, height: 44)
-                        .background(stageInk.opacity(0.12), in: Circle())
+                        .frame(width: 40, height: 40)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.65))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Chế độ âm thanh & FX")
@@ -738,21 +762,21 @@ struct AudioTimelineScrubber: View {
     }
 
     var body: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 4) {
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
-                let fillWidth = max(isDragging ? 10 : 6, width * progressRatio)
+                let fillWidth = max(isDragging ? 10 : 5, width * progressRatio)
                 let barHeight: CGFloat = isDragging ? 9 : 5
 
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(stageInk.opacity(0.18))
+                        .fill(stageInk.opacity(0.20))
                         .frame(height: barHeight)
 
                     Capsule()
-                        .fill(tint)
+                        .fill(isDragging ? stageInk : stageInk.opacity(0.88))
                         .frame(width: min(width, fillWidth), height: barHeight)
-                        .shadow(color: isDragging ? tint.opacity(0.50) : .clear, radius: 6, y: 0)
+                        .shadow(color: isDragging ? tint.opacity(0.42) : .clear, radius: 6, y: 0)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .contentShape(Rectangle())
@@ -800,7 +824,7 @@ struct AudioTimelineScrubber: View {
 
             HStack {
                 Text(TimeCodes.format(displayedSeconds))
-                    .font(.caption2.monospacedDigit().weight(isDragging ? .bold : .medium))
+                    .font(.caption2.monospacedDigit().weight(isDragging ? .bold : .semibold))
                     .foregroundStyle(isDragging ? stageInk : secondaryInk)
                 Spacer()
                 Text("-\(TimeCodes.format(max(safeDuration - displayedSeconds, 0)))")

@@ -3238,6 +3238,7 @@ struct IconButton: View {
     var isActive: Bool = false
     var hierarchical: Bool = true
     var activeColor: Color? = nil
+    var foregroundColor: Color? = nil
     var action: () -> Void
 
     @State private var showTip = false
@@ -3249,6 +3250,7 @@ struct IconButton: View {
     var body: some View {
         let tpl = app?.theme.uiTemplate ?? .liquidGlass
         let resolvedActive = activeColor ?? app?.theme.filledAccentColor ?? Color(hex: "#219EBC")
+        let resolvedIdle = foregroundColor ?? app?.theme.inkColor ?? .primary
         let weight: Font.Weight = (tpl == .neoBrutal || tpl == .cyberpunk) ? .bold : (tpl == .minimalInk ? .regular : .semibold)
         Button {
             if suppressNextTap {
@@ -3260,7 +3262,7 @@ struct IconButton: View {
         } label: {
             Image(systemName: systemName)
                 .symbolRenderingMode(isActive ? .palette : (hierarchical ? .hierarchical : .monochrome))
-                .foregroundStyle(isActive ? AnyShapeStyle(resolvedActive) : AnyShapeStyle(app?.theme.inkColor ?? .primary))
+                .foregroundStyle(isActive ? AnyShapeStyle(resolvedActive) : AnyShapeStyle(resolvedIdle))
                 .font(.system(.title3, design: tpl.labelFontDesign).weight(weight))
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
@@ -3479,9 +3481,12 @@ private actor CoverImageCoordinator {
             }
 
             let urlString = url.absoluteString
-            // Fast concurrent, actor-free pre-downsampled thumbnail disk hit
+            // Fast concurrent, actor-free pre-downsampled thumbnail disk hit (already downsampled to `bucket` px)
             let diskHit: UIImage? = await Task.detached(priority: .userInitiated) {
                 guard let thumbData = ThumbnailDiskCache.read(urlString: urlString, bucket: bucket) else { return nil }
+                if let fast = UIImage(data: thumbData) {
+                    return fast.preparingForDisplay() ?? fast
+                }
                 return CoverImagePipeline.downsample(data: thumbData, maxPixelSize: bucket)
             }.value
             if let diskHit {
@@ -3543,13 +3548,33 @@ private actor CoverImageCoordinator {
     }
 }
 
+private final class SendableImageCache: @unchecked Sendable {
+    let raw = NSCache<NSString, UIImage>()
+    init(totalCostLimit: Int, countLimit: Int) {
+        raw.totalCostLimit = totalCostLimit
+        raw.countLimit = countLimit
+    }
+    func object(forKey key: NSString) -> UIImage? { raw.object(forKey: key) }
+    func setObject(_ obj: UIImage, forKey key: NSString, cost: Int) { raw.setObject(obj, forKey: key, cost: cost) }
+    func removeAllObjects() { raw.removeAllObjects() }
+}
+
 enum CoverImagePipeline {
-    private static let memoryCache: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
-        cache.totalCostLimit = 96 * 1024 * 1024
-        cache.countLimit = 600
+    private static let memoryCache: SendableImageCache = {
+        let cache = SendableImageCache(totalCostLimit: 96 * 1024 * 1024, countLimit: 600)
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            cache.removeAllObjects()
+        }
         return cache
     }()
+
+    static func clearMemory() {
+        memoryCache.removeAllObjects()
+    }
 
     static func cacheKey(urlString: String, maxPixelSize: Int) -> (key: String, bucket: Int) {
         let bucket = ThumbnailDiskCache.bucketSize(for: CGFloat(maxPixelSize))
@@ -4024,6 +4049,34 @@ enum ArtworkColorExtractor {
         }
     }
 
+    static func averageLuminance(of image: UIImage?) -> Double {
+        guard let cgImage = image?.cgImage else { return 0.2 }
+        let width = 8
+        let height = 8
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return 0.2 }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var total = 0.0
+        let count = width * height
+        for idx in 0..<count {
+            let off = idx * 4
+            let r = Double(pixels[off]) / 255.0
+            let g = Double(pixels[off + 1]) / 255.0
+            let b = Double(pixels[off + 2]) / 255.0
+            total += RelativeLuminance.value(r: r, g: g, b: b)
+        }
+        return total / Double(count)
+    }
+
     static func deterministicPalette(for seed: String) -> [Color] {
         var h: UInt64 = 5381
         for byte in seed.utf8 { h = ((h << 5) &+ h) &+ UInt64(byte) }
@@ -4218,7 +4271,8 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAd
             let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
             picker.allowsMultipleSelection = false
             picker.delegate = self
-            picker.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .fullScreen
+            // Use .automatic on iPhone (never .fullScreen over SwiftUI .pageSheet, which breaks DOCRemoteViewController's "Mở" button on iOS 18/26)
+            picker.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .automatic
             picker.presentationController?.delegate = self
             self.activePicker = picker
 
@@ -4254,7 +4308,7 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAd
             let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.zip], asCopy: true)
             picker.allowsMultipleSelection = false
             picker.delegate = self
-            picker.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .fullScreen
+            picker.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .automatic
             picker.presentationController?.delegate = self
             self.activePicker = picker
 
@@ -4332,11 +4386,15 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAd
             }
             return
         }
-        // Snapshot security-scoped access & bookmark synchronously for folder mode; for `asCopy: true` ZIPs
-        // `startAccessingSecurityScopedResource()` safely returns false and the file lives in app Inbox/tmp.
+        // Snapshot security-scoped access & full bookmark synchronously BEFORE returning control to UIKit.
+        // Only fall back to `.minimalBookmark` when the folder lives inside our own `Documents/` sandbox
+        // (external folders require full security-scoped bookmark options: []).
         let accessed = url.startAccessingSecurityScopedResource()
-        let bookmark = (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
-            ?? (try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+        let isInsideSandbox = LocalFolderManager.relativeSubpathIfInsideDocuments(url) != nil
+        var bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        if bookmark == nil && isInsideSandbox {
+            bookmark = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        }
         let result = PickedFolderResult(url: url, accessed: accessed, bookmarkData: bookmark)
 
         Task { @MainActor [weak self] in
@@ -4401,23 +4459,51 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAd
 
 enum MediaLocator {
     static func url(for string: String) -> URL? {
+        url(for: string, allowLocalFile: true)
+    }
+
+    static func url(for string: String, allowLocalFile: Bool) -> URL? {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
-        if trimmed.hasPrefix("meine-studio://") {
-            let filename = String(trimmed.dropFirst("meine-studio://".count))
-            guard !filename.isEmpty else { return nil }
-            return AudioStudioEngine.studioExportsDirectory().appendingPathComponent(filename)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("meine-studio://") {
+            guard allowLocalFile else { return nil }
+            let rawName = String(trimmed.dropFirst("meine-studio://".count))
+            let safeName = URL(fileURLWithPath: rawName).lastPathComponent
+            guard !safeName.isEmpty,
+                  safeName != ".",
+                  safeName != "..",
+                  !rawName.contains(".."),
+                  !rawName.contains("/"),
+                  !rawName.contains("\\") else { return nil }
+            let exportsDir = AudioStudioEngine.studioExportsDirectory().standardizedFileURL.resolvingSymlinksInPath()
+            let candidate = exportsDir.appendingPathComponent(safeName).standardizedFileURL.resolvingSymlinksInPath()
+            let prefix = exportsDir.path.hasSuffix("/") ? exportsDir.path : exportsDir.path + "/"
+            guard candidate.path.hasPrefix(prefix) else { return nil }
+            return candidate
         }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.hasPrefix("file://") {
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        if lower.hasPrefix("file://") {
+            guard allowLocalFile else { return nil }
             return URL(string: trimmed)
         }
         if trimmed.hasPrefix("/") {
+            guard allowLocalFile else { return nil }
             return URL(fileURLWithPath: trimmed)
         }
-        if let bundled = Bundle.main.url(forResource: trimmed, withExtension: nil) {
+        // Reject dangerous or non-media schemes (javascript:, data:, tel:, mailto:, etc.)
+        if let colonIdx = trimmed.firstIndex(of: ":") {
+            let scheme = String(trimmed[..<colonIdx]).lowercased()
+            if scheme != "http" && scheme != "https" {
+                return nil
+            }
+        }
+        if allowLocalFile, let bundled = Bundle.main.url(forResource: trimmed, withExtension: nil) {
             return bundled
         }
-        return URL(string: trimmed)
+        return nil
     }
 }
 

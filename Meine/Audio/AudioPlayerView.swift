@@ -105,6 +105,7 @@ struct AudioPlayerView: View {
     @State private var customBackdropGlobal: Bool = false
     @State private var artworkImage: UIImage?
     @State private var meshColors: [Color] = ArtworkColorExtractor.deterministicPalette(for: "meine")
+    @State private var backdropLuminance: Double = 0.22
     @State private var showQueue = false
     @State private var showPlayTip = false
     @State private var suppressPlayTap = false
@@ -289,11 +290,8 @@ struct AudioPlayerView: View {
                 backdropView(size: geo.size)
             }
         }
-        .preferredColorScheme(
-            (backdropMode == .solidHSB || backdropMode == .metallicSilk)
-                ? (app.theme.hsbInk == .light ? .dark : .light)
-                : .dark
-        )
+        .environment(\.colorScheme, resolvedPlayerColorScheme)
+        .preferredColorScheme(resolvedPlayerColorScheme)
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
@@ -315,18 +313,21 @@ struct AudioPlayerView: View {
             let fallbackSeed = current.title
             Task {
                 guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
-                let processed = await Task.detached(priority: .userInitiated) {
+                let processed = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color], Double)? in
                     guard let res = Self.downsampleImageData(data, maxPixelSize: 1024, quality: 0.88) else {
-                        return nil as UIImage?
+                        return nil
                     }
                     PlayerCustomArtStore.saveCoverData(res.jpegData, for: trackID)
-                    return res.image
+                    let pal = ArtworkColorExtractor.palette(from: res.image, fallbackSeed: fallbackSeed)
+                    let lum = ArtworkColorExtractor.averageLuminance(of: res.image)
+                    return (res.image, pal, lum)
                 }.value
-                guard let img = processed, current.id == trackID else { return }
+                guard let (img, pal, lum) = processed, current.id == trackID else { return }
                 customCoverImage = img
                 app.activeAudioArtwork = img
                 if customBackdropImage == nil {
-                    meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                    meshColors = pal
+                    backdropLuminance = lum
                 }
                 updateNowPlaying()
                 app.showHUD("Đã đổi ảnh bìa bài hát")
@@ -340,22 +341,25 @@ struct AudioPlayerView: View {
             let fallbackSeed = current.title
             Task {
                 guard let data = try? await picked.loadTransferable(type: Data.self) else { return }
-                let processed = await Task.detached(priority: .userInitiated) {
+                let processed = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color], Double)? in
                     guard let res = Self.downsampleImageData(data, maxPixelSize: 1600, quality: 0.88) else {
-                        return nil as UIImage?
+                        return nil
                     }
                     if applyGlobal {
                         PlayerCustomArtStore.saveBackdropData(res.jpegData)
                     } else {
                         PlayerCustomArtStore.saveTrackBackdropData(res.jpegData, for: trackID)
                     }
-                    return res.image
+                    let pal = ArtworkColorExtractor.palette(from: res.image, fallbackSeed: fallbackSeed)
+                    let lum = ArtworkColorExtractor.averageLuminance(of: res.image)
+                    return (res.image, pal, lum)
                 }.value
-                guard let img = processed, current.id == trackID else { return }
+                guard let (img, pal, lum) = processed, current.id == trackID else { return }
                 customBackdropImage = img
                 backdropMode = .blurredArtwork
                 app.audioBackdropMode = .blurredArtwork
-                meshColors = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
+                meshColors = pal
+                backdropLuminance = lum
                 app.persistSoon()
                 app.showHUD(applyGlobal ? "Đã đổi ảnh nền chung cho trình phát" : "Đã đổi ảnh nền riêng cho bài hát")
             }
@@ -1480,11 +1484,12 @@ struct AudioPlayerView: View {
                         .clipped()
                 }
 
+                let brightBoost = backdropLuminance > 0.52 ? 0.22 : (backdropLuminance > 0.36 ? 0.10 : 0.0)
                 LinearGradient(
                     colors: [
-                        Color.black.opacity(lyricsFull ? 0.46 : (hasCustomBG ? 0.26 : 0.32)),
-                        Color.black.opacity(lyricsFull ? 0.56 : (hasCustomBG ? 0.34 : 0.42)),
-                        Color.black.opacity(lyricsFull ? 0.68 : (hasCustomBG ? 0.52 : 0.60))
+                        Color.black.opacity(min(0.84, (lyricsFull ? 0.46 : (hasCustomBG ? 0.24 : 0.30)) + brightBoost)),
+                        Color.black.opacity(min(0.86, (lyricsFull ? 0.56 : (hasCustomBG ? 0.32 : 0.40)) + brightBoost)),
+                        Color.black.opacity(min(0.90, (lyricsFull ? 0.68 : (hasCustomBG ? 0.50 : 0.58)) + brightBoost * 0.85))
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -1959,9 +1964,21 @@ struct AudioPlayerView: View {
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                         .font(.headline.weight(.bold))
                         .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                        .foregroundStyle(stageInverseInk)
+                        .foregroundStyle(stageInk)
                         .frame(width: 46, height: 46)
-                        .background(stageInk, in: orbShape)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .background(stageInk.opacity(0.16), in: Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [stageInk.opacity(0.45), stageInk.opacity(0.12)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 0.9
+                                )
+                        )
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
@@ -1985,143 +2002,195 @@ struct AudioPlayerView: View {
         }
     }
 
-    // MARK: - Basic, Clean Apple-HIG Top & Bottom Chrome with Smooth Animated Template Icons
+    // MARK: - Editorial Apple Music-Grade Top & Bottom Chrome
 
     private var topChrome: some View {
-        HStack(spacing: 6) {
-            IconButton(systemName: "chevron.down", tooltip: "Thu gọn trình phát") {
-                persist()
-                dismiss()
-            }
+        VStack(spacing: 8) {
+            Capsule()
+                .fill(stageInk.opacity(0.28))
+                .frame(width: 36, height: 4.5)
+                .accessibilityHidden(true)
 
-            Spacer(minLength: 2)
-
-            AnimatedTemplateIconStrip(
-                selected: playerTemplate,
-                stageInk: stageInk,
-                stageInverseInk: stageInverseInk,
-                reduceMotion: reduceMotion
-            ) { tpl in
-                playerTemplate = tpl
-                app.audioPlayerTemplate = tpl
-                app.persistSoon()
-            }
-
-            Spacer(minLength: 2)
-
-            Menu {
-                Section("Âm thanh") {
-                    Button {
-                        activeModal = .audioMode
-                    } label: {
-                        Label("Chế độ nhạc (8D · Vinahouse · Phonk…)", systemImage: "headphones")
-                    }
-                    Button {
-                        toggleAutomix()
-                    } label: {
-                        Label(
-                            app.audioAutomixEnabled ? "Tắt DJ Automix" : "Bật DJ Automix",
-                            systemImage: "infinity"
-                        )
-                    }
-                    Button {
-                        activeModal = .eq
-                    } label: {
-                        Label("Equalizer 10 dải", systemImage: "slider.vertical.3")
-                    }
-                    Button {
-                        activeModal = .mixStudio
-                    } label: {
-                        Label("Cắt, ghép & tự Mix", systemImage: "scissors")
-                    }
+            HStack(spacing: 10) {
+                Button {
+                    HapticTap.light()
+                    persist()
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(stageInk)
+                        .frame(width: 40, height: 40)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
                 }
-                Section("Hiển thị & Lời") {
+                .buttonStyle(.plain)
+                .accessibilityLabel("Thu gọn trình phát")
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    Section("Phong cách trình phát") {
+                        ForEach(AudioPlayerTemplate.allCases) { tpl in
+                            Button {
+                                HapticTap.selection()
+                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                    playerTemplate = tpl
+                                }
+                                app.audioPlayerTemplate = tpl
+                                app.persistSoon()
+                            } label: {
+                                if playerTemplate == tpl {
+                                    Label(tpl.title, systemImage: "checkmark")
+                                } else {
+                                    Label(tpl.title, systemImage: tpl.symbol)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
                     Button {
                         activeModal = .style
                     } label: {
-                        Label("Mẫu phát · Nền động · Ảnh bìa", systemImage: "paintbrush.pointed")
+                        Label("Nền động & Ảnh bìa", systemImage: "paintbrush.pointed")
                     }
-                    Menu {
-                        ForEach(LyricDisplayStyle.effectStyles) { style in
-                            Button {
-                                switchLyricStyle(to: style)
-                            } label: {
-                                Label(style.title, systemImage: style.symbol)
-                            }
-                        }
-                        Divider()
-                        Button {
-                            enterImmersiveFullScreenLyrics()
-                        } label: {
-                            Label("Toàn màn hình (\(activeLyricEffect.title))", systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
-                    } label: {
-                        Label("Mở lời · \(LyricDisplayStyle.effectStyles.count) hiệu ứng", systemImage: "text.quote")
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: playerTemplate.symbol)
+                            .font(.caption.weight(.semibold))
+                        Text(playerTemplate.shortName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .opacity(0.72)
                     }
-                    Button {
-                        sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
-                        activeModal = .share
-                    } label: {
-                        Label("Tạo thiệp lời nhạc", systemImage: "text.quote")
-                    }
-                    Button {
-                        activeModal = .lyricImport
-                    } label: {
-                        Label("Nhập tệp lời", systemImage: "doc.badge.plus")
-                    }
-                }
-                Section("Lưu & Tải về") {
-                    let isDownloaded = app.downloads.isDownloaded(sourceID: currentSourceID, itemID: current.id)
-                    Button {
-                        HapticTap.light()
-                        if isDownloaded {
-                            app.showHUD("Đã có sẵn trên máy")
-                        } else {
-                            app.downloads.download(sourceID: currentSourceID, item: current) { msg in
-                                app.showHUD(msg)
-                            }
-                        }
-                    } label: {
-                        Label(
-                            isDownloaded ? "Đã tải offline" : "Tải về nghe offline",
-                            systemImage: isDownloaded ? "checkmark.circle.fill" : "arrow.down.circle"
-                        )
-                    }
-                    Button {
-                        activeModal = .addToPlaylist
-                    } label: {
-                        Label("Thêm vào Playlist", systemImage: "text.badge.plus")
-                    }
-                    Button {
-                        app.toggleVault(sourceID: currentSourceID, item: current)
-                    } label: {
-                        Label(
-                            app.inVault(sourceID: currentSourceID, item: current) ? "Bỏ khỏi Thư viện" : "Lưu vào Thư viện",
-                            systemImage: app.inVault(sourceID: currentSourceID, item: current) ? "bookmark.fill" : "bookmark"
-                        )
-                    }
-                    Button {
-                        activeModal = .sleep
-                    } label: {
-                        Label("Hẹn giờ tắt", systemImage: "moon.zzz")
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.title3.weight(.semibold))
                     .foregroundStyle(stageInk)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                }
+                .accessibilityLabel("Đổi mẫu trình phát nhạc")
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    Section("Âm thanh") {
+                        Button {
+                            activeModal = .audioMode
+                        } label: {
+                            Label("Chế độ nhạc (8D · Vinahouse · Phonk…)", systemImage: "headphones")
+                        }
+                        Button {
+                            toggleAutomix()
+                        } label: {
+                            Label(
+                                app.audioAutomixEnabled ? "Tắt DJ Automix" : "Bật DJ Automix",
+                                systemImage: "infinity"
+                            )
+                        }
+                        Button {
+                            activeModal = .eq
+                        } label: {
+                            Label("Equalizer 10 dải", systemImage: "slider.vertical.3")
+                        }
+                        Button {
+                            activeModal = .mixStudio
+                        } label: {
+                            Label("Cắt, ghép & tự Mix", systemImage: "scissors")
+                        }
+                    }
+                    Section("Hiển thị & Lời") {
+                        Button {
+                            activeModal = .style
+                        } label: {
+                            Label("Mẫu phát · Nền động · Ảnh bìa", systemImage: "paintbrush.pointed")
+                        }
+                        Menu {
+                            ForEach(LyricDisplayStyle.effectStyles) { style in
+                                Button {
+                                    switchLyricStyle(to: style)
+                                } label: {
+                                    Label(style.title, systemImage: style.symbol)
+                                }
+                            }
+                            Divider()
+                            Button {
+                                enterImmersiveFullScreenLyrics()
+                            } label: {
+                                Label("Toàn màn hình (\(activeLyricEffect.title))", systemImage: "arrow.up.left.and.arrow.down.right")
+                            }
+                        } label: {
+                            Label("Mở lời · \(LyricDisplayStyle.effectStyles.count) hiệu ứng", systemImage: "text.quote")
+                        }
+                        Button {
+                            sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
+                            activeModal = .share
+                        } label: {
+                            Label("Tạo thiệp lời nhạc", systemImage: "text.quote")
+                        }
+                        Button {
+                            activeModal = .lyricImport
+                        } label: {
+                            Label("Nhập tệp lời", systemImage: "doc.badge.plus")
+                        }
+                    }
+                    Section("Lưu & Tải về") {
+                        let isDownloaded = app.downloads.isDownloaded(sourceID: currentSourceID, itemID: current.id)
+                        Button {
+                            HapticTap.light()
+                            if isDownloaded {
+                                app.showHUD("Đã có sẵn trên máy")
+                            } else {
+                                app.downloads.download(sourceID: currentSourceID, item: current) { msg in
+                                    app.showHUD(msg)
+                                }
+                            }
+                        } label: {
+                            Label(
+                                isDownloaded ? "Đã tải offline" : "Tải về nghe offline",
+                                systemImage: isDownloaded ? "checkmark.circle.fill" : "arrow.down.circle"
+                            )
+                        }
+                        Button {
+                            activeModal = .addToPlaylist
+                        } label: {
+                            Label("Thêm vào Playlist", systemImage: "text.badge.plus")
+                        }
+                        Button {
+                            app.toggleVault(sourceID: currentSourceID, item: current)
+                        } label: {
+                            Label(
+                                app.inVault(sourceID: currentSourceID, item: current) ? "Bỏ khỏi Thư viện" : "Lưu vào Thư viện",
+                                systemImage: app.inVault(sourceID: currentSourceID, item: current) ? "bookmark.fill" : "bookmark"
+                            )
+                        }
+                        Button {
+                            activeModal = .sleep
+                        } label: {
+                            Label("Hẹn giờ tắt", systemImage: "moon.zzz")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(stageInk)
+                        .frame(width: 40, height: 40)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                }
+                .accessibilityLabel("Tuỳ chọn trình phát nhạc")
             }
-            .accessibilityLabel("Tuỳ chọn trình phát nhạc")
         }
         .foregroundStyle(stageInk)
     }
 
     private var bottomChrome: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
             bottomDockButton(
-                symbol: "quote.bubble.fill",
+                symbol: "quote.bubble",
+                activeSymbol: "quote.bubble.fill",
                 label: "Lời",
                 hasIndicator: !lines.isEmpty
             ) {
@@ -2129,16 +2198,32 @@ struct AudioPlayerView: View {
             }
 
             bottomDockButton(
-                symbol: "waveform.circle.fill",
+                symbol: "waveform",
+                activeSymbol: "waveform.circle.fill",
                 label: activeDSPBadgeText ?? "Chế độ",
                 hasIndicator: spatialMode != .normal || vibeMode != .none || app.audioAutomixEnabled || bassBoost > 0.5 || bands.contains(where: { abs($0) > 0.5 })
             ) {
                 activeModal = .audioMode
             }
 
+            VStack(spacing: 3) {
+                AirPlayRoutePickerButton(
+                    tintColor: UIColor(stageInk.opacity(0.86)),
+                    activeTintColor: UIColor(stageAccent)
+                )
+                .frame(width: 28, height: 22)
+                Text("AirPlay")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(stageInk.opacity(0.74))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .accessibilityLabel("Chọn thiết bị phát AirPlay")
+
             bottomDockButton(
                 symbol: "sparkles",
-                label: "Tuỳ chỉnh",
+                activeSymbol: "sparkles",
+                label: "Giao diện",
                 hasIndicator: backdropMode.usesPaletteTint || customCoverImage != nil || customBackdropImage != nil
             ) {
                 activeModal = .style
@@ -2146,6 +2231,7 @@ struct AudioPlayerView: View {
 
             bottomDockButton(
                 symbol: "list.bullet",
+                activeSymbol: "list.bullet",
                 label: "Hàng đợi",
                 isSelected: showQueue
             ) {
@@ -2154,11 +2240,16 @@ struct AudioPlayerView: View {
                 }
             }
         }
+        .padding(.top, 4)
         .foregroundStyle(stageInk)
     }
 
     private var isLightStageBackdrop: Bool {
         (backdropMode == .solidHSB || backdropMode == .metallicSilk) && !app.theme.isDarkHSBCanvas
+    }
+
+    private var resolvedPlayerColorScheme: ColorScheme {
+        isLightStageBackdrop ? .light : .dark
     }
 
     private var stageAccent: Color {
@@ -2171,50 +2262,45 @@ struct AudioPlayerView: View {
 
     private func bottomDockButton(
         symbol: String,
+        activeSymbol: String? = nil,
         label: String,
         hasIndicator: Bool = false,
         isSelected: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = app.theme.uiTemplate.controlShape()
-        return Button {
+        Button {
             HapticTap.light()
             action()
         } label: {
-            VStack(spacing: 4) {
+            VStack(spacing: 3) {
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: symbol)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(isSelected ? stageAccent : stageInk.opacity(0.90))
+                    Image(systemName: (isSelected || hasIndicator) ? (activeSymbol ?? symbol) : symbol)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(isSelected ? stageInk : stageInk.opacity(0.84))
                         .symbolEffect(.bounce, value: reduceMotion ? false : isSelected)
+                        .frame(height: 22)
                     if hasIndicator && !isSelected {
                         Circle()
                             .fill(stageAccent)
                             .frame(width: 5, height: 5)
-                            .offset(x: 4, y: -2)
+                            .offset(x: 5, y: -1)
                     }
                 }
                 Text(label)
                     .font(.caption2.weight(isSelected ? .bold : .medium))
-                    .foregroundStyle(stageInk.opacity(isSelected ? 1.0 : 0.88))
+                    .foregroundStyle(stageInk.opacity(isSelected ? 1.0 : 0.74))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.84)
+                    .minimumScaleFactor(0.82)
             }
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
             .background {
                 if isSelected {
-                    shape.fill(stageAccent.opacity(0.20))
-                } else {
-                    shape.fill(stageInk.opacity(0.09))
+                    Capsule().fill(stageInk.opacity(0.16))
                 }
             }
-            .overlay(
-                shape.strokeBorder(
-                    isSelected ? stageAccent.opacity(0.75) : stageInk.opacity(0.15),
-                    lineWidth: isSelected ? 1.0 : 0.7
-                )
-            )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -3528,14 +3614,7 @@ struct AudioPlayerView: View {
     }
 
     private var transport: some View {
-        let orbShape = app.theme.uiTemplate.playOrbShape()
         let pillShape = app.theme.uiTemplate.pillShape()
-        let needsAccentRim = app.theme.uiTemplate == .cyberpunk
-            || app.theme.uiTemplate == .y3kChrome
-            || app.theme.uiTemplate == .hiFiStudio
-            || app.theme.uiTemplate == .artDeco
-            || app.theme.uiTemplate == .retroCRT
-            || app.theme.uiTemplate == .neoBrutal
 
         return VStack(spacing: 6) {
             if let left = sleepLeftText {
@@ -3549,15 +3628,25 @@ struct AudioPlayerView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(stageInk.opacity(0.10), in: pillShape)
+                .background(.ultraThinMaterial, in: pillShape)
                 .overlay(pillShape.strokeBorder(stageAccent.opacity(0.42), lineWidth: 0.7))
             }
 
             HStack(spacing: 22) {
-                IconButton(systemName: repeatSymbol, tooltip: repeatTip, isActive: repeatMode != .off, activeColor: stageAccent) {
+                IconButton(
+                    systemName: repeatSymbol,
+                    tooltip: repeatTip,
+                    isActive: repeatMode != .off,
+                    activeColor: stageAccent,
+                    foregroundColor: stageInk
+                ) {
                     cycleRepeat()
                 }
-                IconButton(systemName: "backward.fill", tooltip: "Bài trước") {
+                IconButton(
+                    systemName: "backward.fill",
+                    tooltip: "Bài trước",
+                    foregroundColor: stageInk
+                ) {
                     skip(-1)
                 }
                 Button {
@@ -3570,17 +3659,25 @@ struct AudioPlayerView: View {
                     updateNowPlaying()
                 } label: {
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
-                        .font(.title2.weight(.bold))
+                        .font(.system(size: 26, weight: .bold))
+                        .offset(x: engine.playing ? 0 : 2)
                         .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace.downUp))
-                        .foregroundStyle(stageInverseInk)
-                        .frame(width: 64, height: 64)
-                        .background(stageInk, in: orbShape)
-                        .overlay {
-                            if needsAccentRim {
-                                orbShape
-                                    .strokeBorder(stageAccent.opacity(0.65), lineWidth: 1.4)
-                            }
-                        }
+                        .foregroundStyle(stageInk)
+                        .frame(width: 68, height: 68)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .background(stageInk.opacity(0.18), in: Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [stageInk.opacity(0.52), stageInk.opacity(0.14)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1.0
+                                )
+                        )
+                        .shadow(color: Color.black.opacity(0.24), radius: 14, y: 6)
                         .scaleEffect(engine.playing ? 1.0 : 0.96)
                         .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.72), value: engine.playing)
                 }
@@ -3605,10 +3702,20 @@ struct AudioPlayerView: View {
                         .presentationCompactAdaptation(.popover)
                         .presentationBackground(.ultraThinMaterial)
                 }
-                IconButton(systemName: "forward.fill", tooltip: "Bài sau") {
+                IconButton(
+                    systemName: "forward.fill",
+                    tooltip: "Bài sau",
+                    foregroundColor: stageInk
+                ) {
                     advance(automatic: false)
                 }
-                IconButton(systemName: "shuffle", tooltip: shuffle ? "Tắt phát ngẫu nhiên" : "Bật phát ngẫu nhiên", isActive: shuffle, activeColor: stageAccent) {
+                IconButton(
+                    systemName: "shuffle",
+                    tooltip: shuffle ? "Tắt phát ngẫu nhiên" : "Bật phát ngẫu nhiên",
+                    isActive: shuffle,
+                    activeColor: stageAccent,
+                    foregroundColor: stageInk
+                ) {
                     shuffle.toggle()
                     app.activeAudioShuffle = shuffle
                     rebuildOrder()
@@ -5792,6 +5899,7 @@ struct AudioPlayerView: View {
         customCoverImage = nil
         customBackdropImage = nil
         artworkImage = nil
+        backdropLuminance = 0.22
         app.activeAudioArtwork = nil
         meshColors = ArtworkColorExtractor.deterministicPalette(for: track.title + (track.artist ?? ""))
         let trackID = track.id
@@ -5801,22 +5909,43 @@ struct AudioPlayerView: View {
         let rawCover = offlineCoverURL ?? track.coverURL
         let allowGlobalBackdrop = app.audioCustomBackdropGlobal
         artworkTask = Task {
-            let savedAssets = await Task.detached(priority: .userInitiated) { () -> (cover: Data?, backdrop: Data?) in
-                let cover = PlayerCustomArtStore.loadCoverData(for: trackID)
-                let backdrop = PlayerCustomArtStore.loadTrackBackdropData(for: trackID)
+            let savedAssets = await Task.detached(priority: .userInitiated) { () -> (
+                cover: (UIImage, [Color], Double)?,
+                backdrop: (UIImage, [Color], Double)?
+            ) in
+                let coverData = PlayerCustomArtStore.loadCoverData(for: trackID)
+                let bgData = PlayerCustomArtStore.loadTrackBackdropData(for: trackID)
                     ?? (allowGlobalBackdrop ? PlayerCustomArtStore.loadBackdropData() : nil)
-                return (cover, backdrop)
+                let decodedCover: (UIImage, [Color], Double)? = coverData.flatMap { d in
+                    guard let img = CoverImagePipeline.downsample(data: d, maxPixelSize: 1024) else { return nil }
+                    return (
+                        img,
+                        ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed),
+                        ArtworkColorExtractor.averageLuminance(of: img)
+                    )
+                }
+                let decodedBg: (UIImage, [Color], Double)? = bgData.flatMap { d in
+                    guard let img = CoverImagePipeline.downsample(data: d, maxPixelSize: 1280) else { return nil }
+                    return (
+                        img,
+                        ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed),
+                        ArtworkColorExtractor.averageLuminance(of: img)
+                    )
+                }
+                return (decodedCover, decodedBg)
             }.value
             if !Task.isCancelled, current.id == trackID {
-                if let bgData = savedAssets.backdrop, let bgImg = UIImage(data: bgData) {
+                if let (bgImg, bgPal, bgLum) = savedAssets.backdrop {
                     customBackdropImage = bgImg
-                    meshColors = ArtworkColorExtractor.palette(from: bgImg, fallbackSeed: fallbackSeed)
+                    meshColors = bgPal
+                    backdropLuminance = bgLum
                 }
-                if let savedCoverData = savedAssets.cover, let customImg = UIImage(data: savedCoverData) {
+                if let (customImg, coverPal, coverLum) = savedAssets.cover {
                     customCoverImage = customImg
                     app.activeAudioArtwork = customImg
                     if customBackdropImage == nil {
-                        meshColors = ArtworkColorExtractor.palette(from: customImg, fallbackSeed: fallbackSeed)
+                        meshColors = coverPal
+                        backdropLuminance = coverLum
                     }
                     updateNowPlaying()
                 }
@@ -5830,20 +5959,22 @@ struct AudioPlayerView: View {
                 return
             }
             if url.isFileURL {
-                let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color])? in
+                let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color], Double)? in
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                     guard let data = try? Data(contentsOf: url),
-                          let img = UIImage(data: data) else { return nil }
+                          let img = CoverImagePipeline.downsample(data: data, maxPixelSize: 1024) else { return nil }
                     let pal = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
-                    return (img, pal)
+                    let lum = ArtworkColorExtractor.averageLuminance(of: img)
+                    return (img, pal, lum)
                 }.value
-                guard !Task.isCancelled, current.id == trackID, let (img, pal) = decoded else { return }
+                guard !Task.isCancelled, current.id == trackID, let (img, pal, lum) = decoded else { return }
                 artworkImage = img
                 if customCoverImage == nil {
                     app.activeAudioArtwork = img
                     if customBackdropImage == nil {
                         meshColors = pal
+                        backdropLuminance = lum
                     }
                 }
                 updateNowPlaying()
@@ -5851,17 +5982,19 @@ struct AudioPlayerView: View {
             }
             let key = "cover_\(StableHash.sha256Hex(of: url.absoluteString))"
             if let cached = await LRUDiskCache.shared.get(key: key) {
-                let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color])? in
-                    guard let img = UIImage(data: cached) else { return nil }
+                let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color], Double)? in
+                    guard let img = CoverImagePipeline.downsample(data: cached, maxPixelSize: 1024) else { return nil }
                     let pal = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
-                    return (img, pal)
+                    let lum = ArtworkColorExtractor.averageLuminance(of: img)
+                    return (img, pal, lum)
                 }.value
-                guard !Task.isCancelled, current.id == trackID, let (img, pal) = decoded else { return }
+                guard !Task.isCancelled, current.id == trackID, let (img, pal, lum) = decoded else { return }
                 artworkImage = img
                 if customCoverImage == nil {
                     app.activeAudioArtwork = img
                     if customBackdropImage == nil {
                         meshColors = pal
+                        backdropLuminance = lum
                     }
                 }
                 updateNowPlaying()
@@ -5871,12 +6004,13 @@ struct AudioPlayerView: View {
             artReq.timeoutInterval = 14
             CloudHTTPAuthRegistry.shared.apply(to: &artReq)
             if let (data, _) = try? await MeineNetwork.imageSession.data(for: artReq) {
-                let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color])? in
-                    guard let img = UIImage(data: data) else { return nil }
+                let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage, [Color], Double)? in
+                    guard let img = CoverImagePipeline.downsample(data: data, maxPixelSize: 1024) else { return nil }
                     let pal = ArtworkColorExtractor.palette(from: img, fallbackSeed: fallbackSeed)
-                    return (img, pal)
+                    let lum = ArtworkColorExtractor.averageLuminance(of: img)
+                    return (img, pal, lum)
                 }.value
-                if let (img, pal) = decoded {
+                if let (img, pal, lum) = decoded {
                     try? await LRUDiskCache.shared.put(key: key, data: data)
                     guard !Task.isCancelled, current.id == trackID else { return }
                     artworkImage = img
@@ -5884,6 +6018,7 @@ struct AudioPlayerView: View {
                         app.activeAudioArtwork = img
                         if customBackdropImage == nil {
                             meshColors = pal
+                            backdropLuminance = lum
                         }
                     }
                     updateNowPlaying()

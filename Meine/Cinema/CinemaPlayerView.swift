@@ -2750,7 +2750,9 @@ struct CinemaPlayerView: View {
         LocalHLSProxyServer.shared.resetStats()
 
         let targetID = target.id
-        if cues.isEmpty, let subRaw = target.subtitleURL, let subURL = MediaLocator.url(for: subRaw) {
+        let offlineSubURL = app.downloads.localSubtitleURL(sourceID: sourceID, itemID: target.id)
+        let resolvedSubURL = offlineSubURL ?? target.subtitleURL.flatMap(MediaLocator.url)
+        if cues.isEmpty, let subURL = resolvedSubURL {
             Task {
                 if let decoded = await Self.fetchSubtitleText(from: subURL) {
                     let parsed = SubtitleParser.parse(decoded)

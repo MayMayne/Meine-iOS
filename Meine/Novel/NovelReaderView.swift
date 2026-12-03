@@ -22,6 +22,13 @@ struct NovelReaderView: View {
     @State private var textKitPages: [TextKitPage] = []
     @State private var readerViewportSize: CGSize = CGSize(width: 340, height: 640)
     @State private var bodies: [String] = []
+    // Wattpad-Style Continuous Multi-Chapter Vertical Scroll State
+    @State private var loadedChapterIndices: [Int] = []
+    @State private var paragraphsByChapter: [Int: [String]] = [:]
+    @State private var visibleAnchors: Set<NovelParagraphAnchor> = []
+    @State private var appendingNextChapter = false
+    @State private var suppressTrackingUntil: Date = .distantPast
+    @State private var pendingScrollAnchor: NovelParagraphAnchor?
     @State private var chromeVisible = true
     @State private var fontScale: Double = 19
     @State private var lineSpacing: Double = 9
@@ -45,7 +52,7 @@ struct NovelReaderView: View {
     @State private var translateMode: NovelTranslateEngine = .aiGateway
     @State private var showAppleSheet = false
     @State private var appleText = ""
-    @State private var paragraphOpacities: [Int: Double] = [:]
+    @State private var paragraphOpacities: [NovelParagraphAnchor: Double] = [:]
     @State private var isTranslating = false
     @State private var batchProgressText: String?
     @State private var batchTask: Task<Void, Never>?
@@ -152,6 +159,7 @@ struct NovelReaderView: View {
         .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
         .statusBarHidden(!chromeVisible)
+        .persistentSystemOverlays(chromeVisible ? .automatic : .hidden)
         .sheet(item: $activeDrawer) { drawer in
             DrawerChrome {
                 switch drawer {
@@ -170,8 +178,8 @@ struct NovelReaderView: View {
         .translationPresentation(isPresented: $showAppleSheet, text: appleText)
         .onAppear(perform: restore)
         .task {
-            if chapters.isEmpty, let path = item.localArchivePath, !path.isEmpty {
-                let fileURL = URL(fileURLWithPath: path)
+            if chapters.isEmpty, let resolvedPath = resolvedNovelFilePath() {
+                let fileURL = URL(fileURLWithPath: resolvedPath)
                 let ready = await LocalFileAccessHelper.ensureLocalReady(fileURL, timeoutSeconds: 15)
                 if ready && !Task.isCancelled && chapters.isEmpty {
                     didRestore = false
@@ -184,19 +192,26 @@ struct NovelReaderView: View {
         .onChange(of: chapterIndex) { _, newIdx in
             guard didRestore else { return }
             inflateLazyChapterIfNeeded(index: newIdx)
-            rebuildTextKitPages(anchorParagraph: paragraphIndex)
-            anchorID = NovelParagraphID.make(paragraphIndex)
+            if pageMode {
+                rebuildTextKitPages(anchorParagraph: paragraphIndex)
+            }
+            anchorID = NovelParagraphAnchor(chapterIndex: newIdx, paragraphIndex: paragraphIndex).domID
             persist()
         }
         .onChange(of: paragraphIndex) { _, newValue in
             guard didRestore else { return }
-            anchorID = NovelParagraphID.make(newValue)
+            anchorID = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: newValue).domID
             persist()
         }
         .onChange(of: fontScale) { _, _ in rebuildTextKitPages(anchorParagraph: paragraphIndex) }
         .onChange(of: lineSpacing) { _, _ in rebuildTextKitPages(anchorParagraph: paragraphIndex) }
         .onChange(of: pageMode) { _, enabled in
-            if enabled { rebuildTextKitPages(anchorParagraph: paragraphIndex) }
+            if enabled {
+                rebuildTextKitPages(anchorParagraph: paragraphIndex)
+            } else {
+                loadedChapterIndices = chapters.indices.contains(chapterIndex) ? [chapterIndex] : []
+                pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: paragraphIndex)
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
@@ -280,8 +295,7 @@ struct NovelReaderView: View {
         HStack(spacing: 8) {
             IconButton(systemName: "chevron.left", tooltip: "Chương trước") {
                 if chapterIndex > 0 {
-                    chapterIndex -= 1
-                    paragraphIndex = 0
+                    jumpToChapter(chapterIndex - 1)
                 }
             }
             .disabled(chapterIndex == 0)
@@ -316,8 +330,7 @@ struct NovelReaderView: View {
 
             IconButton(systemName: "chevron.right", tooltip: "Chương sau") {
                 if chapterIndex + 1 < chapters.count {
-                    chapterIndex += 1
-                    paragraphIndex = 0
+                    jumpToChapter(chapterIndex + 1)
                 }
             }
             .disabled(chapterIndex + 1 >= chapters.count)
@@ -330,7 +343,7 @@ struct NovelReaderView: View {
         .padding(.bottom, 10)
     }
 
-    // MARK: - Reading Stage
+    // MARK: - Reading Stage (Wattpad Continuous Multi-Chapter Scroll + Paged Mode)
 
     @ViewBuilder
     private var readerStage: some View {
@@ -346,6 +359,12 @@ struct NovelReaderView: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                    chromeVisible.toggle()
+                }
+            }
         } else if pageMode {
             pageReader
         } else {
@@ -362,51 +381,264 @@ struct NovelReaderView: View {
     }
 
     private var scrollReader: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
-                Color.clear.frame(height: 68)
-                if chapters.indices.contains(chapterIndex) {
-                    Text(chapters[chapterIndex].title)
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(effectiveInk)
-                        .padding(.bottom, 6)
-                        .progressiveReveal(index: 0)
-                }
-                ForEach(Array(paragraphs.enumerated()), id: \.offset) { index, paragraph in
-                    let isSpeakingNow = ttsDriver.isSpeaking && ttsDriver.activeParagraph == index
-                    Text(paragraph)
-                        .font(effectiveFont)
-                        .lineSpacing(lineSpacing)
-                        .foregroundStyle(effectiveInk)
-                        .opacity(paragraphOpacities[index] ?? 1.0)
-                        .padding(.horizontal, isSpeakingNow ? 10 : 0)
-                        .padding(.vertical, isSpeakingNow ? 6 : 0)
-                        .background(
-                            isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                        )
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .id(NovelParagraphID.make(index))
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            paragraphIndex = index
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                chromeVisible.toggle()
+        let activeIndices = loadedChapterIndices.isEmpty
+            ? (chapters.indices.contains(chapterIndex) ? [chapterIndex] : [])
+            : loadedChapterIndices
+
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    Color.clear.frame(height: 68)
+
+                    // Top Previous Chapter pill when user started mid-book
+                    if let firstIdx = activeIndices.first, firstIdx > 0, chapters.indices.contains(firstIdx - 1) {
+                        let prevChapter = chapters[firstIdx - 1]
+                        Button {
+                            HapticTap.medium()
+                            jumpToChapter(firstIdx - 1)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Chương trước")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                                    Text(prevChapter.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(effectiveInk)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Text("Đọc")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(app.theme.filledAccentInkColor)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(app.theme.filledAccentColor, in: Capsule())
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(app.theme.elevatedSurfaceColor.opacity(0.65))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.8)
+                                    )
+                            )
                         }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 8)
+                    }
+
+                    ForEach(activeIndices, id: \.self) { chapIdx in
+                        if chapters.indices.contains(chapIdx) {
+                            let chap = chapters[chapIdx]
+                            let chapParagraphs = paragraphsForChapter(chapIdx)
+
+                            // Editorial Chapter Header
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("CHƯƠNG \(chapIdx + 1) / \(chapters.count)")
+                                    .font(.caption2.weight(.bold))
+                                    .tracking(1.1)
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                Text(chap.title)
+                                    .font(.title2.weight(.semibold))
+                                    .foregroundStyle(effectiveInk)
+                                Rectangle()
+                                    .fill(app.theme.filledAccentColor.opacity(0.45))
+                                    .frame(width: 44, height: 2)
+                                    .padding(.top, 4)
+                            }
+                            .padding(.top, chapIdx == activeIndices.first ? 4 : 18)
+                            .padding(.bottom, 8)
+                            .id("chapter-header-\(chapIdx)")
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                    chromeVisible.toggle()
+                                }
+                            }
+
+                            ForEach(Array(chapParagraphs.enumerated()), id: \.offset) { pIdx, paragraph in
+                                let anchor = NovelParagraphAnchor(chapterIndex: chapIdx, paragraphIndex: pIdx)
+                                let isSpeakingNow = ttsDriver.isSpeaking
+                                    && ttsDriver.activeChapterIndex == chapIdx
+                                    && ttsDriver.activeParagraph == pIdx
+                                Text(paragraph)
+                                    .font(effectiveFont)
+                                    .lineSpacing(lineSpacing)
+                                    .foregroundStyle(effectiveInk)
+                                    .opacity(paragraphOpacities[anchor] ?? 1.0)
+                                    .padding(.horizontal, isSpeakingNow ? 10 : 0)
+                                    .padding(.vertical, isSpeakingNow ? 6 : 0)
+                                    .background(
+                                        isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    )
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .id(anchor.domID)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        chapterIndex = chapIdx
+                                        paragraphIndex = pIdx
+                                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                            chromeVisible.toggle()
+                                        }
+                                    }
+                                    .onAppear {
+                                        handleParagraphAppear(anchor: anchor, chapterTotalParagraphs: chapParagraphs.count)
+                                    }
+                                    .onDisappear {
+                                        visibleAnchors.remove(anchor)
+                                    }
+                            }
+
+                            // Wattpad-Style Inter-Chapter Transition Divider
+                            wattpadChapterDivider(after: chapIdx)
+                        }
+                    }
+
+                    Color.clear.frame(height: 96)
                 }
-                Color.clear.frame(height: 96)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollPosition($scrollPosition)
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentOffset.y
+            } action: { _, newY in
+                scrollY = newY
+            }
+            .onChange(of: pendingScrollAnchor, initial: true) { _, target in
+                guard let target else { return }
+                suppressTrackingUntil = Date().addingTimeInterval(0.45)
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.22)) {
+                    proxy.scrollTo(target.domID, anchor: .top)
+                }
+                pendingScrollAnchor = nil
+            }
+        }
+    }
+
+    private func wattpadChapterDivider(after chapIdx: Int) -> some View {
+        let nextIdx = chapIdx + 1
+        let hasNext = chapters.indices.contains(nextIdx)
+        let nextLoaded = loadedChapterIndices.contains(nextIdx)
+
+        return VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Rectangle().fill(app.theme.hairlineBorderColor).frame(height: 0.7)
+                Image(systemName: "diamond.fill")
+                    .font(.system(size: 7))
+                    .foregroundStyle(app.theme.filledAccentColor.opacity(0.75))
+                Rectangle().fill(app.theme.hairlineBorderColor).frame(height: 0.7)
             }
             .padding(.horizontal, 24)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
+
+            Text("Hết Chương \(chapIdx + 1)")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(app.theme.hsbSecondaryInkColor)
+
+            if hasNext {
+                Text(chapters[nextIdx].title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(effectiveInk)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+
+                if nextLoaded {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.down")
+                        Text("Cuộn tiếp để đọc chương sau")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+                } else if appendingNextChapter {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Đang nạp chương tiếp theo…")
+                            .font(.caption)
+                            .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                    }
+                } else {
+                    Button {
+                        HapticTap.light()
+                        Task { await appendNextChapterIfNeeded() }
+                    } label: {
+                        Label("Tải ngay chương tiếp", systemImage: "arrow.down.circle.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(app.theme.filledAccentInkColor)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 40)
+                            .background(app.theme.filledAccentColor, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                Text("Bạn đã đọc đến chương cuối cùng (\(chapters.count) chương)")
+                    .font(.caption)
+                    .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                    .multilineTextAlignment(.center)
+            }
         }
-        .scrollPosition($scrollPosition)
-        .onScrollGeometryChange(for: CGFloat.self) { geo in
-            geo.contentOffset.y
-        } action: { _, newY in
-            scrollY = newY
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 26)
+        .padding(.horizontal, 18)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(app.theme.elevatedSurfaceColor.opacity(0.55))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+                )
+        )
+        .padding(.vertical, 14)
+        .onAppear {
+            if hasNext && !nextLoaded {
+                Task { await appendNextChapterIfNeeded() }
+            }
         }
+    }
+
+    private func handleParagraphAppear(anchor: NovelParagraphAnchor, chapterTotalParagraphs: Int) {
+        visibleAnchors.insert(anchor)
+        if Date() >= suppressTrackingUntil {
+            if let topmost = visibleAnchors.min() {
+                if chapterIndex != topmost.chapterIndex {
+                    chapterIndex = topmost.chapterIndex
+                }
+                paragraphIndex = topmost.paragraphIndex
+            }
+        }
+        // Automatically append Chapter N+1 seamlessly when approaching the last 3 paragraphs of the last loaded chapter!
+        if let lastLoaded = loadedChapterIndices.last,
+           anchor.chapterIndex == lastLoaded,
+           anchor.paragraphIndex >= max(0, chapterTotalParagraphs - 3),
+           lastLoaded + 1 < chapters.count {
+            Task { await appendNextChapterIfNeeded() }
+        }
+    }
+
+    private func jumpToChapter(_ targetIndex: Int, startParagraph: Int = 0) {
+        guard chapters.indices.contains(targetIndex) else { return }
+        persist()
+        inflateLazyChapterIfNeeded(index: targetIndex)
+        let clampedP = max(0, min(startParagraph, max(paragraphsForChapter(targetIndex).count - 1, 0)))
+        suppressTrackingUntil = Date().addingTimeInterval(0.50)
+        visibleAnchors.removeAll()
+        chapterIndex = targetIndex
+        paragraphIndex = clampedP
+        pageIndex = 0
+        loadedChapterIndices = [targetIndex]
+        if pageMode {
+            rebuildTextKitPages(anchorParagraph: clampedP)
+        } else {
+            pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: targetIndex, paragraphIndex: clampedP)
+        }
+        persist()
     }
 
     private var pageReader: some View {
@@ -424,6 +656,7 @@ struct NovelReaderView: View {
             }
         )) {
             ForEach(Array(pages.enumerated()), id: \.offset) { idx, page in
+                let anchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: page.startParagraphIndex)
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
                         Color.clear.frame(height: 70)
@@ -436,7 +669,7 @@ struct NovelReaderView: View {
                             .font(effectiveFont)
                             .lineSpacing(lineSpacing)
                             .foregroundStyle(effectiveInk)
-                            .opacity(paragraphOpacities[page.startParagraphIndex] ?? 1.0)
+                            .opacity(paragraphOpacities[anchor] ?? 1.0)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         HStack {
                             Spacer()
@@ -490,11 +723,8 @@ struct NovelReaderView: View {
                         let cached = app.translatedChapterIDs.contains(chapter.id)
                         Button {
                             HapticTap.light()
-                            chapterIndex = idx
-                            paragraphIndex = 0
-                            pageIndex = 0
                             activeDrawer = nil
-                            persist()
+                            jumpToChapter(idx)
                         } label: {
                             HStack(spacing: 10) {
                                 Text(chapter.title)
@@ -1286,12 +1516,40 @@ struct NovelReaderView: View {
         return "\(voice.name) (\(voice.language)\(qualityTag))"
     }
 
-    // MARK: - Core Logic
+    // MARK: - Core Logic (Memoized Paragraphs, Off-MainActor EPUB Append & Continuous TTS)
+
+    private func resolvedNovelFilePath() -> String? {
+        if let local = item.localArchivePath, !local.isEmpty {
+            return local
+        }
+        if let downloaded = app.downloads.localMediaURL(sourceID: sourceID, itemID: item.id) {
+            return downloaded.path
+        }
+        return nil
+    }
+
+    private func paragraphsForChapter(_ index: Int) -> [String] {
+        if let cached = paragraphsByChapter[index] {
+            return cached
+        }
+        let body: String = {
+            if bodies.indices.contains(index) { return bodies[index] }
+            if chapters.indices.contains(index) { return chapters[index].body }
+            return ""
+        }()
+        let parts = NovelParagraphs.split(body)
+        return parts.isEmpty ? (body.isEmpty ? [] : [body]) : parts
+    }
+
+    private func updateMemoizedParagraphs(for index: Int) {
+        guard bodies.indices.contains(index) else { return }
+        let body = bodies[index]
+        let parts = NovelParagraphs.split(body)
+        paragraphsByChapter[index] = parts.isEmpty ? (body.isEmpty ? [] : [body]) : parts
+    }
 
     private var paragraphs: [String] {
-        let body = currentBody
-        let parts = NovelParagraphs.split(body)
-        return parts.isEmpty ? [body] : parts
+        paragraphsForChapter(chapterIndex)
     }
 
     private var currentBody: String {
@@ -1366,13 +1624,14 @@ struct NovelReaderView: View {
             ambientEngine.configure(sound: app.novelAmbientSound, volume: app.novelAmbientVolume)
         }
         guard !didRestore else { return }
-        if let path = item.localArchivePath, path.lowercased().hasSuffix(".epub") {
+        let filePath = resolvedNovelFilePath()
+        if let path = filePath, path.lowercased().hasSuffix(".epub") {
             epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: path))
         }
         var loaded: [TextChapter]
         if !item.chapters.isEmpty {
             loaded = item.chapters
-        } else if let path = item.localArchivePath {
+        } else if let path = filePath {
             let fileURL = URL(fileURLWithPath: path)
             let ext = fileURL.pathExtension.lowercased()
             if ext == "epub" {
@@ -1389,6 +1648,7 @@ struct NovelReaderView: View {
         // Apply any previously cached offline translations (lazy-loaded on first novel open)
         app.ensureTranslatedChaptersLoaded()
         chapters = loaded
+        paragraphsByChapter.removeAll()
         bodies = loaded.map { ch in
             let key = TranslationContinue.cacheKey(chapterID: ch.id, original: ch.body)
             if let hit = app.translatedChapterText(for: key) {
@@ -1410,33 +1670,79 @@ struct NovelReaderView: View {
         }
 
         inflateLazyChapterIfNeeded(index: chapterIndex)
+        updateMemoizedParagraphs(for: chapterIndex)
+        loadedChapterIndices = loaded.indices.contains(chapterIndex) ? [chapterIndex] : []
         let clamped = paragraphs.indices.contains(paragraphIndex) ? paragraphIndex : 0
         paragraphIndex = clamped
-        anchorID = NovelParagraphID.make(clamped)
+        let initialAnchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: clamped)
+        anchorID = initialAnchor.domID
         rebuildTextKitPages(anchorParagraph: clamped)
         didRestore = true
+        if !pageMode && clamped > 0 {
+            suppressTrackingUntil = Date().addingTimeInterval(0.60)
+            Task {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                pendingScrollAnchor = initialAnchor
+            }
+        }
     }
 
     private func inflateLazyChapterIfNeeded(index: Int) {
-        guard chapters.indices.contains(index),
-              bodies.indices.contains(index),
-              bodies[index].isEmpty,
-              let archivePath = item.localArchivePath,
-              let entryPath = chapters[index].archiveEntryPath else { return }
-        let archiveURL = URL(fileURLWithPath: archivePath)
-        if epubEntries == nil {
-            epubEntries = try? ZIPStreamArchive.indexEntries(at: archiveURL)
-        }
-        if let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: archiveURL, cachedEntries: epubEntries) {
-            chapters[index].body = body
-            let key = TranslationContinue.cacheKey(chapterID: chapters[index].id, original: body)
-            if let hit = app.translatedChapterText(for: key) {
-                app.translatedChapterIDs.insert(chapters[index].id)
-                bodies[index] = hit
-            } else {
-                bodies[index] = body
+        guard chapters.indices.contains(index), bodies.indices.contains(index) else { return }
+        if bodies[index].isEmpty,
+           let archivePath = resolvedNovelFilePath(),
+           let entryPath = chapters[index].archiveEntryPath {
+            let archiveURL = URL(fileURLWithPath: archivePath)
+            if epubEntries == nil {
+                epubEntries = try? ZIPStreamArchive.indexEntries(at: archiveURL)
+            }
+            if let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: archiveURL, cachedEntries: epubEntries) {
+                chapters[index].body = body
+                let key = TranslationContinue.cacheKey(chapterID: chapters[index].id, original: body)
+                if let hit = app.translatedChapterText(for: key) {
+                    app.translatedChapterIDs.insert(chapters[index].id)
+                    bodies[index] = hit
+                } else {
+                    bodies[index] = body
+                }
             }
         }
+        updateMemoizedParagraphs(for: index)
+    }
+
+    /// Off-MainActor EPUB/chapter inflation for zero-stutter Wattpad continuous scrolling into Chapter N+1.
+    private func appendNextChapterIfNeeded() async {
+        guard !appendingNextChapter, let lastIdx = loadedChapterIndices.last else { return }
+        let nextIdx = lastIdx + 1
+        guard chapters.indices.contains(nextIdx), !loadedChapterIndices.contains(nextIdx) else { return }
+        appendingNextChapter = true
+        defer { appendingNextChapter = false }
+
+        if bodies.indices.contains(nextIdx), bodies[nextIdx].isEmpty,
+           let archivePath = resolvedNovelFilePath(),
+           let entryPath = chapters[nextIdx].archiveEntryPath {
+            let cachedEntries = epubEntries
+            let inflated = await Task.detached(priority: .userInitiated) { () -> (String?, [ZIPEntry]?) in
+                let archiveURL = URL(fileURLWithPath: archivePath)
+                let entries = cachedEntries ?? (try? ZIPStreamArchive.indexEntries(at: archiveURL))
+                let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: archiveURL, cachedEntries: entries)
+                return (body, entries)
+            }.value
+            if epubEntries == nil { epubEntries = inflated.1 }
+            if let body = inflated.0, chapters.indices.contains(nextIdx), bodies.indices.contains(nextIdx) {
+                chapters[nextIdx].body = body
+                let key = TranslationContinue.cacheKey(chapterID: chapters[nextIdx].id, original: body)
+                if let hit = app.translatedChapterText(for: key) {
+                    app.translatedChapterIDs.insert(chapters[nextIdx].id)
+                    bodies[nextIdx] = hit
+                } else {
+                    bodies[nextIdx] = body
+                }
+            }
+        }
+        guard chapters.indices.contains(nextIdx), !loadedChapterIndices.contains(nextIdx) else { return }
+        updateMemoizedParagraphs(for: nextIdx)
+        loadedChapterIndices.append(nextIdx)
     }
 
     private func periodicAutosave() async {
@@ -1575,15 +1881,18 @@ struct NovelReaderView: View {
             let joined = translated.joined(separator: "\n\n")
             guard !joined.isEmpty, bodies.indices.contains(targetIdx) else { return true }
 
-            // Smooth per-paragraph cross-dissolve replacement
-            if targetIdx == chapterIndex && !reduceMotion {
+            // Scoped per-chapter cross-dissolve replacement (never dims sibling chapters in Wattpad scroll!)
+            if loadedChapterIndices.contains(targetIdx) && !reduceMotion {
                 withAnimation(.easeInOut(duration: 0.20)) {
-                    for i in 0..<translated.count { paragraphOpacities[i] = 0.18 }
+                    for i in 0..<translated.count {
+                        paragraphOpacities[NovelParagraphAnchor(chapterIndex: targetIdx, paragraphIndex: i)] = 0.18
+                    }
                 }
                 try? await Task.sleep(nanoseconds: 140_000_000)
             }
 
             bodies[targetIdx] = joined
+            updateMemoizedParagraphs(for: targetIdx)
             let key = TranslationContinue.cacheKey(chapterID: chapterID, original: originalRaw)
             app.markChapterTranslated(chapterID: chapterID, cacheKey: key, text: joined)
 
@@ -1604,10 +1913,15 @@ struct NovelReaderView: View {
                     pageIndex = min(max(byParagraph, min(resolved, textKitPages.count - 1)), textKitPages.count - 1)
                 }
                 paragraphIndex = lockedParagraph
-                anchorID = NovelParagraphID.make(lockedParagraph)
-                scrollPosition.scrollTo(id: NovelParagraphID.make(lockedParagraph), anchor: .top)
+                let lockedAnchor = NovelParagraphAnchor(chapterIndex: targetIdx, paragraphIndex: lockedParagraph)
+                anchorID = lockedAnchor.domID
+                pendingScrollAnchor = lockedAnchor
+            }
+            if loadedChapterIndices.contains(targetIdx) {
                 withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.28)) {
-                    for i in 0..<translated.count { paragraphOpacities[i] = 1.0 }
+                    for i in 0..<translated.count {
+                        paragraphOpacities[NovelParagraphAnchor(chapterIndex: targetIdx, paragraphIndex: i)] = 1.0
+                    }
                 }
             }
             persist()
@@ -1735,13 +2049,19 @@ struct NovelReaderView: View {
         phoneticTarget = ""
     }
 
-    private func startTTS(from startIndex: Int) {
+    private func startTTS(from startIndex: Int, inChapter targetChapter: Int? = nil) {
+        let activeChap = targetChapter ?? chapterIndex
+        guard chapters.indices.contains(activeChap) else { return }
+        inflateLazyChapterIfNeeded(index: activeChap)
+        let chapParas = paragraphsForChapter(activeChap)
+        guard !chapParas.isEmpty else { return }
         let policy: AudioSessionPolicy = ttsMixMusic ? .ttsDuckedMusic : .ttsSolo
         Task { await AudioSessionCoordinator.shared.request(policy) }
         let keepAmbient = ambientEngine.isRunning || app.novelAmbientSound != .off
         ttsDriver.start(
-            title: item.title,
-            paragraphs: paragraphs,
+            title: "\(item.title) · \(chapters[activeChap].title)",
+            chapterIndex: activeChap,
+            paragraphs: chapParas,
             startIndex: startIndex,
             speed: ttsSpeed,
             pitch: ttsPitch,
@@ -1753,11 +2073,29 @@ struct NovelReaderView: View {
             keepAmbientMixed: keepAmbient,
             phoneticRules: app.phoneticRules,
             onParagraphChanged: { idx in
+                chapterIndex = activeChap
                 paragraphIndex = idx
                 if pageMode, !textKitPages.isEmpty {
                     pageIndex = CharacterAnchorLock.pageIndex(forParagraph: idx, in: textKitPages)
+                } else {
+                    pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: activeChap, paragraphIndex: idx)
                 }
-                scrollPosition.scrollTo(id: NovelParagraphID.make(idx), anchor: .center)
+            },
+            onChapterFinished: {
+                let nextChap = activeChap + 1
+                guard chapters.indices.contains(nextChap) else { return }
+                Task { @MainActor in
+                    if !loadedChapterIndices.contains(nextChap) {
+                        await appendNextChapterIfNeeded()
+                    }
+                    if !loadedChapterIndices.contains(nextChap) {
+                        inflateLazyChapterIfNeeded(index: nextChap)
+                        loadedChapterIndices.append(nextChap)
+                    }
+                    chapterIndex = nextChap
+                    paragraphIndex = 0
+                    startTTS(from: 0, inChapter: nextChap)
+                }
             },
             onError: { msg in
                 app.showError(msg)
@@ -1797,14 +2135,25 @@ private enum NovelParagraphs {
     }
 }
 
-private enum NovelParagraphID {
-    static func make(_ index: Int) -> String { "p-\(index)" }
+struct NovelParagraphAnchor: Hashable, Comparable, Sendable {
+    let chapterIndex: Int
+    let paragraphIndex: Int
+
+    var domID: String { "c\(chapterIndex)-p\(paragraphIndex)" }
+
+    static func < (lhs: NovelParagraphAnchor, rhs: NovelParagraphAnchor) -> Bool {
+        if lhs.chapterIndex != rhs.chapterIndex {
+            return lhs.chapterIndex < rhs.chapterIndex
+        }
+        return lhs.paragraphIndex < rhs.paragraphIndex
+    }
 }
 
 @MainActor
 @Observable
 final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     var isSpeaking = false
+    var activeChapterIndex = 0
     var activeParagraph = 0
 
     private let synthesizer = AVSpeechSynthesizer()
@@ -1818,6 +2167,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     private var systemVoiceID: String = ""
     private var phoneticRules: [PhoneticRule] = []
     private var onParagraphChanged: ((Int) -> Void)?
+    private var onChapterFinished: (() -> Void)?
     private var onError: ((String) -> Void)?
     private var gatewayTask: Task<Void, Never>?
     private var activeSegmentQueue: [TTSSegment] = []
@@ -1829,6 +2179,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
 
     func start(
         title: String,
+        chapterIndex: Int = 0,
         paragraphs: [String],
         startIndex: Int,
         speed: Double,
@@ -1841,10 +2192,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         keepAmbientMixed: Bool = false,
         phoneticRules: [PhoneticRule],
         onParagraphChanged: @escaping (Int) -> Void,
+        onChapterFinished: (() -> Void)? = nil,
         onError: @escaping (String) -> Void
     ) {
         stop()
         guard !paragraphs.isEmpty else { return }
+        self.activeChapterIndex = chapterIndex
         self.paragraphs = paragraphs
         self.activeParagraph = min(max(startIndex, 0), paragraphs.count - 1)
         self.speed = speed
@@ -1855,6 +2208,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         self.systemVoiceID = systemVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.phoneticRules = phoneticRules
         self.onParagraphChanged = onParagraphChanged
+        self.onChapterFinished = onChapterFinished
         self.onError = onError
 
         let options: AVAudioSession.CategoryOptions
@@ -1953,7 +2307,9 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             activeParagraph += 1
             speakCurrentParagraph()
         } else {
+            let finishedCallback = onChapterFinished
             stop()
+            finishedCallback?()
         }
     }
 

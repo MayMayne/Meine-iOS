@@ -567,7 +567,7 @@ actor AIGatewayClient {
     }
 
     var transport: (@Sendable (URLRequest) async throws -> (Int, Data)) = { request in
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await MeineNetwork.ephemeralSession.data(for: request)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (code, data)
     }
@@ -575,6 +575,30 @@ actor AIGatewayClient {
     private var hostsCalled: [String] = []
     func hostsTouched() -> [String] { hostsCalled }
     func resetTrace() { hostsCalled = [] }
+
+    /// Lightweight text-only batch dialogue translator for on-device OCR manga speech bubbles.
+    /// Sends ONLY recognized text strings (zero vision tokens / zero image uploads) using the active AI provider.
+    func translateMangaBubbles(
+        texts: [String],
+        seriesTitle: String,
+        targetLanguage: String = "tiếng Việt",
+        using overrideConfig: AIGatewayConfig? = nil
+    ) async throws -> [String] {
+        guard !texts.isEmpty else { return [] }
+        let mangaContext = StoryAIContext(
+            storyID: "manga-ocr:\(seriesTitle)",
+            glossary: [:],
+            genrePrompt: "Truyện tranh / Manga (\(seriesTitle))",
+            customPrompt: "Dịch thoại truyện tranh (manga/manhwa/comic) ngắn gọn, tự nhiên, đúng khẩu ngữ nhân vật, giữ nguyên đúng số lượng mục và không thêm giải thích."
+        )
+        return try await translate(
+            segments: texts,
+            context: mangaContext,
+            previousContext: nil,
+            using: overrideConfig,
+            targetLanguageName: targetLanguage
+        )
+    }
 
     func translate(
         segments: [String],
@@ -623,8 +647,12 @@ actor AIGatewayClient {
                 )
             }
         case .gemini:
-            if cfg.useBearerAuth, !cfg.apiKey.isEmpty {
-                request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+            if !cfg.apiKey.isEmpty {
+                if cfg.useBearerAuth {
+                    request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+                } else {
+                    request.setValue(cfg.apiKey, forHTTPHeaderField: "x-goog-api-key")
+                }
             }
             payload = AIRequestBuilder.geminiBody(
                 segments: segments,
@@ -709,8 +737,12 @@ actor AIGatewayClient {
         switch cfg.provider {
         case .gemini, .antigravity:
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            if cfg.useBearerAuth, !cfg.apiKey.isEmpty {
-                request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+            if !cfg.apiKey.isEmpty {
+                if cfg.useBearerAuth {
+                    request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+                } else {
+                    request.setValue(cfg.apiKey, forHTTPHeaderField: "x-goog-api-key")
+                }
             }
             let voice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Kore" : cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
             let body: [String: JSONValue] = [
@@ -978,13 +1010,6 @@ actor AIGatewayClient {
             if !path.contains(":generateContent") {
                 path += "/v1beta/models/\(model):generateContent"
             }
-            if !cfg.useBearerAuth, !cfg.apiKey.isEmpty {
-                var items = components.queryItems ?? []
-                if !items.contains(where: { $0.name == "key" }) {
-                    items.append(URLQueryItem(name: "key", value: cfg.apiKey))
-                }
-                components.queryItems = items
-            }
         case .claude:
             if !path.hasSuffix("/v1/messages") {
                 path += "/v1/messages"
@@ -1032,13 +1057,6 @@ actor AIGatewayClient {
                 : "gemini-2.5-flash-preview-tts"
             if !path.contains(":generateContent") {
                 path += "/v1beta/models/\(speechModel):generateContent"
-            }
-            if !cfg.useBearerAuth, !cfg.apiKey.isEmpty {
-                var items = components.queryItems ?? []
-                if !items.contains(where: { $0.name == "key" }) {
-                    items.append(URLQueryItem(name: "key", value: cfg.apiKey))
-                }
-                components.queryItems = items
             }
         case .elevenLabs:
             let voice = cfg.ttsVoiceID.isEmpty ? "21m00Tcm4TlvDq8ikWAM" : cfg.ttsVoiceID
@@ -1172,7 +1190,7 @@ enum NonAITranslator {
             guard let url = comps.url else { throw AIGatewayError.transport("Không tạo được URL Google Translate.") }
             var req = URLRequest(url: url)
             req.timeoutInterval = 25
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await MeineNetwork.ephemeralSession.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
             guard (200..<300).contains(code) else {
@@ -1205,7 +1223,7 @@ enum NonAITranslator {
             "target_lang": .string(targetLang)
         ]
         req.httpBody = try JSONEncoder().encode(body)
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await MeineNetwork.ephemeralSession.data(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
         if code == 401 || code == 403 { throw AIGatewayError.unauthorized(http: code) }

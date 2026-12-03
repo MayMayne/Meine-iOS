@@ -4296,4 +4296,208 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(AIDeviceFlowClient.isRetryableBackgroundNetworkError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
         XCTAssertFalse(AIDeviceFlowClient.isRetryableBackgroundNetworkError(AIGatewayError.unauthorized(http: 401)))
     }
+
+    // MARK: - Meine v5.4 Unit Tests
+
+    func testV54SecurityCryptoMEINE2AADAndPasswordHasherHardening() throws {
+        // 1) SourcePasswordHasher uses 310,000 iterations and constant-time equality
+        let pwHash = SourcePasswordHasher.make(password: "MeineSecret#2026")
+        XCTAssertEqual(pwHash.iterations, 310_000)
+        XCTAssertTrue(SourcePasswordHasher.verify(password: "MeineSecret#2026", stored: pwHash))
+        XCTAssertFalse(SourcePasswordHasher.verify(password: "WrongPassword", stored: pwHash))
+        XCTAssertTrue(SourcePasswordHasher.constantTimeEqual(Data("abcdef".utf8), Data("abcdef".utf8)))
+        XCTAssertFalse(SourcePasswordHasher.constantTimeEqual(Data("abcdef".utf8), Data("abcdeg".utf8)))
+        XCTAssertFalse(SourcePasswordHasher.constantTimeEqual(Data("abc".utf8), Data("abcd".utf8)))
+
+        // 2) BackupCodec MEINE2 exports with header AAD and rejects any header/iteration tampering
+        let payload = MeineBackupPayload(
+            schema: BackupCodec.schema,
+            sources: [SampleCatalog.bundledManifest()],
+            progress: [],
+            contexts: [],
+            themeHex: "#219EBC",
+            saturation: 0.45,
+            brightness: 0.55,
+            includeSecrets: false,
+            apiKeyNote: ""
+        )
+        let exported = try BackupCodec.export(payload: payload, pin: "123456")
+        XCTAssertEqual(String(data: exported.prefix(6), encoding: .utf8), "MEINE2")
+
+        let restored = try BackupCodec.restore(data: exported, pin: "123456")
+        XCTAssertEqual(restored.schema, BackupCodec.schema)
+        XCTAssertEqual(restored.sources.count, 1)
+
+        // Wrong PIN fails
+        XCTAssertThrowsError(try BackupCodec.restore(data: exported, pin: "000000"))
+
+        // Tampering with iteration count byte in authenticated header MUST fail GCM AAD verification
+        var tampered = exported
+        tampered[9] ^= 0x01
+        XCTAssertThrowsError(try BackupCodec.restore(data: tampered, pin: "123456"))
+
+        // 3) Legacy MEINE1 backup remains 100% readable for backward compatibility
+        let jsonData = try JSONEncoder().encode(payload)
+        let legacySalt = SourcePasswordHasher.randomSalt(count: 16)
+        let legacyKey = VaultCrypto.key(from: "4321", salt: legacySalt, iterations: 50_000)
+        let legacySealed = try VaultCrypto.seal(plaintext: jsonData, key: legacyKey)
+        var legacyBlob = Data("MEINE1".utf8)
+        legacyBlob.append(legacySalt)
+        legacyBlob.append(legacySealed)
+        let restoredLegacy = try BackupCodec.restore(data: legacyBlob, pin: "4321")
+        XCTAssertEqual(restoredLegacy.themeHex, "#219EBC")
+    }
+
+    func testV54AuthRegistryOriginBoundaryAndURLSchemeHardening() throws {
+        // 1) CloudHTTPAuthRegistry enforces exact (scheme, host, port) and path-segment boundaries
+        let reg = CloudHTTPAuthRegistry.shared
+        let testSrcID = "test.auth.boundary.\(UUID().uuidString)"
+        defer { reg.clear(forSourceID: testSrcID) }
+
+        reg.register(urlPrefix: "https://nas.me/dav", headers: ["Authorization": "Basic dGVzdDp0ZXN0"], sourceID: testSrcID)
+
+        let validSamePath = try XCTUnwrap(URL(string: "https://nas.me/dav/movies/ep1.mp4"))
+        XCTAssertEqual(reg.headers(for: validSamePath)["Authorization"], "Basic dGVzdDp0ZXN0")
+
+        // Prefix spoofing on hostname (`nas.me.evil.com`) MUST NEVER receive credentials
+        let spoofHost = try XCTUnwrap(URL(string: "https://nas.me.evil.com/dav/movies/ep1.mp4"))
+        XCTAssertNil(reg.headers(for: spoofHost)["Authorization"])
+
+        // Sibling path prefix spoofing (`/dav2/...`) MUST NEVER receive credentials
+        let spoofPath = try XCTUnwrap(URL(string: "https://nas.me/dav2/movies/ep1.mp4"))
+        XCTAssertNil(reg.headers(for: spoofPath)["Authorization"])
+
+        // HTTP downgrade MUST NEVER receive HTTPS-registered credentials
+        let httpDowngrade = try XCTUnwrap(URL(string: "http://nas.me/dav/movies/ep1.mp4"))
+        XCTAssertNil(reg.headers(for: httpDowngrade)["Authorization"])
+
+        // 2) MediaLocator rejects dangerous schemes and path traversal in `meine-studio://`
+        XCTAssertNil(MediaLocator.url(for: "javascript:alert(1)"))
+        XCTAssertNil(MediaLocator.url(for: "data:text/html,<script>alert(1)</script>"))
+        XCTAssertNil(MediaLocator.url(for: "meine-studio://../../etc/passwd"))
+        XCTAssertNotNil(MediaLocator.url(for: "https://cdn.example.com/video.mp4"))
+
+        // 3) DynamicAPIMapper.resolveAssetURL rejects file:// and javascript:
+        XCTAssertNil(DynamicAPIMapper.resolveAssetURL("file:///etc/passwd", baseURL: nil, fallbackOrigin: nil))
+        XCTAssertNil(DynamicAPIMapper.resolveAssetURL("javascript:void(0)", baseURL: nil, fallbackOrigin: nil))
+        XCTAssertEqual(
+            DynamicAPIMapper.resolveAssetURL("/covers/a.jpg", baseURL: "https://img.example.com", fallbackOrigin: nil),
+            "https://img.example.com/covers/a.jpg"
+        )
+    }
+
+    func testV54GenreSlugHelperAndMangaBubbleOCRClusteringAndColorSampler() throws {
+        // 1) VN/EN synonym & diacritic-insensitive genre matching
+        XCTAssertTrue(GenreSlugHelper.matches("Hành Động", query: "Action"))
+        XCTAssertTrue(GenreSlugHelper.matches("Action", query: "hanh dong"))
+        XCTAssertTrue(GenreSlugHelper.matches("Tình Cảm", query: "Romance"))
+        XCTAssertTrue(GenreSlugHelper.matches("Khoa Học Viễn Tưởng", query: "Sci-Fi"))
+        XCTAssertFalse(GenreSlugHelper.matches("Kinh Dị", query: "Comedy"))
+
+        // 2) MangaBubbleClusterer merges adjacent dialogue lines into a single bubble while keeping distant bubbles separate
+        let ocrBlocks = [
+            MangaBubbleOCRBlock(rect: CGRect(x: 0.10, y: 0.10, width: 0.22, height: 0.03), text: "Hello there,"),
+            MangaBubbleOCRBlock(rect: CGRect(x: 0.11, y: 0.135, width: 0.20, height: 0.03), text: "hero!"),
+            MangaBubbleOCRBlock(rect: CGRect(x: 0.65, y: 0.72, width: 0.24, height: 0.03), text: "Watch out!")
+        ]
+        let bubbles = MangaBubbleClusterer.cluster(ocrBlocks)
+        XCTAssertEqual(bubbles.count, 2, "Adjacent lines in top-left bubble must merge while distant bubble stays separate")
+        XCTAssertTrue(bubbles.contains(where: { $0.text.contains("Hello there") && $0.text.contains("hero!") }))
+        XCTAssertTrue(bubbles.contains(where: { $0.text.contains("Watch out!") }))
+
+        // 3) MangaBubbleColorSampler accurately detects white vs dark speech bubble backgrounds
+        func makeSolidCGImage(r: UInt8, g: UInt8, b: UInt8) throws -> CGImage {
+            let w = 64, h = 64
+            var pixels = [UInt8](repeating: 255, count: w * h * 4)
+            for i in stride(from: 0, to: pixels.count, by: 4) {
+                pixels[i] = r
+                pixels[i + 1] = g
+                pixels[i + 2] = b
+                pixels[i + 3] = 255
+            }
+            let ctx = try XCTUnwrap(CGContext(
+                data: &pixels,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            return try XCTUnwrap(ctx.makeImage())
+        }
+
+        let whiteImg = try makeSolidCGImage(r: 250, g: 248, b: 245)
+        let sampledWhite = MangaBubbleColorSampler.sampleBackgroundColor(
+            in: whiteImg,
+            normalizedRect: CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5)
+        )
+        XCTAssertTrue(sampledWhite.fgDark, "Light speech bubble must select dark foreground ink")
+        XCTAssertGreaterThan(sampledWhite.r, 0.90)
+
+        let darkImg = try makeSolidCGImage(r: 18, g: 20, b: 26)
+        let sampledDark = MangaBubbleColorSampler.sampleBackgroundColor(
+            in: darkImg,
+            normalizedRect: CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5)
+        )
+        XCTAssertFalse(sampledDark.fgDark, "Dark speech bubble must select light foreground ink")
+        XCTAssertLessThan(sampledDark.r, 0.15)
+    }
+
+    func testV54NovelParagraphAnchorZIPStoreWriterCBZAndLinkedStorageSigV4() throws {
+        // 1) Continuous Novel reader paragraph anchor deterministic ordering
+        let a0 = NovelParagraphAnchor(chapterIndex: 0, paragraphIndex: 5)
+        let a1 = NovelParagraphAnchor(chapterIndex: 1, paragraphIndex: 0)
+        let a2 = NovelParagraphAnchor(chapterIndex: 1, paragraphIndex: 2)
+        XCTAssertLessThan(a0, a1)
+        XCTAssertLessThan(a1, a2)
+        XCTAssertEqual(a1.domID, "c1-p0")
+
+        // 2) ZIPStoreWriter builds a valid CBZ readable cleanly by ZIPStreamArchive
+        let tmpCBZ = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meine-v54-\(UUID().uuidString).cbz")
+        defer { try? FileManager.default.removeItem(at: tmpCBZ) }
+
+        let p1 = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0x03, 0x04])
+        let p2 = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        try ZIPStoreWriter.writeArchive(
+            entries: [("0002.png", p2), ("0001.jpg", p1)],
+            to: tmpCBZ
+        )
+        let parsedEntries = try ZIPStreamArchive.sortedImageEntries(at: tmpCBZ)
+        XCTAssertEqual(parsedEntries.map(\.name), ["0001.jpg", "0002.png"])
+        let extracted1 = try ZIPStreamArchive.readEntry(parsedEntries[0], from: tmpCBZ)
+        let extracted2 = try ZIPStreamArchive.readEntry(parsedEntries[1], from: tmpCBZ)
+        XCTAssertEqual(extracted1, p1)
+        XCTAssertEqual(extracted2, p2)
+
+        // 3) LinkedStoragePathBuilder sanitizes traversal and forbidden characters
+        let safePath = LinkedStoragePathBuilder.relativePath(
+            sourceName: "../My:Source*",
+            workTitle: "One Piece / Vol? 1",
+            itemTitle: "Chapter 01: Romance Dawn",
+            ext: "CBZ"
+        )
+        XCTAssertFalse(safePath.contains(".."))
+        XCTAssertFalse(safePath.contains(":"))
+        XCTAssertFalse(safePath.contains("*"))
+        XCTAssertTrue(safePath.hasSuffix(".cbz"))
+
+        // 4) AWSSigV4Signer deterministic signing format
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let s3URL = try XCTUnwrap(URL(string: "https://example.r2.cloudflarestorage.com/my-bucket/MeineDownloads/ep1.cbz"))
+        let signed = AWSSigV4Signer.signedHeaders(
+            method: "PUT",
+            url: s3URL,
+            region: "auto",
+            accessKey: "AKIAEXAMPLE",
+            secretKey: "SECRETEXAMPLEKEY",
+            payloadSHA256: AWSSigV4Signer.sha256Hex(of: Data("test".utf8)),
+            date: fixedDate
+        )
+        let auth = try XCTUnwrap(signed["Authorization"])
+        XCTAssertTrue(auth.hasPrefix("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20231114/auto/s3/aws4_request, SignedHeaders="))
+        XCTAssertTrue(auth.contains(", Signature="))
+        XCTAssertEqual(signed["x-amz-date"], "20231114T221320Z")
+    }
 }
