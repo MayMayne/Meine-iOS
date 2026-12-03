@@ -58,6 +58,99 @@ enum WebViewCookieBridge {
             await websiteDataStore.httpCookieStore.setCookie(cookie)
         }
     }
+
+    /// Re-hydrates all persisted `WKWebView` + `HTTPCookieStorage` cookies into `CloudHTTPAuthRegistry` on cold launch
+    /// so Cloudflare clearances and web-source logins stay active across app restarts.
+    static func hydrateAllPersistedCookies(websiteDataStore: WKWebsiteDataStore = .default()) async {
+        let wkCookies = await websiteDataStore.httpCookieStore.allCookies()
+        let sharedCookies = HTTPCookieStorage.shared.cookies ?? []
+
+        var mergedByKey: [String: HTTPCookie] = [:]
+        for c in sharedCookies {
+            mergedByKey["\(c.domain.lowercased())|\(c.path)|\(c.name)"] = c
+        }
+        for c in wkCookies {
+            HTTPCookieStorage.shared.setCookie(c)
+            mergedByKey["\(c.domain.lowercased())|\(c.path)|\(c.name)"] = c
+        }
+
+        let now = Date()
+        let validCookies = mergedByKey.values.filter { cookie in
+            guard let expires = cookie.expiresDate else { return true }
+            return expires > now
+        }
+        guard !validCookies.isEmpty else { return }
+
+        var byDomain: [String: [HTTPCookie]] = [:]
+        for cookie in validCookies {
+            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            guard !domain.isEmpty else { continue }
+            byDomain[domain, default: []].append(cookie)
+        }
+
+        for (domain, domainCookies) in byDomain {
+            let headerValue = domainCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            CloudHTTPAuthRegistry.shared.register(
+                host: domain,
+                headers: [
+                    "Cookie": headerValue,
+                    "User-Agent": LiveMangaSourceEngine.browserUA,
+                    "Referer": "https://\(domain)/"
+                ]
+            )
+        }
+    }
+
+    /// Summarizes stored cookies matching any of the given hosts for `SourceDetailManagementView`.
+    static func cookieSummary(
+        forHosts hosts: [String],
+        websiteDataStore: WKWebsiteDataStore = .default()
+    ) async -> (count: Int, domains: [String]) {
+        let normalized = Set(hosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        guard !normalized.isEmpty else { return (0, []) }
+        let wkCookies = await websiteDataStore.httpCookieStore.allCookies()
+        let sharedCookies = HTTPCookieStorage.shared.cookies ?? []
+
+        var matchedKeys = Set<String>()
+        var matchedDomains = Set<String>()
+        for cookie in wkCookies + sharedCookies {
+            let d = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            guard !d.isEmpty else { continue }
+            if normalized.contains(where: { $0 == d || $0.hasSuffix(".\(d)") || d.hasSuffix(".\($0)") }) {
+                matchedKeys.insert("\(d)|\(cookie.path)|\(cookie.name)")
+                matchedDomains.insert(d)
+            }
+        }
+        return (matchedKeys.count, matchedDomains.sorted())
+    }
+
+    /// Clears persisted `WKWebView` + `HTTPCookieStorage` cookies and strips `Cookie` headers for the specified hosts.
+    static func clearCookies(
+        forHosts hosts: [String],
+        websiteDataStore: WKWebsiteDataStore = .default()
+    ) async {
+        let normalized = Set(hosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        guard !normalized.isEmpty else { return }
+
+        let wkCookies = await websiteDataStore.httpCookieStore.allCookies()
+        for cookie in wkCookies {
+            let d = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            guard !d.isEmpty else { continue }
+            if normalized.contains(where: { $0 == d || $0.hasSuffix(".\(d)") || d.hasSuffix(".\($0)") }) {
+                await websiteDataStore.httpCookieStore.deleteCookie(cookie)
+            }
+        }
+        for cookie in HTTPCookieStorage.shared.cookies ?? [] {
+            let d = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            guard !d.isEmpty else { continue }
+            if normalized.contains(where: { $0 == d || $0.hasSuffix(".\(d)") || d.hasSuffix(".\($0)") }) {
+                HTTPCookieStorage.shared.deleteCookie(cookie)
+            }
+        }
+        for host in normalized {
+            CloudHTTPAuthRegistry.shared.clearCookieHeader(forHost: host)
+        }
+    }
 }
 
 struct SourceWebViewPayload: Identifiable, Hashable {

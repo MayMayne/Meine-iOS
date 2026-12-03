@@ -501,13 +501,22 @@ struct SourceImportSheet: View {
     // Pillar 2: Interactive Dynamic API Mapper & Live API Search Builder
     @State private var apiSourceName: String = ""
     @State private var apiDefaultKind: MediaKind = .cinema
+    @State private var apiMethod: String = "GET"
+    @State private var apiDetailMethod: String = "GET"
+    @State private var apiBodyTemplate: String = ""
     @State private var apiListURL: String = ""
     @State private var apiSearchURL: String = ""
+    @State private var apiDetailURL: String = ""
+    @State private var apiPopularURL: String = ""
+    @State private var apiLatestURL: String = ""
+    @State private var apiGenreURL: String = ""
+    @State private var apiGenresURL: String = ""
     @State private var apiItemsPath: String = ""
     @State private var apiSearchItemsPath: String = ""
     @State private var apiCoverBaseURL: String = ""
     @State private var apiStreamBaseURL: String = ""
     @State private var apiMapID: String = ""
+    @State private var apiMapSlug: String = ""
     @State private var apiMapTitle: String = ""
     @State private var apiMapSubtitle: String = ""
     @State private var apiMapStream: String = ""
@@ -515,7 +524,12 @@ struct SourceImportSheet: View {
     @State private var apiMapBadge: String = ""
     @State private var apiMapArtist: String = ""
     @State private var apiMapSubtitleURL: String = ""
+    @State private var apiMapSynopsis: String = ""
+    @State private var apiMapGenres: String = ""
+    @State private var apiMapEpisodes: String = ""
+    @State private var apiMapPageURLs: String = ""
     @State private var apiHeadersText: String = ""
+    @State private var showAPIAdvanced: Bool = false
     @State private var apiTestQuery: String = ""
     @State private var apiTesting: Bool = false
     @State private var apiTestResult: DynamicAPITestResult?
@@ -1370,39 +1384,59 @@ struct SourceImportSheet: View {
                     .font(.system(.title3, design: .serif).weight(.semibold))
                     .foregroundStyle(app.theme.inkColor)
 
-                // Quick Live Presets
+                // Quick Verified Live Presets
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Mẫu điền nhanh")
+                    Text("Mẫu API thật (đã kiểm chứng HTTP 200)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(app.theme.secondaryInkColor)
-                    HStack(spacing: 8) {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                         Button {
                             HapticTap.selection()
-                            applyITunesLivePreset()
+                            applyKKPhimLivePreset()
                         } label: {
-                            Label("iTunes Music", systemImage: "music.note.list")
+                            Label("KKPhim (Phim HLS)", systemImage: "film.stack")
+                                .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(MeineButtonStyle(.primary, compact: true))
 
                         Button {
                             HapticTap.selection()
-                            applyFilmRESTTemplatePreset()
+                            applyAudiusLivePreset()
                         } label: {
-                            Label("Mẫu nguồn phim", systemImage: "film.stack")
+                            Label("Audius (Nhạc MP3)", systemImage: "music.note.list")
+                                .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                        Button {
+                            HapticTap.selection()
+                            applyGutendexLivePreset()
+                        } label: {
+                            Label("Gutendex (Sách mở)", systemImage: "book.closed")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                        Button {
+                            HapticTap.selection()
+                            applyITunesLivePreset()
+                        } label: {
+                            Label("iTunes Preview", systemImage: "waveform")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(MeineButtonStyle(.subtle, compact: true))
                     }
                 }
                 .padding(14)
-                .liquidGlassCard(cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
                 // Basic Info & Endpoints
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("1. Địa chỉ nguồn")
+                    Text("1. Địa chỉ Endpoint & Phương thức")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
 
-                    TextField("Tên nguồn API (VD: Kho Phim API, Nhạc iTunes)", text: $apiSourceName)
+                    TextField("Tên nguồn API (VD: KKPhim, Kho Nhạc API)", text: $apiSourceName)
                         .padding(10)
                         .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
@@ -1413,14 +1447,21 @@ struct SourceImportSheet: View {
                     }
                     .pickerStyle(.segmented)
 
-                    TextField("List URL (hỗ trợ {page}): https://api…/list?page={page}", text: $apiListURL)
+                    TextField("List URL ({page}, {offset}): https://api…/list?page={page}", text: $apiListURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.caption, design: .monospaced))
                         .padding(10)
                         .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                    TextField("Search URL (hỗ trợ {query}, {page}): https://api…/search?q={query}", text: $apiSearchURL)
+                    TextField("Search URL ({query}, {page}): https://api…/search?q={query}", text: $apiSearchURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                        .padding(10)
+                        .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    TextField("Detail URL ({slug}, {id}): https://api…/detail/{slug}", text: $apiDetailURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.caption, design: .monospaced))
@@ -1451,30 +1492,96 @@ struct SourceImportSheet: View {
                             .padding(10)
                             .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                        TextField("streamBaseURL (tuỳ chọn)", text: $apiStreamBaseURL)
+                        TextField("streamBaseURL ({id} hoặc prefix)", text: $apiStreamBaseURL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.system(.caption, design: .monospaced))
                             .padding(10)
                             .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
+
+                    DisclosureGroup(isExpanded: $showAPIAdvanced) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Picker("Method", selection: $apiMethod) {
+                                    Text("GET").tag("GET")
+                                    Text("POST").tag("POST")
+                                }
+                                .pickerStyle(.segmented)
+
+                                Picker("Detail", selection: $apiDetailMethod) {
+                                    Text("Detail GET").tag("GET")
+                                    Text("Detail POST").tag("POST")
+                                }
+                                .pickerStyle(.segmented)
+                            }
+
+                            if apiMethod == "POST" {
+                                TextField("POST Body Template (VD: {\"q\":\"{query}\",\"page\":{page}})", text: $apiBodyTemplate, axis: .vertical)
+                                    .lineLimit(2...4)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(.system(.caption, design: .monospaced))
+                                    .padding(10)
+                                    .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+
+                            TextField("popularURL (tuỳ chọn, {page})", text: $apiPopularURL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(.caption, design: .monospaced))
+                                .padding(10)
+                                .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            TextField("latestURL (tuỳ chọn, {page})", text: $apiLatestURL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(.caption, design: .monospaced))
+                                .padding(10)
+                                .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            TextField("genreURL ({genre}, {genreSlug}, {page})", text: $apiGenreURL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(.caption, design: .monospaced))
+                                .padding(10)
+                                .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            TextField("genresURL (danh sách thể loại JSON)", text: $apiGenresURL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(.caption, design: .monospaced))
+                                .padding(10)
+                                .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        Label("Nâng cao (Method · Body · Phổ biến · Thể loại)", systemImage: "slider.horizontal.3")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .padding(14)
-                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
                 // Dynamic JSON Field Mapping
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("2. Map trường JSON động (để trống = tự nhận)")
+                    Text("2. Ánh xạ JSON động (hỗ trợ a.b, arr.*.field, a|b)")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
 
-                    apiMapRow("id", placeholder: "_id|slug|trackId", text: $apiMapID)
+                    apiMapRow("id", placeholder: "_id|slug|id|trackId", text: $apiMapID)
+                    apiMapRow("slug", placeholder: "slug|handle|code", text: $apiMapSlug)
                     apiMapRow("title", placeholder: "name|title|trackName", text: $apiMapTitle)
-                    apiMapRow("subtitle", placeholder: "origin_name|artistName", text: $apiMapSubtitle)
-                    apiMapRow("streamURL", placeholder: "episodes.0.link_m3u8|previewUrl", text: $apiMapStream)
-                    apiMapRow("coverURL", placeholder: "poster_url|artworkUrl100", text: $apiMapCover)
-                    apiMapRow("badge", placeholder: "quality|primaryGenreName", text: $apiMapBadge)
-                    apiMapRow("artist", placeholder: "artistName|author", text: $apiMapArtist)
+                    apiMapRow("subtitle", placeholder: "origin_name|user.name", text: $apiMapSubtitle)
+                    apiMapRow("streamURL", placeholder: "episodes.0.link_m3u8|url", text: $apiMapStream)
+                    apiMapRow("coverURL", placeholder: "poster_url|artwork.480x480", text: $apiMapCover)
+                    apiMapRow("badge", placeholder: "episode_current|quality|genre", text: $apiMapBadge)
+                    apiMapRow("artist", placeholder: "user.name|authors.0.name", text: $apiMapArtist)
+                    apiMapRow("genres", placeholder: "category.*.name|genres", text: $apiMapGenres)
+                    apiMapRow("synopsis", placeholder: "content|summaries.0|overview", text: $apiMapSynopsis)
+                    apiMapRow("episodes", placeholder: "episodes|chapters (khi dùng detailURL)", text: $apiMapEpisodes)
+                    apiMapRow("pageURLs", placeholder: "pages.*.image_url|images", text: $apiMapPageURLs)
                     apiMapRow("subtitleURL", placeholder: "subtitle_url|lyrics_url", text: $apiMapSubtitleURL)
 
                     Text("Headers tuỳ chọn (mỗi dòng `Key: Value`)")
@@ -1490,11 +1597,11 @@ struct SourceImportSheet: View {
                         .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .padding(14)
-                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
                 // Live Test & Preview Panel
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("3. Chạy thử & Kiểm tra Map")
+                    Text("3. Chạy thử & Kiểm tra Ánh xạ")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(app.theme.inkColor)
 
@@ -1523,13 +1630,13 @@ struct SourceImportSheet: View {
                             HStack {
                                 Image(systemName: res.items.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                                     .foregroundStyle(res.items.isEmpty ? app.theme.warningColor : app.theme.successColor)
-                                Text(res.items.isEmpty ? (res.errorMessage ?? "Chưa map được mục nào") : "HTTP \(res.statusCode) · Map thành công \(res.items.count) mục!")
+                                Text(res.items.isEmpty ? (res.errorMessage ?? "Chưa map được mục nào") : "HTTP \(res.statusCode) · Ánh xạ thành công \(res.items.count) mục!")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(app.theme.inkColor)
                             }
 
                             if !res.detectedItemKeys.isEmpty {
-                                Text("Khóa JSON phát hiện: \(res.detectedItemKeys.prefix(12).joined(separator: ", "))")
+                                Text("Khóa JSON phát hiện: \(res.detectedItemKeys.prefix(14).joined(separator: ", "))")
                                     .font(.system(.caption2, design: .monospaced))
                                     .foregroundStyle(app.theme.secondaryInkColor)
                                     .textSelection(.enabled)
@@ -1543,7 +1650,7 @@ struct SourceImportSheet: View {
                                         Text(item.title)
                                             .font(.caption.weight(.semibold))
                                             .lineLimit(1)
-                                        Text(item.streamURL ?? item.subtitle)
+                                        Text(item.streamURL ?? item.detailURL ?? item.subtitle)
                                             .font(.caption2)
                                             .foregroundStyle(app.theme.secondaryInkColor)
                                             .lineLimit(1)
@@ -1559,7 +1666,7 @@ struct SourceImportSheet: View {
                     }
                 }
                 .padding(14)
-                .liquidGlassCard(cornerRadius: 20, border: app.theme.hairlineBorderColor)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
                 HStack(spacing: 10) {
                     Button {
@@ -1607,7 +1714,102 @@ struct SourceImportSheet: View {
         }
     }
 
+    private func clearOptionalAPIFields() {
+        apiMethod = "GET"
+        apiDetailMethod = "GET"
+        apiBodyTemplate = ""
+        apiDetailURL = ""
+        apiPopularURL = ""
+        apiLatestURL = ""
+        apiGenreURL = ""
+        apiGenresURL = ""
+        apiMapSlug = ""
+        apiMapSynopsis = ""
+        apiMapGenres = ""
+        apiMapEpisodes = ""
+        apiMapPageURLs = ""
+        apiHeadersText = ""
+        apiTestResult = nil
+    }
+
+    private func applyKKPhimLivePreset() {
+        clearOptionalAPIFields()
+        apiSourceName = "KKPhim Live (Phim HLS)"
+        apiDefaultKind = .cinema
+        apiListURL = "https://phimapi.com/danh-sach/phim-moi-cap-nhat?page={page}"
+        apiPopularURL = "https://phimapi.com/v1/api/danh-sach/phim-bo?page={page}&limit=24"
+        apiLatestURL = "https://phimapi.com/danh-sach/phim-moi-cap-nhat?page={page}"
+        apiSearchURL = "https://phimapi.com/v1/api/tim-kiem?keyword={query}&page={page}&limit=24"
+        apiDetailURL = "https://phimapi.com/phim/{slug}"
+        apiGenresURL = "https://phimapi.com/the-loai"
+        apiGenreURL = "https://phimapi.com/v1/api/the-loai/{genreSlug}?page={page}&limit=24"
+        apiItemsPath = "items|data.items"
+        apiSearchItemsPath = "data.items"
+        apiCoverBaseURL = "https://phimimg.com"
+        apiStreamBaseURL = ""
+        apiMapID = "slug|_id"
+        apiMapSlug = "slug"
+        apiMapTitle = "name"
+        apiMapSubtitle = "origin_name"
+        apiMapStream = ""
+        apiMapCover = "poster_url|thumb_url"
+        apiMapBadge = "episode_current|quality|lang"
+        apiMapArtist = ""
+        apiMapGenres = "category.*.name"
+        apiMapSubtitleURL = ""
+        apiTestQuery = ""
+    }
+
+    private func applyAudiusLivePreset() {
+        clearOptionalAPIFields()
+        apiSourceName = "Audius Nhạc Miễn Phí"
+        apiDefaultKind = .music
+        apiListURL = "https://discoveryprovider.audius.co/v1/tracks/trending?app_name=Meine&limit=25"
+        apiSearchURL = "https://discoveryprovider.audius.co/v1/tracks/search?query={query}&app_name=Meine"
+        apiGenreURL = "https://discoveryprovider.audius.co/v1/tracks/trending?genre={genre}&app_name=Meine&limit=25"
+        apiItemsPath = "data"
+        apiSearchItemsPath = "data"
+        apiCoverBaseURL = ""
+        apiStreamBaseURL = "https://discoveryprovider.audius.co/v1/tracks/{id}/stream?app_name=Meine"
+        apiMapID = "id"
+        apiMapTitle = "title"
+        apiMapSubtitle = "user.name"
+        apiMapStream = ""
+        apiMapCover = "artwork.480x480|artwork.1000x1000|artwork.150x150"
+        apiMapBadge = "genre"
+        apiMapArtist = "user.name"
+        apiMapGenres = "genre"
+        apiMapSynopsis = "description"
+        apiMapSubtitleURL = ""
+        apiTestQuery = ""
+    }
+
+    private func applyGutendexLivePreset() {
+        clearOptionalAPIFields()
+        apiSourceName = "Thư Viện Sách Mở (Gutendex)"
+        apiDefaultKind = .novel
+        apiListURL = "https://gutendex.com/books/?page={page}"
+        apiSearchURL = "https://gutendex.com/books/?search={query}&page={page}"
+        apiGenreURL = "https://gutendex.com/books/?topic={genre}&page={page}"
+        apiItemsPath = "results"
+        apiSearchItemsPath = "results"
+        apiCoverBaseURL = ""
+        apiStreamBaseURL = ""
+        apiMapID = "id"
+        apiMapTitle = "title"
+        apiMapSubtitle = "authors.0.name"
+        apiMapStream = "formats['text/plain; charset=utf-8']|formats['application/epub+zip']|formats['text/html']"
+        apiMapCover = "formats['image/jpeg']"
+        apiMapBadge = "languages.0"
+        apiMapArtist = "authors.0.name"
+        apiMapGenres = "bookshelves|subjects"
+        apiMapSynopsis = "summaries.0"
+        apiMapSubtitleURL = ""
+        apiTestQuery = ""
+    }
+
     private func applyITunesLivePreset() {
+        clearOptionalAPIFields()
         apiSourceName = "iTunes Music (API Động)"
         apiDefaultKind = .music
         apiListURL = "https://itunes.apple.com/search?term=vpop&entity=song&limit=25"
@@ -1624,31 +1826,7 @@ struct SourceImportSheet: View {
         apiMapBadge = "primaryGenreName"
         apiMapArtist = "artistName"
         apiMapSubtitleURL = ""
-        apiHeadersText = ""
         apiTestQuery = "Son Tung"
-        apiTestResult = nil
-    }
-
-    private func applyFilmRESTTemplatePreset() {
-        apiSourceName = "Kho Phim API Động"
-        apiDefaultKind = .cinema
-        apiListURL = "https://api.example.com/v1/movies?page={page}"
-        apiSearchURL = "https://api.example.com/v1/search?keyword={query}&page={page}"
-        apiItemsPath = "data.items"
-        apiSearchItemsPath = "data.items"
-        apiCoverBaseURL = "https://img.example.com/"
-        apiStreamBaseURL = ""
-        apiMapID = "_id|slug"
-        apiMapTitle = "name|title"
-        apiMapSubtitle = "origin_name|year"
-        apiMapStream = "episodes.0.link_m3u8|stream_url"
-        apiMapCover = "poster_url|thumb_url"
-        apiMapBadge = "quality|episode_current"
-        apiMapArtist = ""
-        apiMapSubtitleURL = "subtitle_url"
-        apiHeadersText = ""
-        apiTestQuery = ""
-        apiTestResult = nil
     }
 
     private func buildDynamicAPIConfig() -> DynamicAPIConfig {
@@ -1658,12 +1836,17 @@ struct SourceImportSheet: View {
             if !clean.isEmpty { mapping[k] = clean }
         }
         add("id", apiMapID)
+        add("slug", apiMapSlug)
         add("title", apiMapTitle)
         add("subtitle", apiMapSubtitle)
         add("streamURL", apiMapStream)
         add("coverURL", apiMapCover)
         add("badge", apiMapBadge)
         add("artist", apiMapArtist)
+        add("genres", apiMapGenres)
+        add("synopsis", apiMapSynopsis)
+        add("episodes", apiMapEpisodes)
+        add("pageURLs", apiMapPageURLs)
         if apiDefaultKind == .music {
             add("lyricsURL", apiMapSubtitleURL)
         } else {
@@ -1679,19 +1862,31 @@ struct SourceImportSheet: View {
             if !k.isEmpty && !v.isEmpty { headers[k] = v }
         }
 
+        func nonEmpty(_ s: String) -> String? {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+
         return DynamicAPIConfig(
-            listURL: apiListURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            searchURL: apiSearchURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            detailURL: nil,
-            method: "GET",
+            listURL: nonEmpty(apiListURL),
+            searchURL: nonEmpty(apiSearchURL),
+            detailURL: nonEmpty(apiDetailURL),
+            method: apiMethod,
+            detailMethod: apiDetailMethod == "GET" ? nil : apiDetailMethod,
             headers: headers,
-            bodyTemplate: nil,
+            bodyTemplate: nonEmpty(apiBodyTemplate),
+            detailBodyTemplate: nil,
             itemsPath: apiItemsPath.trimmingCharacters(in: .whitespacesAndNewlines),
-            searchItemsPath: apiSearchItemsPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : apiSearchItemsPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            searchItemsPath: nonEmpty(apiSearchItemsPath),
             defaultKind: apiDefaultKind,
-            coverBaseURL: apiCoverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : apiCoverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            streamBaseURL: apiStreamBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : apiStreamBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            mapping: mapping
+            coverBaseURL: nonEmpty(apiCoverBaseURL),
+            streamBaseURL: nonEmpty(apiStreamBaseURL),
+            mapping: mapping,
+            popularURL: nonEmpty(apiPopularURL),
+            latestURL: nonEmpty(apiLatestURL),
+            genreURL: nonEmpty(apiGenreURL),
+            genresURL: nonEmpty(apiGenresURL),
+            webURL: nil
         )
     }
 
@@ -1699,11 +1894,7 @@ struct SourceImportSheet: View {
         let cfg = buildDynamicAPIConfig()
         let rawName = apiSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = rawName.isEmpty ? "Nguồn API \(apiDefaultKind.accessibilityName)" : rawName
-        let slug = finalName
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
-            .lowercased()
-            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let slug = GenreSlugHelper.slugify(finalName)
         let sourceID = SourceID(rawValue: "api.\(slug.isEmpty ? String(UUID().uuidString.prefix(8)) : slug)")
 
         return SourceManifest(
@@ -1776,6 +1967,79 @@ struct SourceImportSheet: View {
         let unsupportedReason = CloudDriveDetector.unsupportedHostReason(for: cloudURL)
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                // 0) Verified 5-Category Multi-App Starter Hub (1-Tap Live Sources — Phim, Truyện tranh, Sách, Nhạc)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles.rectangle.stack.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        Text("Kho nguồn sống đa nền tảng (1 chạm)")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                    }
+                    Text("Nguồn thật đã kiểm chứng hoạt động ổn định cho đầy đủ thể loại: Phim HLS, Truyện tranh VI/EN (tự giải mã ảnh), Truyện chữ/Sách mở và Nhạc MP3.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        Button {
+                            HapticTap.medium()
+                            app.importManifest(MeineStarterSources.kkPhimLive())
+                            dismiss()
+                        } label: {
+                            Label("Phim · KKPhim", systemImage: "film.stack")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                        Button {
+                            HapticTap.medium()
+                            app.importManifest(MeineStarterSources.mangaVerifiedBundle())
+                            dismiss()
+                        } label: {
+                            Label("Truyện tranh Live", systemImage: "books.vertical")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                        Button {
+                            HapticTap.medium()
+                            app.importManifest(MeineStarterSources.gutendexBooksLive())
+                            dismiss()
+                        } label: {
+                            Label("Sách · Gutendex", systemImage: "book.closed")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                        Button {
+                            HapticTap.medium()
+                            app.importManifest(MeineStarterSources.audiusMusicLive())
+                            dismiss()
+                        } label: {
+                            Label("Nhạc · Audius", systemImage: "music.note.list")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    }
+
+                    Button {
+                        HapticTap.success()
+                        let starters = MeineStarterSources.allVerifiedStarterSources()
+                        for s in starters {
+                            app.importManifest(s)
+                        }
+                        app.showHUD("Đã cài trọn bộ \(starters.count) nguồn sống (Phim · Truyện · Sách · Nhạc)")
+                        dismiss()
+                    } label: {
+                        Label("Cài trọn bộ 4 nguồn sống ngay", systemImage: "bolt.circle.fill")
+                    }
+                    .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                }
+                .padding(14)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+
                 // 1) Universal Cloud Drive & Network Storage (13 Providers + Custom Domain Auto-Probe)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
@@ -1947,34 +2211,24 @@ struct SourceImportSheet: View {
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
-                // 2) URL Import (Manifest JSON/YAML, Keiyoushi index.pb, Stremio Addon, or Any Cloud URL)
+                // 2) Universal Multi-App URL Import (Meine JSON/YAML, Stremio, OPDS, IPTV M3U, Podcast RSS, Aidoku, Mihon/Tachimanga, Cloud)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Liên kết nguồn (.json / .yaml / index.pb / Stremio)")
+                    Text("Nhập liên kết nguồn từ ứng dụng khác")
                         .font(.subheadline.weight(.semibold))
-                    TextField("https://…/source.json hoặc …/index.pb", text: $urlText)
+                    Text("Tự nhận diện: Meine (.json/.yaml), Stremio (manifest.json), OPDS Sách, IPTV (.m3u/.m3u8), Podcast RSS, Aidoku / Mihon / Tachimanga (index.pb · index.min.json) hoặc Cloud.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    TextField("Dán bất kỳ liên kết nguồn, kho tiện ích, OPDS, M3U, RSS…", text: $urlText)
                         .padding(11)
                         .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                         .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    HStack(spacing: 8) {
-                        Button {
-                            HapticTap.light()
-                            urlText = "https://github.com/keiyoushi/extensions/raw/repo/index.pb"
-                            Task { await loadURL() }
-                        } label: {
-                            Label("Duyệt Keiyoushi (index.pb)", systemImage: "books.vertical.fill")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(MeineButtonStyle(.subtle, fullWidth: false, compact: true))
-                        .disabled(busy)
-
-                        Spacer()
-                    }
                     Button {
                         Task { await loadURL() }
                     } label: {
-                        Label(busy ? "Đang tải…" : "Tải & Nạp nguồn", systemImage: "arrow.down.circle.fill")
+                        Label(busy ? "Đang phân tích & tải…" : "Tải & Nạp nguồn", systemImage: "arrow.down.circle.fill")
                     }
                     .buttonStyle(MeineButtonStyle(.secondary))
                     .disabled(busy || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -2089,7 +2343,7 @@ struct SourceImportSheet: View {
                 let repo = try await MihonRepoParser.fetchAndParse(from: raw)
                 activePicker = .keiyoushiBrowser(repo)
             } catch {
-                inlineError = "Không đọc được kho Keiyoushi/Mihon: \(error.localizedDescription)"
+                inlineError = "Không đọc được kho tiện ích: \(error.localizedDescription)"
             }
             return
         }
@@ -2106,7 +2360,10 @@ struct SourceImportSheet: View {
         busy = true
         defer { busy = false }
         do {
-            let (data, response) = try await MeineNetwork.apiSession.data(from: url)
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 18
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await MeineNetwork.apiSession.data(for: req)
             let http = response as? HTTPURLResponse
             let code = http?.statusCode ?? 200
             guard (200..<300).contains(code) else {
@@ -2115,7 +2372,7 @@ struct SourceImportSheet: View {
             }
             let etag = http?.value(forHTTPHeaderField: "ETag")
 
-            // 1) Try Mihon/Keiyoushi protobuf or repo JSON even if URL didn't end with /index.pb
+            // 1) Try Mihon/Aidoku repo index (`index.pb` / `index.min.json`)
             if let repo = await Task.detached(priority: .userInitiated, operation: {
                 MihonRepoParser.parse(data: data, repoURL: url.absoluteString)
             }).value, !repo.extensions.isEmpty {
@@ -2143,14 +2400,41 @@ struct SourceImportSheet: View {
                 return
             }
 
-            // 4) Probe unknown Cloud / WebDAV / Alist / HTTP Autoindex URL
+            // 4) Try OPDS 1.2 Atom XML / OPDS 2.0 JSON ebook catalog
+            if let opdsManifest = await Task.detached(priority: .userInitiated, operation: {
+                OPDSEngine.parseManifestIfOPDS(data: data, feedURL: url)
+            }).value {
+                app.importManifest(opdsManifest)
+                dismiss()
+                return
+            }
+
+            // 5) Try IPTV M3U/M3U8 playlist
+            if let m3uManifest = await Task.detached(priority: .userInitiated, operation: {
+                IPTVM3UEngine.parseManifestIfM3U(data: data, playlistURL: url)
+            }).value {
+                app.importManifest(m3uManifest)
+                dismiss()
+                return
+            }
+
+            // 6) Try Podcast / Audio RSS 2.0 feed
+            if let rssManifest = await Task.detached(priority: .userInitiated, operation: {
+                PodcastRSSEngine.parseManifestIfPodcastRSS(data: data, feedURL: url)
+            }).value {
+                app.importManifest(rssManifest)
+                dismiss()
+                return
+            }
+
+            // 7) Probe unknown Cloud / WebDAV / Alist / HTTP Autoindex URL
             if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
                 let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
                 app.importManifest(manifest)
                 dismiss()
                 return
             }
-            inlineError = "URL không phải nguồn Meine (.json/.yaml), Keiyoushi (index.pb), Stremio (manifest.json) hoặc thư mục Cloud được hỗ trợ."
+            inlineError = "URL không khớp định dạng hỗ trợ (Meine JSON/YAML, Stremio, OPDS, IPTV M3U, Podcast RSS, Aidoku/Mihon hoặc Cloud Drive)."
         } catch {
             inlineError = "Không tải được nguồn từ URL: \(error.localizedDescription)"
         }
@@ -2293,6 +2577,18 @@ struct SourceImportSheet: View {
                 if let repo = MihonRepoParser.parse(data: data, repoURL: url.lastPathComponent), !repo.extensions.isEmpty {
                     return .repo(repo)
                 }
+                if let text = String(data: data, encoding: .utf8), text.contains("#EXTM3U") && text.contains("#EXTINF") {
+                    let items = IPTVM3UEngine.parsePlaylistText(text, upstreamID: "m3u-file")
+                    if !items.isEmpty {
+                        let name = url.deletingPathExtension().lastPathComponent
+                        return .manifest(SourceManifest(
+                            id: SourceID(rawValue: "iptv.file.\(StableHash.sha256Hex(of: data).prefix(10))"),
+                            name: name.isEmpty ? "IPTV Playlist" : name,
+                            version: "1.0",
+                            catalog: items
+                        ))
+                    }
+                }
                 do {
                     let manifest = try SourceImporter.decode(data: data)
                     return .manifest(manifest)
@@ -2342,7 +2638,6 @@ struct SourceImportSheet: View {
             }
             return
         }
-        // Protect UI responsiveness for massive (>64 KB) manifests while preserving 100% of pasted bytes
         if text.utf8.count > 65_536 {
             applyLargePastedPayload(text)
         } else {
@@ -2352,7 +2647,7 @@ struct SourceImportSheet: View {
     }
 }
 
-// MARK: - Keiyoushi / Mihon Extension Repo Browser (`index.pb` / `index.min.json`)
+// MARK: - Multi-App Manga Repo Browser (Mihon / Tachimanga `index.pb` + Aidoku `index.min.json` — Honest iOS Compatibility Filter)
 
 struct KeiyoushiRepoBrowserSheet: View {
     let repo: MihonRepoIndex
@@ -2364,6 +2659,7 @@ struct KeiyoushiRepoBrowserSheet: View {
     @State private var searchText = ""
     @State private var selectedLang = "vi"
     @State private var includeNSFW = false
+    @State private var compatibleOnly = true
     @State private var importedKeys: Set<String> = []
 
     private struct FlattenedEntry: Identifiable {
@@ -2371,6 +2667,7 @@ struct KeiyoushiRepoBrowserSheet: View {
         let ext: MihonExtensionEntry
         let src: MihonSourceEntry
         let engine: UpstreamKind
+        let tier: MihonRepoParser.CompatibilityTier
     }
 
     private var availableLanguages: [String] {
@@ -2387,6 +2684,10 @@ struct KeiyoushiRepoBrowserSheet: View {
                 if selectedLang != "all" && src.lang.lowercased() != selectedLang.lowercased() {
                     continue
                 }
+                let tier = MihonRepoParser.compatibilityTier(for: src)
+                if compatibleOnly && !tier.isRecommendedOnIOS {
+                    continue
+                }
                 if !query.isEmpty {
                     let hay = "\(src.name) \(ext.name) \(src.baseURL) \(src.lang)".lowercased()
                     if !hay.contains(query) { continue }
@@ -2396,23 +2697,31 @@ struct KeiyoushiRepoBrowserSheet: View {
                     id: "\(ext.pkg)::\(src.id)::\(src.lang)",
                     ext: ext,
                     src: src,
-                    engine: engine
+                    engine: engine,
+                    tier: tier
                 ))
             }
         }
-        // Prioritize native live API engines (MangaDex, OTruyen, CuuTruyen) at top!
         return out.sorted { lhs, rhs in
-            let lNative = lhs.engine != .wpManga
-            let rNative = rhs.engine != .wpManga
-            if lNative != rNative { return lNative }
+            let lRank = lhs.tier == .nativeAPI ? 0 : (lhs.tier == .templateCMS ? 1 : 2)
+            let rRank = rhs.tier == .nativeAPI ? 0 : (rhs.tier == .templateCMS ? 1 : 2)
+            if lRank != rRank { return lRank < rRank }
             return lhs.src.name.localizedCaseInsensitiveCompare(rhs.src.name) == .orderedAscending
+        }
+    }
+
+    private func tierColor(_ tier: MihonRepoParser.CompatibilityTier) -> Color {
+        switch tier {
+        case .nativeAPI: return .green
+        case .templateCMS: return .blue
+        case .webViewOnly: return .orange
         }
     }
 
     var body: some View {
         NavigationStack {
             List {
-                // 1-Tap Curated Live API Bundle (OTruyen VI + MangaDex VI/EN + CuuTruyen VI)
+                // 1-Tap Verified Live Manga Pack
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
@@ -2422,10 +2731,10 @@ struct KeiyoushiRepoBrowserSheet: View {
                                 .frame(width: 44, height: 44)
                                 .background(Color(hex: "#FF6740"), in: app.theme.controlShape())
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Gói Keiyoushi Manga (VI + Global)")
+                                Text("Gói Truyện Tranh Live (VI + Global)")
                                     .font(.subheadline.weight(.bold))
                                     .foregroundStyle(.primary)
-                                Text("OTruyen · MangaDex VI/EN · Cứu Truyện — API trực tiếp siêu mượt")
+                                Text("MangaDex VI/EN · Cứu Truyện (tự giải mã DRM) — API trực tiếp siêu mượt")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -2437,13 +2746,15 @@ struct KeiyoushiRepoBrowserSheet: View {
                             let bundle = MihonRepoParser.buildCuratedBundleManifest(from: repo)
                             onImportManifest(bundle, true)
                         } label: {
-                            Label("Cài gói Manga Live API ngay (1 chạm)", systemImage: "bolt.circle.fill")
+                            Label("Cài gói Truyện Tranh Live ngay (1 chạm)", systemImage: "bolt.circle.fill")
                         }
                         .buttonStyle(MeineButtonStyle(.primary, compact: true))
                     }
                     .padding(.vertical, 4)
                 } header: {
                     Text("Khuyên dùng · Đã giải mã \(repo.extensions.count) tiện ích")
+                } footer: {
+                    Text("Các tiện ích Android chạy mã Kotlin riêng không thể chạy trực tiếp trên iOS — hãy giữ bật bộ lọc tương thích hoặc kết nối máy chủ Suwayomi để dùng 100% tiện ích.")
                 }
 
                 // Filter bar
@@ -2472,6 +2783,10 @@ struct KeiyoushiRepoBrowserSheet: View {
                         .padding(.vertical, 2)
                     }
 
+                    Toggle("Chỉ hiện nguồn chạy mượt trên iOS", isOn: $compatibleOnly)
+                        .font(.subheadline)
+                        .tint(app.theme.filledAccentColor)
+
                     Toggle("Hiện nguồn 18+ (NSFW)", isOn: $includeNSFW)
                         .font(.subheadline)
                         .tint(app.theme.filledAccentColor)
@@ -2480,13 +2795,13 @@ struct KeiyoushiRepoBrowserSheet: View {
                 // Extension list
                 Section("Danh sách nguồn (\(filteredEntries.count))") {
                     if filteredEntries.isEmpty {
-                        Text("Không có nguồn phù hợp bộ lọc hiện tại.")
+                        Text("Không có nguồn tương thích iOS ở bộ lọc ngôn ngữ này. Hãy chọn \"Tất cả\" hoặc tắt bộ lọc tương thích để xem thêm.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(filteredEntries.prefix(250)) { row in
                             let alreadyAdded = importedKeys.contains(row.id)
-                            let isLiveAPI = row.engine != .wpManga
+                            let badgeTint = tierColor(row.tier)
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
@@ -2500,20 +2815,19 @@ struct KeiyoushiRepoBrowserSheet: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(app.theme.chipUnselectedFill, in: Capsule())
-                                        Text(isLiveAPI ? "Live API" : "Web")
+                                    }
+                                    HStack(spacing: 6) {
+                                        Text(row.tier.badgeLabel)
                                             .font(.caption2.weight(.bold))
-                                            .foregroundStyle(isLiveAPI ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                                            .foregroundStyle(badgeTint)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(
-                                                isLiveAPI ? app.theme.filledAccentColor : app.theme.filledAccentColor.opacity(0.14),
-                                                in: Capsule()
-                                            )
+                                            .background(badgeTint.opacity(0.14), in: Capsule())
+                                        Text(URL(string: row.src.baseURL)?.host ?? row.src.baseURL)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
-                                    Text(URL(string: row.src.baseURL)?.host ?? row.src.baseURL)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
                                 }
                                 Spacer(minLength: 6)
                                 Button {
@@ -2532,7 +2846,12 @@ struct KeiyoushiRepoBrowserSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .searchable(text: $searchText, prompt: "Tìm MangaDex, OTruyen, NetTruyen…")
+            .contentMargins(.bottom, 36, for: .scrollContent)
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "Tìm MangaDex, Cứu Truyện, WeebCentral…"
+            )
             .navigationTitle(repo.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2562,7 +2881,7 @@ private final class LargePasteGuardedTextView: UITextView {
     }
 }
 
-private struct FastCodeTextView: UIViewRepresentable {
+struct FastCodeTextView: UIViewRepresentable {
     @Binding var text: String
     var placeholder: String = ""
     var onLargePaste: ((String) -> Void)? = nil

@@ -942,6 +942,173 @@ struct PhoneticRule: Codable, Hashable, Sendable, Identifiable {
     var replacement: String
 }
 
+enum MangaFontRole: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case dialogue
+    case shout
+    case thought
+    case narration
+    case horror
+    case cute
+    case system
+    case sfx
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .dialogue: return "Thoại thường"
+        case .shout: return "Hét · Hành động"
+        case .thought: return "Suy nghĩ · Thì thầm"
+        case .narration: return "Dẫn chuyện · Khung vuông"
+        case .horror: return "Kinh dị · Đe doạ"
+        case .cute: return "Chibi · Dễ thương"
+        case .system: return "Hệ thống · Game"
+        case .sfx: return "Hiệu ứng (SFX)"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .dialogue: return "bubble.left.fill"
+        case .shout: return "burst.fill"
+        case .thought: return "cloud.fill"
+        case .narration: return "text.alignleft"
+        case .horror: return "exclamationmark.triangle.fill"
+        case .cute: return "heart.fill"
+        case .system: return "cpu.fill"
+        case .sfx: return "bolt.fill"
+        }
+    }
+
+    var aiHint: String {
+        switch self {
+        case .dialogue: return "normal speech bubble"
+        case .shout: return "shouting, anger, combat scream"
+        case .thought: return "inner thought, whisper, shy/soft speech"
+        case .narration: return "square narration box, caption, backstory"
+        case .horror: return "creepy, menacing, horror, trembling voice"
+        case .cute: return "cute, chibi, playful, sweet comedy"
+        case .system: return "RPG status window, game UI, robot/machine"
+        case .sfx: return "floating sound effect on artwork"
+        }
+    }
+}
+
+enum MangaBubbleShape: String, Codable, Hashable, Sendable {
+    case oval
+    case rectBox
+    case spiky
+    case floating
+}
+
+enum MangaTextEmphasis: String, Codable, Hashable, Sendable {
+    case normal
+    case bold
+    case italic
+    case uppercase
+    case boldUppercase
+}
+
+enum MangaTextAlign: String, Codable, Hashable, Sendable {
+    case center
+    case leading
+}
+
+enum MangaOutlineStyle: String, Codable, Hashable, Sendable {
+    case none
+    case subtleHalo
+    case comicStroke
+    case horrorGlow
+}
+
+enum MangaSourceLanguage: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case auto
+    case ja
+    case ko
+    case zh
+    case en
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Tự động (Nhật/Hàn/Trung/Anh)"
+        case .ja: return "Tiếng Nhật (Manga)"
+        case .ko: return "Tiếng Hàn (Manhwa)"
+        case .zh: return "Tiếng Trung (Manhua)"
+        case .en: return "Tiếng Anh (Comic)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .auto: return "Tự động"
+        case .ja: return "Nhật"
+        case .ko: return "Hàn"
+        case .zh: return "Trung"
+        case .en: return "Anh"
+        }
+    }
+
+    var visionLanguages: [String] {
+        switch self {
+        case .auto: return ["ja-JP", "ko-KR", "zh-Hans", "zh-Hant", "en-US"]
+        case .ja: return ["ja-JP", "en-US"]
+        case .ko: return ["ko-KR", "en-US"]
+        case .zh: return ["zh-Hans", "zh-Hant", "en-US"]
+        case .en: return ["en-US"]
+        }
+    }
+
+    var isCJK: Bool {
+        self != .en
+    }
+}
+
+enum MangaMaskStyle: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case adaptive
+    case cleanWhite
+    case translucent
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .adaptive: return "Tự khớp màu nền (Khuyên dùng)"
+        case .cleanWhite: return "Che trắng sắc nét"
+        case .translucent: return "Bán trong suốt dịu mắt"
+        }
+    }
+}
+
+struct MangaTranslationSettings: Codable, Equatable, Sendable {
+    var enabled: Bool = false
+    var backendRaw: String = "aiGateway"
+    var ocrSpeedRaw: String = "accurate"
+    var sourceLanguage: MangaSourceLanguage = .auto
+    var targetLanguageCode: String = "vi"
+    var lookaheadEnabled: Bool = true
+    var showSFX: Bool = true
+    var maskStyle: MangaMaskStyle = .adaptive
+    var autoSelectRoleFonts: Bool = true
+    /// Maps `MangaFontRole.rawValue` -> PostScript font name (bundled or user-imported).
+    var roleFontMap: [String: String] = [:]
+    var singleOverrideFontPSName: String? = nil
+    var fontSizeScale: Double = 1.0
+
+    func assignedFontPSName(for role: MangaFontRole) -> String? {
+        roleFontMap[role.rawValue]
+    }
+
+    mutating func setAssignedFontPSName(_ psName: String?, for role: MangaFontRole) {
+        if let psName, !psName.isEmpty {
+            roleFontMap[role.rawValue] = psName
+        } else {
+            roleFontMap.removeValue(forKey: role.rawValue)
+        }
+    }
+}
+
 struct CustomFontRecord: Codable, Hashable, Sendable, Identifiable {
     var id: String { postScriptName }
     var displayName: String
@@ -949,6 +1116,126 @@ struct CustomFontRecord: Codable, Hashable, Sendable, Identifiable {
     var fileName: String
     var vietnameseCoverage: Double
     var supportsVietnamese: Bool
+    var isBundled: Bool
+    var suggestedRole: MangaFontRole?
+    var isAllCapsOnly: Bool
+    var uppercaseCoverage: Double
+    var packTag: String?
+
+    init(
+        displayName: String,
+        postScriptName: String,
+        fileName: String,
+        vietnameseCoverage: Double,
+        supportsVietnamese: Bool,
+        isBundled: Bool = false,
+        suggestedRole: MangaFontRole? = nil,
+        isAllCapsOnly: Bool = false,
+        uppercaseCoverage: Double = 1.0,
+        packTag: String? = nil
+    ) {
+        self.displayName = displayName
+        self.postScriptName = postScriptName
+        self.fileName = fileName
+        self.vietnameseCoverage = vietnameseCoverage
+        self.supportsVietnamese = supportsVietnamese
+        self.isBundled = isBundled
+        self.suggestedRole = suggestedRole
+        self.isAllCapsOnly = isAllCapsOnly
+        self.uppercaseCoverage = uppercaseCoverage
+        self.packTag = packTag
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case displayName, postScriptName, fileName, vietnameseCoverage, supportsVietnamese
+        case isBundled, suggestedRole, isAllCapsOnly, uppercaseCoverage, packTag
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        postScriptName = try c.decode(String.self, forKey: .postScriptName)
+        fileName = try c.decode(String.self, forKey: .fileName)
+        vietnameseCoverage = try c.decodeIfPresent(Double.self, forKey: .vietnameseCoverage) ?? 1.0
+        supportsVietnamese = try c.decodeIfPresent(Bool.self, forKey: .supportsVietnamese) ?? true
+        isBundled = try c.decodeIfPresent(Bool.self, forKey: .isBundled) ?? false
+        suggestedRole = try c.decodeIfPresent(MangaFontRole.self, forKey: .suggestedRole)
+        isAllCapsOnly = try c.decodeIfPresent(Bool.self, forKey: .isAllCapsOnly) ?? false
+        uppercaseCoverage = try c.decodeIfPresent(Double.self, forKey: .uppercaseCoverage) ?? 1.0
+        packTag = try c.decodeIfPresent(String.self, forKey: .packTag)
+    }
+}
+
+// MARK: - Per-Source Lifecycle, Health & Individual Update Models
+
+enum SourceAutoUpdateInterval: String, Codable, CaseIterable, Identifiable, Sendable {
+    case manual
+    case onLaunch
+    case every6Hours
+    case daily
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .manual: return "Thủ công"
+        case .onLaunch: return "Khi mở app"
+        case .every6Hours: return "Mỗi 6 giờ"
+        case .daily: return "Hằng ngày"
+        }
+    }
+
+    var seconds: TimeInterval? {
+        switch self {
+        case .manual: return nil
+        case .onLaunch: return 900
+        case .every6Hours: return 6 * 3600
+        case .daily: return 24 * 3600
+        }
+    }
+}
+
+enum SourceHealthStatus: Codable, Equatable, Sendable {
+    case unknown
+    case healthy(latencyMs: Int, itemCount: Int)
+    case degraded(message: String)
+    case cloudflareBlocked
+    case authRequired(httpCode: Int)
+    case unreachable(httpCode: Int?, message: String)
+
+    var label: String {
+        switch self {
+        case .unknown: return "Chưa kiểm tra"
+        case .healthy(let ms, let count): return "Hoạt động · \(ms)ms · \(count) mục"
+        case .degraded(let msg): return "Cảnh báo · \(msg)"
+        case .cloudflareBlocked: return "Chặn Cloudflare · Cần mở WebView"
+        case .authRequired(let code): return "Cần xác thực (HTTP \(code))"
+        case .unreachable(let code, let msg):
+            if let code { return "Lỗi HTTP \(code) · \(msg)" }
+            return "Không kết nối được · \(msg)"
+        }
+    }
+
+    var isHealthy: Bool {
+        if case .healthy = self { return true }
+        return false
+    }
+}
+
+struct SourceRuntimeRecord: Codable, Equatable, Sendable {
+    var sourceID: String
+    var updatePolicy: SourceAutoUpdateInterval = .onLaunch
+    var isPaused: Bool = false
+    var preferredLanguage: String? = nil
+    var userAgentOverride: String? = nil
+    var repoURL: String? = nil
+    var externalSourceID: String? = nil
+    var health: SourceHealthStatus = .unknown
+    var lastCheckedAt: Date? = nil
+    var lastUpdatedAt: Date? = nil
+    var lastHTTPStatus: Int? = nil
+    var lastError: String? = nil
+    var consecutiveFailures: Int = 0
 }
 
 enum VaultCollectionKind: String, Codable, Sendable, Hashable, CaseIterable, Identifiable {

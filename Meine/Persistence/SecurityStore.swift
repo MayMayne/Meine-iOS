@@ -187,6 +187,8 @@ enum SourcePasswordHasher {
 }
 
 enum StableHash {
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     /// Deterministic SHA-256 hex digest (safe for persistent disk cache filenames across launches, unlike Swift's per-process randomized `String.hashValue`).
     static func sha256Hex(of input: String) -> String {
         sha256Hex(of: Data(input.utf8))
@@ -194,7 +196,13 @@ enum StableHash {
 
     static func sha256Hex(of data: Data) -> String {
         let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(hexDigits[Int(byte >> 4)])
+            bytes.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 

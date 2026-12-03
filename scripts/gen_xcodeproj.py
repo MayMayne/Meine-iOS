@@ -553,3 +553,23 @@ print("wrote", PROJ / "project.pbxproj")
 print("TARGET", TARGET)
 print("TEST", TEST_TARGET)
 print("VLCKIT_PKG", PKG_REF)
+
+# Sync bundled comic & reader fonts (Meine/Fonts/*.ttf, *.otf) into Info.plist UIAppFonts
+import plistlib
+fonts_dir = ROOT / "Meine" / "Fonts"
+info_plist_path = ROOT / "Meine" / "Info.plist"
+if fonts_dir.is_dir() and info_plist_path.is_file():
+    font_files = sorted(
+        p.name for p in fonts_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".ttf", ".otf")
+    )
+    if len(font_files) != len(set(f.lower() for f in font_files)):
+        raise SystemExit("Duplicate font basenames detected in Meine/Fonts/")
+    with info_plist_path.open("rb") as fp:
+        plist_data = plistlib.load(fp)
+    if font_files:
+        plist_data["UIAppFonts"] = font_files
+        with info_plist_path.open("wb") as fp:
+            plistlib.dump(plist_data, fp, sort_keys=False)
+        print(f"synced {len(font_files)} bundled fonts into Meine/Info.plist UIAppFonts")
+

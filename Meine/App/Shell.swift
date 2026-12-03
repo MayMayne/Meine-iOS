@@ -29,6 +29,7 @@ struct MeineApp: App {
     @State private var app = AppModel()
 
     init() {
+        CustomFontManager.registerBundledComicFonts()
         BackgroundTranslateScheduler.registerIfNeeded { task in
             let once = BGTaskCompletionOnce(task)
             let work = Task {
@@ -133,10 +134,10 @@ private struct TrackMeineTabBarScrollModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                geo.contentOffset.y + geo.contentInsets.top
-            } action: { _, newOffset in
-                tabBarChrome?.updateScroll(offsetY: newOffset)
+            .onScrollGeometryChange(for: Int.self) { geo in
+                Int(((geo.contentOffset.y + geo.contentInsets.top) / 8.0).rounded())
+            } action: { _, bucket in
+                tabBarChrome?.updateScroll(offsetY: CGFloat(bucket * 8))
             }
     }
 }
@@ -649,6 +650,7 @@ struct NowPlayingMiniBarSlot: View {
 private enum HomeSheet: Identifiable {
     case addSource
     case designStudio(SourceManifest)
+    case manageSource(SourceID)
     case mergedConfig
     case createPlaylist
     case addToPlaylist(SourceID, CatalogItem)
@@ -660,6 +662,7 @@ private enum HomeSheet: Identifiable {
         switch self {
         case .addSource: return "addSource"
         case .designStudio(let s): return "design-\(s.id.rawValue)"
+        case .manageSource(let sid): return "manage-\(sid.rawValue)"
         case .mergedConfig: return "mergedConfig"
         case .createPlaylist: return "createPlaylist"
         case .addToPlaylist(let sid, let item): return "pl-\(sid.rawValue)-\(item.id)"
@@ -793,6 +796,10 @@ struct HomeView: View {
                     SourceImportSheet()
                 case .designStudio(let src):
                     SourceDesignStudioSheet(source: src)
+                case .manageSource(let sid):
+                    NavigationStack {
+                        SourceDetailManagementView(sourceID: sid, isPresentedInSheet: true)
+                    }
                 case .mergedConfig:
                     MergedHubConfigSheet()
                 case .createPlaylist:
@@ -1067,7 +1074,7 @@ struct HomeView: View {
                     .padding(18)
                     .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                 } else {
-                    let browseWorks = CatalogWorkGrouper.group(items: browseState.items, sourceID: source.id)
+                    let browseWorks = browseState.works
                     let customCols = source.design?.gridColumns
                     let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
                     if !browseWorks.isEmpty {
@@ -1264,7 +1271,7 @@ struct HomeView: View {
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: pillShape)
+                            .background(Color.primary.opacity(0.08), in: pillShape)
                             .overlay(pillShape.strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                         }
                         .buttonStyle(.plain)
@@ -1432,6 +1439,12 @@ struct HomeView: View {
                 } label: {
                     Label("Mở trang nguồn (WebView)", systemImage: "globe")
                 }
+            }
+            Button {
+                HapticTap.light()
+                activeSheet = .manageSource(source.id)
+            } label: {
+                Label("Quản lý & cập nhật nguồn", systemImage: "slider.horizontal.3")
             }
             Button {
                 HapticTap.light()
@@ -2568,13 +2581,27 @@ struct GenreExploreView: View {
         ("Truyện chữ", .novel)
     ]
 
+    private struct GenreHitRow: Identifiable {
+        let id: String
+        let sourceID: SourceID
+        let work: CatalogWork
+    }
+
     var body: some View {
         let activeSourceScope = scopeAllSources ? nil : initialSourceID
-        let localHits = app.worksMatchingGenre(genreName, kind: selectedKind, sourceID: activeSourceScope)
-        let localKeys = Set(localHits.map { "\($0.sourceID.rawValue)::\($0.work.id)" })
-        let onlineOnly = liveResults.filter {
-            !localKeys.contains("\($0.sourceID.rawValue)::\($0.work.id)")
-                && (selectedKind == nil || $0.work.kind == selectedKind)
+        let rawLocalHits = app.worksMatchingGenre(genreName, kind: selectedKind, sourceID: activeSourceScope)
+        var seenLocal = Set<String>()
+        let localHits: [GenreHitRow] = rawLocalHits.compactMap { hit in
+            let key = "\(hit.sourceID.rawValue)::\(hit.work.id)"
+            guard seenLocal.insert(key).inserted else { return nil }
+            return GenreHitRow(id: key, sourceID: hit.sourceID, work: hit.work)
+        }
+        var seenOnline = seenLocal
+        let onlineOnly: [GenreHitRow] = liveResults.compactMap { hit in
+            guard selectedKind == nil || hit.work.kind == selectedKind else { return nil }
+            let key = "\(hit.sourceID.rawValue)::\(hit.work.id)"
+            guard seenOnline.insert(key).inserted else { return nil }
+            return GenreHitRow(id: key, sourceID: hit.sourceID, work: hit.work)
         }
         let sourceByID = Dictionary(app.sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let cols = sizeClass == .regular ? 4 : 2
@@ -2604,7 +2631,7 @@ struct GenreExploreView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
-                        ForEach(Array(localHits.enumerated()), id: \.offset) { _, hit in
+                        ForEach(localHits) { hit in
                             let src = sourceByID[hit.sourceID]
                             NavigationLink(value: Route.entry(for: hit.work)) {
                                 MediaCard(
@@ -2616,7 +2643,6 @@ struct GenreExploreView: View {
                                 )
                             }
                             .buttonStyle(TactileCardButtonStyle())
-                            .id("\(hit.sourceID.rawValue)::\(hit.work.id)")
                         }
                     }
                 }
@@ -2637,7 +2663,7 @@ struct GenreExploreView: View {
                         .foregroundStyle(.secondary)
                         .padding(.top, 4)
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
-                        ForEach(Array(onlineOnly.enumerated()), id: \.offset) { _, hit in
+                        ForEach(onlineOnly) { hit in
                             let src = sourceByID[hit.sourceID]
                             NavigationLink(value: Route.entry(for: hit.work)) {
                                 MediaCard(
@@ -2649,7 +2675,6 @@ struct GenreExploreView: View {
                                 )
                             }
                             .buttonStyle(TactileCardButtonStyle())
-                            .id("\(hit.sourceID.rawValue)::\(hit.work.id)")
                         }
                     }
                 }
@@ -2671,6 +2696,12 @@ struct GenreExploreView: View {
             .padding(.horizontal, 18)
             .padding(.top, 10)
             .padding(.bottom, 32)
+        }
+        .onScrollPhaseChange { _, phase in
+            ScrollMotionGate.shared.isScrolling = phase.isScrolling
+        }
+        .onDisappear {
+            ScrollMotionGate.shared.isScrolling = false
         }
         .background(Color.clear)
         .navigationTitle(genreName)
@@ -3087,39 +3118,53 @@ private struct SourceSearchOverlayView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 32)
             } else {
+                let stableLocal: [(id: String, sourceID: SourceID, work: CatalogWork)] = {
+                    var seen = Set<String>()
+                    return filteredLocal.compactMap { pair in
+                        let key = "\(pair.0.rawValue)::\(pair.1.id)"
+                        guard seen.insert(key).inserted else { return nil }
+                        return (key, pair.0, pair.1)
+                    }
+                }()
+                let stableRemote: [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] = {
+                    var seen = Set<String>()
+                    return remoteOnlyHits.compactMap { pair in
+                        let key = "r::\(pair.0.rawValue)::\(pair.1.id)"
+                        guard seen.insert(key).inserted else { return nil }
+                        let work = CatalogWorkGrouper.buildWork(from: [pair.1], sourceID: pair.0)
+                        return (key, pair.0, pair.1, work)
+                    }
+                }()
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(filteredLocal.enumerated()), id: \.offset) { _, pair in
-                        NavigationLink(value: Route.entry(for: pair.1)) {
+                    ForEach(stableLocal, id: \.id) { entry in
+                        NavigationLink(value: Route.entry(for: entry.work)) {
                             SearchResultRowView(
-                                sourceID: pair.0,
-                                item: pair.1.primaryItem,
-                                work: pair.1,
-                                sourceNameBadge: isMergedHome ? sourceNameByID[pair.0] : nil
+                                sourceID: entry.sourceID,
+                                item: entry.work.primaryItem,
+                                work: entry.work,
+                                sourceNameBadge: isMergedHome ? sourceNameByID[entry.sourceID] : nil
                             )
                         }
                         .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                        .id("\(pair.0.rawValue)::\(pair.1.id)")
                     }
 
-                    if !remoteOnlyHits.isEmpty {
+                    if !stableRemote.isEmpty {
                         Text("Kết quả trực tuyến")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(app.theme.secondaryInkColor)
-                            .padding(.top, filteredLocal.isEmpty ? 0 : 8)
+                            .padding(.top, stableLocal.isEmpty ? 0 : 8)
                             .padding(.horizontal, 4)
 
-                        ForEach(Array(remoteOnlyHits.enumerated()), id: \.offset) { _, pair in
-                            let work = CatalogWorkGrouper.buildWork(from: [pair.1], sourceID: pair.0)
-                            NavigationLink(value: Route.entry(for: work)) {
+                        ForEach(stableRemote, id: \.id) { entry in
+                            NavigationLink(value: Route.entry(for: entry.work)) {
                                 SearchResultRowView(
-                                    sourceID: pair.0,
-                                    item: pair.1,
-                                    work: work,
-                                    sourceNameBadge: sourceNameByID[pair.0]
+                                    sourceID: entry.sourceID,
+                                    item: entry.item,
+                                    work: entry.work,
+                                    sourceNameBadge: sourceNameByID[entry.sourceID]
                                 )
                             }
                             .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                            .id("\(pair.0.rawValue)::\(pair.1.id)")
                         }
                     }
                 }

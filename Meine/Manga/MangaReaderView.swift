@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 enum MangaReaderBackground: String, CaseIterable, Identifiable {
     case theme
@@ -56,7 +57,7 @@ struct MangaReaderView: View {
     }
 
     private enum MangaModal: Identifiable {
-        case mode, zone, filter, scroll, chapters, translate
+        case mode, zone, filter, scroll, chapters, translate, fontStudio
         case webView(URL)
 
         var id: String {
@@ -67,6 +68,7 @@ struct MangaReaderView: View {
             case .scroll: return "scroll"
             case .chapters: return "chapters"
             case .translate: return "translate"
+            case .fontStudio: return "fontStudio"
             case .webView(let url): return "web:\(url.absoluteString)"
             }
         }
@@ -88,8 +90,8 @@ struct MangaReaderView: View {
     @State private var isScrubbing = false
     @State private var suppressWebtoonAppearUntil: Date = .distantPast
     @State private var webtoonJumpID: MangaChapterPageID?
-    @State private var webtoonOffset: CGFloat = 0
-    @State private var scrollAnchorAtChromeShow: CGFloat = 0
+    /// Non-observed scroll box eliminates 120Hz full-tree re-renders & repeated UIKit geometry arbitration while scrolling!
+    @State private var scrollBox = MangaScrollOffsetBox()
     @State private var scrollPosition = ScrollPosition(edge: .top)
     @State private var webtoonGap: Double = 0
     @State private var horizontalPadding: Double = 0
@@ -106,15 +108,47 @@ struct MangaReaderView: View {
     @State private var keepScreenAwake = false
     @State private var orientation: MangaOrientationLock = .sensor
 
-    // Lightweight On-Device OCR + Color-Matched Bubble Mask AI Translator
-    @State private var bubbleTranslateEnabled = false
-    @State private var translateBackend: MangaTranslateBackend = .aiGateway
-    @State private var ocrSpeed: MangaOCRSpeed = .accurate
-    @State private var targetLanguageCode: String = "vi"
-    @State private var lookaheadTranslate = true
+    // Lightweight On-Device OCR + Color-Matched Bubble Mask AI Translator (synced to app.mangaTranslationSettings)
     @State private var peekOriginal = false
     @State private var translateRevision = 0
     @State private var translateErrorBanner: String?
+    @State private var lookaheadTask: Task<Void, Never>?
+
+    private var bubbleTranslateEnabled: Bool {
+        get { app.mangaTranslationSettings.enabled }
+        nonmutating set {
+            app.mangaTranslationSettings.enabled = newValue
+            app.persistSoon()
+        }
+    }
+    private var translateBackend: MangaTranslateBackend {
+        get { MangaTranslateBackend(rawValue: app.mangaTranslationSettings.backendRaw) ?? .aiGateway }
+        nonmutating set {
+            app.mangaTranslationSettings.backendRaw = newValue.rawValue
+            app.persistSoon()
+        }
+    }
+    private var ocrSpeed: MangaOCRSpeed {
+        get { MangaOCRSpeed(rawValue: app.mangaTranslationSettings.ocrSpeedRaw) ?? .accurate }
+        nonmutating set {
+            app.mangaTranslationSettings.ocrSpeedRaw = newValue.rawValue
+            app.persistSoon()
+        }
+    }
+    private var targetLanguageCode: String {
+        get { app.mangaTranslationSettings.targetLanguageCode }
+        nonmutating set {
+            app.mangaTranslationSettings.targetLanguageCode = newValue
+            app.persistSoon()
+        }
+    }
+    private var lookaheadTranslate: Bool {
+        get { app.mangaTranslationSettings.lookaheadEnabled }
+        nonmutating set {
+            app.mangaTranslationSettings.lookaheadEnabled = newValue
+            app.persistSoon()
+        }
+    }
 
     // Auto-scroll & Timer & Hold-to-fast-scroll
     @State private var autoscroll = false
@@ -382,6 +416,9 @@ struct MangaReaderView: View {
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)
                     .presentationBackground(.ultraThinMaterial)
+            case .fontStudio:
+                MangaFontRoleStudioSheet()
+                    .environment(app)
             case .chapters:
                 chapterListSheet
             case .webView(let url):
@@ -397,12 +434,18 @@ struct MangaReaderView: View {
         .task(id: autoscroll && stopMinutes != nil) { await runCountdownTimer() }
         .onChange(of: pageIndex) { _, newIdx in
             if let chap = activeChapter {
-                Task { await chap.cache.updateWindow(around: newIdx, autoCrop: autoCrop) }
+                if mode != .webtoon {
+                    Task { await chap.cache.updateWindow(around: newIdx, autoCrop: autoCrop) }
+                }
                 if bubbleTranslateEnabled && lookaheadTranslate {
                     triggerLookaheadTranslation(in: chap, nextPageIndex: newIdx + 1)
                 }
             }
-            persist()
+        }
+        .onChange(of: app.mangaTranslationSettings.enabled) { _, enabled in
+            if enabled, lookaheadTranslate, let chap = activeChapter {
+                triggerLookaheadTranslation(in: chap, nextPageIndex: pageIndex + 1)
+            }
         }
         .onChange(of: mode) { _, newMode in
             HapticTap.selection()
@@ -427,6 +470,8 @@ struct MangaReaderView: View {
             evictDistantChapters(around: activeChapterIndex)
         }
         .onDisappear {
+            lookaheadTask?.cancel()
+            lookaheadTask = nil
             autoscroll = false
             fastScrollActive = false
             UIApplication.shared.isIdleTimerDisabled = false
@@ -526,10 +571,10 @@ struct MangaReaderView: View {
                 geo.contentOffset.y
             } action: { _, newY in
                 let clampedY = max(0, newY)
-                webtoonOffset = clampedY
+                scrollBox.offset = clampedY
                 // Auto-hide HUD naturally after scrolling down > 48pt in Webtoon mode
                 if chromeVisible && !isScrubbing && Date() >= suppressWebtoonAppearUntil {
-                    if clampedY - scrollAnchorAtChromeShow > 48 {
+                    if clampedY - scrollBox.anchorAtChromeShow > 48 {
                         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                             chromeVisible = false
                         }
@@ -769,6 +814,9 @@ struct MangaReaderView: View {
                     translateBackend: translateBackend,
                     ocrSpeed: ocrSpeed,
                     targetLanguage: resolvedTargetLanguage,
+                    translationSettings: app.mangaTranslationSettings,
+                    customFonts: app.customFonts,
+                    isRTLPage: mode == .singleHorizontalRTL,
                     peekOriginal: peekOriginal,
                     translateRevision: translateRevision,
                     aiConfig: app.aiConfig,
@@ -832,7 +880,7 @@ struct MangaReaderView: View {
         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
             chromeVisible.toggle()
             if chromeVisible {
-                scrollAnchorAtChromeShow = webtoonOffset
+                scrollBox.anchorAtChromeShow = scrollBox.offset
             }
         }
     }
@@ -851,7 +899,7 @@ struct MangaReaderView: View {
     private func step(forward: Bool, width: CGFloat) {
         if mode == .webtoon {
             let delta: CGFloat = forward ? 520 : -520
-            scrollPosition.scrollTo(y: max(0, webtoonOffset + delta))
+            scrollPosition.scrollTo(y: max(0, scrollBox.offset + delta))
             return
         }
         let delta = forward ? 1 : -1
@@ -1319,24 +1367,59 @@ struct MangaReaderView: View {
     // MARK: - In-Context Drawers
 
     private var translateDrawerContent: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        @Bindable var model = app
+        return VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Dịch thoại truyện tranh").font(.headline)
-                    Text("OCR trên máy · Che thoại theo màu nền · Chỉ gửi chữ cho AI")
+                    Text("OCR chia dải webtoon · Che thoại khớp màu · AI tự chọn font")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Toggle("", isOn: $bubbleTranslateEnabled)
-                    .labelsHidden()
-                    .tint(app.theme.filledAccentColor)
+                Toggle("", isOn: Binding(
+                    get: { model.mangaTranslationSettings.enabled },
+                    set: { model.mangaTranslationSettings.enabled = $0; model.persistSoon() }
+                ))
+                .labelsHidden()
+                .tint(app.theme.filledAccentColor)
             }
 
             if bubbleTranslateEnabled {
                 Toggle("Xem tạm bản gốc (nhấn giữ trang để bật/tắt)", isOn: $peekOriginal)
                     .tint(app.theme.filledAccentColor)
             }
+
+            // Comic Font Role Studio CTA (17 bundled VN comic fonts + unlimited .ttf/.otf/.zip import)
+            Button {
+                HapticTap.light()
+                activeModal = .fontStudio
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "textformat.abc.dottedunderline")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .frame(width: 36, height: 36)
+                        .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Kho Font & AI chọn chữ theo ngữ cảnh")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(model.mangaTranslationSettings.autoSelectRoleFonts
+                             ? "Tự động phân 8 sắc thái · \(CustomFontManager.bundledComicFonts().count) font sẵn + \(model.customFonts.count) font riêng"
+                             : "Đang khoá 1 font cố định · Chạm để đổi hoặc nhập .ttf/.zip")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
 
             Divider()
 
@@ -1369,9 +1452,34 @@ struct MangaReaderView: View {
                     .buttonStyle(.plain)
                 }
                 if translateBackend == .aiGateway && app.aiConfig.apiKey.isEmpty && !app.aiConfig.provider.isLocal {
-                    Text("Mẹo: Chưa cấu hình AI Gateway? Bạn có thể chọn \"Google Dịch miễn phí\" hoặc thiết lập AI trong Cài đặt › AI & Giọng nói.")
+                    Text("Mẹo: Chưa cấu hình AI Gateway? Chọn \"Google Dịch miễn phí\" hoặc thiết lập AI trong Cài đặt › AI & Giọng nói.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Ngôn ngữ truyện gốc (OCR)").font(.subheadline.weight(.semibold))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(MangaSourceLanguage.allCases) { srcLang in
+                            let selected = model.mangaTranslationSettings.sourceLanguage == srcLang
+                            Button {
+                                HapticTap.selection()
+                                model.mangaTranslationSettings.sourceLanguage = srcLang
+                                model.persistSoon()
+                                translateErrorBanner = nil
+                            } label: {
+                                Text(srcLang.shortLabel)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                    .padding(.horizontal, 13)
+                                    .frame(minHeight: 34)
+                                    .background(selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
 
@@ -1403,20 +1511,19 @@ struct MangaReaderView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Độ chính xác OCR (Apple Vision)").font(.subheadline.weight(.semibold))
+                Text("Kiểu che bóng thoại").font(.subheadline.weight(.semibold))
                 HStack(spacing: 8) {
-                    ForEach(MangaOCRSpeed.allCases) { speed in
-                        let selected = ocrSpeed == speed
+                    ForEach(MangaMaskStyle.allCases) { mStyle in
+                        let selected = model.mangaTranslationSettings.maskStyle == mStyle
                         Button {
                             HapticTap.selection()
-                            ocrSpeed = speed
+                            model.mangaTranslationSettings.maskStyle = mStyle
+                            model.persistSoon()
                         } label: {
-                            Text(speed.label)
+                            Text(mStyle == .adaptive ? "Khớp màu" : (mStyle == .cleanWhite ? "Trắng sạch" : "Bán trong"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .padding(.horizontal, 8)
+                                .frame(maxWidth: .infinity, minHeight: 38)
                                 .background(
                                     selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                                     in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
@@ -1427,8 +1534,36 @@ struct MangaReaderView: View {
                 }
             }
 
-            Toggle("Dịch trước 1 trang tiếp theo", isOn: $lookaheadTranslate)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Cỡ chữ thoại").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(Int((model.mangaTranslationSettings.fontSizeScale * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { model.mangaTranslationSettings.fontSizeScale },
+                        set: { model.mangaTranslationSettings.fontSizeScale = $0; model.persistSoon() }
+                    ),
+                    in: 0.75...1.30,
+                    step: 0.05
+                )
                 .tint(app.theme.filledAccentColor)
+            }
+
+            Toggle("Hiển thị hiệu ứng âm thanh (SFX)", isOn: Binding(
+                get: { model.mangaTranslationSettings.showSFX },
+                set: { model.mangaTranslationSettings.showSFX = $0; model.persistSoon() }
+            ))
+            .tint(app.theme.filledAccentColor)
+
+            Toggle("Dịch trước 1 trang tiếp theo", isOn: Binding(
+                get: { model.mangaTranslationSettings.lookaheadEnabled },
+                set: { model.mangaTranslationSettings.lookaheadEnabled = $0; model.persistSoon() }
+            ))
+            .tint(app.theme.filledAccentColor)
 
             if let chap = activeChapter {
                 Button {
@@ -1440,7 +1575,9 @@ struct MangaReaderView: View {
                             targetLang: targetLanguageCode,
                             backend: translateBackend,
                             ocrSpeed: ocrSpeed,
-                            autoCrop: autoCrop
+                            sourceLanguage: app.mangaTranslationSettings.sourceLanguage,
+                            autoCrop: autoCrop,
+                            modelID: translateBackend == .aiGateway ? app.aiConfig.model : ""
                         )
                         translateErrorBanner = nil
                         translateRevision &+= 1
@@ -1759,15 +1896,26 @@ struct MangaReaderView: View {
 
     private func triggerLookaheadTranslation(in chapter: LoadedMangaChapter, nextPageIndex: Int) {
         guard nextPageIndex >= 0, nextPageIndex < chapter.pageCount else { return }
+        lookaheadTask?.cancel()
         let cache = chapter.cache
         let title = chapter.item.seriesTitle ?? chapter.item.title
         let lang = resolvedTargetLanguage
         let backend = translateBackend
         let speed = ocrSpeed
+        let srcLang = app.mangaTranslationSettings.sourceLanguage
+        let isRTL = mode == .singleHorizontalRTL
         let aiCfg = app.aiConfig
         let crop = autoCrop
-        Task.detached(priority: .utility) {
+        let fontHints: [(id: String, role: String, name: String)] = app.customFonts
+            .filter { $0.supportsVietnamese }
+            .prefix(12)
+            .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
+
+        lookaheadTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
             guard let nextImg = await cache.image(at: nextPageIndex, autoCrop: crop) else { return }
+            guard !Task.isCancelled else { return }
             let key = await cache.pageCacheKey(at: nextPageIndex)
             _ = try? await MangaBubbleTranslationEngine.shared.translatePage(
                 image: nextImg,
@@ -1776,7 +1924,10 @@ struct MangaReaderView: View {
                 targetLanguage: lang,
                 backend: backend,
                 ocrSpeed: speed,
+                sourceLanguage: srcLang,
                 autoCrop: crop,
+                isRTLPage: isRTL,
+                customFontHints: fontHints,
                 aiConfig: aiCfg
             )
         }
@@ -1807,6 +1958,8 @@ struct MangaReaderView: View {
     private func switchToChapter(_ targetIndex: Int, startAtLastPage: Bool) async {
         guard seriesChapters.indices.contains(targetIndex) else { return }
         persist()
+        lookaheadTask?.cancel()
+        lookaheadTask = nil
         chapterStreamGeneration &+= 1
         let gen = chapterStreamGeneration
         suppressWebtoonAppearUntil = Date().addingTimeInterval(0.45)
@@ -1824,8 +1977,8 @@ struct MangaReaderView: View {
         loadedChapters = [targetChap]
         let startPage = startAtLastPage ? max(0, targetChap.pageCount - 1) : 0
         pageIndex = startPage
-        webtoonOffset = 0
-        scrollAnchorAtChromeShow = 0
+        scrollBox.offset = 0
+        scrollBox.anchorAtChromeShow = 0
         await targetChap.cache.updateWindow(around: startPage, autoCrop: autoCrop)
         if mode == .webtoon {
             webtoonJumpID = MangaChapterPageID(chapterID: targetChap.item.id, pageIndex: startPage)
@@ -1856,8 +2009,8 @@ struct MangaReaderView: View {
             }
         case .mangaWebtoon(let yOffset):
             mode = .webtoon
-            webtoonOffset = CGFloat(yOffset)
-            scrollAnchorAtChromeShow = CGFloat(yOffset)
+            scrollBox.offset = CGFloat(yOffset)
+            scrollBox.anchorAtChromeShow = CGFloat(yOffset)
             Task {
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 scrollPosition.scrollTo(y: CGFloat(yOffset))
@@ -1879,7 +2032,7 @@ struct MangaReaderView: View {
         while (autoscroll || fastScrollActive) && !Task.isCancelled {
             let speed = fastScrollActive ? max(scrollSpeed * 2.6, 180) : scrollSpeed
             if mode == .webtoon {
-                scrollPosition.scrollTo(y: webtoonOffset + CGFloat(speed / 30.0))
+                scrollPosition.scrollTo(y: scrollBox.offset + CGFloat(speed / 30.0))
                 try? await Task.sleep(nanoseconds: 33_333_333)
             } else {
                 let secPerPage = max(1.0, 90.0 / max(speed, 16))
@@ -1908,7 +2061,7 @@ struct MangaReaderView: View {
     private func persist() {
         let targetItem = activeItem
         let payload: ProgressPayload = (mode == .webtoon && loadedChapters.count <= 1)
-            ? .mangaWebtoon(yOffset: Double(webtoonOffset))
+            ? .mangaWebtoon(yOffset: Double(scrollBox.offset))
             : .mangaPaged(page: pageIndex, total: pageCount)
         app.saveProgress(ProgressSnapshot(ref: app.mediaRef(sourceID: sourceID, item: targetItem), updatedAt: Date(), payload: payload))
     }
@@ -1965,6 +2118,9 @@ private struct MangaCachedPageView: View {
     var translateBackend: MangaTranslateBackend
     var ocrSpeed: MangaOCRSpeed
     var targetLanguage: MangaTargetLanguage
+    var translationSettings: MangaTranslationSettings
+    var customFonts: [CustomFontRecord]
+    var isRTLPage: Bool
     var peekOriginal: Bool
     var translateRevision: Int
     var aiConfig: AIGatewayConfig
@@ -1978,7 +2134,8 @@ private struct MangaCachedPageView: View {
     @State private var isTranslating = false
 
     var body: some View {
-        let translateTaskID = "\(chapterID)-\(index)-\(autoCrop)-\(translateEnabled)-\(translateBackend.rawValue)-\(targetLanguage.code)-\(ocrSpeed.rawValue)-\(translateRevision)-\(uiImage != nil)"
+        let modelID = (translateBackend == .aiGateway) ? aiConfig.model : ""
+        let translateTaskID = "\(chapterID)-\(index)-\(autoCrop)-\(translateEnabled)-\(translateBackend.rawValue)-\(targetLanguage.code)-\(ocrSpeed.rawValue)-\(translationSettings.sourceLanguage.rawValue)-\(modelID)-\(translateRevision)-\(uiImage != nil)"
 
         Group {
             if let uiImage {
@@ -1991,7 +2148,13 @@ private struct MangaCachedPageView: View {
                         .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhance))
                         .overlay {
                             if translateEnabled && !bubbles.isEmpty {
-                                MangaBubbleOverlayView(bubbles: bubbles, peekOriginal: peekOriginal)
+                                MangaBubbleOverlayView(
+                                    bubbles: bubbles,
+                                    peekOriginal: peekOriginal,
+                                    smartInvert: smartInvert,
+                                    settings: translationSettings,
+                                    customFonts: customFonts
+                                )
                             }
                         }
 
@@ -2044,6 +2207,13 @@ private struct MangaCachedPageView: View {
                     .frame(width: width, height: height ?? (width * aspectHint))
             }
         }
+        .onChange(of: autoCrop) { _, _ in
+            bubbles = []
+        }
+        .onDisappear {
+            // Release SwiftUI-retained UIImage bitmap off-screen while preserving exact aspectHint so scroll offset stays rock-solid.
+            uiImage = nil
+        }
         .task(id: "\(chapterID)-\(index)-\(autoCrop)-\(retryNonce)") {
             failed = false
             if let cachedAspect = await cache.cachedAspectRatio(at: index), cachedAspect > 0.2 {
@@ -2065,12 +2235,15 @@ private struct MangaCachedPageView: View {
                 return
             }
             let pageKey = await cache.pageCacheKey(at: index)
+            let srcLang = translationSettings.sourceLanguage
             if let hit = await MangaBubbleTranslationEngine.shared.cachedBubbles(
                 pageKey: pageKey,
                 targetLang: targetLanguage.code,
                 backend: translateBackend,
                 ocrSpeed: ocrSpeed,
-                autoCrop: autoCrop
+                sourceLanguage: srcLang,
+                autoCrop: autoCrop,
+                modelID: modelID
             ) {
                 bubbles = hit
                 isTranslating = false
@@ -2078,6 +2251,10 @@ private struct MangaCachedPageView: View {
             }
             isTranslating = true
             defer { isTranslating = false }
+            let fontHints: [(id: String, role: String, name: String)] = customFonts
+                .filter { $0.supportsVietnamese }
+                .prefix(12)
+                .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
             do {
                 let translated = try await MangaBubbleTranslationEngine.shared.translatePage(
                     image: img,
@@ -2086,7 +2263,10 @@ private struct MangaCachedPageView: View {
                     targetLanguage: targetLanguage,
                     backend: translateBackend,
                     ocrSpeed: ocrSpeed,
+                    sourceLanguage: srcLang,
                     autoCrop: autoCrop,
+                    isRTLPage: isRTLPage,
+                    customFontHints: fontHints,
                     aiConfig: aiConfig
                 )
                 guard !Task.isCancelled else { return }
@@ -2214,6 +2394,245 @@ private struct MangaSynthPage: View {
     }
 }
 
+// MARK: - Non-Observed Scroll Offset Box (Zero 120Hz SwiftUI Re-renders)
+
+@MainActor
+private final class MangaScrollOffsetBox {
+    var offset: CGFloat = 0
+    var anchorAtChromeShow: CGFloat = 0
+}
+
+// MARK: - Comic Font Role Studio Sheet (17 Bundled + Unlimited User .ttf/.otf/.zip)
+
+struct MangaFontRoleStudioSheet: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+    @State private var showFontPicker = false
+    @State private var importMessage: String?
+
+    private var allFonts: [CustomFontRecord] {
+        let bundled = CustomFontManager.bundledComicFonts()
+        var seen = Set(bundled.map(\.postScriptName))
+        var merged = bundled
+        for f in app.customFonts where seen.insert(f.postScriptName).inserted {
+            merged.append(f)
+        }
+        return merged
+    }
+
+    private func samplePhrase(for role: MangaFontRole) -> String {
+        switch role {
+        case .dialogue: return "Cậu đã sẵn sàng đi chưa? Đừng quay lại nhé!"
+        case .shout: return "CHẠY NGAY ĐI!! NGUY HIỂM ĐẤY!"
+        case .thought: return "Không thể nào… sao mình lại quên mất chuyện đó?"
+        case .narration: return "Đêm hôm ấy, tuyết rơi phủ kín cả con phố cũ."
+        case .horror: return "Đừng nhìn ra sau lưng… nó đang ở ngay đây…"
+        case .cute: return "Oa~ dễ thương quá đi mất! Cho tớ xem với~"
+        case .system: return "[HỆ THỐNG] Cấp độ tăng +1 · Mở khóa kỹ năng mới"
+        case .sfx: return "ẦM!! XOẸT!! VÙ!!"
+        }
+    }
+
+    private func activeFont(for role: MangaFontRole) -> CustomFontRecord? {
+        if let mapped = app.mangaTranslationSettings.roleFontMap[role.rawValue], !mapped.isEmpty {
+            if let hit = allFonts.first(where: { $0.postScriptName == mapped }) {
+                return hit
+            }
+        }
+        return CustomFontManager.defaultBundledComicFont(for: role)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Toggle(
+                        "AI tự chọn font theo ngữ cảnh thoại",
+                        isOn: Binding(
+                            get: { app.mangaTranslationSettings.autoSelectRoleFonts },
+                            set: {
+                                app.mangaTranslationSettings.autoSelectRoleFonts = $0
+                                app.persistSoon()
+                            }
+                        )
+                    )
+                    .tint(app.theme.filledAccentColor)
+
+                    Button {
+                        HapticTap.light()
+                        showFontPicker = true
+                    } label: {
+                        Label("Thêm font truyện (.ttf, .otf, .zip)", systemImage: "square.and.arrow.down.on.square")
+                            .font(.subheadline.weight(.semibold))
+                    }
+
+                    if let importMessage {
+                        Text(importMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Tự động chọn & Nhập font")
+                } footer: {
+                    Text("Meine có sẵn \(CustomFontManager.bundledComicFonts().count) font Việt hóa chuyên dụng cho truyện tranh (UEE/SJ). Bạn có thể chọn nhiều file .ttf/.otf hoặc file .zip nén nguyên thư mục font.")
+                }
+
+                Section("Phân bổ font theo 8 loại lời thoại") {
+                    ForEach(MangaFontRole.allCases) { role in
+                        let current = activeFont(for: role)
+                        let roleFonts = allFonts.filter { ($0.suggestedRole ?? .dialogue) == role }
+                        let otherFonts = allFonts.filter { ($0.suggestedRole ?? .dialogue) != role }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: role.symbol)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                    .frame(width: 22)
+                                Text(role.label)
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Menu {
+                                    Button {
+                                        app.mangaTranslationSettings.roleFontMap.removeValue(forKey: role.rawValue)
+                                        app.persistSoon()
+                                    } label: {
+                                        Label("Mặc định của vai trò", systemImage: "arrow.counterclockwise")
+                                    }
+                                    if !roleFonts.isEmpty {
+                                        Section("Gợi ý cho \(role.label)") {
+                                            ForEach(roleFonts) { font in
+                                                Button {
+                                                    app.mangaTranslationSettings.roleFontMap[role.rawValue] = font.postScriptName
+                                                    app.persistSoon()
+                                                } label: {
+                                                    if current?.postScriptName == font.postScriptName {
+                                                        Label(font.displayName, systemImage: "checkmark")
+                                                    } else {
+                                                        Text(font.displayName)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !otherFonts.isEmpty {
+                                        Section("Tất cả font khác") {
+                                            ForEach(otherFonts) { font in
+                                                Button {
+                                                    app.mangaTranslationSettings.roleFontMap[role.rawValue] = font.postScriptName
+                                                    app.persistSoon()
+                                                } label: {
+                                                    if current?.postScriptName == font.postScriptName {
+                                                        Label(font.displayName, systemImage: "checkmark")
+                                                    } else {
+                                                        Text(font.displayName)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(current?.displayName ?? "Hệ thống")
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.caption2)
+                                    }
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(app.theme.chipUnselectedFill, in: Capsule())
+                                }
+                            }
+
+                            Text(samplePhrase(for: role))
+                                .font(
+                                    CustomFontManager.fixedComicFont(
+                                        postScriptName: current?.postScriptName,
+                                        size: role == .sfx ? 18 : 15,
+                                        emphasis: role == .shout ? .boldUppercase : (role == .thought ? .italic : .normal),
+                                        role: role
+                                    )
+                                )
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.primary.opacity(0.05))
+                                )
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                if !app.customFonts.isEmpty {
+                    Section("Font người dùng đã thêm (\(app.customFonts.count))") {
+                        ForEach(app.customFonts) { font in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(font.displayName)
+                                        .font(CustomFontManager.fixedComicFont(postScriptName: font.postScriptName, size: 15, role: font.suggestedRole ?? .dialogue))
+                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        if let role = font.suggestedRole {
+                                            Text(role.label)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                        }
+                                        Text(font.supportsVietnamese ? "Việt hóa \(Int(font.vietnameseCoverage * 100))%" : "Thiếu dấu TV (\(Int(font.vietnameseCoverage * 100))%)")
+                                            .font(.caption2)
+                                            .foregroundStyle(font.supportsVietnamese ? .green : .orange)
+                                    }
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    HapticTap.light()
+                                    app.deleteCustomFont(font)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.subheadline)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    Button("Khôi phục phân bổ font mặc định", role: .destructive) {
+                        HapticTap.selection()
+                        app.mangaTranslationSettings.roleFontMap.removeAll()
+                        app.persistSoon()
+                    }
+                }
+            }
+            .navigationTitle("Font dịch truyện")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Xong") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .sheet(isPresented: $showFontPicker) {
+                MultiDocumentPicker(contentTypes: [.font, .zip, .data, .item], asCopy: true) { urls in
+                    showFontPicker = false
+                    guard !urls.isEmpty else { return }
+                    Task {
+                        let added = await app.importCustomFonts(from: urls)
+                        importMessage = added > 0
+                            ? "Đã nhập thành công \(added) font truyện tranh mới."
+                            : "Không tìm thấy file .ttf/.otf hợp lệ hoặc font đã tồn tại."
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Orientation Controller
 
 private struct MangaOrientationHost: UIViewControllerRepresentable {
@@ -2226,6 +2645,7 @@ private struct MangaOrientationHost: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: MangaOrientationController, context: Context) {
+        guard controller.lock != lock else { return }
         controller.lock = lock
         controller.applyLock()
     }

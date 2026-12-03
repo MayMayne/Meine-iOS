@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 enum SettingsRoute: Hashable {
     case sources
+    case sourceDetail(SourceID)
     case ai
     case cache
     case backup
@@ -67,6 +68,8 @@ struct SettingsRootView: View {
                 switch route {
                 case .sources:
                     SourceManagerView()
+                case .sourceDetail(let sourceID):
+                    SourceDetailManagementView(sourceID: sourceID)
                 case .ai:
                     ManageProvidersView()
                         .hidesMeineTabBar()
@@ -117,7 +120,7 @@ struct SettingsRootView: View {
     }
 }
 
-// MARK: - 1. Source Manager (URL, JSON/YAML, QR Scanner, File, Local Folder Bookmark, Face ID & Password)
+// MARK: - 1. Source Manager (Per-Source Health, Individual Updates, Starter Pack, URL/QR/Folder/ZIP)
 
 private enum SourceManagerSheet: Identifiable {
     case creator
@@ -136,11 +139,20 @@ private enum SourceManagerSheet: Identifiable {
 struct SourceManagerView: View {
     @Environment(AppModel.self) private var app
     @State private var activeSheet: SourceManagerSheet?
-    @State private var passwordTarget: SourceID?
-    @State private var passwordModeUnlock = false
-    @State private var passwordDraft = ""
     @State private var zipProgress: ZIPExtractionProgress? = nil
     @State private var scanningDocs = false
+    @State private var updatingAll = false
+    @State private var updatingSourceIDs: Set<String> = []
+
+    private func healthColor(for rec: SourceRuntimeRecord) -> Color {
+        if rec.isPaused { return .secondary }
+        switch rec.health {
+        case .healthy: return .green
+        case .degraded, .cloudflareBlocked: return .orange
+        case .authRequired, .unreachable: return .red
+        case .unknown: return .secondary
+        }
+    }
 
     var body: some View {
         List {
@@ -169,17 +181,30 @@ struct SourceManagerView: View {
                 }
             }
 
-            Section("Thêm nguồn") {
+            Section("Thêm & Cập nhật nhanh") {
                 Button {
                     activeSheet = .creator
                 } label: {
-                    Label("Tạo hoặc nạp nguồn", systemImage: "sparkles.rectangle.stack.badge.plus")
+                    Label("Tạo hoặc nạp nguồn (API · Web · Cloud · Đa app)", systemImage: "sparkles.rectangle.stack.badge.plus")
                 }
+
+                Button {
+                    HapticTap.medium()
+                    let starters = MeineStarterSources.allVerifiedStarterSources()
+                    for s in starters {
+                        app.importManifest(s)
+                    }
+                    app.showHUD("Đã cài \(starters.count) nguồn sống (Phim · Truyện · Sách · Nhạc)")
+                } label: {
+                    Label("Cài gói nguồn sống 5 thể loại (1 chạm)", systemImage: "bolt.circle.fill")
+                }
+
                 Button {
                     activeSheet = .qr
                 } label: {
-                    Label("Quét mã QR", systemImage: "qrcode.viewfinder")
+                    Label("Quét mã QR nguồn", systemImage: "qrcode.viewfinder")
                 }
+
                 Button {
                     scanningDocs = true
                     Task {
@@ -190,12 +215,11 @@ struct SourceManagerView: View {
                     HStack {
                         Label("Quét lại Thư viện Meine (Tệp › Meine)", systemImage: "folder.badge.gearshape")
                         Spacer()
-                        if scanningDocs {
-                            ProgressView().controlSize(.small)
-                        }
+                        if scanningDocs { ProgressView().controlSize(.small) }
                     }
                 }
                 .disabled(scanningDocs)
+
                 Button {
                     activeSheet = nil
                     app.isPresentingSystemPicker = true
@@ -215,6 +239,7 @@ struct SourceManagerView: View {
                 } label: {
                     Label("Thêm thư mục từ máy", systemImage: "folder.badge.plus")
                 }
+
                 Button {
                     activeSheet = nil
                     app.isPresentingSystemPicker = true
@@ -237,95 +262,104 @@ struct SourceManagerView: View {
                     Label("Nhập thư mục nén (.ZIP)", systemImage: "doc.zipper")
                 }
                 .disabled(zipProgress != nil)
+
                 Button {
-                    Task { await app.refreshSourceETags(force: true) }
+                    guard !updatingAll else { return }
+                    updatingAll = true
+                    Task {
+                        await app.updateAllSources()
+                        updatingAll = false
+                    }
                 } label: {
-                    Label("Cập nhật tất cả nguồn", systemImage: "arrow.triangle.2.circlepath")
+                    HStack {
+                        Label("Cập nhật tất cả nguồn", systemImage: "arrow.triangle.2.circlepath")
+                        Spacer()
+                        if updatingAll { ProgressView().controlSize(.small) }
+                    }
                 }
+                .disabled(updatingAll)
             }
 
-            Section("Nguồn của bạn (\(app.sources.count))") {
+            Section {
                 ForEach(app.sources, id: \.id) { source in
-                    let isUnlocked = app.unlocked.contains(source.id.rawValue)
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(source.name)
-                                    .font(.headline)
-                                    .lineLimit(1)
-                                Text("\(source.catalog.count) mục")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if source.passwordProtected {
-                                Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
-                                    .foregroundStyle(isUnlocked ? app.theme.filledAccentColor : app.theme.warningColor)
-                                    .accessibilityLabel(isUnlocked ? "Đã mở khóa" : "Đang khóa")
-                            }
-                        }
+                    let runtime = app.runtimeRecord(for: source.id)
+                    let isUpdating = updatingSourceIDs.contains(source.id.rawValue)
+                    let engineLabel = source.upstreams.first?.kind.displayName ?? "Nội bộ"
+                    let accentHex = source.design?.accentHex ?? "#177A94"
+                    let iconSym = source.design?.iconSymbol ?? source.upstreams.first?.kind.symbol ?? "antenna.radiowaves.left.and.right"
 
-                        HStack(spacing: 10) {
-                            if source.passwordProtected {
-                                if isUnlocked {
-                                    Button {
-                                        app.lock(source.id)
-                                    } label: {
-                                        Label("Khóa lại", systemImage: "lock.fill")
-                                    }
-                                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                                } else {
-                                    Button("Mở khóa") {
-                                        passwordTarget = source.id
-                                        passwordModeUnlock = true
-                                        passwordDraft = ""
-                                    }
-                                    .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
+                    NavigationLink(value: SettingsRoute.sourceDetail(source.id)) {
+                        HStack(spacing: 12) {
+                            Image(systemName: iconSym)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 38, height: 38)
+                                .background(Color(hex: accentHex), in: app.theme.controlShape())
+                                .opacity(runtime.isPaused ? 0.45 : 1.0)
 
-                                    if BiometricAuth.isAvailable {
-                                        Button {
-                                            Task { _ = await app.unlockWithBiometrics(sourceID: source.id) }
-                                        } label: {
-                                            Image(systemName: BiometricAuth.symbolName)
-                                        }
-                                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                                        .accessibilityLabel("Mở bằng Face ID")
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(source.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(runtime.isPaused ? .secondary : .primary)
+                                        .lineLimit(1)
+                                    if source.passwordProtected {
+                                        Image(systemName: app.unlocked.contains(source.id.rawValue) ? "lock.open.fill" : "lock.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(app.theme.warningColor)
                                     }
                                 }
-                            } else {
-                                Button {
-                                    passwordTarget = source.id
-                                    passwordModeUnlock = false
-                                    passwordDraft = ""
-                                } label: {
-                                    Label("Đặt mật khẩu", systemImage: "key")
+
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(healthColor(for: runtime))
+                                        .frame(width: 7, height: 7)
+                                    Text(runtime.isPaused ? "Tạm dừng" : "\(source.catalog.count) mục · \(engineLabel)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
-                                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+
+                                if let err = runtime.lastError, !err.isEmpty, !runtime.health.isHealthy {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .lineLimit(1)
+                                }
                             }
 
-                            Spacer()
+                            Spacer(minLength: 4)
 
-                            if let bm = app.localBookmarks.first(where: { $0.sourceIDRaw == source.id.rawValue }) {
-                                Button {
-                                    Task { _ = await app.rescanLocalSource(source.id) }
-                                } label: {
-                                    Image(systemName: "arrow.clockwise")
+                            Button {
+                                guard !isUpdating else { return }
+                                HapticTap.light()
+                                updatingSourceIDs.insert(source.id.rawValue)
+                                Task {
+                                    _ = await app.updateSource(source.id)
+                                    updatingSourceIDs.remove(source.id.rawValue)
                                 }
-                                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                                .accessibilityLabel("Quét lại thư mục \(bm.name)")
-                            }
-
-                            Button(role: .destructive) {
-                                app.removeSource(source.id)
                             } label: {
-                                Image(systemName: "trash")
+                                if isUpdating {
+                                    ProgressView().controlSize(.small)
+                                        .frame(width: 34, height: 34)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .frame(width: 34, height: 34)
+                                        .background(app.theme.filledAccentColor.opacity(0.12), in: Circle())
+                                }
                             }
-                            .buttonStyle(MeineButtonStyle(.destructive, fullWidth: false, compact: true))
-                            .accessibilityLabel("Xóa nguồn \(source.name)")
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Cập nhật \(source.name)")
                         }
+                        .padding(.vertical, 3)
                     }
-                    .padding(.vertical, 4)
                 }
+            } header: {
+                Text("Quản lý từng nguồn (\(app.sources.count))")
+            } footer: {
+                Text("Chạm vào từng nguồn để xem sức khỏe, cập nhật riêng, sửa URL/ánh xạ API, quản lý cookie WebView hoặc chẩn đoán lỗi 5 bước.")
             }
 
             if !app.localBookmarks.isEmpty {
@@ -386,35 +420,6 @@ struct SourceManagerView: View {
                 }
             }
         }
-        .alert(
-            passwordModeUnlock ? "Mở khóa nguồn" : "Đặt mật khẩu nguồn",
-            isPresented: Binding(
-                get: { passwordTarget != nil },
-                set: { if !$0 { passwordTarget = nil } }
-            )
-        ) {
-            SecureField("Nhập mật khẩu", text: $passwordDraft)
-            Button(passwordModeUnlock ? "Mở khóa" : "Lưu mật khẩu") {
-                if let target = passwordTarget {
-                    if passwordModeUnlock {
-                        if !app.unlock(sourceID: target, password: passwordDraft) {
-                            app.showError("Mật khẩu không đúng.")
-                        } else {
-                            app.showHUD("Đã mở khóa nguồn")
-                        }
-                    } else if !passwordDraft.isEmpty {
-                        app.setPassword(passwordDraft, sourceID: target)
-                        app.showHUD("Đã khóa nguồn bằng mật khẩu")
-                    }
-                }
-                passwordTarget = nil
-                passwordDraft = ""
-            }
-            Button("Hủy", role: .cancel) {
-                passwordTarget = nil
-                passwordDraft = ""
-            }
-        }
     }
 
     private func handleQRCode(_ code: String) {
@@ -429,7 +434,7 @@ struct SourceManagerView: View {
                 if let repo = try? await MihonRepoParser.fetchAndParse(from: trimmed) {
                     activeSheet = .keiyoushiBrowser(repo)
                 } else {
-                    app.showError("Không đọc được kho Keiyoushi/Mihon từ mã QR.")
+                    app.showError("Không đọc được kho tiện ích từ mã QR.")
                 }
             }
             return
@@ -454,6 +459,18 @@ struct SourceManagerView: View {
                         app.importManifest(stremio)
                         return
                     }
+                    if let opds = OPDSEngine.parseManifestIfOPDS(data: data, feedURL: url) {
+                        app.importManifest(opds)
+                        return
+                    }
+                    if let m3u = IPTVM3UEngine.parseManifestIfM3U(data: data, playlistURL: url) {
+                        app.importManifest(m3u)
+                        return
+                    }
+                    if let rss = PodcastRSSEngine.parseManifestIfPodcastRSS(data: data, feedURL: url) {
+                        app.importManifest(rss)
+                        return
+                    }
                 }
                 if let probed = await CloudDriveDetector.probeUnknownURL(trimmed) {
                     let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
@@ -471,6 +488,634 @@ struct SourceManagerView: View {
         } else {
             app.showError("Mã QR không đúng định dạng nguồn Meine.")
         }
+    }
+}
+
+// MARK: - 1B. Dedicated Per-Source Manager & Individual Updater (`SourceDetailManagementView`)
+
+private enum SourceDetailModal: Identifiable {
+    case webView(URL)
+    case jsonEditor
+
+    var id: String {
+        switch self {
+        case .webView(let u): return "web:\(u.absoluteString)"
+        case .jsonEditor: return "jsonEditor"
+        }
+    }
+}
+
+struct SourceDetailManagementView: View {
+    let sourceID: SourceID
+    var isPresentedInSheet: Bool = false
+
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var updating = false
+    @State private var diagnosing = false
+    @State private var diagnosticReport: SourceDiagnosticReport?
+    @State private var activeModal: SourceDetailModal?
+
+    // Editable config fields (loaded once on appear)
+    @State private var didLoadFields = false
+    @State private var nameDraft = ""
+    @State private var updateURLDraft = ""
+    @State private var primaryURLDraft = ""
+    @State private var searchURLDraft = ""
+    @State private var detailURLDraft = ""
+    @State private var itemsPathDraft = ""
+    @State private var coverBaseDraft = ""
+    @State private var mirrorsDraft = ""
+    @State private var headersDraft = ""
+    @State private var rawJSONDraft = ""
+    @State private var jsonSaveError: String?
+
+    // WebView cookies inspection
+    @State private var cookieCount = 0
+    @State private var cookieDomains: [String] = []
+
+    // Password dialog
+    @State private var showPasswordAlert = false
+    @State private var passwordModeUnlock = false
+    @State private var passwordDraft = ""
+    @State private var confirmDelete = false
+
+    private var source: SourceManifest? {
+        app.sources.first(where: { $0.id == sourceID })
+    }
+
+    private var runtime: SourceRuntimeRecord {
+        app.runtimeRecord(for: sourceID)
+    }
+
+    private var healthColor: Color {
+        if runtime.isPaused { return .secondary }
+        switch runtime.health {
+        case .healthy: return .green
+        case .degraded, .cloudflareBlocked: return .orange
+        case .authRequired, .unreachable: return .red
+        case .unknown: return .secondary
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let source {
+                sourceDetailList(for: source)
+            } else {
+                ContentUnavailableView("Nguồn không còn tồn tại", systemImage: "antenna.radiowaves.left.and.right.slash")
+            }
+        }
+        .navigationTitle(source?.name ?? "Quản lý nguồn")
+        .navigationBarTitleDisplayMode(.inline)
+        .hidesMeineTabBar()
+        .toolbar {
+            if isPresentedInSheet {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Xong") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .task(id: sourceID) {
+            if let source, !didLoadFields {
+                loadFields(from: source)
+                didLoadFields = true
+            }
+            await refreshCookies()
+        }
+        .sheet(item: $activeModal) { modal in
+            switch modal {
+            case .webView(let url):
+                SourceWebViewSheet(url: url, title: source?.name ?? "Xác thực nguồn") {
+                    Task {
+                        await refreshCookies()
+                        _ = await app.updateSource(sourceID)
+                    }
+                }
+            case .jsonEditor:
+                rawJSONEditorSheet
+            }
+        }
+        .alert(passwordModeUnlock ? "Mở khóa nguồn" : "Đặt mật khẩu nguồn", isPresented: $showPasswordAlert) {
+            SecureField("Nhập mật khẩu", text: $passwordDraft)
+            Button(passwordModeUnlock ? "Mở khóa" : "Lưu mật khẩu") {
+                if passwordModeUnlock {
+                    if !app.unlock(sourceID: sourceID, password: passwordDraft) {
+                        app.showError("Mật khẩu không đúng.")
+                    } else {
+                        app.showHUD("Đã mở khóa nguồn")
+                    }
+                } else if !passwordDraft.isEmpty {
+                    app.setPassword(passwordDraft, sourceID: sourceID)
+                    app.showHUD("Đã khóa nguồn bằng mật khẩu")
+                }
+                passwordDraft = ""
+            }
+            Button("Hủy", role: .cancel) { passwordDraft = "" }
+        }
+        .confirmationDialog("Xóa nguồn này khỏi Meine?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Xóa nguồn", role: .destructive) {
+                app.removeSource(sourceID)
+                dismiss()
+            }
+            Button("Hủy", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder
+    private func sourceDetailList(for source: SourceManifest) -> some View {
+        let isUnlocked = app.unlocked.contains(source.id.rawValue)
+        let webTarget = UpstreamRunner.webURL(forSource: source)
+        let engineLabel = source.upstreams.first?.kind.displayName ?? "Nguồn tĩnh / Nội bộ"
+
+        List {
+            // 1) Health & Summary Header
+            Section {
+                HStack(spacing: 14) {
+                    Image(systemName: source.design?.iconSymbol ?? source.upstreams.first?.kind.symbol ?? "antenna.radiowaves.left.and.right")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                        .background(Color(hex: source.design?.accentHex ?? "#177A94"), in: app.theme.controlShape())
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(source.name)
+                            .font(.headline)
+                            .lineLimit(2)
+                        HStack(spacing: 6) {
+                            Circle().fill(healthColor).frame(width: 8, height: 8)
+                            Text(runtime.isPaused ? "Đang tạm dừng" : runtime.health.label)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(healthColor)
+                            Text("·")
+                                .foregroundStyle(.secondary)
+                            Text(engineLabel)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 8) {
+                            Text("\(source.catalog.count) mục")
+                            if case .healthy(let ms, _) = runtime.health, ms > 0 {
+                                Text("· \(ms) ms")
+                            }
+                            if let updatedAt = runtime.lastUpdatedAt {
+                                Text("· \(updatedAt, style: .relative)")
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+
+                if let err = runtime.lastError, !err.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            // 2) Individual Update, Schedule & Cache Controls
+            Section("Cập nhật & Vận hành") {
+                Button {
+                    guard !updating else { return }
+                    HapticTap.medium()
+                    updating = true
+                    Task {
+                        _ = await app.updateSource(source.id)
+                        updating = false
+                    }
+                } label: {
+                    HStack {
+                        Label(updating ? "Đang cập nhật nguồn…" : "Cập nhật nguồn này ngay", systemImage: "arrow.clockwise.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        if updating { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(updating)
+
+                Picker(
+                    "Lịch tự cập nhật",
+                    selection: Binding(
+                        get: { runtime.updatePolicy },
+                        set: { newVal in
+                            app.setSourceAutoUpdateInterval(source.id, interval: newVal)
+                        }
+                    )
+                ) {
+                    ForEach(SourceAutoUpdateInterval.allCases) { interval in
+                        Text(interval.label).tag(interval)
+                    }
+                }
+
+                Toggle(
+                    "Tạm dừng nguồn (ẩn khỏi Trang chủ)",
+                    isOn: Binding(
+                        get: { runtime.isPaused },
+                        set: { paused in
+                            app.setSourcePaused(source.id, paused: paused)
+                        }
+                    )
+                )
+                .tint(app.theme.filledAccentColor)
+
+                Button {
+                    HapticTap.light()
+                    app.clearCacheForSource(source.id)
+                } label: {
+                    Label("Xóa bộ nhớ đệm chi tiết & ảnh chương", systemImage: "sparkles.rectangle.stack")
+                }
+            }
+
+            // 3) 5-Stage Live Diagnostic Runner
+            Section {
+                Button {
+                    guard !diagnosing else { return }
+                    HapticTap.light()
+                    diagnosing = true
+                    Task {
+                        diagnosticReport = await SourceDiagnosticRunner.diagnose(source: source)
+                        diagnosing = false
+                    }
+                } label: {
+                    HStack {
+                        Label(diagnosing ? "Đang chạy chẩn đoán 5 bước…" : "Chẩn đoán kết nối & ánh xạ (5 bước)", systemImage: "stethoscope")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        if diagnosing { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(diagnosing)
+
+                if let report = diagnosticReport {
+                    ForEach(report.stages) { stage in
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: stage.passed ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                .foregroundStyle(stage.passed ? .green : .red)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text("\(stage.id). \(stage.title)")
+                                        .font(.caption.weight(.semibold))
+                                    Spacer()
+                                    if stage.latencyMs > 0 {
+                                        Text("\(stage.latencyMs) ms")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Text(stage.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if let hint = report.recommendedHint {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "lightbulb.fill")
+                                .foregroundStyle(.yellow)
+                            Text(hint)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            } header: {
+                Text("Kiểm tra & Gỡ lỗi nguồn")
+            }
+
+            // 4) Endpoint, Mapping, Headers & Mirrors Editor
+            Section("Cấu hình URL · Ánh xạ · Mirror · Headers") {
+                TextField("Tên hiển thị nguồn", text: $nameDraft)
+                TextField("Update URL (.json / manifest)", text: $updateURLDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(.caption, design: .monospaced))
+
+                if !source.upstreams.isEmpty && source.upstreams.first?.kind != .local {
+                    TextField("Endpoint chính (listURL / baseURL / url)", text: $primaryURLDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+
+                    if source.upstreams.first?.kind == .rest || source.upstreams.first?.kind == .graphql || source.upstreams.first?.kind == .scraper {
+                        TextField("Search URL ({query}, {page})", text: $searchURLDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+
+                        TextField("Detail URL ({slug}, {id})", text: $detailURLDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+
+                        TextField("itemsPath (VD: data.items)", text: $itemsPathDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+
+                        TextField("coverBaseURL (VD: https://phimimg.com)", text: $coverBaseDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Tên miền dự phòng / Mirrors (mỗi dòng 1 URL)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        TextField("https://mirror1.example.com", text: $mirrorsDraft, axis: .vertical)
+                            .lineLimit(2...4)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("HTTP Headers tuỳ chỉnh (Key: Value mỗi dòng)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        TextField("Authorization: Bearer …", text: $headersDraft, axis: .vertical)
+                            .lineLimit(2...4)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+                    }
+                }
+
+                Button {
+                    saveEditableFields(for: source)
+                } label: {
+                    Label("Lưu cấu hình & Cập nhật lại", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+
+                Button {
+                    prepareRawJSON(for: source)
+                    activeModal = .jsonEditor
+                } label: {
+                    Label("Chỉnh sửa Manifest JSON nâng cao", systemImage: "curlybraces")
+                }
+            }
+
+            // 5) WebView Auth & Cookie Session Controls
+            if let webTarget {
+                Section("Phiên đăng nhập & Cookie WebView") {
+                    HStack {
+                        Label("Cookie đã lưu", systemImage: "checkmark.shield")
+                        Spacer()
+                        Text(cookieCount > 0 ? "\(cookieCount) cookie (\(cookieDomains.count) miền)" : "Chưa có")
+                            .font(.caption)
+                            .foregroundStyle(cookieCount > 0 ? .green : .secondary)
+                    }
+
+                    Button {
+                        HapticTap.light()
+                        activeModal = .webView(webTarget)
+                    } label: {
+                        Label("Mở WebView xác thực / Giải Cloudflare", systemImage: "globe")
+                    }
+
+                    if cookieCount > 0 {
+                        Button(role: .destructive) {
+                            Task {
+                                let hosts = UpstreamRunner.hosts(forSource: source)
+                                await WebViewCookieBridge.clearCookies(forHosts: hosts)
+                                await refreshCookies()
+                                app.showHUD("Đã xóa cookie của \(source.name)")
+                            }
+                        } label: {
+                            Label("Xóa cookie phiên nguồn này", systemImage: "trash.slash")
+                        }
+                    }
+                }
+            }
+
+            // 6) Security, Export & Delete
+            Section("Bảo mật & Chia sẻ") {
+                if source.passwordProtected {
+                    if isUnlocked {
+                        Button {
+                            app.lock(source.id)
+                        } label: {
+                            Label("Khóa lại nguồn", systemImage: "lock.fill")
+                        }
+                    } else {
+                        Button {
+                            passwordModeUnlock = true
+                            passwordDraft = ""
+                            showPasswordAlert = true
+                        } label: {
+                            Label("Mở khóa bằng mật khẩu", systemImage: "lock.open")
+                        }
+                        if BiometricAuth.isAvailable {
+                            Button {
+                                Task { _ = await app.unlockWithBiometrics(sourceID: source.id) }
+                            } label: {
+                                Label("Mở khóa bằng \(BiometricAuth.biometryName)", systemImage: BiometricAuth.symbolName)
+                            }
+                        }
+                    }
+                } else {
+                    Button {
+                        passwordModeUnlock = false
+                        passwordDraft = ""
+                        showPasswordAlert = true
+                    } label: {
+                        Label("Đặt mật khẩu khóa nguồn", systemImage: "key")
+                    }
+                }
+
+                Button {
+                    prepareRawJSON(for: source)
+                    UIPasteboard.general.string = rawJSONDraft
+                    app.showHUD("Đã chép Manifest JSON của \(source.name)")
+                } label: {
+                    Label("Sao chép Manifest JSON", systemImage: "doc.on.doc")
+                }
+
+                Button(role: .destructive) {
+                    confirmDelete = true
+                } label: {
+                    Label("Xóa nguồn này", systemImage: "trash")
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(MetallicCanvasBackground(animated: false))
+    }
+
+    private var rawJSONEditorSheet: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                if let jsonSaveError {
+                    Text(jsonSaveError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 16)
+                }
+                FastCodeTextView(text: $rawJSONDraft, placeholder: "{ ... }")
+                    .padding(8)
+                    .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.horizontal, 16)
+            }
+            .padding(.vertical, 12)
+            .navigationTitle("Chỉnh sửa JSON nguồn")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { activeModal = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        do {
+                            var decoded = try SourceImporter.decode(rawJSONDraft)
+                            decoded.id = sourceID
+                            app.updateSourceManifest(decoded)
+                            didLoadFields = false
+                            loadFields(from: decoded)
+                            didLoadFields = true
+                            jsonSaveError = nil
+                            activeModal = nil
+                            Task { _ = await app.updateSource(sourceID) }
+                        } catch {
+                            jsonSaveError = error.localizedDescription
+                        }
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private func loadFields(from source: SourceManifest) {
+        nameDraft = source.name
+        updateURLDraft = source.updateURL?.absoluteString ?? ""
+        if let first = source.upstreams.first {
+            primaryURLDraft = first.config["listURL"]?.string
+                ?? first.config["baseURL"]?.string
+                ?? first.config["url"]?.string
+                ?? ""
+            searchURLDraft = first.config["searchURL"]?.string ?? ""
+            detailURLDraft = first.config["detailURL"]?.string ?? ""
+            itemsPathDraft = first.config["itemsPath"]?.string ?? ""
+            coverBaseDraft = first.config["coverBaseURL"]?.string ?? ""
+            var mirrorSet: [String] = source.mirrors.map(\.absoluteString)
+            for m in first.config["mirrors"]?.array?.compactMap(\.string) ?? [] where !mirrorSet.contains(m) {
+                mirrorSet.append(m)
+            }
+            mirrorsDraft = mirrorSet.joined(separator: "\n")
+            if let hdrObj = first.config["headers"]?.object {
+                headersDraft = hdrObj.keys.sorted().compactMap { k in
+                    hdrObj[k]?.stringified.map { "\(k): \($0)" }
+                }.joined(separator: "\n")
+            } else {
+                headersDraft = ""
+            }
+        }
+    }
+
+    private func saveEditableFields(for source: SourceManifest) {
+        var edited = source
+        let trimmedName = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty { edited.name = trimmedName }
+        let trimmedUpdate = updateURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        edited.updateURL = trimmedUpdate.isEmpty ? nil : URL(string: trimmedUpdate)
+
+        let mirrorLines = mirrorsDraft
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        edited.mirrors = mirrorLines.compactMap { URL(string: $0) }
+
+        if var first = edited.upstreams.first, first.kind != .local {
+            var dict = first.config.object ?? [:]
+            let pURL = primaryURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !pURL.isEmpty {
+                if first.kind == .rest || first.kind == .graphql {
+                    dict["listURL"] = .string(pURL)
+                } else if first.kind == .opds || first.kind == .iptvM3U || first.kind == .podcastRSS || first.kind == .scraper || first.kind.isCloudStorage {
+                    dict["url"] = .string(pURL)
+                } else {
+                    dict["baseURL"] = .string(pURL)
+                }
+            }
+            if first.kind == .rest || first.kind == .graphql || first.kind == .scraper {
+                let sURL = searchURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if sURL.isEmpty { dict.removeValue(forKey: "searchURL") } else { dict["searchURL"] = .string(sURL) }
+                let dURL = detailURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if dURL.isEmpty { dict.removeValue(forKey: "detailURL") } else { dict["detailURL"] = .string(dURL) }
+                let ip = itemsPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if ip.isEmpty { dict.removeValue(forKey: "itemsPath") } else { dict["itemsPath"] = .string(ip) }
+                let cb = coverBaseDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cb.isEmpty { dict.removeValue(forKey: "coverBaseURL") } else { dict["coverBaseURL"] = .string(cb) }
+            }
+            if mirrorLines.isEmpty {
+                dict.removeValue(forKey: "mirrors")
+            } else {
+                dict["mirrors"] = .array(mirrorLines.map { .string($0) })
+            }
+            var parsedHeaders: [String: JSONValue] = [:]
+            for line in headersDraft.components(separatedBy: .newlines) {
+                let raw = line.trimmingCharacters(in: .whitespaces)
+                guard let colon = raw.firstIndex(of: ":") else { continue }
+                let k = String(raw[..<colon]).trimmingCharacters(in: .whitespaces)
+                let v = String(raw[raw.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                if !k.isEmpty && !v.isEmpty { parsedHeaders[k] = .string(v) }
+            }
+            if parsedHeaders.isEmpty {
+                dict.removeValue(forKey: "headers")
+            } else {
+                dict["headers"] = .object(parsedHeaders)
+            }
+            first.config = .object(dict)
+            edited.upstreams[0] = first
+        }
+
+        app.updateSourceManifest(edited)
+        HapticTap.success()
+        updating = true
+        Task {
+            _ = await app.updateSource(edited.id)
+            updating = false
+        }
+    }
+
+    private func prepareRawJSON(for source: SourceManifest) {
+        var exportCopy = source
+        // Strip large cached catalog array when editing manifest config so the JSON editor stays snappy
+        if exportCopy.catalog.count > 25 && !exportCopy.upstreams.isEmpty {
+            exportCopy.catalog = []
+        }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(exportCopy), let str = String(data: data, encoding: .utf8) {
+            rawJSONDraft = str
+        }
+        jsonSaveError = nil
+    }
+
+    private func refreshCookies() async {
+        guard let source else { return }
+        let hosts = UpstreamRunner.hosts(forSource: source)
+        let summary = await WebViewCookieBridge.cookieSummary(forHosts: hosts)
+        cookieCount = summary.count
+        cookieDomains = summary.domains
     }
 }
 

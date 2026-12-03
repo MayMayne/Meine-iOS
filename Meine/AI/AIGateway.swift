@@ -105,12 +105,14 @@ enum AIModelCapability: String, Codable, Sendable, CaseIterable {
     }
 }
 
-enum AIGatewayError: Error, Equatable {
+enum AIGatewayError: Error, LocalizedError, Equatable {
     case rateLimited(http: Int)
     case unauthorized(http: Int)
     case httpError(Int, String)
     case localhostUnreachable(url: URL)
     case transport(String)
+
+    var errorDescription: String? { hudText }
 
     var hudText: String {
         switch self {
@@ -598,6 +600,275 @@ actor AIGatewayClient {
             using: overrideConfig,
             targetLanguageName: targetLanguage
         )
+    }
+
+    /// Structured text-only AI manga translator that chooses the ideal comic font role, emphasis, alignment, and outline
+    /// for EVERY speech bubble (Dialogue / Shout / Thought / Narration / Horror / Cute / System / SFX) in a single compact JSON call.
+    func translateMangaBubblesStructured(
+        bubbles: [MangaBubblePromptInput],
+        seriesTitle: String,
+        targetLanguage: String = "tiếng Việt",
+        previousLines: [String] = [],
+        customFontHints: [(id: String, role: String, name: String)] = [],
+        using overrideConfig: AIGatewayConfig? = nil
+    ) async throws -> [MangaBubbleStructuredTranslation] {
+        guard !bubbles.isEmpty else { return [] }
+        let cfg = overrideConfig ?? config
+        if AIModelCapability.classify(cfg.model) == .speech {
+            throw AIGatewayError.transport("Model hiện tại (\(cfg.model)) là model giọng nói (TTS), không dùng để dịch chữ. Hãy chọn model văn bản trong AI Gateway.")
+        }
+
+        let fontHintText: String = {
+            guard !customFontHints.isEmpty else { return "" }
+            let listed = customFontHints.prefix(12).map { "\($0.id)(\($0.role):\($0.name))" }.joined(separator: ", ")
+            return "\nOptional custom font IDs (set \"f\" only when strongly fitting, else omit): \(listed)."
+        }()
+        let prevHintText: String = previousLines.isEmpty
+            ? ""
+            : "\nPrevious page dialogue for pronoun continuity: " + previousLines.prefix(3).joined(separator: " | ")
+
+        let systemPrompt = """
+        You are an expert manga/manhwa translator & comic letterer translating into \(targetLanguage) for series "\(seriesTitle)".
+        Translate each speech bubble naturally, punchily, and concisely so it fits cleanly inside comic speech balloons.
+        For EACH bubble, also pick the best comic lettering role "r" from:
+        dialogue (normal speech), shout (scream/anger/combat), thought (whisper/inner thought), narration (square caption box), horror (creepy/menacing/dark), cute (chibi/sweet/playful), system (RPG/game/robot window), sfx (floating sound effect).
+        Pick emphasis "e" (normal|bold|italic|uppercase|boldUppercase), align "a" (center|leading), outline "o" (none|subtleHalo|comicStroke|horrorGlow).
+        Set "skip":true ONLY for scanlation watermarks, website URLs, page numbers, or OCR garbage.\(fontHintText)\(prevHintText)
+        Return ONLY valid compact JSON with NO markdown or extra commentary:
+        {"b":[{"i":0,"t":"translated","r":"dialogue","e":"normal","a":"center","o":"none","skip":false}]}
+        """
+
+        let userLines = bubbles.map { b -> String in
+            let scaleStr = String(format: "%.2f", b.relativeScale)
+            let darkTag = b.isDarkBg ? ",dark" : ""
+            return "[\(b.index)] (\(b.shape.rawValue)\(darkTag),scale=\(scaleStr)) \(b.text)"
+        }.joined(separator: "\n")
+
+        let rawReply = try await completeRaw(system: systemPrompt, user: userLines, using: cfg)
+        return Self.parseStructuredMangaResponse(rawReply, inputs: bubbles)
+    }
+
+    private func completeRaw(system: String, user: String, using cfg: AIGatewayConfig) async throws -> String {
+        let url = try translateEndpoint(for: cfg)
+        hostsCalled.append(url.host ?? url.absoluteString)
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 90
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let ua = cfg.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+            request.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+
+        let payload: [String: JSONValue]
+        switch cfg.provider {
+        case .antigravity:
+            if !cfg.apiKey.isEmpty {
+                request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            if (url.host ?? "").lowercased().contains("cloudcode-pa.googleapis.com") {
+                request.setValue("antigravity", forHTTPHeaderField: "User-Agent")
+                request.setValue("google-cloud-sdk vscode_cloudshelleditor/0.1", forHTTPHeaderField: "X-Goog-Api-Client")
+                payload = [
+                    "project": .string(cfg.cloudProjectID ?? "default"),
+                    "model": .string(cfg.model),
+                    "request": .object([
+                        "systemInstruction": .object(["parts": .array([.object(["text": .string(system)])])]),
+                        "contents": .array([.object(["role": .string("user"), "parts": .array([.object(["text": .string(user)])])])]),
+                        "generationConfig": .object(["temperature": .number(0.25)])
+                    ])
+                ]
+            } else {
+                payload = [
+                    "model": .string(cfg.model),
+                    "temperature": .number(0.25),
+                    "messages": .array([
+                        .object(["role": .string("system"), "content": .string(system)]),
+                        .object(["role": .string("user"), "content": .string(user)])
+                    ])
+                ]
+            }
+        case .gemini:
+            if !cfg.apiKey.isEmpty {
+                if cfg.useBearerAuth {
+                    request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+                } else {
+                    request.setValue(cfg.apiKey, forHTTPHeaderField: "x-goog-api-key")
+                }
+            }
+            payload = [
+                "systemInstruction": .object(["parts": .array([.object(["text": .string(system)])])]),
+                "contents": .array([.object(["role": .string("user"), "parts": .array([.object(["text": .string(user)])])])]),
+                "generationConfig": .object(["temperature": .number(0.25)])
+            ]
+        case .claude:
+            if !cfg.apiKey.isEmpty {
+                if cfg.useBearerAuth {
+                    request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+                    request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+                } else {
+                    request.setValue(cfg.apiKey, forHTTPHeaderField: "x-api-key")
+                }
+            }
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            payload = [
+                "model": .string(cfg.model),
+                "max_tokens": .number(2048),
+                "temperature": .number(0.25),
+                "system": .string(system),
+                "messages": .array([
+                    .object(["role": .string("user"), "content": .string(user)])
+                ])
+            ]
+        default:
+            if !cfg.apiKey.isEmpty {
+                if cfg.azureHeaderMode {
+                    request.setValue(cfg.apiKey, forHTTPHeaderField: "api-key")
+                } else {
+                    request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+                }
+            }
+            if cfg.copilotHeaders || (url.host ?? "").lowercased().contains("githubcopilot.com") {
+                request.setValue("vscode/1.99.0", forHTTPHeaderField: "Editor-Version")
+                request.setValue("copilot-chat/0.26.7", forHTTPHeaderField: "Editor-Plugin-Version")
+                request.setValue("vscode-chat", forHTTPHeaderField: "Copilot-Integration-Id")
+                request.setValue("GitHubCopilotChat/0.26.7", forHTTPHeaderField: "User-Agent")
+            }
+            if cfg.useResponsesAPI {
+                request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                if let acct = cfg.chatgptAccountID?.trimmingCharacters(in: .whitespacesAndNewlines), !acct.isEmpty {
+                    request.setValue(acct, forHTTPHeaderField: "ChatGPT-Account-Id")
+                    request.setValue("responses=experimental", forHTTPHeaderField: "OpenAI-Beta")
+                }
+                payload = [
+                    "model": .string(cfg.model),
+                    "instructions": .string(system),
+                    "input": .array([
+                        .object(["role": .string("user"), "content": .string(user)])
+                    ]),
+                    "stream": .bool(true),
+                    "store": .bool(false)
+                ]
+            } else {
+                payload = [
+                    "model": .string(cfg.model),
+                    "temperature": .number(0.25),
+                    "messages": .array([
+                        .object(["role": .string("system"), "content": .string(system)]),
+                        .object(["role": .string("user"), "content": .string(user)])
+                    ])
+                ]
+            }
+        }
+
+        request.httpBody = try JSONEncoder().encode(payload)
+        let (_, data) = try await perform(request: request, url: url, config: cfg)
+        return try extractText(data) ?? String(data: data, encoding: .utf8) ?? ""
+    }
+
+    static func parseStructuredMangaResponse(
+        _ rawReply: String,
+        inputs: [MangaBubblePromptInput]
+    ) -> [MangaBubbleStructuredTranslation] {
+        var cleaned = rawReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```") {
+            if let nl = cleaned.firstIndex(of: "\n") {
+                cleaned = String(cleaned[cleaned.index(after: nl)...])
+            }
+            if let endFence = cleaned.range(of: "```", options: .backwards) {
+                cleaned = String(cleaned[..<endFence.lowerBound])
+            }
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func decodeObject(_ obj: JSONValue, fallbackIndex: Int) -> MangaBubbleStructuredTranslation? {
+            let idx = obj["i"]?.int ?? obj["index"]?.int ?? fallbackIndex
+            let text = (obj["t"]?.string ?? obj["text"]?.string ?? obj["translatedText"]?.string ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let skip = obj["skip"]?.bool ?? obj["skipOverlay"]?.bool ?? false
+            if text.isEmpty && !skip { return nil }
+            let roleStr = (obj["r"]?.string ?? obj["role"]?.string ?? "dialogue").lowercased()
+            let role = MangaFontRole(rawValue: roleStr) ?? .dialogue
+            let fontID = (obj["f"]?.string ?? obj["fontID"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let empStr = obj["e"]?.string ?? obj["emphasis"]?.string ?? "normal"
+            let emphasis = MangaTextEmphasis(rawValue: empStr) ?? .normal
+            let alignStr = obj["a"]?.string ?? obj["alignment"]?.string ?? "center"
+            let align = MangaTextAlign(rawValue: alignStr) ?? .center
+            let outStr = obj["o"]?.string ?? obj["outline"]?.string ?? "none"
+            let outline = MangaOutlineStyle(rawValue: outStr) ?? .none
+            return MangaBubbleStructuredTranslation(
+                index: idx,
+                translatedText: text,
+                role: role,
+                fontID: (fontID?.isEmpty == true) ? nil : fontID,
+                emphasis: emphasis,
+                alignment: align,
+                outline: outline,
+                skipOverlay: skip
+            )
+        }
+
+        // Tier 1: Outermost JSON object or array
+        let jsonSlice: String = {
+            if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}"), start < end {
+                return String(cleaned[start...end])
+            }
+            if let start = cleaned.firstIndex(of: "["), let end = cleaned.lastIndex(of: "]"), start < end {
+                return String(cleaned[start...end])
+            }
+            return cleaned
+        }()
+
+        var parsedByIdx: [Int: MangaBubbleStructuredTranslation] = [:]
+        if let root = JSONValue.decodeFast(from: Data(jsonSlice.utf8)) {
+            let arr = root["b"]?.array ?? root["bubbles"]?.array ?? root.array ?? []
+            for (pos, entry) in arr.enumerated() {
+                if let dec = decodeObject(entry, fallbackIndex: pos) {
+                    parsedByIdx[dec.index] = dec
+                }
+            }
+        }
+
+        // Tier 2: Recover individual complete `{...}` objects if response truncated mid-JSON
+        if parsedByIdx.isEmpty,
+           let objRegex = try? NSRegularExpression(pattern: #"\{[^{}]*"t"\s*:[^{}]*\}"#) {
+            let ns = cleaned as NSString
+            for (pos, m) in objRegex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length)).enumerated() {
+                let sub = ns.substring(with: m.range)
+                if let obj = JSONValue.decodeFast(from: Data(sub.utf8)),
+                   let dec = decodeObject(obj, fallbackIndex: pos) {
+                    parsedByIdx[dec.index] = dec
+                }
+            }
+        }
+
+        // Tier 3: Weak LLM replied with plain `[0] text` lines instead of JSON -> split + local comic role styler
+        if parsedByIdx.isEmpty {
+            let lines = AIRequestBuilder.splitTranslated(cleaned, expected: inputs.count)
+            for (idx, inp) in inputs.enumerated() {
+                let txt = idx < lines.count ? lines[idx] : inp.text
+                let styled = MangaBubbleStyleClassifier.classify(
+                    originalText: inp.text,
+                    translatedText: txt,
+                    shape: inp.shape,
+                    bgLuminance: inp.isDarkBg ? 0.1 : 0.95,
+                    bgConfidence: inp.shape == .floating ? 0.35 : 0.9,
+                    relativeScale: inp.relativeScale
+                )
+                parsedByIdx[inp.index] = MangaBubbleStructuredTranslation(
+                    index: inp.index,
+                    translatedText: txt,
+                    role: styled.role,
+                    fontID: nil,
+                    emphasis: styled.emphasis,
+                    alignment: styled.alignment,
+                    outline: styled.outline,
+                    skipOverlay: styled.skipOverlay
+                )
+            }
+        }
+
+        return inputs.compactMap { parsedByIdx[$0.index] }
     }
 
     func translate(
@@ -1165,41 +1436,108 @@ actor AIGatewayClient {
     }
 }
 
+// MARK: - Structured Manga Bubble AI Models
+
+struct MangaBubblePromptInput: Sendable {
+    var index: Int
+    var text: String
+    var shape: MangaBubbleShape
+    var isDarkBg: Bool
+    var isVertical: Bool
+    var relativeScale: Double
+}
+
+struct MangaBubbleStructuredTranslation: Codable, Equatable, Sendable {
+    var index: Int
+    var translatedText: String
+    var role: MangaFontRole
+    var fontID: String?
+    var emphasis: MangaTextEmphasis
+    var alignment: MangaTextAlign
+    var outline: MangaOutlineStyle
+    var skipOverlay: Bool
+}
+
 // MARK: - Non-AI Instant Translation (Section 5.2A)
 
 enum NonAITranslator {
-    /// Free, zero-token Google Translate web endpoint.
+    /// Free, zero-token Google Translate web endpoint with smart multi-segment batching
+    /// (packs up to ~1,400 chars per request to avoid 15 serial round-trips & HTTP 429 on manga pages).
     static func translateGoogleWeb(_ segments: [String], targetLang: String = "vi") async throws -> [String] {
         guard !segments.isEmpty else { return [] }
-        var out: [String] = []
-        out.reserveCapacity(segments.count)
-        for segment in segments {
-            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        if segments.count == 1 {
+            return [try await translateGoogleSingle(segments[0], targetLang: targetLang)]
+        }
+
+        // Pack into compact batches separated by a resilient marker
+        let marker = "\n§§§\n"
+        var result = Array(repeating: "", count: segments.count)
+        var batchIndices: [Int] = []
+        var batchTexts: [String] = []
+        var batchChars = 0
+
+        func flushBatch() async throws {
+            guard !batchIndices.isEmpty else { return }
+            let joined = batchTexts.joined(separator: marker)
+            let translated = try await translateGoogleSingle(joined, targetLang: targetLang)
+            let pieces = translated
+                .components(separatedBy: "§§§")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if pieces.count == batchIndices.count {
+                for (pos, segIdx) in batchIndices.enumerated() {
+                    let p = pieces[pos]
+                    result[segIdx] = p.isEmpty ? batchTexts[pos] : p
+                }
+            } else {
+                // Safe single-segment fallback if Google altered any delimiter
+                for (pos, segIdx) in batchIndices.enumerated() {
+                    result[segIdx] = try await translateGoogleSingle(batchTexts[pos], targetLang: targetLang)
+                }
+            }
+            batchIndices.removeAll(keepingCapacity: true)
+            batchTexts.removeAll(keepingCapacity: true)
+            batchChars = 0
+        }
+
+        for (idx, seg) in segments.enumerated() {
+            let trimmed = seg.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
-                out.append("")
+                result[idx] = ""
                 continue
             }
-            var comps = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
-            comps.queryItems = [
-                URLQueryItem(name: "client", value: "gtx"),
-                URLQueryItem(name: "sl", value: "auto"),
-                URLQueryItem(name: "tl", value: targetLang),
-                URLQueryItem(name: "dt", value: "t"),
-                URLQueryItem(name: "q", value: trimmed)
-            ]
-            guard let url = comps.url else { throw AIGatewayError.transport("Không tạo được URL Google Translate.") }
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 25
-            let (data, response) = try await MeineNetwork.ephemeralSession.data(for: req)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
-            guard (200..<300).contains(code) else {
-                throw AIGatewayError.transport("Google Translate trả HTTP \(code).")
+            if batchChars + trimmed.count + marker.count > 1350 && !batchIndices.isEmpty {
+                try await flushBatch()
             }
-            let parsed = parseGoogleSingleResponse(data)
-            out.append(parsed.isEmpty ? trimmed : parsed)
+            batchIndices.append(idx)
+            batchTexts.append(trimmed)
+            batchChars += trimmed.count + marker.count
         }
-        return out
+        try await flushBatch()
+        return result
+    }
+
+    private static func translateGoogleSingle(_ text: String, targetLang: String) async throws -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var comps = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
+        comps.queryItems = [
+            URLQueryItem(name: "client", value: "gtx"),
+            URLQueryItem(name: "sl", value: "auto"),
+            URLQueryItem(name: "tl", value: targetLang),
+            URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: trimmed)
+        ]
+        guard let url = comps.url else { throw AIGatewayError.transport("Không tạo được URL Google Translate.") }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 25
+        let (data, response) = try await MeineNetwork.ephemeralSession.data(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
+        guard (200..<300).contains(code) else {
+            throw AIGatewayError.transport("Google Translate trả HTTP \(code).")
+        }
+        let parsed = parseGoogleSingleResponse(data)
+        return parsed.isEmpty ? trimmed : parsed
     }
 
     /// DeepL Free API translation (requires optional free DeepL key).

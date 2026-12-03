@@ -81,11 +81,13 @@ struct NovelReaderView: View {
     @State private var phoneticSource = ""
     @State private var phoneticTarget = ""
 
-    // Scroll & Anchor
+    // Scroll & Anchor (scroll offset stored in non-observed box to eliminate 120Hz full-tree re-renders)
     @State private var anchorID: String?
     @State private var scrollPosition = ScrollPosition(edge: .top)
-    @State private var scrollY: CGFloat = 0
+    @State private var scrollBox = NovelScrollOffsetBox()
     @State private var didRestore = false
+    @State private var loadingRemoteNovel = false
+    @State private var remoteCachedEPUBPath: String?
     @State private var epubEntries: [ZIPEntry]?
     @State private var showTTSTip = false
     @State private var suppressTTSTap = false
@@ -510,7 +512,7 @@ struct NovelReaderView: View {
             .onScrollGeometryChange(for: CGFloat.self) { geo in
                 geo.contentOffset.y
             } action: { _, newY in
-                scrollY = newY
+                scrollBox.y = newY
             }
             .onChange(of: pendingScrollAnchor, initial: true) { _, target in
                 guard let target else { return }
@@ -1519,6 +1521,9 @@ struct NovelReaderView: View {
     // MARK: - Core Logic (Memoized Paragraphs, Off-MainActor EPUB Append & Continuous TTS)
 
     private func resolvedNovelFilePath() -> String? {
+        if let cached = remoteCachedEPUBPath, !cached.isEmpty {
+            return cached
+        }
         if let local = item.localArchivePath, !local.isEmpty {
             return local
         }
@@ -1624,7 +1629,7 @@ struct NovelReaderView: View {
             ambientEngine.configure(sound: app.novelAmbientSound, volume: app.novelAmbientVolume)
         }
         guard !didRestore else { return }
-        let filePath = resolvedNovelFilePath()
+        var filePath = resolvedNovelFilePath()
         if let path = filePath, path.lowercased().hasSuffix(".epub") {
             epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: path))
         }
@@ -1639,12 +1644,37 @@ struct NovelReaderView: View {
             } else {
                 loaded = DocumentTextExtractor.extractChapters(from: fileURL)
             }
+        } else if let remoteStr = (item.streamURL ?? item.detailURL),
+                  let remoteURL = MediaLocator.url(for: remoteStr),
+                  !remoteURL.isFileURL {
+            didRestore = true
+            loadingRemoteNovel = true
+            let fallbackTitle = item.title
+            let fallbackSubtitle = item.subtitle
+            Task {
+                let fetched = await RemoteNovelTextLoader.load(from: remoteURL, fallbackTitle: fallbackTitle)
+                loadingRemoteNovel = false
+                if let epubPath = fetched.cachedEPUBPath {
+                    remoteCachedEPUBPath = epubPath
+                    epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: epubPath))
+                }
+                var remoteLoaded = fetched.chapters
+                if remoteLoaded.isEmpty && !fallbackSubtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    remoteLoaded = HeuristicChapterSplitter.split(fallbackSubtitle)
+                }
+                applyRestoredChapters(remoteLoaded)
+            }
+            return
         } else if !item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             loaded = HeuristicChapterSplitter.split(item.subtitle)
         } else {
             loaded = []
         }
 
+        applyRestoredChapters(loaded)
+    }
+
+    private func applyRestoredChapters(_ loaded: [TextChapter]) {
         // Apply any previously cached offline translations (lazy-loaded on first novel open)
         app.ensureTranslatedChaptersLoaded()
         chapters = loaded
@@ -1755,7 +1785,7 @@ struct NovelReaderView: View {
 
     private func runAutoScroll() async {
         while autoScroll && !Task.isCancelled && !pageMode {
-            let nextY = scrollY + CGFloat(autoScrollSpeed / 30.0)
+            let nextY = scrollBox.y + CGFloat(autoScrollSpeed / 30.0)
             scrollPosition.scrollTo(y: nextY)
             try? await Task.sleep(nanoseconds: 33_333_333)
         }
@@ -2146,6 +2176,111 @@ struct NovelParagraphAnchor: Hashable, Comparable, Sendable {
             return lhs.chapterIndex < rhs.chapterIndex
         }
         return lhs.paragraphIndex < rhs.paragraphIndex
+    }
+}
+
+/// Non-observed scroll offset box preventing 120Hz SwiftUI body invalidation during continuous novel scroll.
+@MainActor
+private final class NovelScrollOffsetBox {
+    var y: CGFloat = 0
+}
+
+/// Fetches & caches remote novel files (EPUB, TXT, HTML, JSON chapter payloads) off-MainActor for Gutendex, OPDS, REST, and Web novel sources.
+enum RemoteNovelTextLoader {
+    struct LoadResult: Sendable {
+        var chapters: [TextChapter]
+        var cachedEPUBPath: String?
+    }
+
+    private static let cacheDir: URL = {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = caches.appendingPathComponent("MeineRemoteNovels", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    static func load(from url: URL, fallbackTitle: String) async -> LoadResult {
+        await Task.detached(priority: .userInitiated) {
+            let key = StableHash.sha256Hex(of: url.absoluteString)
+            let epubCacheURL = cacheDir.appendingPathComponent("\(key).epub")
+            if FileManager.default.fileExists(atPath: epubCacheURL.path),
+               let chs = try? EPUBTOCParser.lazyIndexChapters(at: epubCacheURL), !chs.isEmpty {
+                return LoadResult(chapters: chs, cachedEPUBPath: epubCacheURL.path)
+            }
+            let textCacheURL = cacheDir.appendingPathComponent("\(key).txt")
+            if FileManager.default.fileExists(atPath: textCacheURL.path),
+               let cached = try? String(contentsOf: textCacheURL, encoding: .utf8), !cached.isEmpty {
+                return LoadResult(chapters: HeuristicChapterSplitter.split(cached), cachedEPUBPath: nil)
+            }
+
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 25
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  !data.isEmpty else {
+                return LoadResult(chapters: [], cachedEPUBPath: nil)
+            }
+
+            let contentType = ((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let isZipMagic = data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04
+            if isZipMagic || contentType.contains("epub") || url.pathExtension.lowercased() == "epub" {
+                try? data.write(to: epubCacheURL, options: .atomic)
+                if let chs = try? EPUBTOCParser.lazyIndexChapters(at: epubCacheURL), !chs.isEmpty {
+                    return LoadResult(chapters: chs, cachedEPUBPath: epubCacheURL.path)
+                }
+            }
+
+            // JSON API chapter response fallback (`body`/`content`/`text` or `chapters[]`)
+            if contentType.contains("json"), let json = JSONValue.decodeFast(from: data) {
+                if let chArr = json["chapters"]?.array ?? json["data"]?["chapters"]?.array, !chArr.isEmpty {
+                    let mapped: [TextChapter] = chArr.enumerated().compactMap { idx, entry in
+                        let title = entry["title"]?.string ?? entry["name"]?.string ?? "Chương \(idx + 1)"
+                        let body = entry["body"]?.string ?? entry["content"]?.string ?? entry["text"]?.string ?? ""
+                        guard !body.isEmpty else { return nil }
+                        return TextChapter(id: "rm-ch-\(idx)", title: title, body: stripHTMLIfNeeded(body))
+                    }
+                    if !mapped.isEmpty { return LoadResult(chapters: mapped, cachedEPUBPath: nil) }
+                }
+                if let body = json["body"]?.string ?? json["content"]?.string ?? json["data"]?["content"]?.string ?? json["text"]?.string,
+                   !body.isEmpty {
+                    let clean = stripHTMLIfNeeded(body)
+                    try? clean.write(to: textCacheURL, atomically: true, encoding: .utf8)
+                    return LoadResult(chapters: HeuristicChapterSplitter.split(clean), cachedEPUBPath: nil)
+                }
+            }
+
+            guard let rawText = TextEncodingDecoder.decode(data) else {
+                return LoadResult(chapters: [], cachedEPUBPath: nil)
+            }
+            let cleaned: String
+            if contentType.contains("html") || rawText.lowercased().contains("<html") || rawText.lowercased().contains("<p>") {
+                cleaned = stripHTMLIfNeeded(rawText)
+            } else {
+                cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !cleaned.isEmpty else { return LoadResult(chapters: [], cachedEPUBPath: nil) }
+            try? cleaned.write(to: textCacheURL, atomically: true, encoding: .utf8)
+            let split = HeuristicChapterSplitter.split(cleaned)
+            if split.count == 1, split[0].title == "Chương 1", !fallbackTitle.isEmpty {
+                return LoadResult(chapters: [TextChapter(id: split[0].id, title: fallbackTitle, body: split[0].body)], cachedEPUBPath: nil)
+            }
+            return LoadResult(chapters: split, cachedEPUBPath: nil)
+        }.value
+    }
+
+    private static func stripHTMLIfNeeded(_ raw: String) -> String {
+        guard raw.contains("<") else { return raw }
+        var s = raw
+            .replacingOccurrences(of: #"(?is)<(script|style|nav|header|footer|aside|noscript)[^>]*>.*?</\1>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)</(p|div|h1|h2|h3|h4|li|blockquote|section|article)>"#, with: "\n\n", options: .regularExpression)
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        s = MediaFolderGrouper.decodeHTMLEntities(s)
+        s = s.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

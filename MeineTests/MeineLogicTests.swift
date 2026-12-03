@@ -1624,7 +1624,7 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV27SampleCatalogRealDiverseMediaAndValidReferences() {
-        XCTAssertEqual(SampleCatalog.currentVersion, "2.9")
+        XCTAssertEqual(SampleCatalog.currentVersion, "3.0")
         let manifest = SampleCatalog.bundledManifest()
         let items = manifest.catalog
 
@@ -1636,12 +1636,12 @@ final class MeineLogicTests: XCTestCase {
         let novels = items.filter { $0.kind == .novel }
         let music = items.filter { $0.kind == .music }
 
-        XCTAssertGreaterThanOrEqual(shorts.count, 5)
-        XCTAssertGreaterThanOrEqual(cinema.count, 2)
-        XCTAssertGreaterThanOrEqual(shortFilms.count, 2)
-        XCTAssertGreaterThanOrEqual(manga.count, 3)
-        XCTAssertGreaterThanOrEqual(novels.count, 2)
-        XCTAssertGreaterThanOrEqual(music.count, 2)
+        XCTAssertGreaterThanOrEqual(shorts.count, 8)
+        XCTAssertGreaterThanOrEqual(cinema.count, 4)
+        XCTAssertGreaterThanOrEqual(shortFilms.count, 4)
+        XCTAssertGreaterThanOrEqual(manga.count, 7)
+        XCTAssertGreaterThanOrEqual(novels.count, 4)
+        XCTAssertGreaterThanOrEqual(music.count, 6)
 
         for v in shorts + cinema + shortFilms + music {
             XCTAssertTrue(v.streamURL?.hasPrefix("https://") == true, "Item \(v.id) must have real HTTPS streamURL")
@@ -2279,8 +2279,8 @@ final class MeineLogicTests: XCTestCase {
         let sampleManga = SampleCatalog.sampleItems().filter { $0.kind == .manga }
         let ch2 = sampleManga.first { $0.episode == 2 } ?? sampleManga[0]
         let resolvedSeries = MangaSeriesResolver.resolveChapters(for: ch2, in: SampleCatalog.sampleItems())
-        XCTAssertEqual(resolvedSeries.count, 3, "Pepper & Carrot bundled episodes 1-3 must resolve as one continuous Tachimanga series")
-        XCTAssertEqual(resolvedSeries.compactMap(\.episode), [1, 2, 3])
+        XCTAssertEqual(resolvedSeries.count, 5, "Pepper & Carrot bundled episodes 1-5 must resolve as one continuous Tachimanga series")
+        XCTAssertEqual(resolvedSeries.compactMap(\.episode), [1, 2, 3, 4, 5])
 
         let ungrouped = [
             CatalogItem(id: "u3", title: "Doraemon - Chương 3", subtitle: "", kind: .manga, symbol: "book"),
@@ -2295,7 +2295,7 @@ final class MeineLogicTests: XCTestCase {
         let allItems = SampleCatalog.sampleItems()
         let firstShort = allItems.first { $0.kind == .shorts }!
         let continuousFeed = ShortsFeedBuilder.buildContinuousFeed(startingWith: firstShort, in: allItems)
-        XCTAssertEqual(continuousFeed.count, 5, "Continuous TikTok feed must include all 5 shorts across both series")
+        XCTAssertEqual(continuousFeed.count, 8, "Continuous TikTok feed must include all 8 shorts across all series")
 
         let series1 = ShortsFeedBuilder.seriesEpisodes(for: firstShort, in: allItems)
         XCTAssertEqual(series1.count, 3)
@@ -3205,15 +3205,15 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(CatalogWorkGrouper.normalizeSeriesTitle("Hành Trình Ánh Sáng - Tập 02"), "Hành Trình Ánh Sáng")
         XCTAssertEqual(CatalogWorkGrouper.normalizeSeriesTitle("Big Buck Bunny"), "Big Buck Bunny")
 
-        // 2) SampleCatalog manga chapters collapse into 1 single Work while keeping movies, novels, music & shorts intact
+        // 2) SampleCatalog Vietnamese Pepper & Carrot chapters collapse into 1 single Work while EN/JP OCR demos remain separate works
         let sample = SampleCatalog.bundledManifest()
         let works = CatalogWorkGrouper.group(items: sample.catalog, sourceID: sample.id)
         let mangaWorks = works.filter { $0.kind == .manga }
-        XCTAssertEqual(mangaWorks.count, 1, "All 3 Pepper & Carrot manga chapters must collapse into 1 single Work card")
-        XCTAssertEqual(mangaWorks[0].episodes.count, 3)
-        XCTAssertEqual(mangaWorks[0].title, "Pepper & Carrot")
-        XCTAssertTrue(mangaWorks[0].shouldOpenDetailView)
-        XCTAssertFalse(mangaWorks[0].synopsis?.isEmpty ?? true)
+        XCTAssertEqual(mangaWorks.count, 3, "Pepper & Carrot VN (5 ch) + EN OCR demo + JP OCR demo = 3 distinct manga works")
+        let pcVI = try XCTUnwrap(mangaWorks.first(where: { $0.title == "Pepper & Carrot" }))
+        XCTAssertEqual(pcVI.episodes.count, 5)
+        XCTAssertTrue(pcVI.shouldOpenDetailView)
+        XCTAssertFalse(pcVI.synopsis?.isEmpty ?? true)
 
         // Movies open WorkDetailView; Music & Shorts play immediately
         let cinemaWorks = works.filter { $0.kind == .cinema }
@@ -4240,9 +4240,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: otSource), .otruyen)
 
         let bundle = MihonRepoParser.buildCuratedBundleManifest(from: parsed)
-        XCTAssertEqual(bundle.upstreams.count, 4)
-        XCTAssertTrue(bundle.hasLiveAPISearch, "Keiyoushi live manga bundle must enable remote live search")
-        XCTAssertTrue(bundle.upstreams.contains(where: { $0.kind == .otruyen }))
+        XCTAssertEqual(bundle.upstreams.count, 3)
+        XCTAssertTrue(bundle.hasLiveAPISearch, "Verified live manga bundle must enable remote live search")
         XCTAssertTrue(bundle.upstreams.contains(where: { $0.kind == .mangadex }))
         XCTAssertTrue(bundle.upstreams.contains(where: { $0.kind == .cuutruyen }))
 
@@ -4499,5 +4498,179 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(auth.hasPrefix("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20231114/auto/s3/aws4_request, SignedHeaders="))
         XCTAssertTrue(auth.contains(", Signature="))
         XCTAssertEqual(signed["x-amz-date"], "20231114T221320Z")
+    }
+
+    func testV55SourceEcosystemAPIMapperAndDRM() throws {
+        // 1) Cứu Truyện XOR DRM attach/split & strip descrambling round-trip
+        let plainDRM = "#v4|0-200|200-300|500-250"
+        let keyBytes = Array("3141592653589793".utf8)
+        let plainBytes = Array(plainDRM.utf8)
+        let xorBytes = plainBytes.enumerated().map { idx, b in b ^ keyBytes[idx % keyBytes.count] }
+        let b64 = Data(xorBytes).base64EncodedString()
+        let tagged = CuuTruyenDRMDescrambler.attachDRM(b64, to: "https://cdn.example.com/page1.jpg")
+        let split = CuuTruyenDRMDescrambler.splitURLAndDRM(tagged)
+        XCTAssertEqual(split.cleanURL, "https://cdn.example.com/page1.jpg")
+        XCTAssertEqual(split.drmDataBase64, b64)
+        let strips = CuuTruyenDRMDescrambler.decodeStrips(from: b64)
+        XCTAssertEqual(strips.count, 3)
+        XCTAssertEqual(strips[0].destY, 0)
+        XCTAssertEqual(strips[0].height, 200)
+        XCTAssertEqual(strips[1].destY, 200)
+        XCTAssertEqual(strips[1].height, 300)
+        XCTAssertEqual(strips[2].destY, 500)
+        XCTAssertEqual(strips[2].height, 250)
+
+        // 2) GenreSlugHelper O(1) Vietnamese folding & synonym matching
+        XCTAssertTrue(GenreSlugHelper.matches("Hành Động", query: "action"))
+        XCTAssertTrue(GenreSlugHelper.matches("Tình Cảm", query: "romance"))
+        XCTAssertTrue(GenreSlugHelper.matches("Phiêu Lưu", query: "phieu-luu"))
+        XCTAssertFalse(GenreSlugHelper.matches("Kinh Dị", query: "comedy"))
+
+        // 3) JSONPathResolver wildcards (`*` / `[]`), quoted bracket keys, and empty-array fallback on `|`
+        let sampleJSONString = """
+        {
+          "emptyArr": [],
+          "items": [
+            { "name": "One Piece", "tags": [{"label": "Action"}, {"label": "Adventure"}] }
+          ],
+          "formats": {
+            "text/plain; charset=utf-8": "https://example.org/book.txt"
+          }
+        }
+        """
+        let root = try XCTUnwrap(JSONValue.decodeFast(from: Data(sampleJSONString.utf8)))
+        let fallbackItems = JSONPathResolver.extract(from: root, path: "emptyArr|items")
+        XCTAssertEqual(fallbackItems?.array?.count, 1, "Empty array on left of | must fall back to non-empty right path")
+        let tagLabels = JSONPathResolver.extractStringArray(from: root, path: "items[0].tags[].label")
+        XCTAssertEqual(tagLabels, ["Action", "Adventure"])
+        let txtURL = JSONPathResolver.extractString(from: root, path: "formats['text/plain; charset=utf-8']")
+        XCTAssertEqual(txtURL, "https://example.org/book.txt")
+
+        // 4) DynamicAPIMapper utilities: HTML clean, duration parsing, percent-encoded relative asset resolution
+        XCTAssertEqual(DynamicAPIMapper.cleanHTMLText("<p>Hello &amp; <b>World</b></p>"), "Hello & World")
+        XCTAssertEqual(DynamicAPIMapper.parseDurationSeconds(.string("01:02:30")), 3750)
+        XCTAssertEqual(DynamicAPIMapper.parseDurationSeconds(.string("45 phút")), 2700)
+        XCTAssertEqual(DynamicAPIMapper.parseDurationSeconds(.number(120_000)), 120)
+        let resolvedAsset = DynamicAPIMapper.resolveAssetURL(
+            "upload/poster file.jpg",
+            baseURL: "https://phimimg.com/",
+            fallbackOrigin: URL(string: "https://phimapi.com")
+        )
+        XCTAssertEqual(resolvedAsset, "https://phimimg.com/upload/poster%20file.jpg")
+
+        // 5) OPDS 2.0, IPTV M3U, Podcast RSS, and Aidoku index.min.json parsers
+        let opdsJSON = #"{"metadata":{"title":"Thư Viện Mở"},"publications":[{"metadata":{"title":"Truyện Kiều"}}]}"#
+        let opdsManifest = OPDSEngine.parseManifestIfOPDS(
+            data: Data(opdsJSON.utf8),
+            feedURL: try XCTUnwrap(URL(string: "https://books.example.org/opds.json"))
+        )
+        XCTAssertEqual(opdsManifest?.name, "Thư Viện Mở")
+        XCTAssertEqual(opdsManifest?.upstreams.first?.kind, .opds)
+
+        let m3uText = """
+        #EXTM3U
+        #EXTINF:-1 tvg-logo="https://example.com/vtv1.png" group-title="Tin Tức",VTV1 HD
+        https://stream.example.com/vtv1.m3u8
+        """
+        let m3uManifest = IPTVM3UEngine.parseManifestIfM3U(
+            data: Data(m3uText.utf8),
+            playlistURL: try XCTUnwrap(URL(string: "https://iptv.example.com/vn.m3u"))
+        )
+        XCTAssertEqual(m3uManifest?.upstreams.first?.kind, .iptvM3U)
+        let m3uItems = IPTVM3UEngine.parsePlaylistText(m3uText, upstreamID: "m3u-test")
+        XCTAssertEqual(m3uItems.first?.title, "VTV1 HD")
+
+        let rssXML = """
+        <rss version="2.0"><channel><title>Tech Cast</title>
+          <item><title>Ep 1</title><enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg"/></item>
+        </channel></rss>
+        """
+        let rssManifest = PodcastRSSEngine.parseManifestIfPodcastRSS(
+            data: Data(rssXML.utf8),
+            feedURL: try XCTUnwrap(URL(string: "https://podcast.example.com/feed.xml"))
+        )
+        XCTAssertEqual(rssManifest?.name, "Tech Cast")
+        XCTAssertEqual(rssManifest?.upstreams.first?.kind, .podcastRSS)
+        let rssItems = PodcastRSSEngine.parseFeedXML(rssXML, upstreamID: "pod-test")
+        XCTAssertEqual(rssItems.count, 1)
+
+        let aidokuJSON = """
+        {
+          "name": "Aidoku Community",
+          "sources": [
+            {"id": "multi.mangadex", "name": "MangaDex", "lang": "multi", "baseURL": "https://mangadex.org", "nsfw": 0},
+            {"id": "en.customsite", "name": "CustomLocked", "lang": "en", "baseURL": "https://custom-locked.example.invalid", "nsfw": 0}
+          ]
+        }
+        """
+        let aidokuRepo = MihonRepoParser.parse(data: Data(aidokuJSON.utf8), repoURL: "https://aidoku.example/index.min.json")
+        XCTAssertEqual(aidokuRepo?.extensions.count, 2)
+        let mdSrc = try XCTUnwrap(aidokuRepo?.extensions.first(where: { $0.name == "MangaDex" })?.sources.first)
+        let lockedSrc = try XCTUnwrap(aidokuRepo?.extensions.first(where: { $0.name == "CustomLocked" })?.sources.first)
+        XCTAssertEqual(MihonRepoParser.compatibilityTier(for: mdSrc), .nativeAPI)
+        XCTAssertEqual(MihonRepoParser.compatibilityTier(for: lockedSrc), .webViewOnly)
+    }
+
+    func testV55MangaOCRStyleClassifierFontsAndSourceRuntime() throws {
+        // 1) Bundled 17 Vietnamese comic font specs cover every MangaFontRole
+        XCTAssertEqual(CustomFontManager.bundledComicSpecs.count, 17)
+        for role in MangaFontRole.allCases {
+            XCTAssertTrue(
+                CustomFontManager.bundledComicSpecs.contains(where: { $0.role == role }),
+                "Missing default bundled comic font for role \(role.rawValue)"
+            )
+        }
+        XCTAssertEqual(CustomFontManager.inferRole(fromFileName: "HL_SFX_Boom.ttf", displayName: "SFX"), .sfx)
+        XCTAssertEqual(CustomFontManager.inferRole(fromFileName: "Comic_Shout_Bold.otf", displayName: "Shout"), .shout)
+        XCTAssertEqual(CustomFontManager.inferRole(fromFileName: "Thought_Italic.ttf", displayName: "Thought"), .thought)
+
+        // 2) MangaBubbleStyleClassifier deterministic classification & watermark skip
+        let wm = MangaBubbleStyleClassifier.classify(
+            originalText: "Read more at https://truyenvn.example.com",
+            translatedText: "Đọc thêm tại truyenvn",
+            shape: .floating,
+            bgLuminance: 0.9,
+            bgConfidence: 0.2,
+            relativeScale: 0.8
+        )
+        XCTAssertTrue(wm.skipOverlay, "Scanlation URL watermark must be skipped")
+
+        let sys = MangaBubbleStyleClassifier.classify(
+            originalText: "[LV. 99 SKILL UNLOCKED]",
+            translatedText: "[CẤP 99 KỸ NĂNG MỞ KHÓA]",
+            shape: .rectBox,
+            bgLuminance: 0.15,
+            bgConfidence: 0.85,
+            relativeScale: 1.0
+        )
+        XCTAssertEqual(sys.role, .system)
+        XCTAssertFalse(sys.skipOverlay)
+
+        // 3) MangaTranslationSettings & SourceRuntimeRecord Codable round-trip
+        var settings = MangaTranslationSettings()
+        settings.sourceLanguage = .ja
+        settings.autoSelectRoleFonts = true
+        settings.maskStyle = .adaptive
+        let encodedSettings = try JSONEncoder().encode(settings)
+        let decodedSettings = try JSONDecoder().decode(MangaTranslationSettings.self, from: encodedSettings)
+        XCTAssertEqual(decodedSettings, settings)
+
+        let runtime = SourceRuntimeRecord(
+            sourceID: "meine.kkphim.live",
+            updatePolicy: .every6Hours,
+            isPaused: false,
+            health: .healthy(latencyMs: 180, itemCount: 24),
+            lastCheckedAt: Date(timeIntervalSince1970: 1_733_000_000),
+            lastUpdatedAt: Date(timeIntervalSince1970: 1_733_000_000),
+            lastError: nil
+        )
+        let rtData = try JSONEncoder().encode(runtime)
+        let rtDecoded = try JSONDecoder().decode(SourceRuntimeRecord.self, from: rtData)
+        XCTAssertEqual(rtDecoded, runtime)
+
+        // 4) Verified starter sources hub produces 4 live sources with valid upstreams
+        let starters = MeineStarterSources.allVerifiedStarterSources()
+        XCTAssertEqual(starters.count, 4)
+        XCTAssertTrue(starters.allSatisfy { !$0.upstreams.isEmpty })
     }
 }

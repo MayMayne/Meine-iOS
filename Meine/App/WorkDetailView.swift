@@ -15,6 +15,7 @@ struct WorkDetailView: View {
 
     @State private var hydratedWork: CatalogWork?
     @State private var loadingDetail = false
+    @State private var detailLoadFailed = false
     @State private var expandSynopsis = false
     @State private var sortAscending = true
     @State private var selectedSeason: Int? = nil
@@ -77,8 +78,11 @@ struct WorkDetailView: View {
 
     var body: some View {
         let scheme = resolvedScheme
+        let hasCustomSourceBG = !app.theme.homeBackdropMode.forcesDarkCanvas
+            && (source?.design?.backgroundHex?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         ZStack(alignment: .topLeading) {
-            Color.clear.ignoresSafeArea()
+            (hasCustomSourceBG ? sourceCanvasColor : Color.clear)
+                .ignoresSafeArea()
 
             if let work {
                 ScrollView {
@@ -107,6 +111,25 @@ struct WorkDetailView: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
+                            } else if detailLoadFailed {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "wifi.exclamationmark")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.orange)
+                                    Text("Không thể tải chi tiết tập/chương từ nguồn.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 4)
+                                    Button("Thử lại") {
+                                        HapticTap.light()
+                                        Task { await hydrateIfNeeded(force: true) }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(sourceAccent)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
                             }
 
                             episodesOrChaptersSection(work)
@@ -144,22 +167,16 @@ struct WorkDetailView: View {
         }
         .sheet(item: $webViewTarget) { target in
             SourceWebViewSheet(url: target.url, title: target.title) {
-                Task { await hydrateIfNeeded() }
+                Task { await hydrateIfNeeded(force: true) }
             }
         }
         .hidesMeineTabBar()
         .environment(\.colorScheme, scheme)
-        .onAppear {
-            app.presentedDetailSourceID = sourceID
-        }
         .onDisappear {
             ScrollMotionGate.shared.isScrolling = false
-            if app.presentedDetailSourceID == sourceID {
-                app.presentedDetailSourceID = nil
-            }
         }
         .task(id: workID) {
-            await hydrateIfNeeded()
+            await hydrateIfNeeded(force: false)
         }
     }
 
@@ -768,16 +785,18 @@ struct WorkDetailView: View {
         return (work.primaryItem, nil, false)
     }
 
-    private func hydrateIfNeeded() async {
+    private func hydrateIfNeeded(force: Bool = false) async {
         guard let src = source, let current = baseWork else { return }
         let needsDetail = (current.detailURL != nil) || src.upstreams.contains(where: {
             DynamicAPIConfig.parse(from: $0.config).detailURL?.isEmpty == false
         })
         if needsDetail {
+            detailLoadFailed = false
             loadingDetail = true
             defer { loadingDetail = false }
-            if let enriched = await UpstreamRunner.fetchWorkDetail(source: src, work: current) {
+            if let enriched = await UpstreamRunner.fetchWorkDetail(source: src, work: current, forceRefresh: force) {
                 hydratedWork = enriched
+                detailLoadFailed = false
                 app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
                 // Warm the resume/first manga chapter page list in background so opening Reader is instant!
                 if enriched.kind == .manga {
@@ -786,6 +805,8 @@ struct WorkDetailView: View {
                         _ = await MangaChapterPageResolver.resolvePages(for: targetChapter)
                     }
                 }
+            } else {
+                detailLoadFailed = true
             }
         } else if current.kind == .manga {
             let targetChapter = resolveResumeTarget(for: current).item

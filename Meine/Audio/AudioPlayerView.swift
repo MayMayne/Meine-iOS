@@ -84,6 +84,9 @@ struct AudioPlayerView: View {
     @State private var playerTemplate: AudioPlayerTemplate = .appleMusic
     @State private var landscapeTemplate: AudioLandscapeTemplate = .splitStudio
     @State private var landscapeChromeVisible = true
+    @State private var landscapeAutoHideTask: Task<Void, Never>?
+    @State private var isLandscapeLocked = false
+    @State private var currentIsLandscape = false
     @State private var lyricsFull = false
     @State private var isImmersiveFullScreen = false
     @State private var lyricViewStyle: LyricDisplayStyle = .standard
@@ -160,13 +163,20 @@ struct AudioPlayerView: View {
     }
 
     var body: some View {
+        let hideSystemChrome = currentIsLandscape || (lyricsFull && isImmersiveFullScreen)
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
+            let safe = geo.safeAreaInsets
             let contentWidth = max(geo.size.width - 44, 240)
-            let stageHeight = max(geo.size.height - 252, 260)
+            let stageHeight = max(geo.size.height - safe.top - safe.bottom - 252, 260)
 
             ZStack {
-                if lyricsFull && isImmersiveFullScreen {
+                if isLandscape {
+                    // TRUE IMMERSIVE EDGE-TO-EDGE LANDSCAPE FULLSCREEN STAGE
+                    landscapeStageContainer(size: geo.size, safeInsets: safe)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .transition(.opacity)
+                } else if lyricsFull && isImmersiveFullScreen {
                     // MODE 2: Immersive Edge-to-Edge Full-Screen Lyrics — PRESERVES EXACT CHOSEN LYRIC EFFECT!
                     let fsStyle = activeLyricEffect
                     ZStack(alignment: .bottom) {
@@ -192,13 +202,14 @@ struct AudioPlayerView: View {
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
                                 .background(.ultraThinMaterial, in: Capsule())
-                                .padding(.bottom, 18)
+                                .padding(.bottom, max(safe.bottom, 18))
                                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
                                 .allowsHitTesting(false)
                         }
                     }
                     .padding(.horizontal, 24)
-                    .padding(.vertical, 8)
+                    .padding(.top, max(safe.top, 12))
+                    .padding(.bottom, max(safe.bottom, 8))
                     .accessibilityAction(named: "Về trình phát nhạc") {
                         closeFullLyrics()
                     }
@@ -264,9 +275,6 @@ struct AudioPlayerView: View {
 
                             lyricsPinnedBottomBar
                                 .padding(.top, 8)
-                        } else if isLandscape {
-                            landscapeStageContainer(size: geo.size)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             topChrome
 
@@ -280,8 +288,9 @@ struct AudioPlayerView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, isLandscape ? 18 : 22)
-                    .padding(.vertical, isLandscape ? 6 : 10)
+                    .padding(.horizontal, 22)
+                    .padding(.top, max(safe.top, 10))
+                    .padding(.bottom, max(safe.bottom, 10))
                     .transition(.opacity)
                 }
             }
@@ -289,7 +298,26 @@ struct AudioPlayerView: View {
             .background {
                 backdropView(size: geo.size)
             }
+            .onAppear {
+                if currentIsLandscape != isLandscape {
+                    currentIsLandscape = isLandscape
+                    if isLandscape { scheduleLandscapeAutoHide() }
+                }
+            }
+            .onChange(of: isLandscape) { _, nowLandscape in
+                currentIsLandscape = nowLandscape
+                if nowLandscape {
+                    landscapeChromeVisible = true
+                    scheduleLandscapeAutoHide()
+                } else {
+                    landscapeAutoHideTask?.cancel()
+                    landscapeAutoHideTask = nil
+                }
+            }
         }
+        .ignoresSafeArea()
+        .statusBarHidden(hideSystemChrome)
+        .persistentSystemOverlays(hideSystemChrome ? .hidden : .automatic)
         .environment(\.colorScheme, resolvedPlayerColorScheme)
         .preferredColorScheme(resolvedPlayerColorScheme)
         .toolbar(.hidden, for: .navigationBar)
@@ -388,6 +416,12 @@ struct AudioPlayerView: View {
             automixPrepTask?.cancel()
             lyricTranslationTask?.cancel()
             fullScreenHintTask?.cancel()
+            landscapeAutoHideTask?.cancel()
+            landscapeAutoHideTask = nil
+            if isLandscapeLocked {
+                isLandscapeLocked = false
+                requestPlayerOrientation(.all)
+            }
             translatingLyrics = false
             engine.preparingLocalDSP = false
             app.isAudioPlayerVisible = false
@@ -610,109 +644,242 @@ struct AudioPlayerView: View {
         line.text.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? line.text
     }
 
+    private func requestPlayerOrientation(_ mask: UIInterfaceOrientationMask) {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+    }
+
+    private func toggleLandscapeRotation(toLandscape: Bool) {
+        HapticTap.light()
+        if toLandscape {
+            isLandscapeLocked = true
+            requestPlayerOrientation(.landscapeRight)
+        } else {
+            isLandscapeLocked = false
+            requestPlayerOrientation(.portrait)
+            // Release lock shortly after rotation settles so physical rotation still works naturally
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                if !isLandscapeLocked {
+                    requestPlayerOrientation(.all)
+                }
+            }
+        }
+    }
+
+    private func scheduleLandscapeAutoHide() {
+        landscapeAutoHideTask?.cancel()
+        landscapeAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            guard currentIsLandscape, !showQueue, scrubPreview == nil, activeModal == nil else { return }
+            withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.28)) {
+                landscapeChromeVisible = false
+            }
+        }
+    }
+
+    private func revealLandscapeChromeTemporarily() {
+        if !landscapeChromeVisible {
+            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                landscapeChromeVisible = true
+            }
+        }
+        scheduleLandscapeAutoHide()
+    }
+
+    private func toggleLandscapeChrome() {
+        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+            landscapeChromeVisible.toggle()
+        }
+        if landscapeChromeVisible {
+            scheduleLandscapeAutoHide()
+        } else {
+            landscapeAutoHideTask?.cancel()
+            landscapeAutoHideTask = nil
+        }
+    }
+
     @ViewBuilder
-    private func landscapeStageContainer(size: CGSize) -> some View {
-        let immersiveAutoHide = (landscapeTemplate == .lyricVideoCinema || landscapeTemplate == .minimalFocus)
-        let showBars = !immersiveAutoHide || landscapeChromeVisible
+    private func landscapeStageContainer(size: CGSize, safeInsets: EdgeInsets) -> some View {
+        let sideInset = max(max(safeInsets.leading, safeInsets.trailing), 18)
+        let topInset = max(safeInsets.top, 10)
+        let bottomInset = max(safeInsets.bottom, 10)
+        let showHUD = landscapeChromeVisible || showQueue || scrubPreview != nil
 
-        VStack(spacing: 6) {
-            if showBars {
-                landscapeTopBar
-                    .transition(.opacity)
-            }
-
-            GeometryReader { stageGeo in
-                let stageSize = stageGeo.size
-                Group {
-                    switch landscapeTemplate {
-                    case .splitStudio:
-                        landscapeSplitStudio(size: stageSize)
-                    case .lyricVideoCinema:
-                        landscapeLyricVideoCinema(size: stageSize)
-                    case .standByVinyl:
-                        landscapeStandByVinyl(size: stageSize)
-                    case .cassetteDeckHiFi:
-                        landscapeCassetteDeckHiFi(size: stageSize)
-                    case .magazinePoster:
-                        landscapeMagazinePoster(size: stageSize)
-                    case .minimalFocus:
-                        landscapeMinimalFocus(size: stageSize)
-                    }
-                }
-                .frame(width: stageSize.width, height: stageSize.height)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    guard immersiveAutoHide else { return }
-                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                        landscapeChromeVisible.toggle()
-                    }
+        ZStack {
+            // LAYER 0: 100% Full-Bleed Edge-to-Edge Stage across ALL 6 Landscape Templates
+            Group {
+                switch landscapeTemplate {
+                case .splitStudio:
+                    landscapeSplitStudio(size: size, sideInset: sideInset, topInset: topInset, bottomInset: bottomInset)
+                case .lyricVideoCinema:
+                    landscapeLyricVideoCinema(size: size, sideInset: sideInset, topInset: topInset, bottomInset: bottomInset)
+                case .standByVinyl:
+                    landscapeStandByVinyl(size: size, sideInset: sideInset, topInset: topInset, bottomInset: bottomInset)
+                case .cassetteDeckHiFi:
+                    landscapeCassetteDeckHiFi(size: size, sideInset: sideInset, topInset: topInset, bottomInset: bottomInset)
+                case .magazinePoster:
+                    landscapeMagazinePoster(size: size, sideInset: sideInset, topInset: topInset, bottomInset: bottomInset)
+                case .minimalFocus:
+                    landscapeMinimalFocus(size: size, sideInset: sideInset, topInset: topInset, bottomInset: bottomInset)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: size.width, height: size.height)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                toggleLandscapeChrome()
+            }
 
-            if showBars {
-                landscapeSlimBottomBar
-                    .transition(.opacity)
-            } else {
-                // Ultra-thin glowing progress ribbon when immersive landscape chrome is tucked away
-                GeometryReader { g in
-                    let dur = max(engine.duration, 1)
-                    let frac = min(max((scrubPreview ?? engine.effectiveAudioSeconds) / dur, 0), 1)
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(stageInk.opacity(0.16)).frame(height: 3)
-                        Capsule().fill(lyricHighlightAccent).frame(width: g.size.width * CGFloat(frac), height: 3)
+            // LAYER 1: Ultra-thin glowing progress hairline when HUD is tucked away
+            if !showHUD {
+                VStack {
+                    Spacer()
+                    GeometryReader { g in
+                        let dur = max(engine.duration, 1)
+                        let frac = min(max((scrubPreview ?? engine.effectiveAudioSeconds) / dur, 0), 1)
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(stageInk.opacity(0.14)).frame(height: 2.5)
+                            Capsule()
+                                .fill(lyricHighlightAccent)
+                                .frame(width: max(4, g.size.width * CGFloat(frac)), height: 2.5)
+                        }
                     }
+                    .frame(height: 3)
+                    .padding(.horizontal, sideInset + 8)
+                    .padding(.bottom, max(safeInsets.bottom * 0.55, 8))
                 }
-                .frame(height: 4)
-                .padding(.horizontal, 12)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            // LAYER 2: Auto-Hiding Floating Fullscreen Glass HUD (Top Header + Bottom Unified Dock)
+            if showHUD {
+                VStack(spacing: 0) {
+                    landscapeTopBar
+                        .padding(.horizontal, sideInset)
+                        .padding(.top, topInset)
+                        .padding(.bottom, 16)
+                        .background(
+                            LinearGradient(
+                                colors: [Color.black.opacity(0.46), Color.black.opacity(0.16), .clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .allowsHitTesting(false)
+                        )
+
+                    Spacer(minLength: 0)
+
+                    landscapeFloatingBottomDock(maxWidth: min(size.width - sideInset * 2, 680))
+                        .padding(.horizontal, sideInset)
+                        .padding(.top, 14)
+                        .padding(.bottom, bottomInset)
+                        .background(
+                            LinearGradient(
+                                colors: [.clear, Color.black.opacity(0.18), Color.black.opacity(0.50)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .allowsHitTesting(false)
+                        )
+                }
+                .frame(width: size.width, height: size.height)
+                .transition(.opacity)
+            }
+        }
+        .onChange(of: showQueue) { _, isShowing in
+            if isShowing {
+                landscapeAutoHideTask?.cancel()
+                landscapeChromeVisible = true
+            } else if currentIsLandscape {
+                scheduleLandscapeAutoHide()
+            }
+        }
+        .onChange(of: activeModal) { _, modal in
+            if modal == nil, currentIsLandscape, landscapeChromeVisible {
+                scheduleLandscapeAutoHide()
             }
         }
     }
 
     private var landscapeTopBar: some View {
-        HStack(spacing: 8) {
-            IconButton(systemName: "chevron.down", tooltip: "Thu gọn trình phát") {
+        HStack(spacing: 10) {
+            Button {
+                HapticTap.light()
                 persist()
                 dismiss()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(stageInk)
+                    .frame(width: 40, height: 40)
+                    .background(Color.black.opacity(0.36), in: Circle())
+                    .overlay(Circle().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Thu gọn trình phát")
 
-            // Sleek 6-Template Landscape Switcher Strip
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
+            Button {
+                toggleLandscapeRotation(toLandscape: false)
+            } label: {
+                Image(systemName: "rectangle.portrait.rotate")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(stageInk)
+                    .frame(width: 40, height: 40)
+                    .background(Color.black.opacity(0.36), in: Circle())
+                    .overlay(Circle().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Xoay dọc lại")
+
+            // Compact Template Switcher Menu (zero bulky pill strip!)
+            Menu {
+                Section("Mẫu toàn màn hình ngang") {
                     ForEach(AudioLandscapeTemplate.allCases) { tpl in
-                        let selected = landscapeTemplate == tpl
                         Button {
                             HapticTap.selection()
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.30, dampingFraction: 0.80)) {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.30, dampingFraction: 0.82)) {
                                 landscapeTemplate = tpl
-                                landscapeChromeVisible = true
                             }
                             app.audioLandscapeTemplate = tpl
                             app.persistSoon()
+                            scheduleLandscapeAutoHide()
                         } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: tpl.symbol)
-                                    .font(.caption.weight(.semibold))
-                                if selected {
-                                    Text(tpl.title)
-                                        .font(.caption.weight(.bold))
-                                        .lineLimit(1)
-                                }
+                            if landscapeTemplate == tpl {
+                                Label(tpl.title, systemImage: "checkmark")
+                            } else {
+                                Label(tpl.title, systemImage: tpl.symbol)
                             }
-                            .foregroundStyle(selected ? stageInverseInk : stageInk.opacity(0.84))
-                            .padding(.horizontal, selected ? 12 : 10)
-                            .frame(minWidth: 44, minHeight: 36)
-                            .background(selected ? stageInk : Color.clear, in: Capsule())
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(tpl.title)
                     }
                 }
-                .padding(.horizontal, 4)
-                .background(.ultraThinMaterial, in: Capsule())
+                Divider()
+                Button {
+                    activeModal = .lyricsSettings
+                } label: {
+                    Label("Hiệu ứng & cỡ chữ lời bài hát", systemImage: "textformat.size")
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: landscapeTemplate.symbol)
+                        .font(.caption.weight(.semibold))
+                    Text(landscapeTemplate.title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .opacity(0.75)
+                }
+                .foregroundStyle(stageInk)
+                .padding(.horizontal, 13)
+                .frame(height: 40)
+                .background(Color.black.opacity(0.36), in: Capsule())
+                .overlay(Capsule().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
             }
+            .accessibilityLabel("Đổi mẫu phát toàn màn hình ngang")
+
+            Spacer(minLength: 6)
 
             Button {
                 HapticTap.light()
@@ -722,8 +889,9 @@ struct AudioPlayerView: View {
                 Image(systemName: "text.quote")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(stageInk)
-                    .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
+                    .frame(width: 40, height: 40)
+                    .background(Color.black.opacity(0.36), in: Circle())
+                    .overlay(Circle().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Chia sẻ thiệp lời bài hát")
@@ -735,12 +903,130 @@ struct AudioPlayerView: View {
                 Image(systemName: "sparkles")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(stageInk)
-                    .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
+                    .frame(width: 40, height: 40)
+                    .background(Color.black.opacity(0.36), in: Circle())
+                    .overlay(Circle().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Tuỳ chỉnh bìa, nền và mẫu phát")
         }
+    }
+
+    private func landscapeFloatingBottomDock(maxWidth: CGFloat) -> some View {
+        let hasDSP = spatialMode != .normal || vibeMode != .none || app.audioAutomixEnabled || bassBoost > 0.5 || bands.contains(where: { abs($0) > 0.5 })
+        let aiActive = !aiTranslatedLines.isEmpty && showAITranslation
+
+        return VStack(spacing: 6) {
+            timeline
+
+            HStack(spacing: 12) {
+                // Left utility actions
+                HStack(spacing: 6) {
+                    landscapeHUDIconButton(
+                        symbol: "quote.bubble.fill",
+                        label: "Lời bài hát",
+                        hasDot: !lines.isEmpty,
+                        isSelected: false
+                    ) {
+                        if lines.isEmpty {
+                            activeModal = .lyricImport
+                        } else {
+                            activeModal = .lyricsSettings
+                        }
+                    }
+
+                    landscapeHUDIconButton(
+                        symbol: "waveform.circle.fill",
+                        label: activeDSPBadgeText ?? "Chế độ âm thanh",
+                        hasDot: hasDSP,
+                        isSelected: hasDSP
+                    ) {
+                        activeModal = .audioMode
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                // Center Transport Cluster
+                landscapeCompactTransportRow
+
+                Spacer(minLength: 4)
+
+                // Right utility actions
+                HStack(spacing: 6) {
+                    landscapeHUDIconButton(
+                        symbol: "sparkles",
+                        label: "Dịch AI",
+                        hasDot: false,
+                        isSelected: aiActive
+                    ) {
+                        if !aiTranslatedLines.isEmpty {
+                            showAITranslation.toggle()
+                        } else {
+                            translateCurrentLyricsWithAI(force: false)
+                        }
+                        scheduleLandscapeAutoHide()
+                    }
+
+                    landscapeHUDIconButton(
+                        symbol: "list.bullet",
+                        label: "Hàng đợi",
+                        hasDot: false,
+                        isSelected: showQueue
+                    ) {
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                            showQueue.toggle()
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: maxWidth)
+        .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8)
+        )
+    }
+
+    private func landscapeHUDIconButton(
+        symbol: String,
+        label: String,
+        hasDot: Bool,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            HapticTap.light()
+            action()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isSelected ? stageAccent : stageInk.opacity(0.90))
+                    .frame(width: 40, height: 40)
+                    .background(
+                        isSelected ? stageAccent.opacity(0.22) : stageInk.opacity(0.10),
+                        in: Circle()
+                    )
+                    .overlay(
+                        Circle().strokeBorder(
+                            isSelected ? stageAccent.opacity(0.65) : stageInk.opacity(0.14),
+                            lineWidth: isSelected ? 1.0 : 0.6
+                        )
+                    )
+                if hasDot && !isSelected {
+                    Circle()
+                        .fill(stageAccent)
+                        .frame(width: 6, height: 6)
+                        .offset(x: -5, y: 6)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     private var landscapeCompactTransportRow: some View {
@@ -748,11 +1034,12 @@ struct AudioPlayerView: View {
             Button {
                 HapticTap.light()
                 skip(-1)
+                scheduleLandscapeAutoHide()
             } label: {
                 Image(systemName: "backward.fill")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(stageInk)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 42, height: 42)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Bài trước")
@@ -761,11 +1048,12 @@ struct AudioPlayerView: View {
                 HapticTap.medium()
                 engine.toggle()
                 updateNowPlaying()
+                scheduleLandscapeAutoHide()
             } label: {
                 Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                     .font(.title3.weight(.bold))
                     .foregroundStyle(stageInverseInk)
-                    .frame(width: 50, height: 50)
+                    .frame(width: 48, height: 48)
                     .background(stageInk, in: app.theme.uiTemplate.playOrbShape())
             }
             .buttonStyle(.plain)
@@ -774,197 +1062,117 @@ struct AudioPlayerView: View {
             Button {
                 HapticTap.light()
                 skip(1)
+                scheduleLandscapeAutoHide()
             } label: {
                 Image(systemName: "forward.fill")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(stageInk)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 42, height: 42)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Bài tiếp")
         }
     }
 
-    private var landscapeSlimBottomBar: some View {
-        HStack(spacing: 10) {
-            landscapeDockChip(symbol: "quote.bubble.fill", label: "Lời", hasIndicator: !lines.isEmpty) {
-                openLyrics(style: app.audioLyricDisplayStyle)
-            }
-            landscapeDockChip(
-                symbol: "waveform.circle.fill",
-                label: activeDSPBadgeText ?? "Chế độ",
-                hasIndicator: spatialMode != .normal || vibeMode != .none || app.audioAutomixEnabled || bassBoost > 0.5 || bands.contains(where: { abs($0) > 0.5 })
-            ) {
-                activeModal = .audioMode
-            }
-            landscapeDockChip(
-                symbol: "sparkles",
-                label: "Dịch AI",
-                isSelected: !aiTranslatedLines.isEmpty && showAITranslation
-            ) {
-                if !aiTranslatedLines.isEmpty {
-                    showAITranslation.toggle()
-                } else {
-                    translateCurrentLyricsWithAI(force: false)
-                }
-            }
-            landscapeDockChip(symbol: "list.bullet", label: "Hàng đợi", isSelected: showQueue) {
-                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                    showQueue.toggle()
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private func landscapeDockChip(
-        symbol: String,
-        label: String,
-        hasIndicator: Bool = false,
-        isSelected: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        let shape = app.theme.uiTemplate.pillShape()
-        return Button {
-            HapticTap.light()
-            action()
-        } label: {
-            HStack(spacing: 6) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: symbol)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(isSelected ? stageAccent : stageInk.opacity(0.90))
-                    if hasIndicator && !isSelected {
-                        Circle()
-                            .fill(stageAccent)
-                            .frame(width: 5, height: 5)
-                            .offset(x: 3, y: -2)
-                    }
-                }
-                Text(label)
-                    .font(.caption.weight(isSelected ? .bold : .medium))
-                    .foregroundStyle(stageInk.opacity(isSelected ? 1.0 : 0.90))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background {
-                if isSelected {
-                    shape.fill(stageAccent.opacity(0.20))
-                } else {
-                    shape.fill(.ultraThinMaterial)
-                }
-            }
-            .overlay(
-                shape.strokeBorder(
-                    isSelected ? stageAccent.opacity(0.72) : stageInk.opacity(0.16),
-                    lineWidth: isSelected ? 1.0 : 0.7
-                )
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    /// Landscape Template 1: Refined 2-Column Studio (Cover/Info/Controls Left · Live Lyrics Right)
-    private func landscapeSplitStudio(size: CGSize) -> some View {
-        let compact = size.height < 480
-        let artSide = min(max(size.height * (compact ? 0.30 : 0.38), 76), 150)
+    /// Landscape Template 1: Fullscreen 2-Column Apple Music Studio (Big Cover & Track Info Left · Edge-to-Edge Live Lyrics Right)
+    private func landscapeSplitStudio(size: CGSize, sideInset: CGFloat, topInset: CGFloat, bottomInset: CGFloat) -> some View {
+        let artSide = min(max(size.height * 0.56, 132), min(size.width * 0.28, 250))
         let inlineStyle = activeLyricEffect
 
-        return HStack(spacing: 20) {
-            VStack(spacing: compact ? 8 : 12) {
-                HStack(spacing: 14) {
-                    PlayerCoverArtView(
-                        artwork: displayedArtwork,
-                        fallbackSymbol: current.symbol,
-                        palette: meshColors,
-                        size: artSide,
-                        cornerRadius: (playerTemplate == .vinyl || playerTemplate == .cdCrystal) ? artSide / 2 : 16
+        return HStack(spacing: 28) {
+            VStack(spacing: 14) {
+                Spacer(minLength: 0)
+                PlayerCoverArtView(
+                    artwork: displayedArtwork,
+                    fallbackSymbol: current.symbol,
+                    palette: meshColors,
+                    size: artSide,
+                    cornerRadius: (playerTemplate == .vinyl || playerTemplate == .cdCrystal) ? artSide / 2 : 22
+                )
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: (playerTemplate == .vinyl || playerTemplate == .cdCrystal) ? artSide / 2 : 22,
+                        style: .continuous
                     )
-                    .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+                    .strokeBorder(stageInk.opacity(0.16), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.36), radius: 18, y: 8)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(embeddedTitle ?? current.title)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(stageInk)
-                            .lineLimit(2)
-                        Text(embeddedArtist ?? current.artist ?? current.subtitle)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(stageSecondaryInk)
-                            .lineLimit(1)
-                        if let status = playbackStatusText {
-                            Text(status)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(lyricHighlightAccent)
-                                .lineLimit(1)
-                        }
+                VStack(spacing: 4) {
+                    Text(embeddedTitle ?? current.title)
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(stageInk)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                    Text(embeddedArtist ?? current.artist ?? current.subtitle)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(stageSecondaryInk)
+                        .lineLimit(1)
+                    if let status = playbackStatusText ?? activeDSPBadgeText {
+                        Text(status)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(lyricHighlightAccent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(lyricHighlightAccent.opacity(0.14), in: Capsule())
+                            .padding(.top, 2)
                     }
-                    Spacer(minLength: 0)
                 }
-                timeline
-                landscapeCompactTransportRow
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity)
+            .frame(width: max(artSide + 24, size.width * 0.33))
 
             Group {
                 if showQueue {
                     queuePanel
+                        .padding(.vertical, max(topInset + 38, 48))
                 } else if inlineStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
-                    centerSpotlightLyricsStage(fullScreen: false)
+                    centerSpotlightLyricsStage(fullScreen: true)
                 } else {
                     dynamicLyricsList(
                         centered: inlineStyle.isCenteredStyle,
-                        fullScreenFlow: false,
-                        displayStyle: inlineStyle
+                        fullScreenFlow: true,
+                        viewportHeight: max(size.height - 24, 240),
+                        displayStyle: inlineStyle,
+                        onTapBackground: { toggleLandscapeChrome() }
                     )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .padding(.horizontal, sideInset + 10)
+        .padding(.top, topInset)
+        .padding(.bottom, bottomInset)
     }
 
-    /// Landscape Template 2: Official Lyrics Video MV (Full-bleed widescreen kinetic lyrics + subtle cinema album pill)
-    private func landscapeLyricVideoCinema(size: CGSize) -> some View {
+    /// Landscape Template 2: Official Lyrics Video MV (100% Full-Bleed Widescreen Kinetic Lyrics + Minimal Ambient Badge)
+    private func landscapeLyricVideoCinema(size: CGSize, sideInset: CGFloat, topInset: CGFloat, bottomInset: CGFloat) -> some View {
         let inlineStyle = activeLyricEffect
-        return ZStack {
-            VStack(spacing: 10) {
-                // Floating subtle album badge top-left
-                HStack(spacing: 10) {
-                    PlayerCoverArtView(
-                        artwork: displayedArtwork,
-                        fallbackSymbol: current.symbol,
-                        palette: meshColors,
-                        size: 36,
-                        cornerRadius: 8
-                    )
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(embeddedTitle ?? current.title)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(stageInk)
-                            .lineLimit(1)
-                        Text(embeddedArtist ?? current.artist ?? current.subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(stageSecondaryInk)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    if landscapeChromeVisible {
-                        landscapeCompactTransportRow
-                    }
-                }
-                .padding(.horizontal, 8)
-
+        return ZStack(alignment: .topLeading) {
+            Group {
                 if showQueue {
                     queuePanel
+                        .frame(maxWidth: min(size.width - sideInset * 2, 620), maxHeight: .infinity)
+                        .padding(.vertical, max(topInset + 44, 56))
                 } else if lines.isEmpty {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 10) {
+                        PlayerCoverArtView(
+                            artwork: displayedArtwork,
+                            fallbackSymbol: current.symbol,
+                            palette: meshColors,
+                            size: min(size.height * 0.42, 168),
+                            cornerRadius: 20
+                        )
+                        .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
                         Text(embeddedTitle ?? current.title)
-                            .font(.system(size: min(36, size.height * 0.11), weight: .heavy, design: .rounded))
+                            .font(.system(size: min(40, size.height * 0.115), weight: .heavy, design: .rounded))
                             .foregroundStyle(stageInk)
                             .multilineTextAlignment(.center)
+                            .lineLimit(2)
                         Text(embeddedArtist ?? current.artist ?? current.subtitle)
                             .font(.title3.weight(.medium))
                             .foregroundStyle(stageSecondaryInk)
+                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if inlineStyle == .centerSpotlight && lyricsAreSynced {
@@ -974,19 +1182,51 @@ struct AudioPlayerView: View {
                     dynamicLyricsList(
                         centered: true,
                         fullScreenFlow: true,
-                        displayStyle: inlineStyle
+                        viewportHeight: max(size.height - 20, 240),
+                        displayStyle: inlineStyle,
+                        onTapBackground: { toggleLandscapeChrome() }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            .padding(.horizontal, sideInset + 18)
+
+            // Discreet cinema album watermark top-left ONLY when HUD is hidden
+            if !landscapeChromeVisible && !showQueue {
+                HStack(spacing: 8) {
+                    PlayerCoverArtView(
+                        artwork: displayedArtwork,
+                        fallbackSymbol: current.symbol,
+                        palette: meshColors,
+                        size: 32,
+                        cornerRadius: 8
+                    )
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(embeddedTitle ?? current.title)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(stageInk.opacity(0.86))
+                            .lineLimit(1)
+                        Text(embeddedArtist ?? current.artist ?? current.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(stageSecondaryInk.opacity(0.76))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.24), in: Capsule())
+                .padding(.leading, sideInset)
+                .padding(.top, topInset)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
         }
     }
 
-    /// Landscape Template 3: StandBy Turntable Vinyl (Giant spinning record on left + bold title & active lyric focus on right)
-    private func landscapeStandByVinyl(size: CGSize) -> some View {
-        let compact = size.height < 280
-        let discSize = min(size.height * 0.88, size.width * 0.31, 240)
-        return HStack(spacing: compact ? 16 : 24) {
+    /// Landscape Template 3: Fullscreen StandBy Turntable Vinyl (Giant spinning record left · Bold editorial lyrics right)
+    private func landscapeStandByVinyl(size: CGSize, sideInset: CGFloat, topInset: CGFloat, bottomInset: CGFloat) -> some View {
+        let discSize = min(size.height * 0.84, size.width * 0.36, 310)
+        return HStack(spacing: 30) {
             TimelineView(.animation(paused: !engine.playing || reduceMotion || scenePhase != .active)) { ctx in
                 let angle = reduceMotion ? 0 : vinylClock.degrees(at: ctx.date, isPlaying: engine.playing, speedRate: engine.effectiveVarispeedRate)
                 ZStack {
@@ -1006,7 +1246,7 @@ struct AudioPlayerView: View {
                                     .frame(width: discSize * frac * 2, height: discSize * frac * 2)
                             }
                         }
-                        .shadow(color: .black.opacity(0.42), radius: 14, y: 6)
+                        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
 
                     PlayerCoverArtView(
                         artwork: displayedArtwork,
@@ -1015,7 +1255,7 @@ struct AudioPlayerView: View {
                         size: discSize * 0.44,
                         cornerRadius: discSize * 0.22
                     )
-                    .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1.5))
+                    .overlay(Circle().stroke(Color.white.opacity(0.26), lineWidth: 1.5))
 
                     Circle()
                         .fill(Color.black.opacity(0.85))
@@ -1025,134 +1265,136 @@ struct AudioPlayerView: View {
                 .rotationEffect(.degrees(angle))
             }
 
-            VStack(alignment: .leading, spacing: compact ? 5 : 9) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 12) {
+                Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 3) {
                     Text(embeddedTitle ?? current.title)
-                        .font(compact ? .headline.weight(.bold) : .title3.weight(.bold))
+                        .font(.title2.weight(.bold))
                         .foregroundStyle(stageInk)
-                        .lineLimit(1)
+                        .lineLimit(2)
                     Text(embeddedArtist ?? current.artist ?? current.subtitle)
-                        .font(.caption.weight(.medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(stageSecondaryInk)
                         .lineLimit(1)
-                    Spacer(minLength: 0)
                 }
 
                 if showQueue {
                     queuePanel
                         .frame(maxHeight: .infinity)
                 } else if let active = activeLyricLineModel {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text(primaryLyricText(for: active))
-                            .font(.system(size: min(21, max(15, size.height * 0.078)), weight: .bold, design: .rounded))
+                            .font(.system(size: min(30, max(20, size.height * 0.082)), weight: .bold, design: .rounded))
                             .foregroundStyle(stageInk)
-                            .lineLimit(compact ? 1 : 2)
-                            .minimumScaleFactor(0.82)
+                            .lineLimit(3)
+                            .minimumScaleFactor(0.78)
                         if let trans = translationText(for: active) {
                             Text(trans)
-                                .font(.caption.italic())
+                                .font(.subheadline.italic())
                                 .foregroundStyle(lyricHighlightAccent)
-                                .lineLimit(1)
+                                .lineLimit(2)
                         }
-                        if !compact, let nxt = nextLyricLineModel {
+                        if let nxt = nextLyricLineModel {
                             Text(primaryLyricText(for: nxt))
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(stageSecondaryInk.opacity(0.75))
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(stageSecondaryInk.opacity(0.72))
                                 .lineLimit(1)
+                                .padding(.top, 2)
                         }
                     }
-                    .padding(compact ? 8 : 11)
+                    .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(stageInk.opacity(0.14), lineWidth: 0.7)
+                    )
                 }
-
                 Spacer(minLength: 0)
-                timeline
-                landscapeCompactTransportRow
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
+        .padding(.horizontal, sideInset + 12)
+        .padding(.vertical, max(topInset, bottomInset))
     }
 
-    /// Landscape Template 4: Retro Hi-Fi Cassette Deck (Wide tape window, twin spinning spools, live VU bars & bottom lyric ticker)
-    private func landscapeCassetteDeckHiFi(size: CGSize) -> some View {
-        let compact = size.height < 280
-        let deckH = min(max(size.height * (compact ? 0.48 : 0.54), 94), 160)
-        let spoolSize = deckH * 0.33
+    /// Landscape Template 4: Fullscreen Retro Hi-Fi Cassette Deck (Wide tactile tape deck + 16-bar VU + oversized lyric ticker)
+    private func landscapeCassetteDeckHiFi(size: CGSize, sideInset: CGFloat, topInset: CGFloat, bottomInset: CGFloat) -> some View {
+        let deckH = min(max(size.height * 0.56, 148), 235)
+        let spoolSize = deckH * 0.32
 
         return Group {
             if showQueue {
-                HStack(spacing: 14) {
-                    cassetteDeckUnit(deckH: min(deckH, 130), spoolSize: min(spoolSize, 38), maxWidth: min(size.width * 0.48, 360))
+                HStack(spacing: 18) {
+                    cassetteDeckUnit(deckH: min(deckH, 172), spoolSize: min(spoolSize, 52), maxWidth: min(size.width * 0.48, 420))
                     queuePanel
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.vertical, max(topInset + 40, 48))
                 }
             } else {
-                VStack(spacing: compact ? 6 : 9) {
-                    cassetteDeckUnit(deckH: deckH, spoolSize: spoolSize, maxWidth: min(size.width - 24, 540))
+                VStack(spacing: 16) {
+                    Spacer(minLength: 0)
+                    cassetteDeckUnit(deckH: deckH, spoolSize: spoolSize, maxWidth: min(size.width - sideInset * 2 - 20, 620))
 
                     if let active = activeLyricLineModel {
-                        VStack(spacing: 1) {
+                        VStack(spacing: 4) {
                             Text(primaryLyricText(for: active))
-                                .font(.subheadline.weight(.bold))
+                                .font(.system(size: min(26, max(17, size.height * 0.068)), weight: .bold, design: .rounded))
                                 .foregroundStyle(stageInk)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.84)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.80)
                             if let trans = translationText(for: active) {
                                 Text(trans)
-                                    .font(.caption2.italic())
+                                    .font(.footnote.italic())
                                     .foregroundStyle(lyricHighlightAccent)
                                     .lineLimit(1)
                             }
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 24)
                     }
-
                     Spacer(minLength: 0)
-                    HStack(spacing: 12) {
-                        timeline
-                        landscapeCompactTransportRow
-                    }
-                    .padding(.horizontal, 4)
                 }
             }
         }
+        .padding(.horizontal, sideInset)
+        .padding(.vertical, max(topInset, bottomInset))
     }
 
     private func cassetteDeckUnit(deckH: CGFloat, spoolSize: CGFloat, maxWidth: CGFloat) -> some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [Color(hex: "#242834"), Color(hex: "#151821")],
+                        colors: [Color(hex: "#262B38"), Color(hex: "#141720")],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(Color.white.opacity(0.18), lineWidth: 1.2)
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(Color.white.opacity(0.20), lineWidth: 1.2)
                 )
-                .shadow(color: .black.opacity(0.36), radius: 12, y: 5)
+                .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
 
-            HStack(spacing: 14) {
+            HStack(spacing: 18) {
                 PlayerCoverArtView(
                     artwork: displayedArtwork,
                     fallbackSymbol: current.symbol,
                     palette: meshColors,
-                    size: deckH * 0.64,
-                    cornerRadius: 10
+                    size: deckH * 0.68,
+                    cornerRadius: 14
                 )
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(.white.opacity(0.22), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.22), lineWidth: 1))
 
-                VStack(spacing: 6) {
+                VStack(spacing: 10) {
                     HStack {
-                        Text("SIDE A · HI-FI")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        Text("SIDE A · HI-FI STEREO")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(lyricHighlightAccent)
                         Spacer()
                         Text(embeddedTitle ?? current.title)
-                            .font(.caption.weight(.bold))
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                     }
@@ -1160,33 +1402,33 @@ struct AudioPlayerView: View {
                     TimelineView(.animation(paused: !engine.playing || reduceMotion || scenePhase != .active)) { ctx in
                         let t = ctx.date.timeIntervalSince(startTime)
                         let deg = reduceMotion ? 0 : (engine.playing ? (t * 95).truncatingRemainder(dividingBy: 360) : 0)
-                        HStack(spacing: 12) {
+                        HStack(spacing: 14) {
                             cassetteSpoolIcon(size: spoolSize, angle: deg)
-                            HStack(alignment: .bottom, spacing: 3) {
-                                ForEach(0..<12, id: \.self) { idx in
+                            HStack(alignment: .bottom, spacing: 3.5) {
+                                ForEach(0..<16, id: \.self) { idx in
                                     let wave = engine.playing && !reduceMotion
-                                        ? abs(sin(t * 4.2 + Double(idx) * 0.65))
+                                        ? abs(sin(t * 4.4 + Double(idx) * 0.58))
                                         : 0.22
                                     Capsule()
-                                        .fill(idx > 8 ? lyricHighlightAccent : Color.white.opacity(0.82))
-                                        .frame(width: 3.5, height: CGFloat(6 + wave * Double(spoolSize * 0.60)))
+                                        .fill(idx > 11 ? lyricHighlightAccent : Color.white.opacity(0.84))
+                                        .frame(width: 4, height: CGFloat(7 + wave * Double(spoolSize * 0.68)))
                                 }
                             }
-                            .frame(height: spoolSize * 0.80, alignment: .bottom)
+                            .frame(height: spoolSize * 0.84, alignment: .bottom)
                             cassetteSpoolIcon(size: spoolSize, angle: deg)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
                     Text(embeddedArtist ?? current.artist ?? current.subtitle)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.76))
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 18)
         }
         .frame(maxWidth: maxWidth, maxHeight: deckH)
     }
@@ -1209,30 +1451,30 @@ struct AudioPlayerView: View {
         .rotationEffect(.degrees(angle))
     }
 
-    /// Landscape Template 5: Editorial Magazine Poster (Full-height gallery album art left + serif typography & bilingual lyric right)
-    private func landscapeMagazinePoster(size: CGSize) -> some View {
-        let compact = size.height < 280
-        let posterSide = min(max(size.height * 0.86, 126), 232)
-        return HStack(spacing: compact ? 16 : 22) {
+    /// Landscape Template 5: Fullscreen Editorial Magazine Poster (Gallery album art left + serif display headline & bilingual lyric right)
+    private func landscapeMagazinePoster(size: CGSize, sideInset: CGFloat, topInset: CGFloat, bottomInset: CGFloat) -> some View {
+        let posterSide = min(max(size.height * 0.80, 160), min(size.width * 0.36, 300))
+        return HStack(spacing: 28) {
             PlayerCoverArtView(
                 artwork: displayedArtwork,
                 fallbackSymbol: current.symbol,
                 palette: meshColors,
                 size: posterSide,
-                cornerRadius: 20
+                cornerRadius: 24
             )
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(stageInk.opacity(0.18), lineWidth: 1))
-            .shadow(color: .black.opacity(0.36), radius: 14, y: 6)
+            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(stageInk.opacity(0.20), lineWidth: 1))
+            .shadow(color: .black.opacity(0.40), radius: 18, y: 8)
 
-            VStack(alignment: .leading, spacing: compact ? 5 : 8) {
+            VStack(alignment: .leading, spacing: 10) {
+                Spacer(minLength: 0)
                 Text(embeddedTitle ?? current.title)
-                    .font(.system(size: min(24, max(17, size.height * 0.082)), weight: .bold, design: .serif))
+                    .font(.system(size: min(32, max(20, size.height * 0.088)), weight: .bold, design: .serif))
                     .foregroundStyle(stageInk)
-                    .lineLimit(compact ? 1 : 2)
-                    .minimumScaleFactor(0.82)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.78)
 
                 Text(embeddedArtist ?? current.artist ?? current.subtitle)
-                    .font(.caption.weight(.medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(stageSecondaryInk)
                     .lineLimit(1)
 
@@ -1240,89 +1482,94 @@ struct AudioPlayerView: View {
                     queuePanel
                         .frame(maxHeight: .infinity)
                 } else if let active = activeLyricLineModel {
-                    HStack(alignment: .top, spacing: 10) {
+                    HStack(alignment: .top, spacing: 12) {
                         Capsule()
                             .fill(lyricHighlightAccent)
-                            .frame(width: 3)
-                        VStack(alignment: .leading, spacing: 3) {
+                            .frame(width: 3.5)
+                        VStack(alignment: .leading, spacing: 5) {
                             Text(primaryLyricText(for: active))
-                                .font(compact ? .subheadline.weight(.bold) : .headline.weight(.bold))
+                                .font(.system(size: min(24, max(17, size.height * 0.068)), weight: .bold))
                                 .foregroundStyle(stageInk)
-                                .lineLimit(compact ? 1 : 2)
-                                .minimumScaleFactor(0.82)
+                                .lineLimit(3)
+                                .minimumScaleFactor(0.80)
                             if let trans = translationText(for: active) {
                                 Text(trans)
-                                    .font(.caption.italic())
-                                    .foregroundStyle(stageSecondaryInk)
+                                    .font(.subheadline.italic())
+                                    .foregroundStyle(lyricHighlightAccent)
+                                    .lineLimit(2)
+                            }
+                            if let nxt = nextLyricLineModel {
+                                Text(primaryLyricText(for: nxt))
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(stageSecondaryInk.opacity(0.72))
                                     .lineLimit(1)
                             }
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.vertical, 2)
+                    .padding(.top, 6)
                 }
-
                 Spacer(minLength: 0)
-                timeline
-                landscapeCompactTransportRow
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
+        .padding(.horizontal, sideInset + 14)
+        .padding(.vertical, max(topInset, bottomInset))
     }
 
-    /// Landscape Template 6: Zen Minimal Focus (Ultra-clean centered single lyric + translation + calm ambient line)
-    private func landscapeMinimalFocus(size: CGSize) -> some View {
-        let compact = size.height < 280
-        return Group {
+    /// Landscape Template 6: Fullscreen Zen Minimal Focus (Giant centered single lyric + AI translation + calm ambient footer)
+    private func landscapeMinimalFocus(size: CGSize, sideInset: CGFloat, topInset: CGFloat, bottomInset: CGFloat) -> some View {
+        Group {
             if showQueue {
                 queuePanel
-                    .frame(maxWidth: min(size.width - 24, 560), maxHeight: .infinity)
+                    .frame(maxWidth: min(size.width - sideInset * 2, 600), maxHeight: .infinity)
+                    .padding(.vertical, max(topInset + 44, 56))
             } else {
-                VStack(spacing: compact ? 7 : 12) {
-                    Spacer(minLength: 2)
+                VStack(spacing: 14) {
+                    Spacer(minLength: 4)
                     if let active = activeLyricLineModel {
                         Text(primaryLyricText(for: active))
-                            .font(.system(size: min(30, max(19, size.height * 0.105)), weight: .bold, design: .rounded))
+                            .font(.system(size: min(44, max(24, size.height * 0.132)), weight: .bold, design: .rounded))
                             .foregroundStyle(stageInk)
                             .multilineTextAlignment(.center)
-                            .lineLimit(compact ? 2 : 3)
-                            .minimumScaleFactor(0.75)
-                            .padding(.horizontal, 20)
-                            .shadow(color: .black.opacity(0.28), radius: 10, y: 2)
+                            .lineLimit(3)
+                            .minimumScaleFactor(0.72)
+                            .padding(.horizontal, 28)
+                            .shadow(color: .black.opacity(0.32), radius: 12, y: 3)
 
                         if let trans = translationText(for: active) {
                             Text(trans)
-                                .font((compact ? Font.subheadline : Font.title3).weight(.medium).italic())
+                                .font(.title3.weight(.medium).italic())
                                 .foregroundStyle(lyricHighlightAccent)
                                 .multilineTextAlignment(.center)
-                                .lineLimit(compact ? 1 : 2)
-                                .minimumScaleFactor(0.8)
-                                .padding(.horizontal, 24)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.78)
+                                .padding(.horizontal, 32)
                         }
                     } else {
                         Text(embeddedTitle ?? current.title)
-                            .font(.system(size: min(30, max(19, size.height * 0.105)), weight: .bold, design: .rounded))
+                            .font(.system(size: min(42, max(24, size.height * 0.125)), weight: .bold, design: .rounded))
                             .foregroundStyle(stageInk)
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
-                            .minimumScaleFactor(0.78)
+                            .minimumScaleFactor(0.75)
+                            .padding(.horizontal, 28)
                     }
 
                     Capsule()
-                        .fill(lyricHighlightAccent.opacity(0.65))
-                        .frame(width: 44, height: 3)
+                        .fill(lyricHighlightAccent.opacity(0.70))
+                        .frame(width: 52, height: 3)
 
                     Text("\(embeddedTitle ?? current.title) — \(embeddedArtist ?? current.artist ?? current.subtitle)")
-                        .font(.caption.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(stageSecondaryInk)
                         .lineLimit(1)
-
-                    if landscapeChromeVisible {
-                        landscapeCompactTransportRow
-                    }
-                    Spacer(minLength: 2)
+                        .padding(.horizontal, 24)
+                    Spacer(minLength: 4)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, sideInset)
+                .padding(.vertical, max(topInset, bottomInset))
             }
         }
     }
@@ -2074,6 +2321,19 @@ struct AudioPlayerView: View {
 
                 Spacer(minLength: 4)
 
+                Button {
+                    toggleLandscapeRotation(toLandscape: true)
+                } label: {
+                    Image(systemName: "rectangle.landscape.rotate")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(stageInk)
+                        .frame(width: 40, height: 40)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Xoay ngang toàn màn hình")
+
                 Menu {
                     Section("Âm thanh") {
                         Button {
@@ -2716,11 +2976,11 @@ struct AudioPlayerView: View {
         return VStack(spacing: fullScreen ? 24 : 18) {
             Spacer(minLength: 8)
 
-            // Previous Verse Echo (tap to jump back or exit in full-screen)
+            // Previous Verse Echo (tap to jump back or exit in portrait full-screen)
             Group {
                 if let prev = prevLine {
                     Button {
-                        if fullScreen {
+                        if fullScreen && !currentIsLandscape {
                             closeFullLyrics()
                         } else {
                             HapticTap.light()
@@ -2808,11 +3068,11 @@ struct AudioPlayerView: View {
             }
             .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.44, dampingFraction: 0.82), value: currentActive)
 
-            // Upcoming 2 Lines Preview (tap to jump ahead or exit in full-screen)
+            // Upcoming 2 Lines Preview (tap to jump ahead or exit in portrait full-screen)
             VStack(spacing: 10) {
                 if let next1 = nextLine1 {
                     Button {
-                        if fullScreen {
+                        if fullScreen && !currentIsLandscape {
                             closeFullLyrics()
                         } else {
                             HapticTap.light()
@@ -2832,7 +3092,7 @@ struct AudioPlayerView: View {
                 }
                 if let next2 = nextLine2 {
                     Button {
-                        if fullScreen {
+                        if fullScreen && !currentIsLandscape {
                             closeFullLyrics()
                         } else {
                             HapticTap.light()
@@ -2860,7 +3120,8 @@ struct AudioPlayerView: View {
         centered: Bool,
         fullScreenFlow: Bool,
         viewportHeight: CGFloat = 0,
-        displayStyle: LyricDisplayStyle = .standard
+        displayStyle: LyricDisplayStyle = .standard,
+        onTapBackground: (() -> Void)? = nil
     ) -> some View {
         let currentActive = activeLine
         let effectiveCentered = centered || displayStyle.isCenteredStyle
@@ -2893,7 +3154,7 @@ struct AudioPlayerView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(stageSecondaryInk)
                             if fullScreenFlow {
-                                Text("Chạm màn hình để quay lại trình phát")
+                                Text(onTapBackground != nil ? "Chạm màn hình để hiện hoặc ẩn điều khiển" : "Chạm màn hình để quay lại trình phát")
                                     .font(.caption)
                                     .foregroundStyle(stageSecondaryInk.opacity(0.78))
                                     .multilineTextAlignment(.center)
@@ -2988,7 +3249,14 @@ struct AudioPlayerView: View {
                             .id(line.id)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                if fullScreenFlow {
+                                if let onTapBackground {
+                                    if lyricsAreSynced {
+                                        HapticTap.light()
+                                        seekTrack(to: max(0, line.time - lyricTimeOffset))
+                                    } else {
+                                        onTapBackground()
+                                    }
+                                } else if fullScreenFlow {
                                     closeFullLyrics()
                                 } else if lyricsAreSynced {
                                     HapticTap.light()
@@ -3004,7 +3272,9 @@ struct AudioPlayerView: View {
                 .frame(maxWidth: .infinity, minHeight: fullScreenFlow ? viewportHeight : 0, alignment: .top)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    if fullScreenFlow {
+                    if let onTapBackground {
+                        onTapBackground()
+                    } else if fullScreenFlow {
                         closeFullLyrics()
                     }
                 }
@@ -3608,6 +3878,9 @@ struct AudioPlayerView: View {
             onCommitSeek: { target in
                 seekTrack(to: target)
                 updateNowPlaying()
+                if currentIsLandscape {
+                    scheduleLandscapeAutoHide()
+                }
             }
         )
     }

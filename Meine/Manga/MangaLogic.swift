@@ -287,8 +287,14 @@ actor MangaRingBufferCache {
     private var inFlight: [Int: (token: UUID, task: Task<UIImage?, Never>, cropped: Bool)] = [:]
     private var targetPixelWidth: Int = 1440
 
+    private struct DecodeWaiter {
+        let id: UUID
+        let highPriority: Bool
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
     private var activeDecodes = 0
-    private var decodeWaiters: [CheckedContinuation<Void, Never>] = []
+    private var decodeWaiters: [DecodeWaiter] = []
 
     func configure(archivePath: String?, pageURLs: [String], screenPixelWidth: Int = 1440) async -> Int {
         clearDecodedImages()
@@ -359,7 +365,7 @@ actor MangaRingBufferCache {
                 inFlight.removeValue(forKey: index)
             }
             let token = UUID()
-            let task = makeDecodeTask(for: index, autoCrop: autoCrop)
+            let task = makeDecodeTask(for: index, autoCrop: autoCrop, highPriority: true)
             inFlight[index] = (token, task, autoCrop)
             alreadyCropped = autoCrop
             loaded = await task.value
@@ -404,7 +410,7 @@ actor MangaRingBufferCache {
             for idx in (safe + 1)...high where idx < count {
                 if decoded[idx] == nil && inFlight[idx] == nil {
                     let token = UUID()
-                    let task = makeDecodeTask(for: idx, autoCrop: autoCrop)
+                    let task = makeDecodeTask(for: idx, autoCrop: autoCrop, highPriority: false)
                     inFlight[idx] = (token, task, autoCrop)
                     Task { [weak self] in
                         let img = await task.value
@@ -432,26 +438,50 @@ actor MangaRingBufferCache {
         }
     }
 
-    private func acquireDecodeSlot() async {
+    /// Cancellable LIFO decode slot acquisition prioritizing visible pages ahead of background prefetches.
+    private func acquireDecodeSlot(highPriority: Bool) async -> Bool {
+        if Task.isCancelled { return false }
         if activeDecodes < Self.maxConcurrentDecodes {
             activeDecodes += 1
-            return
+            return true
         }
-        await withCheckedContinuation { cont in
-            decodeWaiters.append(cont)
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(returning: false)
+                    return
+                }
+                decodeWaiters.append(DecodeWaiter(id: waiterID, highPriority: highPriority, continuation: cont))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = decodeWaiters.firstIndex(where: { $0.id == id }) {
+            let removed = decodeWaiters.remove(at: idx)
+            removed.continuation.resume(returning: false)
         }
     }
 
     private func releaseDecodeSlot() {
         if !decodeWaiters.isEmpty {
-            let next = decodeWaiters.removeFirst()
-            next.resume()
+            // Prefer the most recent high-priority visible request (LIFO), else most recent prefetch (LIFO)
+            if let hiIdx = decodeWaiters.lastIndex(where: { $0.highPriority }) {
+                let next = decodeWaiters.remove(at: hiIdx)
+                next.continuation.resume(returning: true)
+            } else {
+                let next = decodeWaiters.removeLast()
+                next.continuation.resume(returning: true)
+            }
         } else {
             activeDecodes = max(0, activeDecodes - 1)
         }
     }
 
-    private func makeDecodeTask(for index: Int, autoCrop: Bool) -> Task<UIImage?, Never> {
+    private func makeDecodeTask(for index: Int, autoCrop: Bool, highPriority: Bool) -> Task<UIImage?, Never> {
         let pdfFileURL = pdfURL
         let pdfCount = pdfPageCount
         let archURL = archiveURL
@@ -459,9 +489,9 @@ actor MangaRingBufferCache {
         let rawURL = pageURLs.indices.contains(index) ? pageURLs[index] : nil
         let maxW = targetPixelWidth
 
-        return Task.detached(priority: .userInitiated) { [weak self] in
+        return Task.detached(priority: highPriority ? .userInitiated : .utility) { [weak self] in
             guard let self else { return nil }
-            await self.acquireDecodeSlot()
+            guard await self.acquireDecodeSlot(highPriority: highPriority) else { return nil }
             defer { Task { await self.releaseDecodeSlot() } }
             guard !Task.isCancelled else { return nil }
 
@@ -470,26 +500,32 @@ actor MangaRingBufferCache {
                 rawImg = MangaPDFRenderer.renderPage(at: pdfFileURL, pageIndex: index, maxPixelWidth: CGFloat(maxW))
             } else if let archURL, let entry {
                 if let data = try? ZIPStreamArchive.readEntry(entry, from: archURL) {
-                    rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW)
+                    rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW, cuuTruyenDRM: nil)
                 }
-            } else if let rawURL, let url = MediaLocator.url(for: rawURL) {
-                if url.isFileURL {
-                    _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 10)
-                    if let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
-                        rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW)
-                    }
-                } else if let diskData = MangaPageDiskCache.read(for: rawURL) {
-                    rawImg = Self.decodeWidthAware(data: diskData, maxPixelWidth: maxW)
-                } else {
-                    var req = URLRequest(url: url)
-                    req.timeoutInterval = 20
-                    CloudHTTPAuthRegistry.shared.apply(to: &req)
-                    if let (data, response) = try? await MeineNetwork.mangaPageSession.data(for: req),
-                       (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
-                       !data.isEmpty,
-                       !Task.isCancelled {
-                        MangaPageDiskCache.write(data, for: rawURL)
-                        rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW)
+            } else if let rawURL {
+                let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
+                if let url = MediaLocator.url(for: cleanURLString) {
+                    if url.isFileURL {
+                        _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 10)
+                        if let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
+                            rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW, cuuTruyenDRM: drmToken)
+                        }
+                    } else if let diskData = MangaPageDiskCache.read(for: cleanURLString) {
+                        rawImg = Self.decodeWidthAware(data: diskData, maxPixelWidth: maxW, cuuTruyenDRM: drmToken)
+                    } else {
+                        var req = URLRequest(url: url)
+                        req.timeoutInterval = 20
+                        CloudHTTPAuthRegistry.shared.apply(to: &req)
+                        if let (data, response) = try? await MeineNetwork.mangaPageSession.data(for: req),
+                           (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
+                           !data.isEmpty,
+                           !Task.isCancelled {
+                            rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW, cuuTruyenDRM: drmToken)
+                            // Defer atomic disk write off the critical visible-page decode path
+                            Task.detached(priority: .utility) {
+                                MangaPageDiskCache.write(data, for: cleanURLString)
+                            }
+                        }
                     }
                 }
             }
@@ -502,13 +538,23 @@ actor MangaRingBufferCache {
         }
     }
 
-    /// Width-aware `CGImageSource` downsampler: cuts RAM by >50% on 4K scans while preserving sharp aspect ratios on tall Webtoon strips.
-    private static func decodeWidthAware(data: Data, maxPixelWidth: Int) -> UIImage? {
+    /// Width-aware `CGImageSource` downsampler with integrated Cứu Truyện `drm_data` unscrambling:
+    /// cuts RAM by >50% on 4K scans while preserving sharp aspect ratios on tall Webtoon strips.
+    private static func decodeWidthAware(data: Data, maxPixelWidth: Int, cuuTruyenDRM: String?) -> UIImage? {
         let cfData = data as CFData
         let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let src = CGImageSourceCreateWithData(cfData, sourceOpts as CFDictionary) else {
             return UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
         }
+
+        // Unscrambled Cứu Truyện DRM pages MUST be reassembled at native strip coordinates first, then downsampled cleanly.
+        if let drm = cuuTruyenDRM, !drm.isEmpty,
+           let fullCG = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: false] as CFDictionary),
+           let unscrambled = CuuTruyenDRMDescrambler.unscramble(image: fullCG, drmDataBase64: drm, maxPixelWidth: maxPixelWidth) {
+            let ui = UIImage(cgImage: unscrambled)
+            return ui.preparingForDisplay() ?? ui
+        }
+
         var targetMaxDim = maxPixelWidth
         if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
            let pw = props[kCGImagePropertyPixelWidth] as? CGFloat,
@@ -516,14 +562,12 @@ actor MangaRingBufferCache {
            pw > 0, ph > 0 {
             let exifOrientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
             if exifOrientation == 1 && pw <= CGFloat(maxPixelWidth) && ph <= 8192 {
-                // Already upright & within display width: decode directly without lossy thumbnailing
                 let fullOpts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: false]
                 if let cg = CGImageSourceCreateImageAtIndex(src, 0, fullOpts as CFDictionary) {
                     let ui = UIImage(cgImage: cg)
                     return ui.preparingForDisplay() ?? ui
                 }
             }
-            // Preserve horizontal sharpness on tall Webtoon strips (cap height to 8192px to prevent GPU texture OOM)
             let scale = min(CGFloat(maxPixelWidth) / pw, 1.0)
             let scaledH = min(ph * scale, 8192)
             targetMaxDim = max(maxPixelWidth, Int(ceil(max(pw * scale, scaledH))))
@@ -539,6 +583,105 @@ actor MangaRingBufferCache {
             return ui.preparingForDisplay() ?? ui
         }
         return UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
+    }
+}
+
+/// Decodes Cứu Truyện `#v4|dy-h|...` XOR-encrypted `drm_data` strip tables and reassembles scrambled manga pages cleanly.
+enum CuuTruyenDRMDescrambler {
+    static let urlFragmentPrefix = "#meine_ct_drm="
+    private static let xorKeyBytes: [UInt8] = Array("3141592653589793".utf8)
+
+    struct Strip: Equatable, Sendable {
+        let destY: Int
+        let height: Int
+    }
+
+    static func attachDRM(_ drmDataBase64: String?, to imageURL: String) -> String {
+        guard let drm = drmDataBase64?.trimmingCharacters(in: .whitespacesAndNewlines), !drm.isEmpty else {
+            return imageURL
+        }
+        let encoded = drm.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? drm
+        return "\(imageURL)\(urlFragmentPrefix)\(encoded)"
+    }
+
+    static func splitURLAndDRM(_ rawURL: String) -> (cleanURL: String, drmDataBase64: String?) {
+        guard let range = rawURL.range(of: urlFragmentPrefix) else {
+            return (rawURL, nil)
+        }
+        let clean = String(rawURL[..<range.lowerBound])
+        let rawFrag = String(rawURL[range.upperBound...])
+        let decoded = rawFrag.removingPercentEncoding ?? rawFrag
+        return (clean, decoded.isEmpty ? nil : decoded)
+    }
+
+    static func decodeStrips(from drmDataBase64: String) -> [Strip] {
+        let cleaned = drmDataBase64
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+        guard let raw = Data(base64Encoded: cleaned), !raw.isEmpty else { return [] }
+        var decrypted = [UInt8](repeating: 0, count: raw.count)
+        let keyCount = xorKeyBytes.count
+        for i in 0..<raw.count {
+            decrypted[i] = raw[i] ^ xorKeyBytes[i % keyCount]
+        }
+        guard let text = String(bytes: decrypted, encoding: .utf8), text.hasPrefix("#v4|") else {
+            return []
+        }
+        let tokens = text.dropFirst(4).split(separator: "|")
+        var strips: [Strip] = []
+        strips.reserveCapacity(tokens.count)
+        for token in tokens {
+            let parts = token.split(separator: "-")
+            guard parts.count == 2,
+                  let dy = Int(parts[0]),
+                  let h = Int(parts[1]),
+                  dy >= 0, h > 0 else { continue }
+            strips.append(Strip(destY: dy, height: h))
+        }
+        return strips
+    }
+
+    static func unscramble(image cgImage: CGImage, drmDataBase64: String, maxPixelWidth: Int = 1600) -> CGImage? {
+        let strips = decodeStrips(from: drmDataBase64)
+        guard !strips.isEmpty else { return nil }
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        let scale = min(Double(max(maxPixelWidth, 720)) / Double(srcW), 1.0)
+        let outW = max(1, Int((Double(srcW) * scale).rounded()))
+        let outH = max(1, min(8192, Int((Double(srcH) * scale).rounded())))
+        let actualScaleX = Double(outW) / Double(srcW)
+        let actualScaleY = Double(outH) / Double(srcH)
+
+        let colorSpace = cgImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+
+        var sy = 0
+        for strip in strips {
+            let clampedH = min(strip.height, srcH - sy)
+            guard clampedH > 0 else { break }
+            let cropRect = CGRect(x: 0, y: sy, width: srcW, height: clampedH)
+            if let slice = cgImage.cropping(to: cropRect) {
+                // CoreGraphics origin is bottom-left, while top-down dy=0 is top of image
+                let destTopY = Double(strip.destY) * actualScaleY
+                let destH = Double(clampedH) * actualScaleY
+                let cgY = Double(outH) - destTopY - destH
+                ctx.draw(slice, in: CGRect(x: 0, y: cgY, width: Double(srcW) * actualScaleX, height: destH))
+            }
+            sy += strip.height
+        }
+        return ctx.makeImage()
     }
 }
 

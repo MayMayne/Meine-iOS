@@ -109,6 +109,10 @@ struct CinemaPlayerView: View {
     @State private var hideWork: Task<Void, Never>?
     @State private var bootTask: Task<Void, Never>?
     @State private var bootGeneration = 0
+    @State private var cachedNextEpisode: CatalogItem? = nil
+    @State private var cachedNextEpisodeSourceItemID: String? = nil
+    @State private var cachedResolvedPlayURL: URL? = nil
+    @State private var cachedResolvedPlayURLItemID: String? = nil
     @State private var showPlayTip = false
     @State private var suppressPlayTap = false
 
@@ -324,7 +328,7 @@ struct CinemaPlayerView: View {
     private func captionOverlay(insets: EdgeInsets) -> some View {
         VStack {
             Spacer()
-            if let cue = activeCues.last(where: { seconds >= $0.start && seconds <= $0.end }) {
+            if let cue = currentCue(at: seconds) {
                 let rendered = subtitleTranslator.displayLines(for: cue, mode: subtitleDisplayMode)
                 VStack(spacing: 4) {
                     Text(rendered.primary)
@@ -2604,6 +2608,9 @@ struct CinemaPlayerView: View {
     // MARK: - Playback Lifecycle & Failover
 
     private var playURL: URL? {
+        if cachedResolvedPlayURLItemID == activeItem.id, let cachedResolvedPlayURL {
+            return cachedResolvedPlayURL
+        }
         if let offline = app.downloads.localMediaURL(sourceID: sourceID, itemID: activeItem.id) {
             return offline
         }
@@ -2612,6 +2619,34 @@ struct CinemaPlayerView: View {
 
     private var activeCues: [SubtitleCue] {
         importedCues.isEmpty ? cues : importedCues
+    }
+
+    /// O(log N) binary search over chronologically sorted subtitle cues — zero O(N) scanning at 4Hz.
+    private func currentCue(at time: Double) -> SubtitleCue? {
+        let list = activeCues
+        guard !list.isEmpty else { return nil }
+        var lo = 0
+        var hi = list.count - 1
+        var candidate = -1
+        while lo <= hi {
+            let mid = (lo + hi) >> 1
+            if list[mid].start <= time {
+                candidate = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        guard candidate >= 0 else { return nil }
+        // Check candidate and a small window backwards for overlapping cues
+        let floorIdx = max(0, candidate - 4)
+        for idx in stride(from: candidate, through: floorIdx, by: -1) {
+            let c = list[idx]
+            if time >= c.start && time <= c.end {
+                return c
+            }
+        }
+        return nil
     }
 
     private var seriesSkipKey: String {
@@ -2628,9 +2663,20 @@ struct CinemaPlayerView: View {
     }
 
     private var nextEpisode: CatalogItem? {
+        if cachedNextEpisodeSourceItemID == activeItem.id {
+            return cachedNextEpisode
+        }
         guard let series = activeItem.seriesID, !series.isEmpty else { return nil }
         let rows = app.itemsForSeries(series, sourceID: sourceID)
         guard let idx = rows.firstIndex(where: { $0.id == activeItem.id }) else { return nil }
+        let next = idx + 1
+        return rows.indices.contains(next) ? rows[next] : nil
+    }
+
+    private func computeNextEpisode(for target: CatalogItem) -> CatalogItem? {
+        guard let series = target.seriesID, !series.isEmpty else { return nil }
+        let rows = app.itemsForSeries(series, sourceID: sourceID)
+        guard let idx = rows.firstIndex(where: { $0.id == target.id }) else { return nil }
         let next = idx + 1
         return rows.indices.contains(next) ? rows[next] : nil
     }
@@ -2735,6 +2781,12 @@ struct CinemaPlayerView: View {
         bootTask?.cancel()
         bootGeneration &+= 1
         let gen = bootGeneration
+
+        cachedNextEpisodeSourceItemID = target.id
+        cachedNextEpisode = computeNextEpisode(for: target)
+        cachedResolvedPlayURLItemID = target.id
+        cachedResolvedPlayURL = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id)
+            ?? MediaLocator.url(for: target.streamURL ?? "")
 
         cues = SubtitleParser.parse(target.subtitles ?? "")
         importedCues = []
@@ -3000,7 +3052,7 @@ struct CinemaPlayerView: View {
                host.isPlaying,
                !isPerformingSmoothSkip,
                scrubLabel == nil {
-                let subtitleActive = activeCues.contains(where: { seconds >= $0.start && seconds <= $0.end })
+                let subtitleActive = currentCue(at: seconds) != nil
                 let frameBox = host.ocrBox
                 burnInAdDetector.maybeProbe(
                     currentSeconds: seconds,
@@ -3218,9 +3270,20 @@ final class CinemaOCRGeneratorBox: @unchecked Sendable {
 }
 
 /// Thread-safe parameter box shared between SwiftUI sliders and the CoreVideo/CoreImage render thread.
+/// Reuses cached `CIFilter` instances and a single Metal `CIContext` so 60fps real-time grading stays zero-alloc.
 final class CinemaColorGradeBox: @unchecked Sendable {
+    nonisolated(unsafe) static let sharedMetalContext = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false
+    ])
+
     private let lock = NSLock()
     private var preset: CinemaColorPreset = CinemaColorPreset.builtInPresets[0]
+    private var colorControlsFilter: CIFilter?
+    private var tempTintFilter: CIFilter?
+    private var hueFilter: CIFilter?
+    private var softLightFilter: CIFilter?
+    private var vignetteFilter: CIFilter?
 
     func set(_ value: CinemaColorPreset) {
         lock.lock()
@@ -3237,12 +3300,15 @@ final class CinemaColorGradeBox: @unchecked Sendable {
 
     /// Applies real-time GPU CoreImage color grading filters to a video frame.
     func apply(to sourceImage: CIImage) -> CIImage {
-        let p = current()
+        lock.lock()
+        defer { lock.unlock() }
+        let p = preset
         if p.isNeutral { return sourceImage }
         var output = sourceImage
 
         if abs(p.brightness) > 0.005 || abs(p.contrast - 1.0) > 0.005 || abs(p.saturation - 1.0) > 0.005 {
-            if let f = CIFilter(name: "CIColorControls") {
+            if colorControlsFilter == nil { colorControlsFilter = CIFilter(name: "CIColorControls") }
+            if let f = colorControlsFilter {
                 f.setValue(output, forKey: kCIInputImageKey)
                 f.setValue(p.brightness, forKey: kCIInputBrightnessKey)
                 f.setValue(p.contrast, forKey: kCIInputContrastKey)
@@ -3252,7 +3318,8 @@ final class CinemaColorGradeBox: @unchecked Sendable {
         }
 
         if abs(p.warmth) > 0.01 {
-            if let f = CIFilter(name: "CITemperatureAndTint") {
+            if tempTintFilter == nil { tempTintFilter = CIFilter(name: "CITemperatureAndTint") }
+            if let f = tempTintFilter {
                 f.setValue(output, forKey: kCIInputImageKey)
                 let targetTemp = 6500.0 + p.warmth * 2600.0
                 f.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
@@ -3262,7 +3329,8 @@ final class CinemaColorGradeBox: @unchecked Sendable {
         }
 
         if abs(p.hueShift) > 0.2 {
-            if let f = CIFilter(name: "CIHueAdjust") {
+            if hueFilter == nil { hueFilter = CIFilter(name: "CIHueAdjust") }
+            if let f = hueFilter {
                 f.setValue(output, forKey: kCIInputImageKey)
                 f.setValue(p.hueShift * .pi / 180.0, forKey: kCIInputAngleKey)
                 if let res = f.outputImage { output = res }
@@ -3273,7 +3341,8 @@ final class CinemaColorGradeBox: @unchecked Sendable {
             let rgb = HexColor.parse(hex)
             let ciColor = CIColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: p.tintStrength)
             let tintImg = CIImage(color: ciColor).cropped(to: output.extent)
-            if let blend = CIFilter(name: "CISoftLightBlendMode") {
+            if softLightFilter == nil { softLightFilter = CIFilter(name: "CISoftLightBlendMode") }
+            if let blend = softLightFilter {
                 blend.setValue(tintImg, forKey: kCIInputImageKey)
                 blend.setValue(output, forKey: kCIInputBackgroundImageKey)
                 if let res = blend.outputImage { output = res.cropped(to: sourceImage.extent) }
@@ -3281,7 +3350,8 @@ final class CinemaColorGradeBox: @unchecked Sendable {
         }
 
         if p.vignette > 0.01 {
-            if let f = CIFilter(name: "CIVignette") {
+            if vignetteFilter == nil { vignetteFilter = CIFilter(name: "CIVignette") }
+            if let f = vignetteFilter {
                 f.setValue(output, forKey: kCIInputImageKey)
                 f.setValue(p.vignette * 2.4, forKey: kCIInputIntensityKey)
                 f.setValue(1.4, forKey: kCIInputRadiusKey)
@@ -3393,7 +3463,7 @@ final class CinemaPlaybackHost {
             let comp = try await AVVideoComposition.videoComposition(with: currentItem.asset) { request in
                 let src = request.sourceImage
                 let graded = box.apply(to: src).cropped(to: src.extent)
-                request.finish(with: graded, context: nil)
+                request.finish(with: graded, context: CinemaColorGradeBox.sharedMetalContext)
             }
             guard player.currentItem === currentItem, !colorGradeBox.current().isNeutral else { return }
             currentItem.videoComposition = comp
@@ -3596,7 +3666,9 @@ final class CinemaPlaybackHost {
 
     func bind(layer: AVPlayerLayer) {
         boundLayer = layer
-        layer.player = player
+        if layer.player !== player {
+            layer.player = player
+        }
         ensurePiP()
     }
 
@@ -3624,10 +3696,14 @@ struct CinemaVideoSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ view: CinemaPlayerCanvas, context: Context) {
-        host.bind(layer: view.playerLayer)
-        view.aspectMode = aspectMode
-        view.videoSize = videoSize
-        view.setNeedsLayout()
+        if view.playerLayer.player !== host.player {
+            host.bind(layer: view.playerLayer)
+        }
+        if view.aspectMode != aspectMode || view.videoSize != videoSize {
+            view.aspectMode = aspectMode
+            view.videoSize = videoSize
+            view.setNeedsLayout()
+        }
     }
 }
 
@@ -3685,14 +3761,17 @@ struct CinemaVLCSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        host.vlcPlayer.drawable = uiView
+        if (host.vlcPlayer.drawable as? UIView) !== uiView {
+            host.vlcPlayer.drawable = uiView
+        }
+        let targetFit: VLCVideoFitMode
         switch aspectMode {
-        case .fit:
-            host.vlcPlayer.videoFitMode = .smaller
-        case .smartCrop:
-            host.vlcPlayer.videoFitMode = .width
-        case .fill:
-            host.vlcPlayer.videoFitMode = .larger
+        case .fit: targetFit = .smaller
+        case .smartCrop: targetFit = .width
+        case .fill: targetFit = .larger
+        }
+        if host.vlcPlayer.videoFitMode != targetFit {
+            host.vlcPlayer.videoFitMode = targetFit
         }
     }
 }

@@ -690,11 +690,39 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
 
 // MARK: - 120Hz Scroll Motion Gate (Observed ONLY by MetallicCanvasBackground to pause GPU shaders during scroll flings)
 
+private final class ScrollFlagBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func set(_ value: Bool) {
+        lock.lock()
+        flag = value
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        let v = flag
+        lock.unlock()
+        return v
+    }
+}
+
 @MainActor
 @Observable
 final class ScrollMotionGate {
     static let shared = ScrollMotionGate()
-    var isScrolling: Bool = false
+    private nonisolated static let atomicFlag = ScrollFlagBox()
+
+    nonisolated static var isCurrentlyScrolling: Bool {
+        atomicFlag.get()
+    }
+
+    var isScrolling: Bool = false {
+        didSet {
+            Self.atomicFlag.set(isScrolling)
+        }
+    }
 }
 
 // MARK: - Theme Store
@@ -2958,12 +2986,16 @@ private struct MeineSurfaceModifier: ViewModifier {
                         )
                     } else if tpl == .retroCRT && !hasCustomTint {
                         shape.fill(baseTint.opacity(fillAlpha))
-                        TactileScanlineOverlay(color: Color(hex: "#FFB000").opacity(dark ? 0.075 : 0.045), spacing: 3.0)
-                            .clipShape(shape)
+                        if !isScrollFast {
+                            TactileScanlineOverlay(color: Color(hex: "#FFB000").opacity(dark ? 0.075 : 0.045), spacing: 3.0)
+                                .clipShape(shape)
+                        }
                     } else if tpl == .cyberpunk && !hasCustomTint {
                         shape.fill(baseTint.opacity(fillAlpha))
-                        TactileScanlineOverlay(color: Color(hex: "#00F0FF").opacity(dark ? 0.055 : 0.03), spacing: 4.0)
-                            .clipShape(shape)
+                        if !isScrollFast {
+                            TactileScanlineOverlay(color: Color(hex: "#00F0FF").opacity(dark ? 0.055 : 0.03), spacing: 4.0)
+                                .clipShape(shape)
+                        }
                     } else if fillAlpha > 0.005 {
                         shape.fill(baseTint.opacity(fillAlpha))
                         if tpl == .liquidGlass && !hasCustomTint {
@@ -2989,7 +3021,7 @@ private struct MeineSurfaceModifier: ViewModifier {
                         ),
                         lineWidth: 1.05
                     )
-                    if role == .card || role == .scrollCard || role == .floatingChrome {
+                    if !isScrollFast && (role == .card || role == .floatingChrome) {
                         CyberCornerBrackets(
                             color: Color(hex: "#00F0FF").opacity(dark ? 0.88 : 0.65),
                             cut: effectiveCut,
@@ -3402,20 +3434,34 @@ private actor CoverImageCoordinator {
     private struct InFlightEntry {
         var task: Task<UIImage?, Never>
         var callers: Set<UUID>
+        var isPrefetch: Bool
     }
 
     private var inFlight: [String: InFlightEntry] = [:]
-    private var activeSlots: Int = 0
-    private let maxConcurrent: Int = 8
-    private var waiters: [(id: UUID, cont: CheckedContinuation<Bool, Never>)] = []
+    private var visibleActiveSlots: Int = 0
+    private let maxVisibleConcurrent: Int = 6
+    private var visibleWaiters: [(id: UUID, cont: CheckedContinuation<Bool, Never>)] = []
+
+    private var prefetchActiveSlots: Int = 0
+    private let maxPrefetchConcurrent: Int = 2
+    private var prefetchWaiters: [(id: UUID, cont: CheckedContinuation<Bool, Never>)] = []
+
     private var cancelledWaiters: Set<UUID> = []
 
-    private func acquireSlot() async -> Bool {
+    private func acquireSlot(isPrefetch: Bool) async -> Bool {
         if Task.isCancelled { return false }
-        if activeSlots < maxConcurrent {
-            activeSlots += 1
+        if isPrefetch {
+            // Pause speculative prefetch while user is actively flinging a scroll view
+            if ScrollMotionGate.isCurrentlyScrolling { return false }
+            if prefetchActiveSlots < maxPrefetchConcurrent {
+                prefetchActiveSlots += 1
+                return true
+            }
+        } else if visibleActiveSlots < maxVisibleConcurrent {
+            visibleActiveSlots += 1
             return true
         }
+
         let waiterID = UUID()
         let acquired = await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
@@ -3423,12 +3469,25 @@ private actor CoverImageCoordinator {
                     cont.resume(returning: false)
                     return
                 }
-                if self.activeSlots < self.maxConcurrent {
-                    self.activeSlots += 1
-                    cont.resume(returning: true)
-                    return
+                if isPrefetch {
+                    if ScrollMotionGate.isCurrentlyScrolling {
+                        cont.resume(returning: false)
+                        return
+                    }
+                    if self.prefetchActiveSlots < self.maxPrefetchConcurrent {
+                        self.prefetchActiveSlots += 1
+                        cont.resume(returning: true)
+                        return
+                    }
+                    self.prefetchWaiters.append((waiterID, cont))
+                } else {
+                    if self.visibleActiveSlots < self.maxVisibleConcurrent {
+                        self.visibleActiveSlots += 1
+                        cont.resume(returning: true)
+                        return
+                    }
+                    self.visibleWaiters.append((waiterID, cont))
                 }
-                self.waiters.append((waiterID, cont))
             }
         } onCancel: {
             Task { await self.cancelWaiter(id: waiterID) }
@@ -3438,39 +3497,57 @@ private actor CoverImageCoordinator {
     }
 
     private func cancelWaiter(id: UUID) {
-        if let idx = waiters.firstIndex(where: { $0.id == id }) {
-            let entry = waiters.remove(at: idx)
+        if let idx = visibleWaiters.firstIndex(where: { $0.id == id }) {
+            let entry = visibleWaiters.remove(at: idx)
+            entry.cont.resume(returning: false)
+        } else if let idx = prefetchWaiters.firstIndex(where: { $0.id == id }) {
+            let entry = prefetchWaiters.remove(at: idx)
             entry.cont.resume(returning: false)
         } else {
             cancelledWaiters.insert(id)
         }
     }
 
-    private func releaseSlot() {
-        while let next = waiters.popLast() {
-            next.cont.resume(returning: true)
-            return
+    private func releaseSlot(isPrefetch: Bool) {
+        if isPrefetch {
+            while let next = prefetchWaiters.popLast() {
+                if ScrollMotionGate.isCurrentlyScrolling {
+                    next.cont.resume(returning: false)
+                    continue
+                }
+                next.cont.resume(returning: true)
+                return
+            }
+            prefetchActiveSlots = max(0, prefetchActiveSlots - 1)
+        } else {
+            while let next = visibleWaiters.popLast() {
+                next.cont.resume(returning: true)
+                return
+            }
+            visibleActiveSlots = max(0, visibleActiveSlots - 1)
         }
-        activeSlots = max(0, activeSlots - 1)
     }
 
-    private func retainTask(memKey: String, callerID: UUID, url: URL, bucket: Int) -> Task<UIImage?, Never> {
+    private func retainTask(memKey: String, callerID: UUID, url: URL, bucket: Int, isPrefetch: Bool) -> Task<UIImage?, Never> {
         if var existing = inFlight[memKey] {
             existing.callers.insert(callerID)
+            if !isPrefetch { existing.isPrefetch = false }
             inFlight[memKey] = existing
             return existing.task
         }
-        let task = Task<UIImage?, Never> { [weak self] in
+        let taskPriority: TaskPriority = isPrefetch ? .utility : .userInitiated
+        let task = Task<UIImage?, Never>(priority: taskPriority) { [weak self] in
             guard let self else { return nil }
-            let acquired = await self.acquireSlot()
+            let acquired = await self.acquireSlot(isPrefetch: isPrefetch)
             guard acquired else { return nil }
-            defer { Task { await self.releaseSlot() } }
+            defer { Task { await self.releaseSlot(isPrefetch: isPrefetch) } }
             guard !Task.isCancelled else { return nil }
+            if isPrefetch && ScrollMotionGate.isCurrentlyScrolling { return nil }
 
             if url.isFileURL {
                 let ready = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 8)
                 guard ready, !Task.isCancelled else { return nil }
-                let loaded: UIImage? = await Task.detached(priority: .userInitiated) {
+                let loaded: UIImage? = await Task.detached(priority: taskPriority) {
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                     guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
@@ -3482,7 +3559,7 @@ private actor CoverImageCoordinator {
 
             let urlString = url.absoluteString
             // Fast concurrent, actor-free pre-downsampled thumbnail disk hit (already downsampled to `bucket` px)
-            let diskHit: UIImage? = await Task.detached(priority: .userInitiated) {
+            let diskHit: UIImage? = await Task.detached(priority: taskPriority) {
                 guard let thumbData = ThumbnailDiskCache.read(urlString: urlString, bucket: bucket) else { return nil }
                 if let fast = UIImage(data: thumbData) {
                     return fast.preparingForDisplay() ?? fast
@@ -3495,6 +3572,7 @@ private actor CoverImageCoordinator {
             }
 
             guard !Task.isCancelled else { return nil }
+            if isPrefetch && ScrollMotionGate.isCurrentlyScrolling { return nil }
             var req = URLRequest(url: url, timeoutInterval: 20)
             req.cachePolicy = .returnCacheDataElseLoad
             CloudHTTPAuthRegistry.shared.apply(to: &req)
@@ -3506,7 +3584,7 @@ private actor CoverImageCoordinator {
                 return nil
             }
 
-            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+            let decoded: UIImage? = await Task.detached(priority: taskPriority) {
                 CoverImagePipeline.downsample(data: data, maxPixelSize: bucket)
             }.value
             if let decoded {
@@ -3519,7 +3597,7 @@ private actor CoverImageCoordinator {
             }
             return decoded
         }
-        inFlight[memKey] = InFlightEntry(task: task, callers: [callerID])
+        inFlight[memKey] = InFlightEntry(task: task, callers: [callerID], isPrefetch: isPrefetch)
         return task
     }
 
@@ -3535,9 +3613,9 @@ private actor CoverImageCoordinator {
         }
     }
 
-    func fetch(memKey: String, url: URL, bucket: Int) async -> UIImage? {
+    func fetch(memKey: String, url: URL, bucket: Int, isPrefetch: Bool = false) async -> UIImage? {
         let callerID = UUID()
-        let task = retainTask(memKey: memKey, callerID: callerID, url: url, bucket: bucket)
+        let task = retainTask(memKey: memKey, callerID: callerID, url: url, bucket: bucket, isPrefetch: isPrefetch)
         let result = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
@@ -3572,6 +3650,8 @@ enum CoverImagePipeline {
         return cache
     }()
 
+    private static let fallbackBuckets: [Int] = [360, 512, 240, 720, 180]
+
     static func clearMemory() {
         memoryCache.removeAllObjects()
     }
@@ -3583,6 +3663,17 @@ enum CoverImagePipeline {
 
     static func memoryImage(for key: String) -> UIImage? {
         memoryCache.object(forKey: key as NSString)
+    }
+
+    /// Returns an already-resident cover image from another resolution bucket so pushing a detail hero
+    /// renders crisp artwork on frame 0 with zero flash while the full-resolution bucket decodes.
+    static func residentFallbackImage(urlString: String, excludingBucket: Int) -> UIImage? {
+        for bucket in fallbackBuckets where bucket != excludingBucket {
+            if let hit = memoryCache.object(forKey: "\(bucket):\(urlString)" as NSString) {
+                return hit
+            }
+        }
+        return nil
     }
 
     static func storeMemory(_ image: UIImage, for key: String) {
@@ -3609,36 +3700,35 @@ enum CoverImagePipeline {
         return fallback.preparingForDisplay() ?? fallback
     }
 
-    static func load(urlString: String, maxPixelSize: Int = 512) async -> UIImage? {
+    static func load(urlString: String, maxPixelSize: Int = 512, isPrefetch: Bool = false) async -> UIImage? {
         let (memKey, bucket) = cacheKey(urlString: urlString, maxPixelSize: maxPixelSize)
         if let cached = memoryImage(for: memKey) {
             return cached
         }
         guard let url = MediaLocator.url(for: urlString) else { return nil }
-        return await CoverImageCoordinator.shared.fetch(memKey: memKey, url: url, bucket: bucket)
+        return await CoverImageCoordinator.shared.fetch(memKey: memKey, url: url, bucket: bucket, isPrefetch: isPrefetch)
     }
 
-    /// Warms up upcoming cover artwork into memory and `ThumbnailDiskCache` without stalling visible rows.
+    /// Warms up upcoming cover artwork into memory and `ThumbnailDiskCache` using the dedicated 2-slot prefetch pool
+    /// (automatically paused during scroll flings so visible cells stay locked at 120Hz).
     static func prefetch(urls: [String], maxPixelSize: Int = 360) {
+        guard !ScrollMotionGate.isCurrentlyScrolling else { return }
         var seen = Set<String>()
         var targets: [String] = []
-        targets.reserveCapacity(min(urls.count, 16))
+        targets.reserveCapacity(min(urls.count, 10))
         for raw in urls where !raw.isEmpty {
             let (memKey, _) = cacheKey(urlString: raw, maxPixelSize: maxPixelSize)
             if memoryImage(for: memKey) == nil, seen.insert(memKey).inserted {
                 targets.append(raw)
-                if targets.count >= 16 { break }
+                if targets.count >= 10 { break }
             }
         }
         guard !targets.isEmpty else { return }
         let snapshot = targets
         Task.detached(priority: .utility) {
-            await withTaskGroup(of: Void.self) { group in
-                for raw in snapshot {
-                    group.addTask {
-                        _ = await CoverImagePipeline.load(urlString: raw, maxPixelSize: maxPixelSize)
-                    }
-                }
+            for raw in snapshot {
+                if ScrollMotionGate.isCurrentlyScrolling { break }
+                _ = await CoverImagePipeline.load(urlString: raw, maxPixelSize: maxPixelSize, isPrefetch: true)
             }
         }
     }
@@ -3652,11 +3742,17 @@ struct CachedCoverImage: View {
     @State private var loadedKey: String?
 
     var body: some View {
-        let memKey: String? = urlString.flatMap { raw in
-            raw.isEmpty ? nil : CoverImagePipeline.cacheKey(urlString: raw, maxPixelSize: maxPixelSize).key
+        let keyPair: (key: String, bucket: Int)? = urlString.flatMap { raw in
+            raw.isEmpty ? nil : CoverImagePipeline.cacheKey(urlString: raw, maxPixelSize: maxPixelSize)
         }
+        let memKey = keyPair?.key
         let memoryHit: UIImage? = memKey.flatMap { CoverImagePipeline.memoryImage(for: $0) }
-        let resolvedImage: UIImage? = memoryHit ?? (loadedKey == memKey ? image : nil)
+        let residentPlaceholder: UIImage? = {
+            if memoryHit != nil || loadedKey == memKey { return nil }
+            guard let raw = urlString, !raw.isEmpty, let bucket = keyPair?.bucket else { return nil }
+            return CoverImagePipeline.residentFallbackImage(urlString: raw, excludingBucket: bucket)
+        }()
+        let resolvedImage: UIImage? = memoryHit ?? (loadedKey == memKey ? image : residentPlaceholder)
 
         Group {
             if let resolvedImage {
@@ -3811,6 +3907,7 @@ enum BiometricAuth {
     }()
 
     static var symbolName: String { cachedCapability.symbol }
+    static var biometryName: String { cachedCapability.symbol == "faceid" ? "Face ID" : "Touch ID" }
     static var isAvailable: Bool { cachedCapability.available }
 
     static func authenticate(reason: String) async -> Bool {

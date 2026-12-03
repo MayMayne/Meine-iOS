@@ -231,5 +231,25 @@
 			</dict>
 		</dict>
 	</array>
+	<key>UIAppFonts</key>
+	<array>
+		<string>ComicCute_Bouncy.ttf</string>
+		<string>ComicCute_Redpaws.ttf</string>
+		<string>ComicDialogue_ArtistsAlley.ttf</string>
+		<string>ComicDialogue_MikeKunkel.ttf</string>
+		<string>ComicDialogue_PulpFiction.ttf</string>
+		<string>ComicHorror_EvilDoings.ttf</string>
+		<string>ComicHorror_TwistedSystem.ttf</string>
+		<string>ComicNarration_Amsterdam.ttf</string>
+		<string>ComicNarration_Fleche.ttf</string>
+		<string>ComicSFX_BlamBlam.ttf</string>
+		<string>ComicSFX_KillCrazy.ttf</string>
+		<string>ComicShout_Bangers.ttf</string>
+		<string>ComicShout_CartoonShout.ttf</string>
+		<string>ComicSystem_DisposableDroid.ttf</string>
+		<string>ComicSystem_PressStart2P.ttf</string>
+		<string>ComicThought_CasinoHand.ttf</string>
+		<string>ComicThought_NeetsHand.ttf</string>
+	</array>
 </dict>
 </plist>

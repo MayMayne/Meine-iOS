@@ -1,0 +1,233 @@
+{
+  "id": "meine.starter.5cat",
+  "name": "Meine 5-in-1 Starter (Phim · Truyện · Nhạc)",
+  "version": "5.5",
+  "updateURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/meine-starter-5cat.json",
+  "passwordProtected": false,
+  "design": {
+    "eyebrow": "MEINE VERIFIED 5-IN-1",
+    "tagline": "Phim · Phim ngắn · Truyện tranh · Truyện chữ · Nhạc — 100% HTTP 200",
+    "iconSymbol": "sparkles",
+    "accentHex": "#6366F1",
+    "fontStyle": "cleanSans",
+    "cardStyle": "glass",
+    "defaultLayout": "auto",
+    "cornerRadius": 20
+  },
+  "upstreams": [
+    {
+      "id": "starter-kkphim",
+      "kind": "rest",
+      "config": {
+        "listURL": "https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=1",
+        "popularURL": "https://phimapi.com/v1/api/danh-sach/phim-bo?page={page}&limit=24",
+        "latestURL": "https://phimapi.com/danh-sach/phim-moi-cap-nhat?page={page}",
+        "searchURL": "https://phimapi.com/v1/api/tim-kiem?keyword={query}&page={page}&limit=24",
+        "detailURL": "https://phimapi.com/phim/{slug}",
+        "itemsPath": "items|data.items",
+        "defaultKind": "cinema",
+        "coverBaseURL": "https://phimimg.com/",
+        "mapping": {
+          "id": "_id|slug",
+          "slug": "slug",
+          "title": "name",
+          "subtitle": "origin_name|year",
+          "coverURL": "poster_url|thumb_url",
+          "backdropURL": "thumb_url|poster_url",
+          "year": "year",
+          "badge": "quality|episode_current",
+          "status": "episode_current"
+        }
+      }
+    },
+    {
+      "id": "starter-audius",
+      "kind": "rest",
+      "config": {
+        "listURL": "https://discoveryprovider.audius.co/v1/tracks/trending?app_name=Meine&limit=20",
+        "popularURL": "https://discoveryprovider.audius.co/v1/tracks/trending?app_name=Meine&limit=24",
+        "searchURL": "https://discoveryprovider.audius.co/v1/tracks/search?query={query}&app_name=Meine&limit=24",
+        "itemsPath": "data",
+        "defaultKind": "music",
+        "streamBaseURL": "https://discoveryprovider.audius.co/v1/tracks/{id}/stream?app_name=Meine",
+        "mapping": {
+          "id": "id",
+          "title": "title",
+          "subtitle": "user.name",
+          "artist": "user.name",
+          "coverURL": "artwork.480x480|artwork.150x150",
+          "duration": "duration",
+          "genres": "genre",
+          "badge": "genre"
+        }
+      }
+    }
+  ],
+  "mirrors": [],
+  "catalog": [
+    {
+      "id": "s5-film-bbb",
+      "title": "Big Buck Bunny",
+      "subtitle": "Hoạt hình 3D · 1080p HLS",
+      "kind": "cinema",
+      "symbol": "film",
+      "streamURL": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+      "coverURL": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c5/Big_buck_bunny_poster_big.jpg/500px-Big_buck_bunny_poster_big.jpg",
+      "backdropURL": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c5/Big_buck_bunny_poster_big.jpg/800px-Big_buck_bunny_poster_big.jpg",
+      "synopsis": "Chú thỏ khổng lồ Big Buck Bunny tận hưởng buổi sáng yên bình trong khu rừng cho tới khi ba gã gặm nhấm tinh nghịch trêu chọc những cánh bướm của cậu.",
+      "year": "2008",
+      "status": "Bản đầy đủ",
+      "director": "Sacha Goedegebure",
+      "genres": ["Hoạt hình", "Hài hước"],
+      "rating": 8.6,
+      "badge": "1080p",
+      "tags": ["Phim", "Hoạt hình"],
+      "mirrors": ["https://media.w3.org/2010/05/bunny/movie.mp4"],
+      "duration": 596
+    },
+    {
+      "id": "s5-film-tos",
+      "title": "Tears of Steel",
+      "subtitle": "Khoa học viễn tưởng · HD HLS",
+      "kind": "cinema",
+      "symbol": "film",
+      "streamURL": "https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8",
+      "coverURL": "https://upload.wikimedia.org/wikipedia/commons/thumb/7/70/Tos-poster.png/500px-Tos-poster.png",
+      "backdropURL": "https://upload.wikimedia.org/wikipedia/commons/thumb/7/70/Tos-poster.png/800px-Tos-poster.png",
+      "synopsis": "Giữa thành phố Amsterdam tương lai bị các cỗ máy bao vây, nhóm chiến binh cố gắng tái hiện khoảnh khắc định mệnh trong quá khứ.",
+      "year": "2012",
+      "status": "Bản đầy đủ",
+      "director": "Ian Hubert",
+      "genres": ["Khoa học viễn tưởng", "Hành động"],
+      "rating": 8.4,
+      "badge": "HD",
+      "tags": ["Phim", "Sci-Fi"],
+      "mirrors": ["https://test-streams.mux.dev/tos_ismc/main.m3u8"],
+      "duration": 734
+    },
+    {
+      "id": "s5-short-sintel",
+      "title": "Sintel",
+      "subtitle": "Phim ngắn Giả tưởng · 720p MP4",
+      "kind": "shortFilm",
+      "symbol": "film.stack",
+      "streamURL": "https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4",
+      "coverURL": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/8f/Sintel_poster.jpg/500px-Sintel_poster.jpg",
+      "synopsis": "Sintel vượt qua vùng đất tuyết phủ để tìm lại chú rồng nhỏ Scales mà cô từng cứu sống.",
+      "year": "2010",
+      "status": "Phim ngắn",
+      "genres": ["Giả tưởng", "Phiêu lưu"],
+      "rating": 9.1,
+      "badge": "720p",
+      "tags": ["Phim ngắn"],
+      "mirrors": ["https://media.w3.org/2010/05/sintel/trailer.mp4"],
+      "duration": 52
+    },
+    {
+      "id": "s5-short-rain",
+      "title": "Đêm Phố Mưa",
+      "subtitle": "Phim ngắn Điện ảnh · HD",
+      "kind": "shortFilm",
+      "symbol": "film.stack",
+      "streamURL": "https://assets.mixkit.co/videos/40808/40808-720.mp4",
+      "coverURL": "https://assets.mixkit.co/videos/40808/40808-thumb-720-0.jpg",
+      "year": "2024",
+      "status": "Phim ngắn",
+      "genres": ["Điện ảnh", "Đời thường"],
+      "rating": 8.8,
+      "badge": "HD",
+      "tags": ["Phim ngắn"],
+      "duration": 20
+    },
+    {
+      "id": "s5-manga-pc1",
+      "title": "Pepper & Carrot · Tập 1",
+      "subtitle": "Thuốc Bay (Tiếng Việt)",
+      "kind": "manga",
+      "symbol": "book.pages",
+      "coverURL": "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P00.jpg",
+      "author": "David Revoy",
+      "genres": ["Phiêu lưu", "Phép thuật", "Hài hước"],
+      "rating": 9.3,
+      "badge": "5 trang",
+      "tags": ["Truyện tranh"],
+      "pageURLs": [
+        "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P00.jpg",
+        "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P01.jpg",
+        "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P02.jpg",
+        "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P03.jpg",
+        "https://www.peppercarrot.com/0_sources/ep01_Potion-of-Flight/low-res/vi_Pepper-and-Carrot_by-David-Revoy_E01P04.jpg"
+      ],
+      "seriesID": "s5-pepper-carrot",
+      "seriesTitle": "Pepper & Carrot",
+      "episode": 1,
+      "episodeTotal": 1
+    },
+    {
+      "id": "s5-manga-pc6-en",
+      "title": "The Potion Contest (EN · OCR Test)",
+      "subtitle": "Bản tiếng Anh để thử OCR + AI Chọn Font",
+      "kind": "manga",
+      "symbol": "book.pages",
+      "coverURL": "https://www.peppercarrot.com/0_sources/ep06_The-Potion-Contest/low-res/en_Pepper-and-Carrot_by-David-Revoy_E06P00.jpg",
+      "author": "David Revoy",
+      "genres": ["Phép thuật", "Hài hước"],
+      "rating": 9.5,
+      "badge": "EN · OCR",
+      "tags": ["Truyện tranh", "OCR"],
+      "pageURLs": [
+        "https://www.peppercarrot.com/0_sources/ep06_The-Potion-Contest/low-res/en_Pepper-and-Carrot_by-David-Revoy_E06P00.jpg",
+        "https://www.peppercarrot.com/0_sources/ep06_The-Potion-Contest/low-res/en_Pepper-and-Carrot_by-David-Revoy_E06P01.jpg",
+        "https://www.peppercarrot.com/0_sources/ep06_The-Potion-Contest/low-res/en_Pepper-and-Carrot_by-David-Revoy_E06P02.jpg",
+        "https://www.peppercarrot.com/0_sources/ep06_The-Potion-Contest/low-res/en_Pepper-and-Carrot_by-David-Revoy_E06P03.jpg",
+        "https://www.peppercarrot.com/0_sources/ep06_The-Potion-Contest/low-res/en_Pepper-and-Carrot_by-David-Revoy_E06P04.jpg"
+      ]
+    },
+    {
+      "id": "s5-novel-tuyet",
+      "title": "Dưới Tán Tuyết",
+      "subtitle": "Văn học · 3 chương",
+      "kind": "novel",
+      "symbol": "text.book.closed",
+      "coverURL": "https://images.unsplash.com/photo-1518609878373-06d740f60d8b?auto=format&fit=crop&w=640&q=80",
+      "author": "Minh An",
+      "genres": ["Văn học", "Lãng mạn"],
+      "rating": 9.2,
+      "badge": "3 chương",
+      "tags": ["Truyện chữ"],
+      "chapters": [
+        {
+          "id": "c1",
+          "title": "Chương 1 · Ga tàu đêm",
+          "body": "Mùa đông năm ấy tuyết rơi sớm hơn thường lệ. Đèn sân ga hắt lên mái toa một lớp ánh vàng ấm áp, đủ để người đứng chờ nhận ra từng bông tuyết đang chậm rãi chạm xuống mặt đường ray."
+        },
+        {
+          "id": "c2",
+          "title": "Chương 2 · Quán trà phố cổ",
+          "body": "Quán trà nhỏ nằm nép dưới tán bạch quả đã rụng gần hết lá. Chủ quán chỉ đặt hai chén trà ô long nóng xuống bàn gỗ mun rồi quay vào nghe đĩa than cũ."
+        },
+        {
+          "id": "c3",
+          "title": "Chương 3 · Bến cảng bình minh",
+          "body": "Bình minh lên chậm rãi với một dải hồng nhạt phía chân trời. Tiếng sóng vỗ nhẹ vào bậc đá, đều đặn như nhịp thở của thành phố vừa tỉnh giấc."
+        }
+      ]
+    },
+    {
+      "id": "s5-music-dem-mua",
+      "title": "Đêm Mưa Thành Phố",
+      "subtitle": "SoundHelix · LRC Sync",
+      "kind": "music",
+      "symbol": "music.note",
+      "streamURL": "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3",
+      "coverURL": "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=640&q=80",
+      "rating": 9.4,
+      "badge": "MP3",
+      "tags": ["Nhạc"],
+      "lyrics": "[00:00.80]Ánh đèn vàng rơi trên phố\n[00:06.00]Nhịp mưa rơi dịu êm\n[00:11.60]Âm thanh trôi qua đêm\n[00:18.00]Giai điệu vang bình yên",
+      "duration": 372,
+      "artist": "SoundHelix Ensemble",
+      "album": "Meine Starter"
+    }
+  ]
+}
