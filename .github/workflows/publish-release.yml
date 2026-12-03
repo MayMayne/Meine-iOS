@@ -1,0 +1,56 @@
+name: Publish IPA Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Verified Build Unsigned IPA run ID"
+        required: true
+        type: string
+      tag:
+        description: "Release tag (e.g. v5.3)"
+        required: true
+        type: string
+      title:
+        description: "Release title"
+        required: false
+        default: "Meine Unsigned IPA"
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: Publish Direct-Download IPA Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download verified IPA artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh run download "${{ inputs.run_id }}" --repo "${{ github.repository }}" -n Meine-v2-unsigned-ipa -D dist
+          ls -lh dist
+          cp dist/Meine-v2-unsigned.ipa "dist/Meine-${{ inputs.tag }}-unsigned.ipa"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          ASSET="dist/Meine-${TAG}-unsigned.ipa"
+          SHA=$(gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.run_id }}" --jq '.head_sha')
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "$ASSET" \
+              --repo "${{ github.repository }}" \
+              --target "$SHA" \
+              --title "${{ inputs.title }}" \
+              --notes "Verified Xcode 26 CI unsigned IPA from Run ${{ inputs.run_id }} (commit ${SHA:0:7}). Direct public download without GitHub sign-in."
+          fi
