@@ -1079,34 +1079,36 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
 
     /// Re-binds the same loopback port if iOS suspended the socket while the user was in external Safari/Chrome.
     func restartIfNeeded() async {
-        lock.lock()
-        let needsRestart = (listener == nil)
-        let savedPort = boundPort
-        lock.unlock()
+        let (needsRestart, savedPort): (Bool, UInt16) = lock.withLock {
+            (listener == nil, boundPort)
+        }
         guard needsRestart, savedPort > 0 else { return }
         _ = try? await start(preferredPort: savedPort, allowFallbackPort: false)
     }
 
     func waitForCallback(timeout: TimeInterval = 300) async throws -> LoopbackOAuthCallback {
-        lock.lock()
-        if let already = bufferedCallback {
+        if let already: LoopbackOAuthCallback = lock.withLock({
+            let v = bufferedCallback
             bufferedCallback = nil
-            lock.unlock()
+            return v
+        }) {
             return already
         }
-        lock.unlock()
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
-                lock.lock()
-                if let already = bufferedCallback {
-                    bufferedCallback = nil
-                    lock.unlock()
-                    cont.resume(returning: already)
+                let buffered: LoopbackOAuthCallback? = lock.withLock {
+                    if let already = bufferedCallback {
+                        bufferedCallback = nil
+                        return already
+                    }
+                    callbackContinuation = cont
+                    return nil
+                }
+                if let buffered {
+                    cont.resume(returning: buffered)
                     return
                 }
-                callbackContinuation = cont
-                lock.unlock()
 
                 queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                     self?.failPendingCallback(with: AIGatewayError.transport("Quá thời gian chờ đăng nhập OAuth. Vui lòng thử lại."))
@@ -1122,54 +1124,55 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
     }
 
     private func deliverCallback(_ result: LoopbackOAuthCallback) {
-        lock.lock()
-        let cont = callbackContinuation
-        callbackContinuation = nil
-        let handler = callbackHandler
-        if cont == nil && handler == nil {
-            bufferedCallback = result
+        let (cont, handler): (CheckedContinuation<LoopbackOAuthCallback, Error>?, ((LoopbackOAuthCallback) -> Void)?) = lock.withLock {
+            let c = callbackContinuation
+            callbackContinuation = nil
+            let h = callbackHandler
+            if c == nil && h == nil {
+                bufferedCallback = result
+            }
+            return (c, h)
         }
-        lock.unlock()
         cont?.resume(returning: result)
         handler?(result)
     }
 
     private func failPendingCallback(with error: Error) {
-        lock.lock()
-        let cont = callbackContinuation
-        callbackContinuation = nil
-        lock.unlock()
+        let cont: CheckedContinuation<LoopbackOAuthCallback, Error>? = lock.withLock {
+            let c = callbackContinuation
+            callbackContinuation = nil
+            return c
+        }
         cont?.resume(throwing: error)
     }
 
     private func beginBackgroundKeepAlive() {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            let shouldStart = self.listener != nil && self.bgTaskID == .invalid
-            self.lock.unlock()
+            let shouldStart: Bool = self.lock.withLock {
+                self.listener != nil && self.bgTaskID == .invalid
+            }
             guard shouldStart else { return }
             let id = UIApplication.shared.beginBackgroundTask(withName: "MeineOAuthLoopback") { [weak self] in
                 self?.endBackgroundKeepAlive()
             }
-            self.lock.lock()
-            if self.listener == nil {
-                self.lock.unlock()
-                if id != .invalid {
-                    UIApplication.shared.endBackgroundTask(id)
-                }
-                return
+            let accepted: Bool = self.lock.withLock {
+                guard self.listener != nil else { return false }
+                self.bgTaskID = id
+                return true
             }
-            self.bgTaskID = id
-            self.lock.unlock()
+            if !accepted && id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
         }
     }
 
     private func endBackgroundKeepAlive() {
-        lock.lock()
-        let id = bgTaskID
-        bgTaskID = .invalid
-        lock.unlock()
+        let id: UIBackgroundTaskIdentifier = lock.withLock {
+            let current = bgTaskID
+            bgTaskID = .invalid
+            return current
+        }
         guard id != .invalid else { return }
         Task { @MainActor in
             UIApplication.shared.endBackgroundTask(id)
@@ -1185,10 +1188,11 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
         }
 
         func resume(with result: Result<UInt16, Error>) {
-            lock.lock()
-            let cont = continuation
-            continuation = nil
-            lock.unlock()
+            let cont: CheckedContinuation<UInt16, Error>? = lock.withLock {
+                let c = continuation
+                continuation = nil
+                return c
+            }
             cont?.resume(with: result)
         }
     }
@@ -1199,10 +1203,11 @@ final class LocalLoopbackOAuthServer: @unchecked Sendable {
         // Accept both IPv4 `127.0.0.1` and IPv6 `::1` localhost callbacks on iOS 18/26; peer loopback is enforced in `handle(connection:)`.
         let nwListener = try NWListener(using: params, on: port ?? .any)
 
-        lock.lock()
-        let previous = listener
-        listener = nwListener
-        lock.unlock()
+        let previous: NWListener? = lock.withLock {
+            let old = listener
+            listener = nwListener
+            return old
+        }
         previous?.stateUpdateHandler = nil
         previous?.newConnectionHandler = nil
         previous?.cancel()

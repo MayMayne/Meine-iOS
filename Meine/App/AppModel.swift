@@ -1184,20 +1184,20 @@ final class AppModel {
             }
 
             let outcome = await UpstreamRunner.hydrateWithDiagnostics(current) { [weak self] partial in
+                guard let strongSelf = self else { return }
                 await MainActor.run {
-                    guard let self,
-                          !Task.isCancelled,
-                          self.activeHydrationRunIDs[key] == runID,
+                    guard !Task.isCancelled,
+                          strongSelf.activeHydrationRunIDs[key] == runID,
                           !partial.catalog.isEmpty,
-                          let idx = self.sources.firstIndex(where: { $0.id == partial.id }) else { return }
+                          let idx = strongSelf.sources.firstIndex(where: { $0.id == partial.id }) else { return }
                     var updated = partial
-                    updated.design = self.sources[idx].design ?? partial.design
-                    updated.passwordProtected = self.sources[idx].passwordProtected
-                    updated.catalog = self.preserveHarvestedMetadata(incoming: updated.catalog, existing: self.sources[idx].catalog)
-                    self.sourceHydrationErrors.removeValue(forKey: key)
-                    self.invalidateSourceCaches(for: sourceID, markDirty: false)
-                    self.sources[idx] = updated
-                    self.prefetchLeadingCovers(for: updated, limit: 8)
+                    updated.design = strongSelf.sources[idx].design ?? partial.design
+                    updated.passwordProtected = strongSelf.sources[idx].passwordProtected
+                    updated.catalog = strongSelf.preserveHarvestedMetadata(incoming: updated.catalog, existing: strongSelf.sources[idx].catalog)
+                    strongSelf.sourceHydrationErrors.removeValue(forKey: key)
+                    strongSelf.invalidateSourceCaches(for: sourceID, markDirty: false)
+                    strongSelf.sources[idx] = updated
+                    strongSelf.prefetchLeadingCovers(for: updated, limit: 8)
                 }
             }
 

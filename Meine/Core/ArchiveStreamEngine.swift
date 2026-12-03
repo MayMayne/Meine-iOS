@@ -264,7 +264,7 @@ enum ZIPStreamArchive {
         let canonicalDestPrefix = canonicalDest.path.hasSuffix("/") ? canonicalDest.path : canonicalDest.path + "/"
 
         var skippedJunk = 0
-        var fileEntries: [ZIPEntry] = []
+        var fileEntries: [(entry: ZIPEntry, safePath: String)] = []
         fileEntries.reserveCapacity(entries.count)
         var totalUncompressed: UInt64 = 0
         var encryptedCount = 0
@@ -274,12 +274,20 @@ enum ZIPStreamArchive {
                 skippedJunk += 1
                 continue
             }
-            if entry.isDirectory { continue }
+            if entry.isDirectory {
+                let trimmedDir = entry.name.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if !trimmedDir.isEmpty && trimmedDir != "." {
+                    _ = try sanitizeRelativePath(entry.name)
+                }
+                continue
+            }
             if entry.isEncrypted {
                 encryptedCount += 1
                 continue
             }
-            fileEntries.append(entry)
+            // Validate against Zip Slip BEFORE single-root folder detection so `../evil` can never be unwrapped!
+            let safePath = try sanitizeRelativePath(entry.name)
+            fileEntries.append((entry: entry, safePath: safePath))
             totalUncompressed = totalUncompressed &+ entry.uncompressedSize
         }
 
@@ -302,14 +310,14 @@ enum ZIPStreamArchive {
         // Detect single wrapper directory (e.g. `MyMovies/Phim A/Tap 1.mp4`) and unwrap cleanly.
         var unwrappedRoot: String?
         if !fileEntries.isEmpty {
-            let topRoots = Set(fileEntries.compactMap { entry -> String? in
-                let parts = entry.name.split(separator: "/", omittingEmptySubsequences: true)
+            let topRoots = Set(fileEntries.compactMap { pair -> String? in
+                let parts = pair.safePath.split(separator: "/", omittingEmptySubsequences: true)
                 return parts.count >= 2 ? String(parts[0]) : nil
             })
             let allHaveSubdir = fileEntries.allSatisfy {
-                $0.name.split(separator: "/", omittingEmptySubsequences: true).count >= 2
+                $0.safePath.split(separator: "/", omittingEmptySubsequences: true).count >= 2
             }
-            if allHaveSubdir, topRoots.count == 1, let onlyRoot = topRoots.first {
+            if allHaveSubdir, topRoots.count == 1, let onlyRoot = topRoots.first, onlyRoot != ".", onlyRoot != ".." {
                 unwrappedRoot = onlyRoot
             }
         }
@@ -330,8 +338,9 @@ enum ZIPStreamArchive {
         var lastProgressEmit = Date.distantPast
         let totalFiles = fileEntries.count
 
-        for entry in fileEntries {
-            var relativePath = entry.name
+        for pair in fileEntries {
+            let entry = pair.entry
+            var relativePath = pair.safePath
             if let root = unwrappedRoot {
                 let prefix = root + "/"
                 if relativePath.hasPrefix(prefix) {
@@ -434,10 +443,16 @@ enum ZIPStreamArchive {
         safeComponents.reserveCapacity(components.count)
         for comp in components {
             let s = String(comp)
-            if s == ".." || s == "." {
+            if s == ".." {
                 throw ZIPArchiveError.zipSlipDetected(raw)
             }
+            if s == "." {
+                continue
+            }
             safeComponents.append(s)
+        }
+        guard !safeComponents.isEmpty else {
+            throw ZIPArchiveError.zipSlipDetected(raw)
         }
         return safeComponents.joined(separator: "/")
     }
