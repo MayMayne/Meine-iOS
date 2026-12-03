@@ -161,9 +161,9 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         let task = Self.sharedSession.downloadTask(with: request)
         task.delegate = self
 
-        lock.lock()
-        self.activeTask = task
-        lock.unlock()
+        lock.withLock {
+            self.activeTask = task
+        }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in

@@ -527,11 +527,25 @@ enum AWSSigV4Signer {
               let items = comps.queryItems, !items.isEmpty else {
             return ""
         }
-        return items
-            .map { (awsEncodeComponent($0.name), awsEncodeComponent($0.value ?? "")) }
-            .sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }
-            .map { "\($0.0)=\($0.1)" }
-            .joined(separator: "&")
+        var pairs: [(String, String)] = []
+        pairs.reserveCapacity(items.count)
+        for item in items {
+            let encodedName = awsEncodeComponent(item.name)
+            let encodedValue = awsEncodeComponent(item.value ?? "")
+            pairs.append((encodedName, encodedValue))
+        }
+        pairs.sort { lhs, rhs in
+            if lhs.0 == rhs.0 {
+                return lhs.1 < rhs.1
+            }
+            return lhs.0 < rhs.0
+        }
+        var parts: [String] = []
+        parts.reserveCapacity(pairs.count)
+        for pair in pairs {
+            parts.append("\(pair.0)=\(pair.1)")
+        }
+        return parts.joined(separator: "&")
     }
 }
 

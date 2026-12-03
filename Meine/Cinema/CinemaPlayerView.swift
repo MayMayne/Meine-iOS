@@ -3206,9 +3206,7 @@ final class CinemaOCRGeneratorBox: @unchecked Sendable {
     }
 
     func generateFrame(at seconds: Double) async -> CGImage? {
-        lock.lock()
-        let gen = generator
-        lock.unlock()
+        let gen = lock.withLock { generator }
         guard let gen else { return nil }
         let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         return await withCheckedContinuation { cont in
