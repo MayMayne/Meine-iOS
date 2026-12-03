@@ -614,7 +614,7 @@ actor AIGatewayClient {
     ) async throws -> [MangaBubbleStructuredTranslation] {
         guard !bubbles.isEmpty else { return [] }
         let cfg = overrideConfig ?? config
-        if AIModelCapability.classify(cfg.model) == .speech {
+        if AIModelCapability.classify(modelID: cfg.model, providerKind: cfg.provider) == .speech {
             throw AIGatewayError.transport("Model hiện tại (\(cfg.model)) là model giọng nói (TTS), không dùng để dịch chữ. Hãy chọn model văn bản trong AI Gateway.")
         }
 

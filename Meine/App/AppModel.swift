@@ -938,9 +938,11 @@ final class AppModel {
             if existing.payload == snapshot.payload { return }
             // Avoid rewriting library.json every 5s for tiny sub-second video/audio drift
             switch (existing.payload, snapshot.payload) {
-            case let (.cinema(a, d1, _), .cinema(b, d2, _)) where abs(a - b) < 2.0 && abs(d1 - d2) < 1.0:
+            case let (.cinema(a, d1, c1), .cinema(b, d2, c2))
+                where c1 == c2 && abs(a.components.seconds - b.components.seconds) < 2 && abs(d1.components.seconds - d2.components.seconds) < 1:
                 return
-            case let (.audio(a, d1), .audio(b, d2)) where abs(a - b) < 2.0 && abs(d1 - d2) < 1.0:
+            case let (.music(a, t1, r1, s1), .music(b, t2, r2, s2))
+                where t1 == t2 && r1 == r2 && s1 == s2 && abs(a - b) < 2.0:
                 return
             default:
                 break
