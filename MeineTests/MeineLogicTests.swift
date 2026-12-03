@@ -3771,8 +3771,8 @@ final class MeineLogicTests: XCTestCase {
     // MARK: - Meine v5.2 Unit Tests (11 Cloud Drives, WCAG Contrast, CompiledPath, Local Folder Diagnostics, Auth Registry)
 
     func testV52UniversalCloudDriveDetectorAliasesAndResolvers() throws {
-        // 1) All 11 Cloud Storage providers registered and decodable from user-friendly aliases
-        XCTAssertEqual(UpstreamKind.cloudStorageKinds.count, 11)
+        // 1) All 13 Cloud Storage providers registered and decodable from user-friendly aliases
+        XCTAssertEqual(UpstreamKind.cloudStorageKinds.count, 13)
         let aliasPairs: [(String, UpstreamKind)] = [
             ("gdrive", .googleDrivePublic),
             ("onedrive", .oneDrive),
@@ -3788,7 +3788,9 @@ final class MeineLogicTests: XCTestCase {
             ("autoindex", .httpIndex),
             ("pcloud", .pcloudPublic),
             ("pixeldrain", .pixeldrain),
-            ("gofile", .gofile)
+            ("gofile", .gofile),
+            ("yandex", .yandexDisk),
+            ("mediafire", .mediaFire)
         ]
         for (raw, expected) in aliasPairs {
             let decoded = try JSONDecoder().decode(UpstreamKind.self, from: Data("\"\(raw)\"".utf8))
@@ -3809,6 +3811,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(CloudDriveDetector.detect("https://e.pcloud.link/publink/show?code=kZ12345")?.kind, .pcloudPublic)
         XCTAssertEqual(CloudDriveDetector.detect("https://pixeldrain.com/l/AbCdEf12")?.kind, .pixeldrain)
         XCTAssertEqual(CloudDriveDetector.detect("https://gofile.io/d/XyZ987")?.kind, .gofile)
+        XCTAssertEqual(CloudDriveDetector.detect("https://disk.yandex.com/d/AbCdEf123")?.kind, .yandexDisk)
+        XCTAssertEqual(CloudDriveDetector.detect("https://www.mediafire.com/folder/abcdef12345/Movies")?.kind, .mediaFire)
 
         // 3) Provider-specific URL/token resolvers
         let odToken = CloudDriveResolver.encodeOneDriveShareToken("https://1drv.ms/f/s!Test")
@@ -3918,5 +3922,378 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(ThumbnailDiskCache.bucketSize(for: 160), 160)
         XCTAssertEqual(ThumbnailDiskCache.bucketSize(for: 300), 384)
         XCTAssertEqual(ThumbnailDiskCache.bucketSize(for: 600), 720)
+    }
+
+    // MARK: - Meine v5.3 Unit Tests (ZIP64 Streaming, Drive Subfolders, 13 Cloud Fixes, Keiyoushi index.pb, Open-Minis OAuth)
+
+    private func buildMinimalTestZIP(
+        entries: [(name: String, payload: Data, compress: Bool, flags: UInt16)]
+    ) -> Data {
+        func appendLE16(_ buf: inout Data, _ v: UInt16) {
+            var le = v.littleEndian
+            buf.append(Data(bytes: &le, count: 2))
+        }
+        func appendLE32(_ buf: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            buf.append(Data(bytes: &le, count: 4))
+        }
+
+        var localSection = Data()
+        var centralDir = Data()
+        var entryCount: UInt16 = 0
+
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let deflated: Data? = entry.compress ? ZIPStreamArchive.deflateRaw(entry.payload) : nil
+            let body: Data = deflated ?? entry.payload
+            let effectiveMethod: UInt16 = deflated != nil ? 8 : 0
+            let localOffset = UInt32(localSection.count)
+
+            // Local File Header (30 bytes + name)
+            appendLE32(&localSection, 0x04034B50)
+            appendLE16(&localSection, 20)
+            appendLE16(&localSection, entry.flags)
+            appendLE16(&localSection, effectiveMethod)
+            appendLE16(&localSection, 0)
+            appendLE16(&localSection, 0)
+            appendLE32(&localSection, 0)
+            appendLE32(&localSection, UInt32(body.count))
+            appendLE32(&localSection, UInt32(entry.payload.count))
+            appendLE16(&localSection, UInt16(nameData.count))
+            appendLE16(&localSection, 0)
+            localSection.append(nameData)
+            localSection.append(body)
+
+            // Central Directory Header (46 bytes + name)
+            appendLE32(&centralDir, 0x02014B50)
+            appendLE16(&centralDir, 20)
+            appendLE16(&centralDir, 20)
+            appendLE16(&centralDir, entry.flags)
+            appendLE16(&centralDir, effectiveMethod)
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE32(&centralDir, 0)
+            appendLE32(&centralDir, UInt32(body.count))
+            appendLE32(&centralDir, UInt32(entry.payload.count))
+            appendLE16(&centralDir, UInt16(nameData.count))
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE16(&centralDir, 0)
+            appendLE32(&centralDir, 0)
+            appendLE32(&centralDir, localOffset)
+            centralDir.append(nameData)
+            entryCount += 1
+        }
+
+        let cdOffset = UInt32(localSection.count)
+        let cdSize = UInt32(centralDir.count)
+        var out = localSection
+        out.append(centralDir)
+
+        // End of Central Directory (22 bytes)
+        appendLE32(&out, 0x06054B50)
+        appendLE16(&out, 0)
+        appendLE16(&out, 0)
+        appendLE16(&out, entryCount)
+        appendLE16(&out, entryCount)
+        appendLE32(&out, cdSize)
+        appendLE32(&out, cdOffset)
+        appendLE16(&out, 0)
+        return out
+    }
+
+    func testV53StreamingZIPExtractionVietnameseNFCZipSlipEncryptedAndGzip() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("meine-v53-zip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        // 1) Normal media folder ZIP with single outer folder, Vietnamese NFC filename, DEFLATE compression, and __MACOSX junk
+        let mp4Bytes = Data(repeating: 0x42, count: 4096)
+        let lrcBytes = Data("[00:01.00]Xin chào Việt Nam".utf8)
+        let goodZIPURL = tmpRoot.appendingPathComponent("KhoPhim.zip")
+        let goodZIPData = buildMinimalTestZIP(entries: [
+            (name: "KhoPhim/Phim Hay/Tập 1.mp4", payload: mp4Bytes, compress: true, flags: 0x0800),
+            (name: "KhoPhim/Nhạc/Bài Hát.lrc", payload: lrcBytes, compress: false, flags: 0x0800),
+            (name: "__MACOSX/KhoPhim/._Tập 1.mp4", payload: Data([0x00, 0x05]), compress: false, flags: 0x0800)
+        ])
+        try goodZIPData.write(to: goodZIPURL)
+
+        XCTAssertEqual(ZIPStreamArchive.inspectArchiveContentKind(at: goodZIPURL)?.isFolderArchive, true)
+
+        let extractDest = tmpRoot.appendingPathComponent("extracted", isDirectory: true)
+        let res = try ZIPStreamArchive.extractArchive(at: goodZIPURL, to: extractDest)
+        XCTAssertEqual(res.unwrappedRootFolder, "KhoPhim")
+        XCTAssertEqual(res.extractedFileCount, 2)
+        XCTAssertEqual(res.skippedJunkCount, 1)
+
+        let extractedMP4 = extractDest.appendingPathComponent("Phim Hay/Tập 1.mp4")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extractedMP4.path))
+        XCTAssertEqual(try Data(contentsOf: extractedMP4), mp4Bytes)
+
+        // 2) Zip Slip path traversal (`../evil.mp4`) must be rejected
+        let slipZIPURL = tmpRoot.appendingPathComponent("slip.zip")
+        try buildMinimalTestZIP(entries: [
+            (name: "../evil.mp4", payload: Data([0x01, 0x02]), compress: false, flags: 0x0800)
+        ]).write(to: slipZIPURL)
+        let slipDest = tmpRoot.appendingPathComponent("slip-out", isDirectory: true)
+        XCTAssertThrowsError(try ZIPStreamArchive.extractArchive(at: slipZIPURL, to: slipDest)) { err in
+            if case .zipSlipDetected = err as? ZIPArchiveError {
+                // Expected Zip Slip rejection
+            } else {
+                XCTFail("Expected .zipSlipDetected, got \(err)")
+            }
+        }
+
+        // 3) Encrypted ZIP (generalPurposeBitFlag bit 0) must throw .encryptedArchive
+        let encZIPURL = tmpRoot.appendingPathComponent("encrypted.zip")
+        try buildMinimalTestZIP(entries: [
+            (name: "secret.mp4", payload: Data([0xAA, 0xBB]), compress: false, flags: 0x0001)
+        ]).write(to: encZIPURL)
+        let encDest = tmpRoot.appendingPathComponent("enc-out", isDirectory: true)
+        XCTAssertThrowsError(try ZIPStreamArchive.extractArchive(at: encZIPURL, to: encDest)) { err in
+            XCTAssertEqual(err as? ZIPArchiveError, .encryptedArchive)
+        }
+
+        // 4) Pure-Swift RFC 1952 GzipDecompressor round-trip
+        let plain = Data("Keiyoushi Protobuf Payload 1234567890".utf8)
+        let rawDeflate = try XCTUnwrap(ZIPStreamArchive.deflateRaw(plain))
+        var gzip = Data([0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03])
+        gzip.append(rawDeflate)
+        gzip.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // CRC32 placeholder
+        var isize = UInt32(plain.count).littleEndian
+        gzip.append(Data(bytes: &isize, count: 4))
+        XCTAssertTrue(GzipDecompressor.isGzip(gzip))
+        XCTAssertEqual(GzipDecompressor.decompress(gzip), plain)
+    }
+
+    func testV53DriveSubfolderGroupingVietnameseEpisodesAndReMergeDedup() throws {
+        // Reproduces user screenshot: 3 movie/series subfolders inside a shared Drive folder must NEVER collapse into 1 work named "Movie"!
+        let entries: [MediaFolderGrouper.RemoteFileEntry] = [
+            .init(id: "f1", filename: "Tập 2.mp4", url: "https://drive.test/f1", subfolder: "30 chưa mất zin sẽ biến thành phù thủy", thumbnailURL: "https://drive.google.com/thumbnail?id=f1&sz=w800"),
+            .init(id: "f2", filename: "Tập 1.mp4", url: "https://drive.test/f2", subfolder: "30 chưa mất zin sẽ biến thành phù thủy", thumbnailURL: "https://drive.google.com/thumbnail?id=f2&sz=w800"),
+            .init(id: "f3", filename: "Ngoại truyện.mp4", url: "https://drive.test/f3", subfolder: "30 chưa mất zin sẽ biến thành phù thủy", thumbnailURL: "https://drive.google.com/thumbnail?id=f3&sz=w800"),
+            .init(id: "f4", filename: "Movie.mp4", url: "https://drive.test/f4", subfolder: "30 chưa mất zin sẽ biến thành phù thủy", thumbnailURL: "https://drive.google.com/thumbnail?id=f4&sz=w800"),
+            .init(id: "f5", filename: "Tập 1.mp4", url: "https://drive.test/f5", subfolder: "Dự báo cảm giác cơ thể", thumbnailURL: "https://drive.google.com/thumbnail?id=f5&sz=w800"),
+            .init(id: "f6", filename: "Tập 2.mp4", url: "https://drive.test/f6", subfolder: "Dự báo cảm giác cơ thể", thumbnailURL: "https://drive.google.com/thumbnail?id=f6&sz=w800"),
+            .init(id: "f7", filename: "Movie.mp4", url: "https://drive.test/f7", subfolder: "Chuyến dã ngoại chỉ có 2 ta", thumbnailURL: "https://drive.google.com/thumbnail?id=f7&sz=w800")
+        ]
+
+        let grouped = MediaFolderGrouper.group(entries: entries, seriesID: "gdrive-root-1", sourceLabel: "Google Drive")
+        let works = CatalogWorkGrouper.group(items: grouped, sourceID: SourceID(rawValue: "gdrive.test"))
+        XCTAssertEqual(works.count, 3, "3 Drive subfolders must yield 3 distinct CatalogWorks, never merged into 1 work named Movie")
+
+        let titles = Set(works.map(\.title))
+        XCTAssertTrue(titles.contains("30 chưa mất zin sẽ biến thành phù thủy"))
+        XCTAssertTrue(titles.contains("Dự báo cảm giác cơ thể"))
+        XCTAssertTrue(titles.contains("Chuyến dã ngoại chỉ có 2 ta"))
+        XCTAssertFalse(titles.contains("Movie"), "Generic filename 'Movie.mp4' inside a named subfolder must adopt the subfolder name")
+
+        // Verify episode ordering: Tập 1, Tập 2 before specials (Ngoại truyện / Movie)
+        let cherryWork = try XCTUnwrap(works.first(where: { $0.title == "30 chưa mất zin sẽ biến thành phù thủy" }))
+        XCTAssertEqual(cherryWork.episodes.count, 4)
+        XCTAssertEqual(cherryWork.episodes[0].episode, 1)
+        XCTAssertEqual(cherryWork.episodes[1].episode, 2)
+        XCTAssertEqual(cherryWork.episodes[0].coverURL, "https://drive.google.com/thumbnail?id=f2&sz=w800")
+
+        // Verify UpstreamRunner.mergeCloudResult replaces `::sub::` series cleanly on re-sync without duplicating items
+        var manifest = SourceManifest(id: SourceID(rawValue: "gdrive.test"), name: "Drive Test", version: "1.0", catalog: grouped)
+        UpstreamRunner.mergeCloudResult(into: &manifest, seriesPrefix: "gdrive-root-1", items: grouped)
+        XCTAssertEqual(manifest.catalog.count, grouped.count, "Re-merging cloud ::sub:: items must deduplicate cleanly")
+    }
+
+    func testV53CloudDriveFixesUnsupportedHostsNextcloudWebDAVAndS3() throws {
+        // 1) Unsupported hosts must NOT be mis-detected as Nextcloud (/s/) or fail silently
+        for blocked in [
+            "https://mega.nz/folder/AbCdEf#123456",
+            "https://www.icloud.com/iclouddrive/0AbCdEf",
+            "https://terabox.com/s/1AbCdEfGh",
+            "https://pan.baidu.com/s/1AbCdEfGh",
+            "https://app.box.com/s/abcdef123456",
+            "https://www.fshare.vn/folder/ABCDEF123"
+        ] {
+            XCTAssertNotNil(CloudDriveDetector.unsupportedHostReason(for: blocked), "Must report clear reason for \(blocked)")
+            XCTAssertNil(CloudDriveDetector.detect(blocked), "Blocked host \(blocked) must not be hijacked as another cloud provider")
+        }
+
+        // 2) Subpath-mounted Nextcloud (/nextcloud/s/<token>) preserves base path
+        let ncSub = try XCTUnwrap(URL(string: "https://nas.example.com/nextcloud/s/Token99"))
+        let ncDAV = try XCTUnwrap(CloudDriveResolver.buildNextcloudPublicDAV(from: ncSub, password: nil, explicitSubpath: nil))
+        XCTAssertEqual(ncDAV.url.absoluteString, "https://nas.example.com/nextcloud/public.php/dav/files/Token99/")
+
+        // 3) WebDAV PROPFIND parser ignores nested <d:owner><d:href> and resolves unencoded spaces/Vietnamese hrefs
+        let davXML = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/dav/Phim%20Hay/T%E1%BA%ADp%201%20%5B4K%5D.mp4</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:displayname>Tập 1 [4K].mp4</d:displayname>
+                <d:owner><d:href>/users/admin</d:href></d:owner>
+              </d:prop>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>
+        """.utf8)
+        let davItems = CloudDriveResolver.parseWebDAVResponse(davXML)
+        XCTAssertEqual(davItems.count, 1)
+        XCTAssertEqual(davItems.first?.href, "/dav/Phim%20Hay/T%E1%BA%ADp%201%20%5B4K%5D.mp4", "Must keep response <d:href> and not overwrite with nested <d:owner><d:href>")
+
+        let davBase = try XCTUnwrap(URL(string: "https://nas.example.com/dav/"))
+        let resolvedRaw = CloudDriveResolver.resolveHrefURL("/dav/Phim Hay/Tập 1 [4K].mp4", relativeTo: davBase)
+        XCTAssertNotNil(resolvedRaw, "Must percent-encode spaces, brackets, and Vietnamese characters in unencoded WebDAV hrefs")
+
+        // 4) S3 / R2 bucket-root & prefix splitting + namespaced XML parsing
+        let r2URL = try XCTUnwrap(URL(string: "https://pub-abc123.r2.dev/movies/anime/"))
+        let split = CloudDriveResolver.splitS3BucketRootAndPrefix(from: r2URL, explicitPrefix: nil)
+        XCTAssertEqual(split.bucketRoot, "https://pub-abc123.r2.dev")
+        XCTAssertEqual(split.prefix, "movies/anime/")
+
+        let s3XML = Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+          <IsTruncated>true</IsTruncated>
+          <NextContinuationToken>tok-2</NextContinuationToken>
+          <Contents><Key>movies/anime/Ep 01.mp4</Key></Contents>
+          <Contents><Key>movies/anime/Ep 02.mp4</Key></Contents>
+        </ListBucketResult>
+        """.utf8)
+        let s3Parsed = CloudDriveResolver.parseS3ListXML(s3XML)
+        XCTAssertEqual(s3Parsed.keys, ["movies/anime/Ep 01.mp4", "movies/anime/Ep 02.mp4"])
+        XCTAssertTrue(s3Parsed.isTruncated)
+        XCTAssertEqual(s3Parsed.nextContinuationToken, "tok-2")
+    }
+
+    func testV53MihonRepoProtobufDecoderStremioAndKeiyoushiEngineMapping() throws {
+        // Helper to encode protobuf wire tags & length-delimited fields
+        func varint(_ value: UInt64) -> Data {
+            var v = value
+            var d = Data()
+            repeat {
+                var b = UInt8(v & 0x7F)
+                v >>= 7
+                if v != 0 { b |= 0x80 }
+                d.append(b)
+            } while v != 0
+            return d
+        }
+        func fieldBytes(_ fieldNum: UInt64, _ payload: Data) -> Data {
+            var d = varint((fieldNum << 3) | 2)
+            d.append(varint(UInt64(payload.count)))
+            d.append(payload)
+            return d
+        }
+        func fieldString(_ fieldNum: UInt64, _ s: String) -> Data {
+            fieldBytes(fieldNum, Data(s.utf8))
+        }
+        func fieldVarint(_ fieldNum: UInt64, _ v: UInt64) -> Data {
+            var d = varint((fieldNum << 3) | 0)
+            d.append(varint(v))
+            return d
+        }
+
+        // Source 1: MangaDex (VI)
+        let src1 = fieldVarint(1, 2499283573021220255)
+            + fieldString(2, "MangaDex")
+            + fieldString(3, "vi")
+            + fieldString(4, "https://mangadex.org")
+        let ext1 = fieldString(1, "Tachiyomi: MangaDex")
+            + fieldString(2, "eu.kanade.tachiyomi.extension.all.mangadex")
+            + fieldString(6, "1.4.200")
+            + fieldVarint(7, 1)
+            + fieldBytes(8, src1)
+
+        // Source 2: OTruyen (VI)
+        let src2 = fieldString(1, "otruyen-vi")
+            + fieldString(2, "OTruyen")
+            + fieldString(3, "vi")
+            + fieldString(4, "https://otruyenapi.com")
+        let ext2 = fieldString(1, "Tachiyomi: OTruyen")
+            + fieldString(2, "eu.kanade.tachiyomi.extension.vi.otruyen")
+            + fieldString(6, "1.4.12")
+            + fieldVarint(7, 1)
+            + fieldBytes(8, src2)
+
+        let extList = fieldBytes(1, ext1) + fieldBytes(1, ext2)
+        let repoProto = fieldString(1, "Keiyoushi")
+            + fieldString(2, "KEI")
+            + fieldBytes(101, extList)
+
+        // Wrap in Gzip to verify full index.pb pipeline
+        let deflated = try XCTUnwrap(ZIPStreamArchive.deflateRaw(repoProto))
+        var gzipped = Data([0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03])
+        gzipped.append(deflated)
+        gzipped.append(contentsOf: [0, 0, 0, 0])
+        var lenLE = UInt32(repoProto.count).littleEndian
+        gzipped.append(Data(bytes: &lenLE, count: 4))
+
+        XCTAssertTrue(MihonRepoParser.isMihonRepoURL("https://github.com/keiyoushi/extensions/raw/repo/index.pb"))
+        let parsed = try XCTUnwrap(MihonRepoParser.parse(data: gzipped, repoURL: "https://github.com/keiyoushi/extensions/raw/repo/index.pb"))
+        XCTAssertEqual(parsed.name, "Keiyoushi")
+        XCTAssertEqual(parsed.extensions.count, 2)
+        XCTAssertEqual(parsed.allLanguages.first, "vi")
+
+        let mdSource = try XCTUnwrap(parsed.extensions[0].sources.first)
+        let otSource = try XCTUnwrap(parsed.extensions[1].sources.first)
+        XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: mdSource), .mangadex)
+        XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: otSource), .otruyen)
+
+        let bundle = MihonRepoParser.buildCuratedBundleManifest(from: parsed)
+        XCTAssertEqual(bundle.upstreams.count, 4)
+        XCTAssertTrue(bundle.hasLiveAPISearch, "Keiyoushi live manga bundle must enable remote live search")
+        XCTAssertTrue(bundle.upstreams.contains(where: { $0.kind == .otruyen }))
+        XCTAssertTrue(bundle.upstreams.contains(where: { $0.kind == .mangadex }))
+        XCTAssertTrue(bundle.upstreams.contains(where: { $0.kind == .cuutruyen }))
+
+        // Verify Stremio manifest.json detection
+        let stremioJSON = Data("""
+        {
+          "id": "org.stremio.cinemeta",
+          "version": "1.0.0",
+          "name": "Cinemeta",
+          "description": "Movie catalog",
+          "resources": ["catalog", "meta"],
+          "catalogs": [{"type": "movie", "id": "top"}]
+        }
+        """.utf8)
+        let stremioURL = try XCTUnwrap(URL(string: "https://v3-cinemeta.strem.io/manifest.json"))
+        let stremioManifest = try XCTUnwrap(StremioAddonEngine.parseManifestIfStremio(data: stremioJSON, manifestURL: stremioURL))
+        XCTAssertEqual(stremioManifest.name, "Cinemeta")
+        XCTAssertEqual(stremioManifest.upstreams.first?.kind, .stremioAddon)
+        XCTAssertTrue(stremioManifest.hasLiveAPISearch, "Stremio addon must enable remote live search")
+    }
+
+    func testV53OAuthCallbackParserAndBackgroundNetworkRetryClassification() throws {
+        // 1) Localhost callback URL from External Safari / PC
+        let p1 = try XCTUnwrap(OAuthCallbackParser.parse("http://localhost:1455/auth/callback?code=abc_123&state=st_xyz"))
+        XCTAssertEqual(p1.code, "abc_123")
+        XCTAssertEqual(p1.state, "st_xyz")
+        XCTAssertNil(p1.error)
+
+        // 2) Custom URL scheme callback
+        let p2 = try XCTUnwrap(OAuthCallbackParser.parse("meine://oauth/callback?code=m_code_99&state=s_99"))
+        XCTAssertEqual(p2.code, "m_code_99")
+        XCTAssertEqual(p2.state, "s_99")
+
+        // 3) Claude Copy-Code format (`CODE#STATE`)
+        let p3 = try XCTUnwrap(OAuthCallbackParser.parse("claudeCodeToken1234567890#stateHash987654321"))
+        XCTAssertEqual(p3.code, "claudeCodeToken1234567890")
+        XCTAssertEqual(p3.state, "stateHash987654321")
+
+        // 4) Raw authorization code paste
+        let p4 = try XCTUnwrap(OAuthCallbackParser.parse("rawAuthorizationCodeToken_2026"))
+        XCTAssertEqual(p4.code, "rawAuthorizationCodeToken_2026")
+        XCTAssertNil(p4.state)
+
+        // 5) OAuth error callback URL
+        let p5 = try XCTUnwrap(OAuthCallbackParser.parse("http://localhost:8086/oauth2callback?error=access_denied&error_description=User+cancelled"))
+        XCTAssertEqual(p5.error, "access_denied")
+        XCTAssertNil(p5.code)
+
+        // 6) Retryable background socket errors (when user leaves app to external Safari during Device Flow)
+        XCTAssertTrue(AIDeviceFlowClient.isRetryableBackgroundNetworkError(NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)))
+        XCTAssertTrue(AIDeviceFlowClient.isRetryableBackgroundNetworkError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
+        XCTAssertFalse(AIDeviceFlowClient.isRetryableBackgroundNetworkError(AIGatewayError.unauthorized(http: 401)))
     }
 }

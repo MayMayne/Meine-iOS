@@ -1,0 +1,59 @@
+{
+  "id": "keiyoushi.meine.manga",
+  "name": "Keiyoushi Manga (VI + Global)",
+  "version": "5.3",
+  "updateURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/keiyoushi-meine.json",
+  "passwordProtected": false,
+  "design": {
+    "eyebrow": "KEIYOUSHI · MIHON ECOSYSTEM",
+    "tagline": "OTruyen (VI) · MangaDex (VI/EN) · Cứu Truyện · Tìm kiếm trực tiếp",
+    "iconSymbol": "books.vertical.fill",
+    "accentHex": "#FF6740",
+    "fontStyle": "editorialSerif",
+    "cardStyle": "glass",
+    "defaultLayout": "auto"
+  },
+  "upstreams": [
+    {
+      "id": "kei-otruyen-vi",
+      "kind": "otruyen",
+      "config": {
+        "baseURL": "https://otruyenapi.com/v1/api",
+        "lang": "vi",
+        "sourceName": "OTruyen (VI)"
+      }
+    },
+    {
+      "id": "kei-mangadex-vi",
+      "kind": "mangadex",
+      "config": {
+        "baseURL": "https://api.mangadex.org",
+        "lang": "vi",
+        "sourceName": "MangaDex (VI)"
+      }
+    },
+    {
+      "id": "kei-cuutruyen-vi",
+      "kind": "cuutruyen",
+      "config": {
+        "baseURL": "https://cuutruyen.net/api/v2",
+        "mirrors": [
+          "https://cuutruyen.moe/api/v2"
+        ],
+        "lang": "vi",
+        "sourceName": "Cứu Truyện (VI)"
+      }
+    },
+    {
+      "id": "kei-mangadex-en",
+      "kind": "mangadex",
+      "config": {
+        "baseURL": "https://api.mangadex.org",
+        "lang": "en",
+        "sourceName": "MangaDex (EN)"
+      }
+    }
+  ],
+  "mirrors": [],
+  "catalog": []
+}

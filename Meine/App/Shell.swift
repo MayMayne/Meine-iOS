@@ -111,8 +111,8 @@ struct RootTabView: View {
     }
 
     private func detectClipboard() {
-        // Never interrupt when the user is actively pasting inside SourceImportSheet, picking a folder, or watching/listening full-screen
-        guard !app.isSourceImportSheetPresented, !app.isPresentingSystemPicker, !app.isInMediaPlayer, !app.presentMiniPlayer else { return }
+        // Never interrupt when the user is actively pasting inside SourceImportSheet, picking a folder, signing in via OAuth, or watching/listening full-screen
+        guard !app.isSourceImportSheetPresented, !app.isPresentingSystemPicker, !app.isOAuthSheetPresented, !app.isInMediaPlayer, !app.presentMiniPlayer else { return }
         let pb = UIPasteboard.general
         let currentCount = pb.changeCount
         guard currentCount != lastClipboardChangeCount else { return }
@@ -128,7 +128,7 @@ struct RootTabView: View {
             }.value
             guard !Task.isCancelled, let manifest = detected else { return }
             if existingKeys.contains("\(manifest.id.rawValue)|\(manifest.version)") { return }
-            if !app.isSourceImportSheetPresented && !app.isPresentingSystemPicker {
+            if !app.isSourceImportSheetPresented && !app.isPresentingSystemPicker && !app.isOAuthSheetPresented {
                 app.pendingClipboard = manifest
             }
         }
@@ -688,7 +688,12 @@ struct HomeView: View {
             .task(id: app.selectedHomeSource?.id) {
                 if let active = app.selectedHomeSource {
                     app.prefetchLeadingCovers(for: active, limit: 12)
-                    if active.catalog.contains(where: { $0.kind == .music }) {
+                    if active.catalog.isEmpty,
+                       active.hasDynamicUpstream,
+                       !app.loadingSplitCatalogIDs.contains(active.id.rawValue),
+                       app.sourceHydrationErrors[active.id.rawValue] == nil {
+                        await app.rehydrateSource(active.id, force: false)
+                    } else if active.catalog.contains(where: { $0.kind == .music }) {
                         app.harvestMetadataForSource(active.id)
                     }
                 }
@@ -2168,7 +2173,11 @@ private struct SourceHydratingBanner: View {
     let accent: Color
 
     var body: some View {
-        let isHydrating = app.hydratingSourceIDs.contains(sourceID)
+        let isHydrating = app.hydratingSourceIDs.contains(sourceID) || app.loadingSplitCatalogIDs.contains(sourceID)
+        let sid = SourceID(rawValue: sourceID)
+        let sourceObj = app.source(byID: sid)
+        let hydrationError = app.sourceHydrationErrors[sourceID]
+
         if isHydrating && isCatalogEmpty {
             HStack(spacing: 12) {
                 ProgressView()
@@ -2177,7 +2186,7 @@ private struct SourceHydratingBanner: View {
                     Text("Đang tải danh mục nguồn…")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                    Text("Các mục sẽ tự hiện ngay khi đồng bộ xong")
+                    Text("Các mục sẽ tự hiện ngay khi nhận dữ liệu đầu tiên")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -2186,24 +2195,41 @@ private struct SourceHydratingBanner: View {
             .padding(16)
             .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
         } else if isCatalogEmpty {
-            let sid = SourceID(rawValue: sourceID)
             let isLocalBookmarked = app.localBookmarks.contains(where: { $0.sourceIDRaw == sourceID })
+            let isDynamic = sourceObj?.hasDynamicUpstream == true
             VStack(spacing: 10) {
-                Image(systemName: isLocalBookmarked ? "folder.badge.plus" : "tray")
+                Image(systemName: isLocalBookmarked ? "folder.badge.plus" : (hydrationError != nil ? "exclamationmark.icloud" : "tray"))
                     .font(.system(size: 32, weight: .ultraLight))
-                    .foregroundStyle(.secondary)
-                Text(isLocalBookmarked ? "Thư mục chưa có tệp media" : "Nguồn chưa có dữ liệu")
+                    .foregroundStyle(hydrationError != nil ? Color.orange : .secondary)
+                Text(isLocalBookmarked ? "Thư mục chưa có tệp media" : (hydrationError != nil ? "Không thể tải dữ liệu nguồn" : "Nguồn chưa có dữ liệu"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
-                if isLocalBookmarked {
-                    Text("Mở ứng dụng Tệp › Trên iPhone của tôi › Meine để chép phim, nhạc, truyện vào thư mục này rồi bấm Quét lại.")
+                if let hydrationError, !hydrationError.isEmpty {
+                    Text(hydrationError)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                } else if isLocalBookmarked {
+                    Text("Mở ứng dụng Tệp › Trên iPhone của tôi › Meine để chép phim, nhạc, truyện vào thư mục này hoặc nhập tệp .ZIP rồi bấm Quét lại.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                } else if isDynamic {
+                    Text("Kiểm tra quyền chia sẻ công khai, mật khẩu hoặc kết nối mạng rồi bấm Thử tải lại.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                if isLocalBookmarked {
                     MeineActionButton(title: "Quét lại thư mục", systemImage: "arrow.clockwise", prominent: true) {
                         Task { _ = await app.rescanLocalSource(sid) }
                     }
                     .frame(maxWidth: 220)
+                } else if isDynamic {
+                    MeineActionButton(title: "Thử tải lại", systemImage: "arrow.clockwise", prominent: true) {
+                        Task { await app.rehydrateSource(sid, force: true) }
+                    }
+                    .frame(maxWidth: 200)
                 }
             }
             .frame(maxWidth: .infinity)

@@ -9,32 +9,126 @@ struct ZIPEntry: Codable, Hashable, Sendable, Identifiable {
     var compressedSize: UInt64
     var uncompressedSize: UInt64
     var localHeaderOffset: UInt64
+    var generalPurposeBitFlag: UInt16 = 0
+    var externalAttributes: UInt32 = 0
 
     var isDirectory: Bool { name.hasSuffix("/") }
+    var isEncrypted: Bool { (generalPurposeBitFlag & 0x0001) != 0 }
+    var isSymlink: Bool { ((externalAttributes >> 16) & 0xF000) == 0xA000 }
+    var isSystemJunk: Bool {
+        let components = name.split(separator: "/")
+        for comp in components {
+            if comp == "__MACOSX" || comp == ".DS_Store" || comp == "Thumbs.db" || comp.hasPrefix("._") {
+                return true
+            }
+        }
+        return false
+    }
     var isImage: Bool {
         let lower = name.lowercased()
         let exts = [".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".avif", ".gif", ".bmp", ".tiff", ".tif", ".jp2"]
-        return !isDirectory && !name.contains("__MACOSX") && exts.contains { lower.hasSuffix($0) }
+        return !isDirectory && !isSystemJunk && exts.contains { lower.hasSuffix($0) }
+    }
+    var isPlayableMedia: Bool {
+        guard !isDirectory, !isSystemJunk else { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return LocalFolderScanner.videoExts.contains(ext)
+            || LocalFolderScanner.audioExts.contains(ext)
+            || LocalFolderScanner.novelExts.contains(ext)
+            || LocalFolderScanner.subtitleExts.contains(ext)
+            || ext == "lrc" || ext == "ttml" || ext == "yrc" || ext == "elrc"
+            || ext == "pdf" || ext == "cbz"
     }
 }
 
-enum ZIPArchiveError: Error, Equatable {
+enum ZIPArchiveError: Error, Equatable, LocalizedError {
     case unreadable
     case invalidEndOfCentralDirectory
     case invalidCentralDirectory
     case unsupportedCompression(UInt16)
     case inflateFailed
+    case encryptedArchive
+    case zipSlipDetected(String)
+    case insufficientDiskSpace(required: UInt64, available: UInt64)
+    case archiveTooLarge
+    case writeFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .unreadable:
+            return "Không thể đọc tệp nén ZIP. Hãy kiểm tra tệp có bị hỏng không."
+        case .invalidEndOfCentralDirectory, .invalidCentralDirectory:
+            return "Tệp ZIP không hợp lệ hoặc chưa tải xong hoàn toàn."
+        case .unsupportedCompression(let method):
+            return "Định dạng nén ZIP (method \(method)) chưa được hỗ trợ. Hãy nén bằng ZIP chuẩn (Deflate/Store)."
+        case .inflateFailed:
+            return "Giải nén dữ liệu ZIP thất bại (tệp có thể bị lỗi CRC)."
+        case .encryptedArchive:
+            return "Tệp ZIP có đặt mật khẩu. Hiện chưa hỗ trợ giải nén ZIP mã hóa."
+        case .zipSlipDetected(let path):
+            return "Phát hiện đường dẫn không an toàn trong ZIP: \(path)"
+        case .insufficientDiskSpace(let required, let available):
+            let reqMB = max(1, Int(required / (1024 * 1024)))
+            let availMB = max(0, Int(available / (1024 * 1024)))
+            return "Không đủ dung lượng trống để giải nén (cần ~\(reqMB) MB, còn \(availMB) MB)."
+        case .archiveTooLarge:
+            return "Tệp ZIP chứa quá nhiều tệp con (vượt giới hạn 50.000 mục)."
+        case .writeFailed:
+            return "Không thể ghi tệp giải nén vào bộ nhớ ứng dụng."
+        }
+    }
 }
 
-/// Zero-extraction streaming ZIP/CBZ/EPUB reader modeled on Tachimanga.
-/// Indexes only the Central Directory Record from the tail of the archive
-/// and inflates individual pages on demand via Apple Compression (raw DEFLATE),
-/// keeping memory footprint minimal even on 500 MB–1 GB archives.
+struct ZIPExtractionProgress: Sendable {
+    let completedFiles: Int
+    let totalFiles: Int
+    let bytesWritten: UInt64
+    let totalBytes: UInt64
+    let currentFileName: String
+
+    var fraction: Double {
+        if totalBytes > 0 {
+            return min(1.0, max(0.0, Double(bytesWritten) / Double(totalBytes)))
+        }
+        guard totalFiles > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(completedFiles) / Double(totalFiles)))
+    }
+}
+
+struct ZIPExtractionResult: Sendable {
+    let extractedFileCount: Int
+    let totalBytesWritten: UInt64
+    let mediaFileCount: Int
+    let skippedJunkCount: Int
+    let unwrappedRootFolder: String?
+}
+
+struct ZIPContentSummary: Sendable {
+    let hasVideoOrAudioOrNovel: Bool
+    let imageCount: Int
+    let totalValidFiles: Int
+    let hasNestedDirectories: Bool
+    let singleRootName: String?
+
+    /// True when the ZIP should be extracted into a permanent local folder source instead of treated as a single-volume CBZ comic.
+    var isFolderArchive: Bool {
+        hasVideoOrAudioOrNovel || (hasNestedDirectories && totalValidFiles > 0)
+    }
+}
+
+/// Zero-extraction streaming ZIP/CBZ/EPUB reader modeled on Tachimanga, plus zero-OOM ZIP64 folder extractor.
+/// Indexes only the Central Directory Record from the tail of the archive (supporting standard ZIP & ZIP64 >4 GB)
+/// and streams individual entries on demand via Apple Compression (raw DEFLATE) using constant ~512 KB RAM.
 enum ZIPStreamArchive {
     private static let eocdSignature: UInt32 = 0x06054b50
+    private static let zip64LocatorSignature: UInt32 = 0x07064b50
+    private static let zip64EOCDSignature: UInt32 = 0x06064b50
     private static let centralSignature: UInt32 = 0x02014b50
     private static let localSignature: UInt32 = 0x04034b50
-    private static let maxTailScan = 65_535 + 22
+    private static let zip64ExtraHeaderID: UInt16 = 0x0001
+    private static let maxTailScan = 65_535 + 22 + 20
+    private static let streamChunkSize = 256 * 1024
+    private static let maxEntryCount = 50_000
 
     static func indexEntries(at url: URL) throws -> [ZIPEntry] {
         let handle = try FileHandle(forReadingFrom: url)
@@ -50,16 +144,42 @@ enum ZIPStreamArchive {
             throw ZIPArchiveError.invalidEndOfCentralDirectory
         }
 
-        let entryCount = Int(readUInt16(tail, at: eocdRel + 10))
-        let centralSize = Int(readUInt32(tail, at: eocdRel + 12))
-        let centralOffset = UInt64(readUInt32(tail, at: eocdRel + 16))
-        guard centralOffset < fileSize, centralSize >= 0 else {
+        var entryCount = UInt64(readUInt16(tail, at: eocdRel + 10))
+        var centralSize = UInt64(readUInt32(tail, at: eocdRel + 12))
+        var centralOffset = UInt64(readUInt32(tail, at: eocdRel + 16))
+        let eocdAbs = scanStart + UInt64(eocdRel)
+
+        if entryCount == 0xFFFF || centralSize == 0xFFFFFFFF || centralOffset == 0xFFFFFFFF {
+            if eocdAbs >= 20 {
+                let locatorAbs = eocdAbs - 20
+                try handle.seek(toOffset: locatorAbs)
+                if let locator = try handle.read(upToCount: 20),
+                   locator.count == 20,
+                   readUInt32(locator, at: 0) == zip64LocatorSignature {
+                    let zip64EOCDOffset = readUInt64(locator, at: 8)
+                    if zip64EOCDOffset + 56 <= fileSize {
+                        try handle.seek(toOffset: zip64EOCDOffset)
+                        if let z64 = try handle.read(upToCount: 56),
+                           z64.count == 56,
+                           readUInt32(z64, at: 0) == zip64EOCDSignature {
+                            entryCount = readUInt64(z64, at: 32)
+                            centralSize = readUInt64(z64, at: 40)
+                            centralOffset = readUInt64(z64, at: 48)
+                        }
+                    }
+                }
+            }
+        }
+
+        guard centralOffset < fileSize,
+              centralSize <= fileSize - centralOffset,
+              centralSize <= 256 * 1024 * 1024 else {
             throw ZIPArchiveError.invalidCentralDirectory
         }
 
         try handle.seek(toOffset: centralOffset)
-        let cdData = try handle.read(upToCount: centralSize) ?? Data()
-        return parseCentralDirectory(cdData, expectedCount: entryCount)
+        let cdData = try handle.read(upToCount: Int(centralSize)) ?? Data()
+        return parseCentralDirectory(cdData, expectedCount: Int(min(entryCount, UInt64(maxEntryCount))))
     }
 
     static func indexEntries(in data: Data) throws -> [ZIPEntry] {
@@ -70,17 +190,353 @@ enum ZIPStreamArchive {
         guard let eocdRel = findEOCD(in: tail) else {
             throw ZIPArchiveError.invalidEndOfCentralDirectory
         }
-        let entryCount = Int(readUInt16(tail, at: eocdRel + 10))
-        let centralSize = Int(readUInt32(tail, at: eocdRel + 12))
-        let centralOffset = Int(readUInt32(tail, at: eocdRel + 16))
-        guard centralOffset >= 0, centralOffset + centralSize <= data.count else {
+        var entryCount = UInt64(readUInt16(tail, at: eocdRel + 10))
+        var centralSize = UInt64(readUInt32(tail, at: eocdRel + 12))
+        var centralOffset = UInt64(readUInt32(tail, at: eocdRel + 16))
+        let eocdAbs = scanStart + eocdRel
+
+        if entryCount == 0xFFFF || centralSize == 0xFFFFFFFF || centralOffset == 0xFFFFFFFF {
+            if eocdAbs >= 20, readUInt32(data, at: eocdAbs - 20) == zip64LocatorSignature {
+                let zip64Off = Int(readUInt64(data, at: eocdAbs - 12))
+                if zip64Off >= 0, zip64Off + 56 <= data.count, readUInt32(data, at: zip64Off) == zip64EOCDSignature {
+                    entryCount = readUInt64(data, at: zip64Off + 32)
+                    centralSize = readUInt64(data, at: zip64Off + 40)
+                    centralOffset = readUInt64(data, at: zip64Off + 48)
+                }
+            }
+        }
+
+        let cdStart = Int(centralOffset)
+        let cdLen = Int(centralSize)
+        guard cdStart >= 0, cdLen >= 0, cdStart + cdLen <= data.count else {
             throw ZIPArchiveError.invalidCentralDirectory
         }
-        let cdData = data.subdata(in: centralOffset..<(centralOffset + centralSize))
-        return parseCentralDirectory(cdData, expectedCount: entryCount)
+        let cdData = data.subdata(in: cdStart..<(cdStart + cdLen))
+        return parseCentralDirectory(cdData, expectedCount: Int(min(entryCount, UInt64(maxEntryCount))))
+    }
+
+    /// Fast Central-Directory-only inspection (<5 ms) to distinguish a media folder ZIP from an image-only CBZ archive.
+    static func inspectArchiveContentKind(at zipURL: URL) -> ZIPContentSummary? {
+        guard let entries = try? indexEntries(at: zipURL) else { return nil }
+        let validFiles = entries.filter { !$0.isDirectory && !$0.isSystemJunk && !$0.isSymlink }
+        var hasMedia = false
+        var imageCount = 0
+        var topLevelNames: Set<String> = []
+        var hasNested = false
+
+        for entry in validFiles {
+            if entry.isPlayableMedia { hasMedia = true }
+            if entry.isImage { imageCount += 1 }
+            let parts = entry.name.split(separator: "/", omittingEmptySubsequences: true)
+            if parts.count >= 2 {
+                topLevelNames.insert(String(parts[0]))
+                if parts.count >= 3 { hasNested = true }
+            } else if let first = parts.first {
+                topLevelNames.insert(String(first))
+            }
+        }
+        let allShareRootDir = topLevelNames.count == 1 && validFiles.allSatisfy { $0.name.contains("/") }
+        return ZIPContentSummary(
+            hasVideoOrAudioOrNovel: hasMedia,
+            imageCount: imageCount,
+            totalValidFiles: validFiles.count,
+            hasNestedDirectories: hasNested || (allShareRootDir && validFiles.contains { $0.name.split(separator: "/").count >= 3 }),
+            singleRootName: allShareRootDir ? topLevelNames.first : nil
+        )
+    }
+
+    /// Streams all valid files from a ZIP/ZIP64 archive to `destinationDir` with constant ~512 KB memory usage.
+    /// Automatically unwraps a single redundant top-level folder, skips `__MACOSX`/`.DS_Store`/symlinks,
+    /// prevents Zip Slip traversal, and checks available disk capacity before writing.
+    static func extractArchive(
+        at zipURL: URL,
+        to destinationDir: URL,
+        onProgress: (@Sendable (ZIPExtractionProgress) -> Void)? = nil
+    ) throws -> ZIPExtractionResult {
+        let entries = try indexEntries(at: zipURL)
+        guard entries.count <= maxEntryCount else {
+            throw ZIPArchiveError.archiveTooLarge
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+        let canonicalDest = destinationDir.standardizedFileURL.resolvingSymlinksInPath()
+        let canonicalDestPrefix = canonicalDest.path.hasSuffix("/") ? canonicalDest.path : canonicalDest.path + "/"
+
+        var skippedJunk = 0
+        var fileEntries: [ZIPEntry] = []
+        fileEntries.reserveCapacity(entries.count)
+        var totalUncompressed: UInt64 = 0
+        var encryptedCount = 0
+
+        for entry in entries {
+            if entry.isSystemJunk || entry.isSymlink {
+                skippedJunk += 1
+                continue
+            }
+            if entry.isDirectory { continue }
+            if entry.isEncrypted {
+                encryptedCount += 1
+                continue
+            }
+            fileEntries.append(entry)
+            totalUncompressed = totalUncompressed &+ entry.uncompressedSize
+        }
+
+        if fileEntries.isEmpty && encryptedCount > 0 {
+            throw ZIPArchiveError.encryptedArchive
+        }
+
+        // Verify disk capacity before writing large media folders.
+        if totalUncompressed > 0,
+           let values = try? destinationDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let availInt = values.volumeAvailableCapacityForImportantUsage,
+           availInt >= 0 {
+            let available = UInt64(availInt)
+            let required = totalUncompressed &+ (32 * 1024 * 1024)
+            if available < required {
+                throw ZIPArchiveError.insufficientDiskSpace(required: totalUncompressed, available: available)
+            }
+        }
+
+        // Detect single wrapper directory (e.g. `MyMovies/Phim A/Tap 1.mp4`) and unwrap cleanly.
+        var unwrappedRoot: String?
+        if !fileEntries.isEmpty {
+            let topRoots = Set(fileEntries.compactMap { entry -> String? in
+                let parts = entry.name.split(separator: "/", omittingEmptySubsequences: true)
+                return parts.count >= 2 ? String(parts[0]) : nil
+            })
+            let allHaveSubdir = fileEntries.allSatisfy {
+                $0.name.split(separator: "/", omittingEmptySubsequences: true).count >= 2
+            }
+            if allHaveSubdir, topRoots.count == 1, let onlyRoot = topRoots.first {
+                unwrappedRoot = onlyRoot
+            }
+        }
+
+        let inHandle = try FileHandle(forReadingFrom: zipURL)
+        defer { try? inHandle.close() }
+
+        let srcBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: streamChunkSize)
+        let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: streamChunkSize)
+        defer {
+            srcBuf.deallocate()
+            dstBuf.deallocate()
+        }
+
+        var extractedCount = 0
+        var mediaCount = 0
+        var bytesWrittenTotal: UInt64 = 0
+        var lastProgressEmit = Date.distantPast
+        let totalFiles = fileEntries.count
+
+        for entry in fileEntries {
+            var relativePath = entry.name
+            if let root = unwrappedRoot {
+                let prefix = root + "/"
+                if relativePath.hasPrefix(prefix) {
+                    relativePath = String(relativePath.dropFirst(prefix.count))
+                }
+            }
+            let sanitizedRel = try sanitizeRelativePath(relativePath)
+            let targetURL = canonicalDest.appendingPathComponent(sanitizedRel, isDirectory: false)
+            let resolvedTarget = targetURL.standardizedFileURL
+            guard resolvedTarget.path.hasPrefix(canonicalDestPrefix) else {
+                throw ZIPArchiveError.zipSlipDetected(entry.name)
+            }
+
+            try fm.createDirectory(at: resolvedTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: resolvedTarget.path) {
+                try? fm.removeItem(at: resolvedTarget)
+            }
+            guard fm.createFile(atPath: resolvedTarget.path, contents: nil) else {
+                throw ZIPArchiveError.writeFailed
+            }
+
+            let outHandle = try FileHandle(forWritingTo: resolvedTarget)
+            defer { try? outHandle.close() }
+
+            // Seek to local file header to find exact compressed payload start.
+            try inHandle.seek(toOffset: entry.localHeaderOffset)
+            guard let localHeader = try inHandle.read(upToCount: 30), localHeader.count == 30,
+                  readUInt32(localHeader, at: 0) == localSignature else {
+                throw ZIPArchiveError.unreadable
+            }
+            let nameLen = UInt64(readUInt16(localHeader, at: 26))
+            let extraLen = UInt64(readUInt16(localHeader, at: 28))
+            let payloadOffset = entry.localHeaderOffset + 30 + nameLen + extraLen
+            try inHandle.seek(toOffset: payloadOffset)
+
+            let fileWritten = try streamExtractPayload(
+                from: inHandle,
+                to: outHandle,
+                method: entry.compressionMethod,
+                compressedSize: entry.compressedSize,
+                srcBuf: srcBuf,
+                dstBuf: dstBuf
+            ) { deltaBytes in
+                bytesWrittenTotal &+= deltaBytes
+                let now = Date()
+                if let onProgress, now.timeIntervalSince(lastProgressEmit) >= 0.04 {
+                    lastProgressEmit = now
+                    onProgress(ZIPExtractionProgress(
+                        completedFiles: extractedCount,
+                        totalFiles: totalFiles,
+                        bytesWritten: bytesWrittenTotal,
+                        totalBytes: totalUncompressed,
+                        currentFileName: resolvedTarget.lastPathComponent
+                    ))
+                }
+            }
+            if fileWritten == 0 && entry.uncompressedSize == 0 {
+                // Valid 0-byte file already created
+            }
+
+            extractedCount += 1
+            if entry.isPlayableMedia || entry.isImage {
+                mediaCount += 1
+            }
+
+            let now = Date()
+            if let onProgress, (extractedCount == totalFiles || now.timeIntervalSince(lastProgressEmit) >= 0.03) {
+                lastProgressEmit = now
+                onProgress(ZIPExtractionProgress(
+                    completedFiles: extractedCount,
+                    totalFiles: totalFiles,
+                    bytesWritten: bytesWrittenTotal,
+                    totalBytes: totalUncompressed,
+                    currentFileName: resolvedTarget.lastPathComponent
+                ))
+            }
+        }
+
+        return ZIPExtractionResult(
+            extractedFileCount: extractedCount,
+            totalBytesWritten: bytesWrittenTotal,
+            mediaFileCount: mediaCount,
+            skippedJunkCount: skippedJunk,
+            unwrappedRootFolder: unwrappedRoot
+        )
+    }
+
+    private static func sanitizeRelativePath(_ raw: String) throws -> String {
+        let normalized = raw
+            .replacingOccurrences(of: "\\", with: "/")
+            .precomposedStringWithCanonicalMapping
+        if normalized.contains("\0") || normalized.hasPrefix("/") {
+            throw ZIPArchiveError.zipSlipDetected(raw)
+        }
+        let components = normalized.split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.isEmpty else {
+            throw ZIPArchiveError.zipSlipDetected(raw)
+        }
+        var safeComponents: [String] = []
+        safeComponents.reserveCapacity(components.count)
+        for comp in components {
+            let s = String(comp)
+            if s == ".." || s == "." {
+                throw ZIPArchiveError.zipSlipDetected(raw)
+            }
+            safeComponents.append(s)
+        }
+        return safeComponents.joined(separator: "/")
+    }
+
+    private static func streamExtractPayload(
+        from inHandle: FileHandle,
+        to outHandle: FileHandle,
+        method: UInt16,
+        compressedSize: UInt64,
+        srcBuf: UnsafeMutablePointer<UInt8>,
+        dstBuf: UnsafeMutablePointer<UInt8>,
+        onBytesWritten: (UInt64) -> Void
+    ) throws -> UInt64 {
+        guard compressedSize > 0 else { return 0 }
+
+        switch method {
+        case 0:
+            // Stored (uncompressed) — copy in 256 KB chunks
+            var remaining = compressedSize
+            var totalOut: UInt64 = 0
+            while remaining > 0 {
+                let toRead = Int(min(UInt64(streamChunkSize), remaining))
+                guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
+                    break
+                }
+                try outHandle.write(contentsOf: chunk)
+                let written = UInt64(chunk.count)
+                remaining -= written
+                totalOut += written
+                onBytesWritten(written)
+            }
+            return totalOut
+
+        case 8:
+            // Raw RFC 1951 DEFLATE via streaming Apple Compression
+            let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+            defer { streamPtr.deallocate() }
+            UnsafeMutableRawPointer(streamPtr).initializeMemory(
+                as: UInt8.self,
+                repeating: 0,
+                count: MemoryLayout<compression_stream>.size
+            )
+            let initStatus = compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
+            guard initStatus != COMPRESSION_STATUS_ERROR else {
+                throw ZIPArchiveError.inflateFailed
+            }
+            defer { compression_stream_destroy(streamPtr) }
+
+            var remaining = compressedSize
+            var totalOut: UInt64 = 0
+            var finished = false
+
+            while !finished {
+                if streamPtr.pointee.src_size == 0 && remaining > 0 {
+                    let toRead = Int(min(UInt64(streamChunkSize), remaining))
+                    guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
+                        remaining = 0
+                        break
+                    }
+                    chunk.copyBytes(to: srcBuf, count: chunk.count)
+                    streamPtr.pointee.src_ptr = UnsafePointer(srcBuf)
+                    streamPtr.pointee.src_size = chunk.count
+                    remaining -= UInt64(chunk.count)
+                }
+
+                streamPtr.pointee.dst_ptr = dstBuf
+                streamPtr.pointee.dst_size = streamChunkSize
+                let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                let status = compression_stream_process(streamPtr, flags)
+
+                let produced = streamChunkSize - streamPtr.pointee.dst_size
+                if produced > 0 {
+                    let view = Data(bytesNoCopy: UnsafeMutableRawPointer(dstBuf), count: produced, deallocator: .none)
+                    try outHandle.write(contentsOf: view)
+                    let written = UInt64(produced)
+                    totalOut += written
+                    onBytesWritten(written)
+                }
+
+                switch status {
+                case COMPRESSION_STATUS_END:
+                    finished = true
+                case COMPRESSION_STATUS_OK:
+                    if produced == 0 && streamPtr.pointee.src_size == 0 && remaining == 0 {
+                        finished = true
+                    }
+                default:
+                    throw ZIPArchiveError.inflateFailed
+                }
+            }
+            return totalOut
+
+        default:
+            throw ZIPArchiveError.unsupportedCompression(method)
+        }
     }
 
     static func readEntry(_ entry: ZIPEntry, from url: URL) throws -> Data {
+        if entry.isEncrypted { throw ZIPArchiveError.encryptedArchive }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         try handle.seek(toOffset: entry.localHeaderOffset)
@@ -99,6 +555,7 @@ enum ZIPStreamArchive {
     }
 
     static func readEntry(_ entry: ZIPEntry, from data: Data) throws -> Data {
+        if entry.isEncrypted { throw ZIPArchiveError.encryptedArchive }
         let headerOffset = Int(entry.localHeaderOffset)
         guard headerOffset >= 0, headerOffset + 30 <= data.count else {
             throw ZIPArchiveError.unreadable
@@ -201,26 +658,76 @@ enum ZIPStreamArchive {
         var cursor = 0
         while cursor + 46 <= data.count {
             guard readUInt32(data, at: cursor) == centralSignature else { break }
+            let flags = readUInt16(data, at: cursor + 8)
             let method = readUInt16(data, at: cursor + 10)
-            let compSize = UInt64(readUInt32(data, at: cursor + 20))
-            let uncompSize = UInt64(readUInt32(data, at: cursor + 24))
+            var compSize = UInt64(readUInt32(data, at: cursor + 20))
+            var uncompSize = UInt64(readUInt32(data, at: cursor + 24))
             let nameLen = Int(readUInt16(data, at: cursor + 28))
             let extraLen = Int(readUInt16(data, at: cursor + 30))
             let commentLen = Int(readUInt16(data, at: cursor + 32))
-            let localOffset = UInt64(readUInt32(data, at: cursor + 42))
+            let externalAttrs = readUInt32(data, at: cursor + 38)
+            var localOffset = UInt64(readUInt32(data, at: cursor + 42))
+
             let nameStart = cursor + 46
             let nameEnd = nameStart + nameLen
-            guard nameEnd <= data.count else { break }
-            let name = String(data: data.subdata(in: nameStart..<nameEnd), encoding: .utf8) ?? ""
-            cursor = nameEnd + extraLen + commentLen
-            if !name.isEmpty {
+            let extraEnd = nameEnd + extraLen
+            guard nameEnd <= data.count, extraEnd <= data.count else { break }
+
+            let nameData = data.subdata(in: nameStart..<nameEnd)
+            let isUTF8 = (flags & 0x0800) != 0
+            let decodedName: String
+            if isUTF8, let s = String(data: nameData, encoding: .utf8) {
+                decodedName = s
+            } else if let s = String(data: nameData, encoding: .utf8) {
+                decodedName = s
+            } else if let s = String(data: nameData, encoding: .windowsCP1252) {
+                decodedName = s
+            } else {
+                decodedName = String(data: nameData, encoding: .isoLatin1) ?? ""
+            }
+            let normalizedName = decodedName
+                .replacingOccurrences(of: "\\", with: "/")
+                .precomposedStringWithCanonicalMapping
+
+            // Parse ZIP64 Extended Information Extra Field (0x0001) when 32-bit sentinel values are present
+            if extraLen >= 4 && (uncompSize == 0xFFFFFFFF || compSize == 0xFFFFFFFF || localOffset == 0xFFFFFFFF) {
+                var exCursor = nameEnd
+                while exCursor + 4 <= extraEnd {
+                    let headerID = readUInt16(data, at: exCursor)
+                    let blockSize = Int(readUInt16(data, at: exCursor + 2))
+                    let blockStart = exCursor + 4
+                    let blockEnd = blockStart + blockSize
+                    guard blockEnd <= extraEnd else { break }
+                    if headerID == zip64ExtraHeaderID {
+                        var fieldPos = blockStart
+                        if uncompSize == 0xFFFFFFFF, fieldPos + 8 <= blockEnd {
+                            uncompSize = readUInt64(data, at: fieldPos)
+                            fieldPos += 8
+                        }
+                        if compSize == 0xFFFFFFFF, fieldPos + 8 <= blockEnd {
+                            compSize = readUInt64(data, at: fieldPos)
+                            fieldPos += 8
+                        }
+                        if localOffset == 0xFFFFFFFF, fieldPos + 8 <= blockEnd {
+                            localOffset = readUInt64(data, at: fieldPos)
+                        }
+                        break
+                    }
+                    exCursor = blockEnd
+                }
+            }
+
+            cursor = extraEnd + commentLen
+            if !normalizedName.isEmpty {
                 entries.append(
                     ZIPEntry(
-                        name: name,
+                        name: normalizedName,
                         compressionMethod: method,
                         compressedSize: compSize,
                         uncompressedSize: uncompSize,
-                        localHeaderOffset: localOffset
+                        localHeaderOffset: localOffset,
+                        generalPurposeBitFlag: flags,
+                        externalAttributes: externalAttrs
                     )
                 )
             }
@@ -255,6 +762,99 @@ enum ZIPStreamArchive {
         let b3 = UInt32(data[data.startIndex + offset + 3])
         return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
     }
+
+    private static func readUInt64(_ data: Data, at offset: Int) -> UInt64 {
+        guard offset >= 0, offset + 8 <= data.count else { return 0 }
+        let lo = UInt64(readUInt32(data, at: offset))
+        let hi = UInt64(readUInt32(data, at: offset + 4))
+        return lo | (hi << 32)
+    }
+}
+
+/// Pure-Swift RFC 1952 Gzip decompressor using Apple Compression (raw DEFLATE) for decoding Keiyoushi/Mihon `index.pb`.
+enum GzipDecompressor {
+    static func isGzip(_ data: Data) -> Bool {
+        data.count >= 18 && data[data.startIndex] == 0x1F && data[data.startIndex + 1] == 0x8B
+    }
+
+    static func decompress(_ data: Data, maxOutputBytes: Int = 64 * 1024 * 1024) -> Data? {
+        guard isGzip(data), data[data.startIndex + 2] == 0x08 else { return nil }
+        let flags = data[data.startIndex + 3]
+        var offset = 10
+        let count = data.count
+
+        // FEXTRA (0x04)
+        if (flags & 0x04) != 0 {
+            guard offset + 2 <= count else { return nil }
+            let xlen = Int(data[data.startIndex + offset]) | (Int(data[data.startIndex + offset + 1]) << 8)
+            offset += 2 + xlen
+        }
+        // FNAME (0x08) — NUL-terminated string
+        if (flags & 0x08) != 0 {
+            while offset < count && data[data.startIndex + offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        // FCOMMENT (0x10) — NUL-terminated string
+        if (flags & 0x10) != 0 {
+            while offset < count && data[data.startIndex + offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        // FHCRC (0x02) — 2-byte header CRC
+        if (flags & 0x02) != 0 {
+            offset += 2
+        }
+
+        // Trailer is 8 bytes (CRC32 + ISIZE)
+        guard offset < count - 8 else { return nil }
+        let deflatePayload = data.subdata(in: offset..<(count - 8))
+        guard !deflatePayload.isEmpty else { return Data() }
+
+        let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { streamPtr.deallocate() }
+        UnsafeMutableRawPointer(streamPtr).initializeMemory(
+            as: UInt8.self,
+            repeating: 0,
+            count: MemoryLayout<compression_stream>.size
+        )
+        guard compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) != COMPRESSION_STATUS_ERROR else {
+            return nil
+        }
+        defer { compression_stream_destroy(streamPtr) }
+
+        let chunkSize = 64 * 1024
+        let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { dstBuf.deallocate() }
+
+        var output = Data()
+        output.reserveCapacity(min(deflatePayload.count * 4, 4 * 1024 * 1024))
+
+        let success: Bool = deflatePayload.withUnsafeBytes { rawSrc in
+            guard let base = rawSrc.bindMemory(to: UInt8.self).baseAddress else { return false }
+            streamPtr.pointee.src_ptr = base
+            streamPtr.pointee.src_size = deflatePayload.count
+
+            while true {
+                streamPtr.pointee.dst_ptr = dstBuf
+                streamPtr.pointee.dst_size = chunkSize
+                let status = compression_stream_process(streamPtr, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = chunkSize - streamPtr.pointee.dst_size
+                if produced > 0 {
+                    if output.count + produced > maxOutputBytes { return false }
+                    output.append(dstBuf, count: produced)
+                }
+                if status == COMPRESSION_STATUS_END {
+                    return true
+                }
+                if status == COMPRESSION_STATUS_ERROR {
+                    return false
+                }
+                if produced == 0 && streamPtr.pointee.src_size == 0 {
+                    return !output.isEmpty
+                }
+            }
+        }
+        return success ? output : nil
+    }
 }
 
 /// Scans user-selected local folders using Meine's automatic naming conventions (Section 4.3).
@@ -281,7 +881,24 @@ enum LocalFolderScanner {
         "srt", "ass", "ssa", "vtt", "sbv", "smi", "sami", "sub", "ttml", "dfxp"
     ]
 
-    private static let seRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"[Ss](\d{1,2})[Ee](\d{1,3})"#)
+    private static let seRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"[Ss](\d{1,2})[\.\-\s_]?[Ee](\d{1,4})"#
+    )
+    private static let xEpisodeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<!\d)(\d{1,2})[xX](\d{1,4})(?!\d)"#
+    )
+    private static let vnEpisodeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?:tập|tap|episode|ep\.?|chương|chuong|chapter|chap\.?|ch\.?|bài|bai)\s*[\.\-#:]?\s*0*(\d{1,4})(?!\d)"#
+    )
+    private static let standaloneERegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:^|[\s\-_\.\[\(])[Ee]0*(\d{1,4})(?:$|[\s\-_\.\]\)])"#
+    )
+    private static let seasonRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?:phần|phan|mùa|mua|season|ss|part)\s*[\.\-#:]?\s*0*(\d{1,2})(?!\d)"#
+    )
+    private static let specialRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?:ngoại\s*truyện|ngoai\s*truyen|special|extra|bonus|\bsp\b|\bova\b|\bona\b|\bmovie\b)"#
+    )
     private static let yrRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\((\d{4})\)"#)
 
     struct ParsedFilename: Equatable, Sendable {
@@ -289,30 +906,48 @@ enum LocalFolderScanner {
         var year: Int?
         var season: Int?
         var episode: Int?
+        var isSpecial: Bool = false
     }
 
-    /// Parses naming conventions like "Ten Phim (2024)" or "S01E05".
+    /// Parses naming conventions like "Ten Phim (2024)", "S01E05", "Tập 1", "Ngoại truyện", "Ep 08", "Chương 12".
     static func parseFilename(_ name: String) -> ParsedFilename {
-        let base = (name as NSString).deletingPathExtension
+        let base = (name as NSString).deletingPathExtension.precomposedStringWithCanonicalMapping
         var season: Int?
         var episode: Int?
         var year: Int?
+        var isSpecial = false
         var clean = base
+        let nsBase = base as NSString
+        let fullRange = NSRange(location: 0, length: nsBase.length)
 
-        if let seRegex,
-           let m = seRegex.firstMatch(in: base, range: NSRange(location: 0, length: (base as NSString).length)) {
-            let ns = base as NSString
-            season = Int(ns.substring(with: m.range(at: 1)))
-            episode = Int(ns.substring(with: m.range(at: 2)))
+        if let seRegex, let m = seRegex.firstMatch(in: base, range: fullRange) {
+            season = Int(nsBase.substring(with: m.range(at: 1)))
+            episode = Int(nsBase.substring(with: m.range(at: 2)))
+        } else if let xEpisodeRegex, let m = xEpisodeRegex.firstMatch(in: base, range: fullRange) {
+            season = Int(nsBase.substring(with: m.range(at: 1)))
+            episode = Int(nsBase.substring(with: m.range(at: 2)))
         }
-        if let yrRegex,
-           let m = yrRegex.firstMatch(in: base, range: NSRange(location: 0, length: (base as NSString).length)) {
-            let ns = base as NSString
-            year = Int(ns.substring(with: m.range(at: 1)))
+
+        if season == nil, let seasonRegex, let m = seasonRegex.firstMatch(in: base, range: fullRange) {
+            season = Int(nsBase.substring(with: m.range(at: 1)))
+        }
+
+        if episode == nil, let vnEpisodeRegex, let m = vnEpisodeRegex.firstMatch(in: base, range: fullRange) {
+            episode = Int(nsBase.substring(with: m.range(at: 1)))
+        } else if episode == nil, let standaloneERegex, let m = standaloneERegex.firstMatch(in: base, range: fullRange) {
+            episode = Int(nsBase.substring(with: m.range(at: 1)))
+        }
+
+        if let specialRegex, specialRegex.firstMatch(in: base, range: fullRange) != nil {
+            isSpecial = true
+        }
+
+        if let yrRegex, let m = yrRegex.firstMatch(in: base, range: fullRange) {
+            year = Int(nsBase.substring(with: m.range(at: 1)))
             clean = yrRegex.stringByReplacingMatches(in: clean, range: NSRange(location: 0, length: (clean as NSString).length), withTemplate: "")
         }
         clean = clean.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        return ParsedFilename(title: clean.isEmpty ? base : clean, year: year, season: season, episode: episode)
+        return ParsedFilename(title: clean.isEmpty ? base : clean, year: year, season: season, episode: episode, isSpecial: isSpecial)
     }
 
     /// Resolves iCloud evicted placeholder files (`.MySong.flac.icloud`) back to their real filename/URL.
@@ -1531,6 +2166,48 @@ enum LocalFolderManager {
         return cleaned.isEmpty ? "Thư viện Meine" : String(cleaned.prefix(64))
     }
 
+    static func meineSourcesRoot() -> URL {
+        let docs = ensureMeineDocumentsRoot()
+        let root = docs.appendingPathComponent("MeineSources", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: root.path) {
+            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        return root
+    }
+
+    static func allocateUniqueSourceFolder(suggestedName rawName: String) -> (url: URL, relativeSubpath: String)? {
+        let root = meineSourcesRoot()
+        let base = sanitizeFolderName(rawName)
+        let fm = FileManager.default
+        var candidate = base
+        var suffix = 2
+        while fm.fileExists(atPath: root.appendingPathComponent(candidate, isDirectory: true).path) {
+            candidate = "\(base) \(suffix)"
+            suffix += 1
+        }
+        let target = root.appendingPathComponent(candidate, isDirectory: true)
+        do {
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            return (target, "MeineSources/\(candidate)")
+        } catch {
+            return nil
+        }
+    }
+
+    /// Returns the relative subpath inside Meine's `Documents/` container if `url` resides inside it,
+    /// allowing bookmark-free permanent access that survives container UUID rotations & sideload re-signs.
+    static func relativeSubpathIfInsideDocuments(_ url: URL) -> String? {
+        guard url.isFileURL else { return nil }
+        let docs = ensureMeineDocumentsRoot().standardizedFileURL.resolvingSymlinksInPath()
+        let target = url.standardizedFileURL.resolvingSymlinksInPath()
+        let docsPath = docs.path.hasSuffix("/") ? docs.path : docs.path + "/"
+        guard target.path.hasPrefix(docsPath) else { return nil }
+        let rel = String(target.path.dropFirst(docsPath.count))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !rel.isEmpty, !rel.contains("..") else { return nil }
+        return rel
+    }
+
     static func createManagedFolder(named rawName: String) -> (url: URL, relativeSubpath: String)? {
         let docs = ensureMeineDocumentsRoot()
         let safe = sanitizeFolderName(rawName)
@@ -1554,16 +2231,34 @@ enum LocalFolderManager {
 
     static func existingManagedFolders() -> [(name: String, url: URL, relativeSubpath: String)] {
         let docs = ensureMeineDocumentsRoot()
-        guard let items = try? FileManager.default.contentsOfDirectory(
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
             at: docs,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
-        return items.compactMap { url in
-            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
+        var results: [(name: String, url: URL, relativeSubpath: String)] = []
+        for url in items {
+            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
             let name = url.lastPathComponent
-            return (name, url, name)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            if name == "Inbox" { continue }
+            if name == "MeineSources" {
+                if let subItems = try? fm.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for sub in subItems {
+                        guard (try? sub.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                        let subName = sub.lastPathComponent
+                        results.append((subName, sub, "MeineSources/\(subName)"))
+                    }
+                }
+                continue
+            }
+            results.append((name, url, name))
+        }
+        return results.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     /// Copies user-picked media files into `Documents/<FolderName>/` (guaranteed fallback when a third-party FileProvider grays out folders).

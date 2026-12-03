@@ -4177,10 +4177,17 @@ struct PickedFolderResult: Sendable {
 /// Acquires `startAccessingSecurityScopedResource()` AND `bookmarkData` synchronously inside `didPickDocumentsAt`
 /// BEFORE returning control to UIKit.
 @MainActor
-final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate {
+final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     static let shared = UIKitFolderPickerPresenter()
 
-    private var onPick: ((PickedFolderResult) -> Void)?
+    private enum PickerMode {
+        case folder
+        case zip
+    }
+
+    private var mode: PickerMode = .folder
+    private var onPickFolder: ((PickedFolderResult) -> Void)?
+    private var onPickZIP: ((URL) -> Void)?
     private var onCancel: (() -> Void)?
     private var isPresenting = false
     private var didDeliverResult = false
@@ -4190,60 +4197,98 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate {
         onPick: @escaping (PickedFolderResult) -> Void,
         onCancel: @escaping () -> Void = {}
     ) {
-        // Recover cleanly if a previous picker was dismissed externally without invoking delegate cancel.
-        if isPresenting {
-            if let existing = activePicker, existing.presentingViewController != nil, !existing.isBeingDismissed {
-                return
-            }
-            isPresenting = false
-            activePicker = nil
-            self.onPick = nil
-            self.onCancel = nil
-        }
-
-        isPresenting = true
-        didDeliverResult = false
-        self.onPick = onPick
+        guard beginPresentation() else { return }
+        mode = .folder
+        onPickFolder = onPick
+        onPickZIP = nil
         self.onCancel = onCancel
 
-        // Ensure `Files › Trên iPhone của tôi › Meine` is populated and set as default browse directory
-        // so Files opens in Browse mode (folders selectable) rather than Recents (folders disabled).
-        let defaultDir = LocalFolderManager.ensureMeineDocumentsRoot()
+        // Ensure `Files › Trên iPhone của tôi › Meine` exists in Files app,
+        // but NEVER set `picker.directoryURL` (iOS 18/26 DOCRemoteViewController bug leaves the
+        // top-right "Mở / Open" button permanently disabled when directoryURL points into app sandbox).
+        _ = LocalFolderManager.ensureMeineDocumentsRoot()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             let host = await Self.waitForStableHostViewController()
             guard let host else {
-                self.finish(result: nil)
+                self.finishCancel()
                 return
             }
             let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
             picker.allowsMultipleSelection = false
-            picker.shouldShowFileExtensions = true
-            picker.directoryURL = defaultDir
             picker.delegate = self
+            picker.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .fullScreen
+            picker.presentationController?.delegate = self
             self.activePicker = picker
 
             host.present(picker, animated: true) { [weak self, weak picker] in
                 guard let self else { return }
-                // If UIKit dropped the presentation (e.g., overlapping transition), release the lock immediately.
                 if picker?.presentingViewController == nil && !self.didDeliverResult {
-                    self.finish(result: nil)
+                    self.finishCancel()
                 }
             }
         }
     }
 
-    private func finish(result: PickedFolderResult?) {
+    /// Presents a system document picker specifically for `.zip` folder archives using `asCopy: true`
+    /// (instant APFS clonefile on-device, works across every FileProvider including iCloud/Downloads/USB
+    /// without folder-picker restrictions or security-scoped token revocation).
+    func presentZIPPicker(
+        onPick: @escaping (URL) -> Void,
+        onCancel: @escaping () -> Void = {}
+    ) {
+        guard beginPresentation() else { return }
+        mode = .zip
+        onPickFolder = nil
+        onPickZIP = onPick
+        self.onCancel = onCancel
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let host = await Self.waitForStableHostViewController()
+            guard let host else {
+                self.finishCancel()
+                return
+            }
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.zip], asCopy: true)
+            picker.allowsMultipleSelection = false
+            picker.delegate = self
+            picker.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .fullScreen
+            picker.presentationController?.delegate = self
+            self.activePicker = picker
+
+            host.present(picker, animated: true) { [weak self, weak picker] in
+                guard let self else { return }
+                if picker?.presentingViewController == nil && !self.didDeliverResult {
+                    self.finishCancel()
+                }
+            }
+        }
+    }
+
+    private func beginPresentation() -> Bool {
+        if isPresenting {
+            if let existing = activePicker, existing.presentingViewController != nil, !existing.isBeingDismissed {
+                return false
+            }
+            isPresenting = false
+            activePicker = nil
+            onPickFolder = nil
+            onPickZIP = nil
+            onCancel = nil
+        }
+        isPresenting = true
+        didDeliverResult = false
+        return true
+    }
+
+    private func finishFolder(result: PickedFolderResult?) {
         guard !didDeliverResult else { return }
         didDeliverResult = true
-        let pick = onPick
+        let pick = onPickFolder
         let cancel = onCancel
-        onPick = nil
-        onCancel = nil
-        activePicker = nil
-        isPresenting = false
-
+        clearCallbacks()
         if let result {
             pick?(result)
         } else {
@@ -4251,28 +4296,70 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate {
         }
     }
 
+    private func finishZIP(url: URL?) {
+        guard !didDeliverResult else { return }
+        didDeliverResult = true
+        let pick = onPickZIP
+        let cancel = onCancel
+        clearCallbacks()
+        if let url {
+            pick?(url)
+        } else {
+            cancel?()
+        }
+    }
+
+    private func finishCancel() {
+        guard !didDeliverResult else { return }
+        didDeliverResult = true
+        let cancel = onCancel
+        clearCallbacks()
+        cancel?()
+    }
+
+    private func clearCallbacks() {
+        onPickFolder = nil
+        onPickZIP = nil
+        onCancel = nil
+        activePicker = nil
+        isPresenting = false
+    }
+
     nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let url = urls.first else {
             Task { @MainActor [weak self] in
-                self?.finish(result: nil)
+                self?.finishCancel()
             }
             return
         }
-        // CRITICAL (iOS 18/26 FileProviderD): start security-scoped access AND snapshot bookmark SYNCHRONOUSLY
-        // inside the delegate callback before UIKit tears down the remote document picker sandbox extension.
+        // Snapshot security-scoped access & bookmark synchronously for folder mode; for `asCopy: true` ZIPs
+        // `startAccessingSecurityScopedResource()` safely returns false and the file lives in app Inbox/tmp.
         let accessed = url.startAccessingSecurityScopedResource()
         let bookmark = (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
             ?? (try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
         let result = PickedFolderResult(url: url, accessed: accessed, bookmarkData: bookmark)
 
         Task { @MainActor [weak self] in
-            self?.finish(result: result)
+            guard let self else { return }
+            switch self.mode {
+            case .folder:
+                self.finishFolder(result: result)
+            case .zip:
+                if accessed { url.stopAccessingSecurityScopedResource() }
+                self.finishZIP(url: url)
+            }
         }
     }
 
     nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         Task { @MainActor [weak self] in
-            self?.finish(result: nil)
+            self?.finishCancel()
+        }
+    }
+
+    nonisolated func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        Task { @MainActor [weak self] in
+            self?.finishCancel()
         }
     }
 

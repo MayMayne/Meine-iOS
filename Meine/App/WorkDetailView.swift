@@ -171,11 +171,18 @@ struct WorkDetailView: View {
             )
 
             HStack(alignment: .bottom, spacing: 14) {
-                CachedCoverImage(
-                    urlString: work.coverURL ?? work.backdropURL,
-                    fallbackSymbol: work.kind.symbol,
-                    maxPixelSize: 360
-                )
+                ZStack {
+                    LinearGradient(
+                        colors: [sourceAccent.opacity(0.28), sourceAccent.opacity(0.08)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    CachedCoverImage(
+                        urlString: work.coverURL ?? work.backdropURL,
+                        fallbackSymbol: work.kind.symbol,
+                        maxPixelSize: 360
+                    )
+                }
                 .frame(width: 102, height: 148)
                 .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
                 .shadow(color: .black.opacity(0.32), radius: 14, y: 8)
@@ -486,9 +493,23 @@ struct WorkDetailView: View {
 
     private func cleanedEpisodeTitle(_ ep: CatalogItem, work: CatalogWork) -> String {
         if work.episodes.count == 1 { return ep.title }
-        if !ep.subtitle.isEmpty && ep.subtitle != work.subtitle && ep.subtitle != work.title {
+        let subTrimmed = ep.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subLower = subTrimmed.lowercased()
+        let isGenericSubtitle = subTrimmed.isEmpty
+            || subTrimmed == work.subtitle
+            || subTrimmed == work.title
+            || subLower.contains("google drive")
+            || subLower.contains("onedrive")
+            || subLower.contains("dropbox")
+            || subLower.contains("webdav")
+            || subLower.contains("phụ đề")
+            || subLower.contains(" · ")
+            || subLower == "otruyen"
+            || subLower == "mangadex"
+            || subLower == "cứu truyện"
+        if !isGenericSubtitle {
             if let n = ep.episode {
-                return work.kind == .manga ? "Chương \(n) · \(ep.subtitle)" : "Tập \(n) · \(ep.subtitle)"
+                return work.kind == .manga ? "Chương \(n) · \(subTrimmed)" : "Tập \(n) · \(subTrimmed)"
             }
         }
         // Strip redundant leading series title (e.g. "One Piece - Tập 12" -> "Tập 12") safely across NFC/NFD Unicode
@@ -510,6 +531,10 @@ struct WorkDetailView: View {
         let frac = app.progress(for: ref)?.completionFraction ?? 0
         let epNumber = ep.episode.map { "\($0)" }
         let displayTitle = cleanedEpisodeTitle(ep, work: work)
+        let isSpecialTitle: Bool = {
+            let low = displayTitle.lowercased()
+            return low.contains("ngoại truyện") || low.contains("movie") || low.contains("ova") || low.contains("special") || low.contains("sp")
+        }()
 
         return Button {
             HapticTap.light()
@@ -517,27 +542,44 @@ struct WorkDetailView: View {
         } label: {
             HStack(spacing: 12) {
                 if showThumbnail, ep.coverURL != nil, (work.kind == .cinema || work.kind == .shortFilm) {
-                    CachedCoverImage(urlString: ep.coverURL, fallbackSymbol: ep.kind.symbol, maxPixelSize: 360)
-                        .frame(width: 92, height: 54)
-                        .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
-                        .overlay(alignment: .bottomLeading) {
-                            if frac > 0.02 {
-                                GeometryReader { bar in
-                                    Capsule()
-                                        .fill(sourceAccent)
-                                        .frame(width: bar.size.width * min(1, max(0.05, frac)), height: 3)
-                                }
-                                .frame(height: 3)
-                                .padding(4)
+                    ZStack {
+                        LinearGradient(
+                            colors: [sourceAccent.opacity(0.24), sourceAccent.opacity(0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        CachedCoverImage(urlString: ep.coverURL, fallbackSymbol: ep.kind.symbol, maxPixelSize: 360)
+                    }
+                    .frame(width: 92, height: 54)
+                    .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
+                    .overlay(alignment: .bottomLeading) {
+                        if frac > 0.02 {
+                            GeometryReader { bar in
+                                Capsule()
+                                    .fill(sourceAccent)
+                                    .frame(width: bar.size.width * min(1, max(0.05, frac)), height: 3)
                             }
+                            .frame(height: 3)
+                            .padding(4)
                         }
+                    }
                 } else {
-                    Text(epNumber ?? "•")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(frac > 0.02 ? sourceAccentInk : sourceAccent)
-                        .frame(minWidth: 34, minHeight: 34)
-                        .padding(.horizontal, 4)
-                        .background(frac > 0.02 ? sourceAccent : sourceAccent.opacity(0.14), in: app.theme.pillShape())
+                    Group {
+                        if let epNumber {
+                            Text(epNumber)
+                                .font(.caption.weight(.bold).monospacedDigit())
+                        } else if isSpecialTitle {
+                            Text("SP")
+                                .font(.caption2.weight(.bold))
+                        } else {
+                            Image(systemName: work.kind == .cinema || work.kind == .shortFilm ? "play.fill" : "book.pages.fill")
+                                .font(.caption2.weight(.bold))
+                        }
+                    }
+                    .foregroundStyle(frac > 0.02 ? sourceAccentInk : sourceAccent)
+                    .frame(minWidth: 34, minHeight: 34)
+                    .padding(.horizontal, 4)
+                    .background(frac > 0.02 ? sourceAccent : sourceAccent.opacity(0.14), in: app.theme.pillShape())
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -553,6 +595,10 @@ struct WorkDetailView: View {
                         } else if !ep.pageURLs.isEmpty {
                             Text("\(ep.pageURLs.count) trang")
                                 .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else if let badge = ep.badge, !badge.isEmpty, work.kind == .cinema {
+                            Text(badge)
+                                .font(.caption2.weight(.medium))
                                 .foregroundStyle(.secondary)
                         }
                         if frac > 0.02 {
@@ -611,9 +657,7 @@ struct WorkDetailView: View {
         defer { loadingDetail = false }
         if let enriched = await UpstreamRunner.fetchWorkDetail(source: src, work: current) {
             hydratedWork = enriched
-            for ep in enriched.episodes {
-                app.registerTransientSearchItem(sourceID: sourceID, item: ep)
-            }
+            app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
         }
     }
 }

@@ -1284,8 +1284,14 @@ struct MangaReaderView: View {
         chapterStreamGeneration &+= 1
         let gen = chapterStreamGeneration
 
-        let catalog = app.sources.first(where: { $0.id == sourceID })?.catalog ?? [item]
-        let resolved = MangaSeriesResolver.resolveChapters(for: item, in: catalog)
+        let hydrated = app.hydratedEpisodes(forSeriesID: item.seriesID, sourceID: sourceID)
+        let resolved: [CatalogItem]
+        if !hydrated.isEmpty, hydrated.contains(where: { $0.id == item.id }) {
+            resolved = hydrated
+        } else {
+            let catalog = app.sources.first(where: { $0.id == sourceID })?.catalog ?? [item]
+            resolved = MangaSeriesResolver.resolveChapters(for: item, in: catalog)
+        }
         seriesChapters = resolved
         let startIdx = resolved.firstIndex(where: { $0.id == item.id }) ?? 0
         activeChapterIndex = startIdx
@@ -1298,7 +1304,16 @@ struct MangaReaderView: View {
     }
 
     private func loadChapterModel(at index: Int) async -> LoadedMangaChapter {
-        let target = seriesChapters[index]
+        var target = seriesChapters[index]
+        if target.pageURLs.isEmpty && target.localArchivePath == nil && target.detailURL != nil {
+            let resolvedPages = await MangaChapterPageResolver.resolvePages(for: target)
+            if !resolvedPages.isEmpty {
+                target.pageURLs = resolvedPages
+                if seriesChapters.indices.contains(index) {
+                    seriesChapters[index] = target
+                }
+            }
+        }
         let cache = MangaRingBufferCache()
         let count = await cache.configure(archivePath: target.localArchivePath, pageURLs: target.pageURLs)
         return LoadedMangaChapter(chapterIndex: index, item: target, cache: cache, resolvedPageCount: count)

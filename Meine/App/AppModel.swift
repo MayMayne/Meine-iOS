@@ -188,10 +188,13 @@ final class AppModel {
     var isInMediaPlayer = false
     var isAudioPlayerVisible = false
     var presentMiniPlayer = false
-    var isSourceImportSheetPresented = false
+    @ObservationIgnored var isSourceImportSheetPresented = false
     var isSearchingSource = false
-    var isPresentingSystemPicker = false
+    @ObservationIgnored var isPresentingSystemPicker = false
+    @ObservationIgnored var isOAuthSheetPresented = false
     var hydratingSourceIDs: Set<String> = []
+    var loadingSplitCatalogIDs: Set<String> = []
+    var sourceHydrationErrors: [String: String] = [:]
     var activeAudioSourceID: SourceID?
     var activeAudioItem: CatalogItem?
     var activeAudioQueue: [CatalogItem] = []
@@ -249,6 +252,11 @@ final class AppModel {
     @ObservationIgnored private var hudDismissTask: Task<Void, Never>?
     @ObservationIgnored private var errorDismissTask: Task<Void, Never>?
     @ObservationIgnored private var lastCloudHydrationAt: [String: Date] = [:]
+    @ObservationIgnored private var activeHydrationTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var activeHydrationRunIDs: [String: UUID] = [:]
+    @ObservationIgnored private var hydratedWorkEpisodes: [String: [CatalogItem]] = [:]
+    @ObservationIgnored private var hydratedWorkEpisodeLookup: [String: [String: CatalogItem]] = [:]
+    @ObservationIgnored private var hydratedWorkOrder: [String] = []
     @ObservationIgnored private var metadataHarvestVersions: [String: UInt64] = [:]
 
     // O(1) Memoized CatalogWorkGrouper, item-by-ID, Home metrics & pre-folded search index caches
@@ -1001,8 +1009,22 @@ final class AppModel {
     }
 
     func itemsForSeries(_ seriesID: String, sourceID: SourceID) -> [CatalogItem] {
+        let hydrated = hydratedEpisodes(forSeriesID: seriesID, sourceID: sourceID)
+        if !hydrated.isEmpty {
+            return hydrated
+        }
         guard let source = source(byID: sourceID) else { return [] }
-        return source.catalog.filter { $0.seriesID == seriesID }.sorted { ($0.episode ?? 0) < ($1.episode ?? 0) }
+        return source.catalog
+            .filter { $0.seriesID == seriesID }
+            .sorted { lhs, rhs in
+                let ls = lhs.season ?? 0
+                let rs = rhs.season ?? 0
+                if ls != rs { return ls < rs }
+                let le = lhs.episode ?? Int.max
+                let re = rhs.episode ?? Int.max
+                if le != re { return le < re }
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            }
     }
 
     func item(sourceID: SourceID, itemID: String) -> CatalogItem? {
@@ -1010,7 +1032,42 @@ final class AppModel {
            let found = itemByID(for: source)[itemID] {
             return found
         }
+        let prefix = "\(sourceID.rawValue)::"
+        for (workKey, lookup) in hydratedWorkEpisodeLookup where workKey.hasPrefix(prefix) {
+            if let found = lookup[itemID] {
+                return found
+            }
+        }
         return transientSearchItems["\(sourceID.rawValue)::\(itemID)"]
+    }
+
+    func registerHydratedEpisodes(_ episodes: [CatalogItem], sourceID: SourceID, workID: String) {
+        guard !episodes.isEmpty else { return }
+        let key = "\(sourceID.rawValue)::\(workID)"
+        hydratedWorkEpisodes[key] = episodes
+        hydratedWorkEpisodeLookup[key] = Dictionary(episodes.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        hydratedWorkOrder.removeAll { $0 == key }
+        hydratedWorkOrder.append(key)
+        // Bound to last 24 hydrated works so 1,000+ chapter manga never evicts its own chapters!
+        while hydratedWorkOrder.count > 24 {
+            let evicted = hydratedWorkOrder.removeFirst()
+            hydratedWorkEpisodes.removeValue(forKey: evicted)
+            hydratedWorkEpisodeLookup.removeValue(forKey: evicted)
+        }
+    }
+
+    func hydratedEpisodes(forSeriesID seriesID: String?, sourceID: SourceID) -> [CatalogItem] {
+        guard let seriesID, !seriesID.isEmpty else { return [] }
+        if let direct = hydratedWorkEpisodes["\(sourceID.rawValue)::\(seriesID)"], !direct.isEmpty {
+            return direct
+        }
+        let prefix = "\(sourceID.rawValue)::"
+        for (workKey, episodes) in hydratedWorkEpisodes where workKey.hasPrefix(prefix) {
+            if episodes.first?.seriesID == seriesID {
+                return episodes
+            }
+        }
+        return []
     }
 
     func registerTransientSearchItem(sourceID: SourceID, item: CatalogItem) {
@@ -1031,33 +1088,50 @@ final class AppModel {
         cleanManifest.catalog = MediaFolderGrouper.repairLegacyCatalog(manifest.catalog, sourceID: manifest.id.rawValue)
         CloudHTTPAuthRegistry.shared.registerFromManifest(cleanManifest)
 
-        invalidateSourceCaches(for: cleanManifest.id)
-        removedSourceIDs.remove(cleanManifest.id.rawValue)
-        if let index = sources.firstIndex(where: { $0.id == cleanManifest.id }) {
+        let manifestID = cleanManifest.id
+        let sourceKey = manifestID.rawValue
+        sourceHydrationErrors.removeValue(forKey: sourceKey)
+
+        // CRITICAL: Mark dynamic empty sources as hydrating SYNCHRONOUSLY BEFORE activating them on HomeView
+        // so Frame 1 immediately renders the live loading banner instead of flashing "Nguồn chưa có dữ liệu"!
+        if cleanManifest.hasDynamicUpstream && cleanManifest.catalog.isEmpty {
+            hydratingSourceIDs.insert(sourceKey)
+        }
+
+        invalidateSourceCaches(for: manifestID)
+        removedSourceIDs.remove(sourceKey)
+        if let index = sources.firstIndex(where: { $0.id == manifestID }) {
             var merged = cleanManifest
             merged.passwordProtected = sources[index].passwordProtected || cleanManifest.passwordProtected
             if merged.design == nil { merged.design = sources[index].design }
-            merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[index].catalog)
+            if merged.catalog.isEmpty && !sources[index].catalog.isEmpty {
+                merged.catalog = sources[index].catalog
+            } else {
+                merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[index].catalog)
+            }
             sources[index] = merged
         } else {
             sources.append(cleanManifest)
             rebuildSourceIndex()
         }
         // Automatically focus the newly imported source in its own isolated space
-        activeHomeSourceID = cleanManifest.id.rawValue
+        activeHomeSourceID = sourceKey
         isMergedHome = false
         persistSoon()
         showHUD("Đã nạp nguồn \(cleanManifest.name)")
 
-        // Hydrate ONLY dynamic remote upstreams (Cloud Drives, WebDAV, Alist, S3, REST, Scraper, GraphQL) — never `.local` folders!
+        // Hydrate ONLY dynamic remote upstreams (Cloud Drives, WebDAV, Alist, S3, REST, Scraper, GraphQL, Manga APIs, Stremio) — never `.local` folders!
         if cleanManifest.hasDynamicUpstream {
-            Task {
-                await rehydrateSource(cleanManifest.id, force: true)
+            if !cleanManifest.catalog.isEmpty {
+                prefetchLeadingCovers(for: cleanManifest)
+            }
+            Task(priority: .userInitiated) {
+                await rehydrateSource(manifestID, force: true)
             }
         } else {
             prefetchLeadingCovers(for: cleanManifest)
             if cleanManifest.catalog.contains(where: { $0.kind == .music }) {
-                harvestMetadataForSource(cleanManifest.id)
+                harvestMetadataForSource(manifestID)
             }
         }
     }
@@ -1068,46 +1142,89 @@ final class AppModel {
     }
 
     func rehydrateSource(_ sourceID: SourceID, force: Bool = false) async {
-        guard let current = source(byID: sourceID),
-              current.hasDynamicUpstream else { return }
         let key = sourceID.rawValue
+        // Deduplicate concurrent hydration calls for the same source.
+        if let existingTask = activeHydrationTasks[key] {
+            if !force {
+                await existingTask.value
+                return
+            }
+            existingTask.cancel()
+            activeHydrationTasks[key] = nil
+            activeHydrationRunIDs[key] = nil
+        }
+
+        guard let current = source(byID: sourceID),
+              current.hasDynamicUpstream else {
+            hydratingSourceIDs.remove(key)
+            return
+        }
         if !force, !current.catalog.isEmpty,
            let last = lastCloudHydrationAt[key],
            Date().timeIntervalSince(last) < 15 * 60 {
+            hydratingSourceIDs.remove(key)
             return
         }
+
         CloudHTTPAuthRegistry.shared.registerFromManifest(current)
         hydratingSourceIDs.insert(key)
-        defer { hydratingSourceIDs.remove(key) }
+        sourceHydrationErrors.removeValue(forKey: key)
 
-        let hydrated = await UpstreamRunner.hydrate(current) { [weak self] partial in
-            await MainActor.run {
-                guard let self,
-                      !partial.catalog.isEmpty,
-                      let idx = self.sources.firstIndex(where: { $0.id == partial.id }) else { return }
-                var updated = partial
-                updated.design = self.sources[idx].design ?? partial.design
+        let runID = UUID()
+        activeHydrationRunIDs[key] = runID
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeHydrationRunIDs[key] == runID {
+                    self.hydratingSourceIDs.remove(key)
+                    self.activeHydrationTasks[key] = nil
+                    self.activeHydrationRunIDs[key] = nil
+                }
+            }
+
+            let outcome = await UpstreamRunner.hydrateWithDiagnostics(current) { [weak self] partial in
+                await MainActor.run {
+                    guard let self,
+                          !Task.isCancelled,
+                          self.activeHydrationRunIDs[key] == runID,
+                          !partial.catalog.isEmpty,
+                          let idx = self.sources.firstIndex(where: { $0.id == partial.id }) else { return }
+                    var updated = partial
+                    updated.design = self.sources[idx].design ?? partial.design
+                    updated.passwordProtected = self.sources[idx].passwordProtected
+                    updated.catalog = self.preserveHarvestedMetadata(incoming: updated.catalog, existing: self.sources[idx].catalog)
+                    self.sourceHydrationErrors.removeValue(forKey: key)
+                    self.invalidateSourceCaches(for: sourceID, markDirty: false)
+                    self.sources[idx] = updated
+                    self.prefetchLeadingCovers(for: updated, limit: 8)
+                }
+            }
+
+            guard !Task.isCancelled, self.activeHydrationRunIDs[key] == runID else { return }
+            let hydrated = outcome.manifest
+            if !hydrated.catalog.isEmpty,
+               let idx = self.sources.firstIndex(where: { $0.id == hydrated.id }) {
+                self.lastCloudHydrationAt[key] = Date()
+                self.sourceHydrationErrors.removeValue(forKey: key)
+                var updated = hydrated
+                updated.design = self.sources[idx].design ?? hydrated.design
                 updated.passwordProtected = self.sources[idx].passwordProtected
                 updated.catalog = self.preserveHarvestedMetadata(incoming: updated.catalog, existing: self.sources[idx].catalog)
-                self.invalidateSourceCaches(for: sourceID, markDirty: false)
+                self.invalidateSourceCaches(for: sourceID)
                 self.sources[idx] = updated
-                self.prefetchLeadingCovers(for: updated, limit: 8)
+                self.persistSoon()
+                self.prefetchLeadingCovers(for: updated)
+                self.harvestMetadataForSource(sourceID)
+            } else {
+                // Do NOT stamp lastCloudHydrationAt on empty result so retrying immediately works!
+                if let err = outcome.errorMessage, !err.isEmpty {
+                    self.sourceHydrationErrors[key] = err
+                }
             }
         }
-
-        lastCloudHydrationAt[key] = Date()
-        if !hydrated.catalog.isEmpty,
-           let idx = sources.firstIndex(where: { $0.id == hydrated.id }) {
-            var updated = hydrated
-            updated.design = sources[idx].design ?? hydrated.design
-            updated.passwordProtected = sources[idx].passwordProtected
-            updated.catalog = preserveHarvestedMetadata(incoming: updated.catalog, existing: sources[idx].catalog)
-            invalidateSourceCaches(for: sourceID)
-            sources[idx] = updated
-            persistSoon()
-            prefetchLeadingCovers(for: updated)
-            harvestMetadataForSource(sourceID)
-        }
+        activeHydrationTasks[key] = task
+        await task.value
     }
 
     private func preserveHarvestedMetadata(incoming: [CatalogItem], existing: [CatalogItem]) -> [CatalogItem] {
@@ -1348,15 +1465,16 @@ final class AppModel {
         allowEmpty: Bool = false,
         completion: (@MainActor (Bool, String?) -> Void)? = nil
     ) {
+        let resolvedRelSubpath = relativeDocumentsSubpath ?? LocalFolderManager.relativeSubpathIfInsideDocuments(folderURL)
         let accessed: Bool
-        if relativeDocumentsSubpath != nil {
+        if resolvedRelSubpath != nil {
             accessed = preAccessed
         } else {
             accessed = preAccessed || folderURL.startAccessingSecurityScopedResource()
         }
         let trimmedCustom = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let displayName = trimmedCustom.isEmpty ? folderURL.lastPathComponent : trimmedCustom
-        let stableCustomID: SourceID? = relativeDocumentsSubpath.map { sub in
+        let stableCustomID: SourceID? = resolvedRelSubpath.map { sub in
             SourceID(rawValue: "local.meine.managed.\(StableHash.sha256Hex(of: sub.lowercased()).prefix(12))")
         }
 
@@ -1368,7 +1486,7 @@ final class AppModel {
                 let bookmark: Data?
                 if let preBookmarkData, !preBookmarkData.isEmpty {
                     bookmark = preBookmarkData
-                } else if relativeDocumentsSubpath != nil {
+                } else if resolvedRelSubpath != nil {
                     bookmark = Data()
                 } else {
                     bookmark = (try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
@@ -1398,7 +1516,7 @@ final class AppModel {
                 if accessed { folderURL.stopAccessingSecurityScopedResource() }
                 let msg: String
                 if report.permissionDenied {
-                    msg = "iOS chưa cấp quyền đọc thư mục \"\(manifest.name)\". Hãy thử 'Tạo thư mục Meine' hoặc 'Chọn nhiều tệp media' ở bên dưới."
+                    msg = "iOS chưa cấp quyền đọc thư mục \"\(manifest.name)\". Hãy nén thư mục thành tệp .ZIP rồi chọn 'Nhập thư mục nén (.ZIP)' hoặc chọn 'Chọn nhiều tệp media'."
                 } else if report.totalFilesSeen > 0 {
                     let exts = report.unsupportedExtensions.prefix(4).map { ".\($0)" }.joined(separator: ", ")
                     let extHint = exts.isEmpty ? "" : " (\(exts))"
@@ -1418,11 +1536,11 @@ final class AppModel {
                 addedAt: Date(),
                 filterKindRaw: filterKind?.rawValue,
                 sourceIDRaw: manifest.id.rawValue,
-                relativeDocumentsSubpath: relativeDocumentsSubpath
+                relativeDocumentsSubpath: resolvedRelSubpath
             )
             localBookmarks.removeAll {
                 $0.sourceIDRaw == manifest.id.rawValue
-                    || (relativeDocumentsSubpath != nil && $0.relativeDocumentsSubpath == relativeDocumentsSubpath)
+                    || (resolvedRelSubpath != nil && $0.relativeDocumentsSubpath == resolvedRelSubpath)
                     || ($0.sourceIDRaw == nil && $0.name == record.name)
             }
             localBookmarks.append(record)
@@ -1436,6 +1554,107 @@ final class AppModel {
             }
             importManifest(manifest)
             completion?(true, nil)
+        }
+    }
+
+    /// Streams a `.zip` folder archive into `Documents/MeineSources/<Name>/` using constant ~512 KB RAM (supports ZIP64 >4 GB),
+    /// unwraps single outer directories, scans all media with subfolder structure preserved, and registers a bookmark-free local source.
+    func importZIPFolderSource(
+        zipURL: URL,
+        deleteSourceZIPAfterExtract: Bool = true,
+        customName: String? = nil,
+        templateDesign: SourceDesignTheme? = nil,
+        filterKind: MediaKind? = nil,
+        onProgress: (@MainActor (ZIPExtractionProgress) -> Void)? = nil,
+        completion: (@MainActor (Bool, String?) -> Void)? = nil
+    ) {
+        let trimmedCustom = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawBaseName = zipURL.deletingPathExtension().lastPathComponent
+        let suggestedName = trimmedCustom.isEmpty ? (rawBaseName.isEmpty ? "Thư mục ZIP" : rawBaseName) : trimmedCustom
+
+        Task {
+            activeBackgroundStatus = "Đang giải nén \(suggestedName)…"
+            defer { activeBackgroundStatus = nil }
+
+            enum ZIPImportOutcome: Sendable {
+                case success(destURL: URL, relativeSubpath: String, report: LocalFolderScanner.FolderScanReport, extraction: ZIPExtractionResult)
+                case failure(String)
+            }
+
+            let outcome: ZIPImportOutcome = await Task.detached(priority: .userInitiated) {
+                let accessed = zipURL.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { zipURL.stopAccessingSecurityScopedResource() }
+                    if deleteSourceZIPAfterExtract {
+                        try? FileManager.default.removeItem(at: zipURL)
+                    }
+                }
+
+                guard let allocated = LocalFolderManager.allocateUniqueSourceFolder(suggestedName: suggestedName) else {
+                    return .failure("Không thể tạo thư mục đích trong Documents/MeineSources.")
+                }
+                let stableID = SourceID(rawValue: "local.meine.managed.\(StableHash.sha256Hex(of: allocated.relativeSubpath.lowercased()).prefix(12))")
+
+                do {
+                    let result = try ZIPStreamArchive.extractArchive(at: zipURL, to: allocated.url) { prog in
+                        if let onProgress {
+                            Task { @MainActor in
+                                onProgress(prog)
+                            }
+                        }
+                    }
+                    let report = LocalFolderScanner.scanFolderDetailed(allocated.url, customSourceID: stableID)
+                    if report.manifest.catalog.isEmpty {
+                        try? FileManager.default.removeItem(at: allocated.url)
+                        return .failure("Tệp ZIP đã giải nén (\(result.extractedFileCount) tệp) nhưng không chứa phim, nhạc, truyện hoặc sách hỗ trợ.")
+                    }
+                    return .success(destURL: allocated.url, relativeSubpath: allocated.relativeSubpath, report: report, extraction: result)
+                } catch {
+                    try? FileManager.default.removeItem(at: allocated.url)
+                    return .failure(error.localizedDescription)
+                }
+            }.value
+
+            switch outcome {
+            case .failure(let message):
+                showError(message)
+                completion?(false, message)
+            case .success(_, let relativeSubpath, let report, let extraction):
+                var manifest = report.manifest
+                if !trimmedCustom.isEmpty {
+                    manifest.name = trimmedCustom
+                } else if let unwrapped = extraction.unwrappedRootFolder, !unwrapped.isEmpty {
+                    manifest.name = unwrapped
+                } else {
+                    manifest.name = suggestedName
+                }
+                if let templateDesign {
+                    manifest.design = templateDesign
+                }
+                if let filterKind {
+                    let filtered = manifest.catalog.filter { $0.kind == filterKind }
+                    if !filtered.isEmpty { manifest.catalog = filtered }
+                }
+
+                let record = LocalFolderBookmark(
+                    id: UUID().uuidString,
+                    name: manifest.name,
+                    bookmarkData: Data(),
+                    addedAt: Date(),
+                    filterKindRaw: filterKind?.rawValue,
+                    sourceIDRaw: manifest.id.rawValue,
+                    relativeDocumentsSubpath: relativeSubpath
+                )
+                localBookmarks.removeAll {
+                    $0.sourceIDRaw == manifest.id.rawValue || $0.relativeDocumentsSubpath == relativeSubpath
+                }
+                localBookmarks.append(record)
+                bookmarksDirty = true
+
+                importManifest(manifest)
+                showHUD("Đã nhập \(manifest.catalog.count) mục từ ZIP \(manifest.name)")
+                completion?(true, nil)
+            }
         }
     }
 
@@ -1581,12 +1800,22 @@ final class AppModel {
         persistSoon()
     }
 
-    /// Handles files opened from iOS Files, Safari Downloads, AirDrop, or Share Sheet ("Mở bằng Meine").
+    /// Handles `meine://` OAuth deep links AND files opened from iOS Files, Safari Downloads, AirDrop, or Share Sheet ("Mở bằng Meine").
     func handleIncomingExternalURL(_ url: URL) {
-        guard url.isFileURL else { return }
+        if !url.isFileURL {
+            if url.scheme?.lowercased() == "meine" {
+                let handled = AIProviderOAuthSession.shared.handleDeepLinkCallback(url)
+                if handled {
+                    showHUD("Đã nhận phản hồi đăng nhập OAuth")
+                }
+            }
+            return
+        }
+
         enum ExternalImportOutcome: Sendable {
             case manifest(SourceManifest)
             case playlistText(String)
+            case folderZIP(URL)
             case mediaItem(CatalogItem)
             case unsupported(String)
         }
@@ -1605,6 +1834,23 @@ final class AppModel {
                        (text.contains("\"items\"") || text.contains("\"collection\"")) {
                         return .playlistText(text)
                     }
+                }
+
+                // Inspect `.zip` Central Directory in <5ms: if it contains video/audio/novel or nested folders,
+                // extract it as a permanent Meine local folder source instead of treating it as a single CBZ!
+                if ext == "zip",
+                   let summary = ZIPStreamArchive.inspectArchiveContentKind(at: url),
+                   summary.isFolderArchive {
+                    let tempSubdir = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("meine-zip-\(UUID().uuidString)", isDirectory: true)
+                    let cleanName = url.lastPathComponent.isEmpty ? "Archive.zip" : url.lastPathComponent
+                    let tempCopy = tempSubdir.appendingPathComponent(cleanName)
+                    try? FileManager.default.createDirectory(at: tempSubdir, withIntermediateDirectories: true)
+                    try? FileManager.default.removeItem(at: tempCopy)
+                    if (try? FileManager.default.copyItem(at: url, to: tempCopy)) != nil {
+                        return .folderZIP(tempCopy)
+                    }
+                    try? FileManager.default.removeItem(at: tempSubdir)
                 }
 
                 let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -1639,6 +1885,17 @@ final class AppModel {
                 } else {
                     showError("Tệp JSON không đúng chuẩn nguồn hoặc danh sách Meine.")
                 }
+            case .folderZIP(let tempZIP):
+                let parentDir = tempZIP.deletingLastPathComponent()
+                importZIPFolderSource(
+                    zipURL: tempZIP,
+                    deleteSourceZIPAfterExtract: true,
+                    completion: { _, _ in
+                        if parentDir.lastPathComponent.hasPrefix("meine-zip-") {
+                            try? FileManager.default.removeItem(at: parentDir)
+                        }
+                    }
+                )
             case .mediaItem(let item):
                 let inboxSourceID = SourceID(rawValue: "local.meine.inbox")
                 invalidateSourceCaches(for: inboxSourceID)
@@ -1798,6 +2055,17 @@ final class AppModel {
     func removeSource(_ id: SourceID) {
         if let scoped = activeScopedURLs.removeValue(forKey: id.rawValue) {
             scoped.stopAccessingSecurityScopedResource()
+        }
+        activeHydrationTasks[id.rawValue]?.cancel()
+        activeHydrationTasks.removeValue(forKey: id.rawValue)
+        activeHydrationRunIDs.removeValue(forKey: id.rawValue)
+        hydratingSourceIDs.remove(id.rawValue)
+        sourceHydrationErrors.removeValue(forKey: id.rawValue)
+        let workPrefix = "\(id.rawValue)::"
+        hydratedWorkOrder.removeAll { $0.hasPrefix(workPrefix) }
+        for k in hydratedWorkEpisodes.keys where k.hasPrefix(workPrefix) {
+            hydratedWorkEpisodes.removeValue(forKey: k)
+            hydratedWorkEpisodeLookup.removeValue(forKey: k)
         }
         metadataHarvestTasks[id.rawValue]?.cancel()
         metadataHarvestTasks.removeValue(forKey: id.rawValue)
@@ -2642,6 +2910,7 @@ final class AppModel {
         // Phase 2 (Completely Off-MainActor): Decode secondary source catalogs, Keychain secrets, local_bookmarks.json, fonts & cache maintenance.
         let fontsSnapshot = customFonts
         let deferredIDs = deferredCatalogIDs
+        self.loadingSplitCatalogIDs = Set(deferredIDs)
         let bookmarksFileURL = dir.appendingPathComponent("local_bookmarks.json")
         Task(priority: .userInitiated) { [weak self] in
             struct Phase2Payload: Sendable {
@@ -2714,6 +2983,7 @@ final class AppModel {
                 }
             }
             self.pendingSplitCatalogIDs.removeAll()
+            self.loadingSplitCatalogIDs.removeAll()
 
             for src in self.sources {
                 CloudHTTPAuthRegistry.shared.registerFromManifest(src)

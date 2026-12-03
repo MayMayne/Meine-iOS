@@ -471,6 +471,7 @@ struct SourceImportSheet: View {
         case jsonFile
         case multiMediaFiles
         case shareGuide(URL)
+        case keiyoushiBrowser(MihonRepoIndex)
 
         var id: String {
             switch self {
@@ -478,21 +479,24 @@ struct SourceImportSheet: View {
             case .jsonFile: return "jsonFile"
             case .multiMediaFiles: return "multiMediaFiles"
             case .shareGuide: return "shareGuide"
+            case .keiyoushiBrowser(let repo): return "keiyoushi:\(repo.repoURL)"
             }
         }
     }
 
     @State private var selectedTab: CreatorTab = .localTemplate
     @State private var activePicker: ActivePicker?
+    @State private var pendingKeiyoushiRepo: MihonRepoIndex?
     @State private var showRawMarkdown = false
 
-    // Pillar 1: Local Source Template Creator & Managed Folders
+    // Pillar 1: Local Source Template Creator, ZIP Folder Import & Managed Folders
     @State private var selectedTemplate: LocalSourceTemplate = .musicLossless
     @State private var localSourceName: String = ""
     @State private var localSourceTagline: String = ""
     @State private var localAccentHex: String = "#5A67D8"
     @State private var restrictToTemplateKind: Bool = false
     @State private var managedFolders: [(name: String, url: URL, relativeSubpath: String)] = []
+    @State private var zipProgress: ZIPExtractionProgress? = nil
 
     // Pillar 2: Interactive Dynamic API Mapper & Live API Search Builder
     @State private var apiSourceName: String = ""
@@ -531,6 +535,7 @@ struct SourceImportSheet: View {
     @State private var cloudTesting = false
     @State private var cloudTestSummary: String? = nil
     @State private var cloudTestSucceeded = false
+    @State private var cloudPreviewItems: [CatalogItem] = []
     @State private var busy = false
     @State private var inlineError: String?
 
@@ -607,7 +612,12 @@ struct SourceImportSheet: View {
                     Button("Đóng") { dismiss() }
                 }
             }
-            .sheet(item: $activePicker) { picker in
+            .sheet(item: $activePicker, onDismiss: {
+                if let repo = pendingKeiyoushiRepo {
+                    pendingKeiyoushiRepo = nil
+                    activePicker = .keiyoushiBrowser(repo)
+                }
+            }) { picker in
                 switch picker {
                 case .qr:
                     QRScannerSheet { code in
@@ -617,7 +627,10 @@ struct SourceImportSheet: View {
                             dismiss()
                         } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.lowercased().hasPrefix("webdav") {
                             selectedTab = .quickImport
-                            if CloudDriveDetector.detect(trimmed) != nil {
+                            if MihonRepoParser.isMihonRepoURL(trimmed) {
+                                urlText = trimmed
+                                Task { await loadURL() }
+                            } else if CloudDriveDetector.detect(trimmed) != nil {
                                 cloudURL = trimmed
                                 Task { await importCloudDrive() }
                             } else {
@@ -641,6 +654,14 @@ struct SourceImportSheet: View {
                     }
                 case .shareGuide(let fileURL):
                     ShareSheet(items: [fileURL])
+                case .keiyoushiBrowser(let repo):
+                    KeiyoushiRepoBrowserSheet(repo: repo) { manifest, shouldCloseAll in
+                        app.importManifest(manifest)
+                        if shouldCloseAll {
+                            activePicker = nil
+                            dismiss()
+                        }
+                    }
                 }
             }
         }
@@ -683,6 +704,43 @@ struct SourceImportSheet: View {
                     filterKind: (forTemplate && restrictToTemplateKind) ? selectedTemplate.preferredMediaKind : nil,
                     completion: { ok, errMsg in
                         busy = false
+                        if ok {
+                            dismiss()
+                        } else if let errMsg {
+                            inlineError = errMsg
+                        }
+                    }
+                )
+            },
+            onCancel: {
+                app.isPresentingSystemPicker = false
+            }
+        )
+    }
+
+    private func presentZIPFolderPicker(forTemplate: Bool) {
+        activePicker = nil
+        inlineError = nil
+        app.isPresentingSystemPicker = true
+        UIKitFolderPickerPresenter.shared.presentZIPPicker(
+            onPick: { zipURL in
+                app.isPresentingSystemPicker = false
+                busy = true
+                zipProgress = nil
+                let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                app.importZIPFolderSource(
+                    zipURL: zipURL,
+                    deleteSourceZIPAfterExtract: true,
+                    customName: (forTemplate && !cleanName.isEmpty) ? cleanName : nil,
+                    templateDesign: forTemplate ? buildLocalTemplateDesign() : nil,
+                    filterKind: (forTemplate && restrictToTemplateKind) ? selectedTemplate.preferredMediaKind : nil,
+                    onProgress: { prog in
+                        zipProgress = prog
+                    },
+                    completion: { ok, errMsg in
+                        busy = false
+                        zipProgress = nil
+                        managedFolders = LocalFolderManager.existingManagedFolders()
                         if ok {
                             dismiss()
                         } else if let errMsg {
@@ -757,36 +815,73 @@ struct SourceImportSheet: View {
         let design = buildLocalTemplateDesign()
         let filter = restrictToTemplateKind ? selectedTemplate.preferredMediaKind : nil
 
-        Task {
-            let copied = await Task.detached(priority: .userInitiated) {
-                LocalFolderManager.copyPickedFiles(urls, intoFolderNamed: folderName)
-            }.value
-            guard let copied, copied.copiedCount > 0 else {
-                busy = false
-                inlineError = "Không thể sao chép tệp đã chọn vào thư mục Meine."
-                return
-            }
-            managedFolders = LocalFolderManager.existingManagedFolders()
-            app.importLocalFolder(
-                copied.url,
-                relativeDocumentsSubpath: copied.relativeSubpath,
-                customName: folderName,
-                templateDesign: design,
-                filterKind: filter,
-                allowEmpty: false,
-                completion: { ok, errMsg in
-                    busy = false
-                    if ok {
-                        dismiss()
-                    } else if let errMsg {
-                        inlineError = errMsg
-                    }
+        // If user selected a single .zip archive containing a media folder, stream-extract it directly!
+        if urls.count == 1, urls[0].pathExtension.lowercased() == "zip" {
+            let singleURL = urls[0]
+            Task {
+                let summary = await Task.detached(priority: .userInitiated) {
+                    ZIPStreamArchive.inspectArchiveContentKind(at: singleURL)
+                }.value
+                if summary?.isFolderArchive == true {
+                    app.importZIPFolderSource(
+                        zipURL: singleURL,
+                        deleteSourceZIPAfterExtract: true,
+                        customName: cleanName.isEmpty ? nil : cleanName,
+                        templateDesign: design,
+                        filterKind: filter,
+                        onProgress: { prog in zipProgress = prog },
+                        completion: { ok, errMsg in
+                            busy = false
+                            zipProgress = nil
+                            managedFolders = LocalFolderManager.existingManagedFolders()
+                            if ok {
+                                dismiss()
+                            } else if let errMsg {
+                                inlineError = errMsg
+                            }
+                        }
+                    )
+                    return
                 }
-            )
+                await finishCopyPickedFiles(urls, folderName: folderName, design: design, filter: filter)
+            }
+            return
+        }
+
+        Task {
+            await finishCopyPickedFiles(urls, folderName: folderName, design: design, filter: filter)
         }
     }
 
-    // MARK: - Pillar 1: Personal Local Source Creator with Fixed Templates & Managed Folders
+    private func finishCopyPickedFiles(_ urls: [URL], folderName: String, design: SourceDesignTheme, filter: MediaKind?) async {
+        let copied = await Task.detached(priority: .userInitiated) {
+            LocalFolderManager.copyPickedFiles(urls, intoFolderNamed: folderName)
+        }.value
+        guard let copied, copied.copiedCount > 0 else {
+            busy = false
+            inlineError = "Không thể sao chép tệp đã chọn vào thư mục Meine."
+            return
+        }
+        managedFolders = LocalFolderManager.existingManagedFolders()
+        app.importLocalFolder(
+            copied.url,
+            relativeDocumentsSubpath: copied.relativeSubpath,
+            customName: folderName,
+            templateDesign: design,
+            filterKind: filter,
+            allowEmpty: false,
+            completion: { ok, errMsg in
+                busy = false
+                if ok {
+                    dismiss()
+                } else if let errMsg {
+                    inlineError = errMsg
+                }
+            }
+        )
+    }
+
+    // MARK: - Pillar 1: Personal Local Source Creator with Fixed Templates, ZIP Folder Import & Managed Folders
 
     private var localTemplateCreatorBody: some View {
         ScrollView {
@@ -836,7 +931,7 @@ struct SourceImportSheet: View {
                 .padding(16)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: accent.opacity(0.35))
 
-                // Quick Primary Local Folder & Direct Media Import Actions (Top-reachable!)
+                // Quick Primary Local Folder, ZIP Archive & Direct Media Import Actions
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Chọn nguồn trên thiết bị")
                         .font(.subheadline.weight(.semibold))
@@ -846,10 +941,49 @@ struct SourceImportSheet: View {
                         HapticTap.medium()
                         presentLocalFolderPicker(forTemplate: true)
                     } label: {
-                        Label(busy ? "Đang quét thư mục…" : "Chọn thư mục từ Tệp (Files)", systemImage: "folder.badge.plus")
+                        Label(busy && zipProgress == nil ? "Đang quét thư mục…" : "Chọn thư mục từ Tệp (Files)", systemImage: "folder.badge.plus")
                     }
                     .buttonStyle(MeineButtonStyle(.primary))
                     .disabled(busy)
+
+                    Button {
+                        HapticTap.medium()
+                        presentZIPFolderPicker(forTemplate: true)
+                    } label: {
+                        Label(zipProgress != nil ? "Đang giải nén thư mục ZIP…" : "Nhập thư mục nén (.ZIP)", systemImage: "doc.zipper")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary))
+                    .disabled(busy)
+
+                    if let progress = zipProgress {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Đang giải nén \(progress.completedFiles)/\(max(1, progress.totalFiles)) tệp")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text("\(Int(progress.fraction * 100))%")
+                                    .font(.caption.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                            ProgressView(value: progress.fraction)
+                                .tint(app.theme.filledAccentColor)
+                            if !progress.currentFileName.isEmpty {
+                                Text(progress.currentFileName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        .padding(10)
+                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                    }
+
+                    Text("Mẹo: Chạm vào thư mục để mở bên trong rồi bấm Mở ở góc phải, hoặc nén thư mục thành .ZIP để nhập ngay 1 chạm.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     HStack(spacing: 10) {
                         Button {
@@ -1097,12 +1231,12 @@ struct SourceImportSheet: View {
                 guideSectionCard(
                     index: 3,
                     icon: "externaldrive.badge.icloud",
-                    title: "3. 11 Dịch vụ Cloud Drive, NAS WebDAV, Alist & S3",
+                    title: "3. 13 Dịch vụ Cloud Drive, NAS WebDAV, Alist & S3",
                     summary: """
-                    • Hỗ trợ tự nhận diện 11 nền tảng lưu trữ: Google Drive, OneDrive / SharePoint, Dropbox, WebDAV / NAS (Synology, QNAP, InfiniCLOUD, Koofr, TeraCloud), Nextcloud / OwnCloud, Alist / OpenList, S3 / Cloudflare R2 / Backblaze B2 / MinIO, HTTP Autoindex, pCloud, Pixeldrain và Gofile.
-                    • Dán thẳng bất kỳ link chia sẻ hoặc địa chỉ NAS/WebDAV/Alist nào vào mục "Cloud Drive & Lưu trữ đám mây" trong tab "Nạp nhanh" (tự động lưu tài khoản/token bảo mật trong Keychain).
+                    • Hỗ trợ tự nhận diện 13 nền tảng lưu trữ: Google Drive, OneDrive / SharePoint, Dropbox, WebDAV / NAS (Synology, QNAP, InfiniCLOUD, Koofr, TeraCloud), Nextcloud / OwnCloud, Alist / OpenList, S3 / Cloudflare R2 / Backblaze B2 / MinIO, HTTP Autoindex, pCloud, Pixeldrain, Gofile, Yandex Disk và MediaFire.
+                    • Tự giữ nguyên cấu trúc thư mục con thành từng tác phẩm/phim riêng biệt + hỗ trợ kho Keiyoushi/Mihon (`index.pb`) và Stremio Addon (`manifest.json`).
                     • Ghép lời tự động: Đặt trùng tên file nhạc (`Song.flac` + `Song.yrc` / `Song.ttml` / `Song.vi.lrc`). Hỗ trợ LRC, ELRC, YRC, KRC, QRC, TTML, ASS, SRT.
-                    • Các mã `kind` hợp lệ trong JSON: `googleDrivePublic`, `oneDrive`, `dropbox`, `webdav`, `nextcloud`, `alist`, `s3Public`, `httpIndex`, `pcloud`, `pixeldrain`, `gofile`.
+                    • Các mã `kind` hợp lệ trong JSON: `googleDrivePublic`, `oneDrive`, `dropbox`, `webdav`, `nextcloud`, `alist`, `s3Public`, `httpIndex`, `pcloud`, `pixeldrain`, `gofile`, `yandexDisk`, `mediaFire`.
                     """,
                     codeTitle: "cloud-source.json (WebDAV / Alist / S3 / OneDrive)",
                     code: """
@@ -1588,12 +1722,15 @@ struct SourceImportSheet: View {
 
     private func saveDynamicAPISource() {
         inlineError = nil
-        let manifest = buildDynamicAPIManifest()
+        var manifest = buildDynamicAPIManifest()
+        if let previewItems = apiTestResult?.items, !previewItems.isEmpty {
+            manifest.catalog = previewItems
+        }
         app.importManifest(manifest)
         dismiss()
     }
 
-    // MARK: - Tab 4: Universal Cloud Drives & Quick Import (11 Cloud Storage Providers + URL / JSON / QR / File)
+    // MARK: - Tab 4: Universal Cloud Drives & Quick Import (13 Cloud Storage Providers + Keiyoushi index.pb + Stremio + URL / JSON / QR / File)
 
     private var liveDetectedCloud: CloudDriveDetection? {
         let trimmed = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1619,9 +1756,10 @@ struct SourceImportSheet: View {
     private var quickImportBody: some View {
         let hasPayload = rawLargeJSONPayload != nil || !jsonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let detected = liveDetectedCloud
+        let unsupportedReason = CloudDriveDetector.unsupportedHostReason(for: cloudURL)
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // 1) Universal Cloud Drive & Network Storage (11 Providers + Custom Domain Auto-Probe)
+                // 1) Universal Cloud Drive & Network Storage (13 Providers + Custom Domain Auto-Probe)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: detected?.kind.symbol ?? "externaldrive.badge.icloud")
@@ -1635,6 +1773,7 @@ struct SourceImportSheet: View {
                             Button {
                                 cloudProviderOverride = nil
                                 cloudTestSummary = nil
+                                cloudPreviewItems = []
                             } label: {
                                 Label("Tự nhận diện", systemImage: cloudProviderOverride == nil ? "checkmark" : "wand.and.stars")
                             }
@@ -1643,6 +1782,7 @@ struct SourceImportSheet: View {
                                 Button {
                                     cloudProviderOverride = kind
                                     cloudTestSummary = nil
+                                    cloudPreviewItems = []
                                 } label: {
                                     Label(kind.displayName, systemImage: cloudProviderOverride == kind ? "checkmark" : kind.symbol)
                                 }
@@ -1664,9 +1804,10 @@ struct SourceImportSheet: View {
                         }
                     }
 
-                    Text("Dán liên kết thư mục đám mây hoặc địa chỉ NAS để tự nhận diện.")
+                    Text("Hỗ trợ 13 dịch vụ: Google Drive, OneDrive, Dropbox, WebDAV/NAS, Nextcloud, Alist, S3/R2, HTTP Index, pCloud, Pixeldrain, Gofile, Yandex Disk, MediaFire.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     TextField("Dán liên kết Cloud / WebDAV / NAS…", text: $cloudURL)
                         .padding(11)
@@ -1676,9 +1817,23 @@ struct SourceImportSheet: View {
                         .autocorrectionDisabled()
                         .onChange(of: cloudURL) { _, _ in
                             cloudTestSummary = nil
+                            cloudPreviewItems = []
                         }
 
-                    if let detected {
+                    if let unsupportedReason {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(app.theme.warningColor)
+                            Text(unsupportedReason)
+                                .font(.caption2)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(app.theme.warningColor.opacity(0.12), in: app.theme.controlShape())
+                    } else if let detected {
                         HStack(spacing: 6) {
                             Image(systemName: detected.kind.symbol)
                                 .font(.caption2.weight(.bold))
@@ -1720,6 +1875,9 @@ struct SourceImportSheet: View {
                                 .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
+                                .onChange(of: cloudSubpath) { _, _ in
+                                    cloudPreviewItems = []
+                                }
                         }
                         .padding(.top, 6)
                     } label: {
@@ -1772,16 +1930,30 @@ struct SourceImportSheet: View {
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
-                // 2) URL Import (Manifest JSON/YAML or Any Cloud URL)
+                // 2) URL Import (Manifest JSON/YAML, Keiyoushi index.pb, Stremio Addon, or Any Cloud URL)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Liên kết tệp nguồn (.json / .yaml)")
+                    Text("Liên kết nguồn (.json / .yaml / index.pb / Stremio)")
                         .font(.subheadline.weight(.semibold))
-                    TextField("https://…/source.json", text: $urlText)
+                    TextField("https://…/source.json hoặc …/index.pb", text: $urlText)
                         .padding(11)
                         .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                         .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.light()
+                            urlText = "https://github.com/keiyoushi/extensions/raw/repo/index.pb"
+                            Task { await loadURL() }
+                        } label: {
+                            Label("Duyệt Keiyoushi (index.pb)", systemImage: "books.vertical.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(MeineButtonStyle(.subtle, fullWidth: false, compact: true))
+                        .disabled(busy)
+
+                        Spacer()
+                    }
                     Button {
                         Task { await loadURL() }
                     } label: {
@@ -1889,6 +2061,21 @@ struct SourceImportSheet: View {
     private func loadURL() async {
         inlineError = nil
         let raw = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let unsupported = CloudDriveDetector.unsupportedHostReason(for: raw) {
+            inlineError = unsupported
+            return
+        }
+        if MihonRepoParser.isMihonRepoURL(raw) {
+            busy = true
+            defer { busy = false }
+            do {
+                let repo = try await MihonRepoParser.fetchAndParse(from: raw)
+                activePicker = .keiyoushiBrowser(repo)
+            } catch {
+                inlineError = "Không đọc được kho Keiyoushi/Mihon: \(error.localizedDescription)"
+            }
+            return
+        }
         if let detected = CloudDriveDetector.detect(raw) {
             let manifest = CloudDriveDetector.makeManifest(detection: detected, customName: nil)
             app.importManifest(manifest)
@@ -1910,6 +2097,16 @@ struct SourceImportSheet: View {
                 return
             }
             let etag = http?.value(forHTTPHeaderField: "ETag")
+
+            // 1) Try Mihon/Keiyoushi protobuf or repo JSON even if URL didn't end with /index.pb
+            if let repo = await Task.detached(priority: .userInitiated, operation: {
+                MihonRepoParser.parse(data: data, repoURL: url.absoluteString)
+            }).value, !repo.extensions.isEmpty {
+                activePicker = .keiyoushiBrowser(repo)
+                return
+            }
+
+            // 2) Try native Meine JSON/YAML manifest
             if var manifest = try? await Task.detached(priority: .userInitiated, operation: {
                 try SourceImporter.decode(data: data)
             }).value {
@@ -1919,13 +2116,24 @@ struct SourceImportSheet: View {
                 dismiss()
                 return
             }
+
+            // 3) Try Stremio Addon manifest.json
+            if let stremioManifest = await Task.detached(priority: .userInitiated, operation: {
+                StremioAddonEngine.parseManifestIfStremio(data: data, manifestURL: url)
+            }).value {
+                app.importManifest(stremioManifest)
+                dismiss()
+                return
+            }
+
+            // 4) Probe unknown Cloud / WebDAV / Alist / HTTP Autoindex URL
             if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
                 let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
                 app.importManifest(manifest)
                 dismiss()
                 return
             }
-            inlineError = "URL không phải tệp Manifest Meine JSON/YAML hoặc thư mục Cloud được hỗ trợ."
+            inlineError = "URL không phải nguồn Meine (.json/.yaml), Keiyoushi (index.pb), Stremio (manifest.json) hoặc thư mục Cloud được hỗ trợ."
         } catch {
             inlineError = "Không tải được nguồn từ URL: \(error.localizedDescription)"
         }
@@ -1951,8 +2159,14 @@ struct SourceImportSheet: View {
     private func testCloudDrive() async {
         inlineError = nil
         cloudTestSummary = nil
+        cloudPreviewItems = []
         let raw = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
+        if let unsupported = CloudDriveDetector.unsupportedHostReason(for: raw) {
+            cloudTestSucceeded = false
+            cloudTestSummary = unsupported
+            return
+        }
         cloudTesting = true
         defer { cloudTesting = false }
 
@@ -1965,7 +2179,7 @@ struct SourceImportSheet: View {
 
         var cfgObj: [String: JSONValue] = [
             "url": .string(detection.canonicalURL),
-            "maxDepth": .number(1)
+            "maxDepth": .number(2)
         ]
         if detection.kind == .googleDrivePublic, let fid = DrivePublicResolver.folderID(from: detection.canonicalURL) {
             cfgObj["folderID"] = .string(fid)
@@ -1979,14 +2193,16 @@ struct SourceImportSheet: View {
             if detection.kind == .s3Public { cfgObj["prefix"] = .string(sub) }
         }
 
-        let fetched = await CloudDriveResolver.fetchItems(kind: detection.kind, config: .object(cfgObj))
+        let fetched = await CloudDriveResolver.fetchItemsWithDiagnostics(kind: detection.kind, config: .object(cfgObj))
         if fetched.items.isEmpty {
             cloudTestSucceeded = false
-            cloudTestSummary = "Kết nối được \(detection.kind.displayName) nhưng chưa thấy tệp media (phim, nhạc, truyện, sách). Kiểm tra quyền chia sẻ Công khai hoặc tài khoản/mật khẩu."
+            cloudPreviewItems = []
+            cloudTestSummary = fetched.errorMessage ?? "Kết nối được \(detection.kind.displayName) nhưng chưa thấy tệp media (phim, nhạc, truyện, sách). Kiểm tra quyền chia sẻ Công khai hoặc tài khoản/mật khẩu."
         } else {
             cloudTestSucceeded = true
+            cloudPreviewItems = fetched.items
             let sample = fetched.items.prefix(3).map(\.title).joined(separator: ", ")
-            cloudTestSummary = "\(detection.kind.displayName): Tìm thấy \(fetched.items.count) mục (\(sample))."
+            cloudTestSummary = "\(detection.kind.displayName): Tìm thấy \(fetched.items.count) mục (\(sample)). Bấm Tạo nguồn để hiển thị ngay lập tức!"
         }
     }
 
@@ -1994,6 +2210,10 @@ struct SourceImportSheet: View {
         inlineError = nil
         let raw = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
+        if let unsupported = CloudDriveDetector.unsupportedHostReason(for: raw) {
+            inlineError = unsupported
+            return
+        }
         busy = true
         defer { busy = false }
 
@@ -2006,7 +2226,8 @@ struct SourceImportSheet: View {
             detection: detection,
             customName: cloudSourceName,
             credentials: creds,
-            subpath: cloudSubpath
+            subpath: cloudSubpath,
+            preloadedCatalog: cloudPreviewItems
         )
         app.importManifest(manifest)
         dismiss()
@@ -2041,17 +2262,40 @@ struct SourceImportSheet: View {
         busy = true
         Task {
             defer { busy = false }
-            do {
-                let manifest = try await Task.detached(priority: .userInitiated) { () throws -> SourceManifest in
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    let data = try Data(contentsOf: url)
-                    return try SourceImporter.decode(data: data)
-                }.value
+            enum FileImportOutcome: Sendable {
+                case manifest(SourceManifest)
+                case repo(MihonRepoIndex)
+                case error(String)
+            }
+            let outcome: FileImportOutcome = await Task.detached(priority: .userInitiated) {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url) else {
+                    return .error("Không thể đọc tệp nguồn đã chọn.")
+                }
+                if let repo = MihonRepoParser.parse(data: data, repoURL: url.lastPathComponent), !repo.extensions.isEmpty {
+                    return .repo(repo)
+                }
+                do {
+                    let manifest = try SourceImporter.decode(data: data)
+                    return .manifest(manifest)
+                } catch {
+                    return .error(error.localizedDescription)
+                }
+            }.value
+
+            switch outcome {
+            case .manifest(let manifest):
                 app.importManifest(manifest)
                 dismiss()
-            } catch {
-                inlineError = error.localizedDescription
+            case .repo(let repo):
+                if activePicker != nil {
+                    pendingKeiyoushiRepo = repo
+                } else {
+                    activePicker = .keiyoushiBrowser(repo)
+                }
+            case .error(let msg):
+                inlineError = msg
             }
         }
     }
@@ -2072,7 +2316,9 @@ struct SourceImportSheet: View {
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.lowercased().hasPrefix("webdav") {
-            if CloudDriveDetector.detect(trimmed) != nil {
+            if MihonRepoParser.isMihonRepoURL(trimmed) {
+                urlText = trimmed
+            } else if CloudDriveDetector.detect(trimmed) != nil {
                 cloudURL = trimmed
             } else {
                 urlText = trimmed
@@ -2085,6 +2331,203 @@ struct SourceImportSheet: View {
         } else {
             rawLargeJSONPayload = nil
             jsonText = text
+        }
+    }
+}
+
+// MARK: - Keiyoushi / Mihon Extension Repo Browser (`index.pb` / `index.min.json`)
+
+struct KeiyoushiRepoBrowserSheet: View {
+    let repo: MihonRepoIndex
+    var onImportManifest: (SourceManifest, Bool) -> Void
+
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var searchText = ""
+    @State private var selectedLang = "vi"
+    @State private var includeNSFW = false
+    @State private var importedKeys: Set<String> = []
+
+    private struct FlattenedEntry: Identifiable {
+        let id: String
+        let ext: MihonExtensionEntry
+        let src: MihonSourceEntry
+        let engine: UpstreamKind
+    }
+
+    private var availableLanguages: [String] {
+        ["all"] + Array(repo.allLanguages.prefix(16))
+    }
+
+    private var filteredEntries: [FlattenedEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var out: [FlattenedEntry] = []
+        out.reserveCapacity(128)
+        for ext in repo.extensions {
+            if !includeNSFW && ext.isNSFW { continue }
+            for src in ext.sources {
+                if selectedLang != "all" && src.lang.lowercased() != selectedLang.lowercased() {
+                    continue
+                }
+                if !query.isEmpty {
+                    let hay = "\(src.name) \(ext.name) \(src.baseURL) \(src.lang)".lowercased()
+                    if !hay.contains(query) { continue }
+                }
+                let engine = MihonRepoParser.resolvedEngineKind(for: src)
+                out.append(FlattenedEntry(
+                    id: "\(ext.pkg)::\(src.id)::\(src.lang)",
+                    ext: ext,
+                    src: src,
+                    engine: engine
+                ))
+            }
+        }
+        // Prioritize native live API engines (MangaDex, OTruyen, CuuTruyen) at top!
+        return out.sorted { lhs, rhs in
+            let lNative = lhs.engine != .wpManga
+            let rNative = rhs.engine != .wpManga
+            if lNative != rNative { return lNative }
+            return lhs.src.name.localizedCaseInsensitiveCompare(rhs.src.name) == .orderedAscending
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // 1-Tap Curated Live API Bundle (OTruyen VI + MangaDex VI/EN + CuuTruyen VI)
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "sparkles.rectangle.stack.fill")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .background(Color(hex: "#FF6740"), in: app.theme.controlShape())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Gói Keiyoushi Manga (VI + Global)")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                Text("OTruyen · MangaDex VI/EN · Cứu Truyện — API trực tiếp siêu mượt")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+
+                        Button {
+                            HapticTap.success()
+                            let bundle = MihonRepoParser.buildCuratedBundleManifest(from: repo)
+                            onImportManifest(bundle, true)
+                        } label: {
+                            Label("Cài gói Manga Live API ngay (1 chạm)", systemImage: "bolt.circle.fill")
+                        }
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("Khuyên dùng · Đã giải mã \(repo.extensions.count) tiện ích")
+                }
+
+                // Filter bar
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(availableLanguages, id: \.self) { lang in
+                                let picked = selectedLang == lang
+                                Button {
+                                    HapticTap.selection()
+                                    selectedLang = lang
+                                } label: {
+                                    Text(lang == "all" ? "Tất cả" : lang.uppercased())
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 34)
+                                        .background(
+                                            picked ? app.theme.filledAccentColor : app.theme.chipUnselectedFill,
+                                            in: app.theme.pillShape()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Toggle("Hiện nguồn 18+ (NSFW)", isOn: $includeNSFW)
+                        .font(.subheadline)
+                        .tint(app.theme.filledAccentColor)
+                }
+
+                // Extension list
+                Section("Danh sách nguồn (\(filteredEntries.count))") {
+                    if filteredEntries.isEmpty {
+                        Text("Không có nguồn phù hợp bộ lọc hiện tại.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(filteredEntries.prefix(250)) { row in
+                            let alreadyAdded = importedKeys.contains(row.id)
+                            let isLiveAPI = row.engine != .wpManga
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(row.src.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(row.src.lang.uppercased())
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(app.theme.chipUnselectedFill, in: Capsule())
+                                        Text(isLiveAPI ? "Live API" : "Web")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(isLiveAPI ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                isLiveAPI ? app.theme.filledAccentColor : app.theme.filledAccentColor.opacity(0.14),
+                                                in: Capsule()
+                                            )
+                                    }
+                                    Text(URL(string: row.src.baseURL)?.host ?? row.src.baseURL)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 6)
+                                Button {
+                                    HapticTap.medium()
+                                    importedKeys.insert(row.id)
+                                    let manifest = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
+                                    onImportManifest(manifest, false)
+                                } label: {
+                                    Label(alreadyAdded ? "Đã thêm" : "Thêm", systemImage: alreadyAdded ? "checkmark" : "plus")
+                                }
+                                .buttonStyle(MeineButtonStyle(alreadyAdded ? .subtle : .secondary, fullWidth: false, compact: true))
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .searchable(text: $searchText, prompt: "Tìm MangaDex, OTruyen, NetTruyen…")
+            .navigationTitle(repo.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Xong") { dismiss() }
+                }
+            }
+            .onAppear {
+                if !repo.allLanguages.contains("vi") {
+                    selectedLang = "all"
+                }
+            }
         }
     }
 }

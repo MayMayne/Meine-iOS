@@ -90,11 +90,18 @@ struct SettingsRootView: View {
 
 // MARK: - 1. Source Manager (URL, JSON/YAML, QR Scanner, File, Local Folder Bookmark, Face ID & Password)
 
-private enum SourceManagerSheet: String, Identifiable {
+private enum SourceManagerSheet: Identifiable {
     case creator
     case qr
+    case keiyoushiBrowser(MihonRepoIndex)
 
-    var id: String { rawValue }
+    var id: String {
+        switch self {
+        case .creator: return "creator"
+        case .qr: return "qr"
+        case .keiyoushiBrowser(let repo): return "keiyoushi:\(repo.repoURL)"
+        }
+    }
 }
 
 struct SourceManagerView: View {
@@ -103,9 +110,35 @@ struct SourceManagerView: View {
     @State private var passwordTarget: SourceID?
     @State private var passwordModeUnlock = false
     @State private var passwordDraft = ""
+    @State private var zipProgress: ZIPExtractionProgress? = nil
 
     var body: some View {
         List {
+            if let progress = zipProgress {
+                Section("Đang giải nén thư mục ZIP") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("\(progress.completedFiles)/\(max(1, progress.totalFiles)) tệp")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Text("\(Int(progress.fraction * 100))%")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                        ProgressView(value: progress.fraction)
+                            .tint(app.theme.filledAccentColor)
+                        if !progress.currentFileName.isEmpty {
+                            Text(progress.currentFileName)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
             Section("Thêm nguồn") {
                 Button {
                     activeSheet = .creator
@@ -136,6 +169,28 @@ struct SourceManagerView: View {
                 } label: {
                     Label("Thêm thư mục từ máy", systemImage: "folder.badge.plus")
                 }
+                Button {
+                    activeSheet = nil
+                    app.isPresentingSystemPicker = true
+                    UIKitFolderPickerPresenter.shared.presentZIPPicker(
+                        onPick: { zipURL in
+                            app.isPresentingSystemPicker = false
+                            zipProgress = nil
+                            app.importZIPFolderSource(
+                                zipURL: zipURL,
+                                deleteSourceZIPAfterExtract: true,
+                                onProgress: { prog in zipProgress = prog },
+                                completion: { _, _ in zipProgress = nil }
+                            )
+                        },
+                        onCancel: {
+                            app.isPresentingSystemPicker = false
+                        }
+                    )
+                } label: {
+                    Label("Nhập thư mục nén (.ZIP)", systemImage: "doc.zipper")
+                }
+                .disabled(zipProgress != nil)
                 Button {
                     Task { await app.refreshSourceETags(force: true) }
                 } label: {
@@ -292,6 +347,11 @@ struct SourceManagerView: View {
                 QRScannerSheet { code in
                     handleQRCode(code)
                 }
+            case .keiyoushiBrowser(let repo):
+                KeiyoushiRepoBrowserSheet(repo: repo) { manifest, shouldClose in
+                    app.importManifest(manifest)
+                    if shouldClose { activeSheet = nil }
+                }
             }
         }
         .alert(
@@ -325,6 +385,20 @@ struct SourceManagerView: View {
 
     private func handleQRCode(_ code: String) {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let unsupported = CloudDriveDetector.unsupportedHostReason(for: trimmed) {
+            app.showError(unsupported)
+            return
+        }
+        if MihonRepoParser.isMihonRepoURL(trimmed) {
+            Task {
+                if let repo = try? await MihonRepoParser.fetchAndParse(from: trimmed) {
+                    activeSheet = .keiyoushiBrowser(repo)
+                } else {
+                    app.showError("Không đọc được kho Keiyoushi/Mihon từ mã QR.")
+                }
+            }
+            return
+        }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"), let url = URL(string: trimmed) {
             if let detected = CloudDriveDetector.detect(trimmed) {
                 let manifest = CloudDriveDetector.makeManifest(detection: detected, customName: nil)
@@ -332,10 +406,21 @@ struct SourceManagerView: View {
                 return
             }
             Task {
-                if let (data, _) = try? await MeineNetwork.apiSession.data(from: url),
-                   let manifest = try? SourceImporter.decode(data: data) {
-                    app.importManifest(manifest)
-                } else if let probed = await CloudDriveDetector.probeUnknownURL(trimmed) {
+                if let (data, _) = try? await MeineNetwork.apiSession.data(from: url) {
+                    if let repo = MihonRepoParser.parse(data: data, repoURL: url.absoluteString), !repo.extensions.isEmpty {
+                        activeSheet = .keiyoushiBrowser(repo)
+                        return
+                    }
+                    if let manifest = try? SourceImporter.decode(data: data) {
+                        app.importManifest(manifest)
+                        return
+                    }
+                    if let stremio = StremioAddonEngine.parseManifestIfStremio(data: data, manifestURL: url) {
+                        app.importManifest(stremio)
+                        return
+                    }
+                }
+                if let probed = await CloudDriveDetector.probeUnknownURL(trimmed) {
                     let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
                     app.importManifest(manifest)
                 } else {
