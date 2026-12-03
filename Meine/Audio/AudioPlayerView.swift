@@ -1886,7 +1886,6 @@ struct AudioPlayerView: View {
     private var lyricsPinnedBottomBar: some View {
         let aiActive = !aiTranslatedLines.isEmpty && showAITranslation
         let pillShape = app.theme.uiTemplate.pillShape()
-        let orbShape = app.theme.uiTemplate.playOrbShape()
         return VStack(spacing: 8) {
             timeline
 

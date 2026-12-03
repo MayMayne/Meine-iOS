@@ -1328,7 +1328,7 @@ struct HomeView: View {
         isSelected: Bool,
         accent: Color,
         selectedInk: Color,
-        shape: AnyShape,
+        shape: MeineThemeShape,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
