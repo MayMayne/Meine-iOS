@@ -3272,7 +3272,7 @@ final class CinemaOCRGeneratorBox: @unchecked Sendable {
 /// Thread-safe parameter box shared between SwiftUI sliders and the CoreVideo/CoreImage render thread.
 /// Reuses cached `CIFilter` instances and a single Metal `CIContext` so 60fps real-time grading stays zero-alloc.
 final class CinemaColorGradeBox: @unchecked Sendable {
-    nonisolated(unsafe) static let sharedMetalContext = CIContext(options: [
+    static let sharedMetalContext = CIContext(options: [
         .useSoftwareRenderer: false,
         .cacheIntermediates: false
     ])

@@ -2869,7 +2869,7 @@ struct KeiyoushiRepoBrowserSheet: View {
 }
 
 /// TextKit 1 fixed-height scrollable code editor immune to SwiftUI Form/TextEditor AND direct context-menu multi-KB paste freezes.
-private final class LargePasteGuardedTextView: UITextView {
+final class LargePasteGuardedTextView: UITextView {
     var onLargePaste: ((String) -> Void)?
 
     override func paste(_ sender: Any?) {

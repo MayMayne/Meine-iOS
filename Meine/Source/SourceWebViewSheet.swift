@@ -6,10 +6,11 @@ import WebKit
 @MainActor
 enum WebViewCookieBridge {
     static func syncFromWebView(
-        websiteDataStore: WKWebsiteDataStore = .default(),
+        websiteDataStore: WKWebsiteDataStore? = nil,
         for hosts: [String]
     ) async {
-        let cookies = await websiteDataStore.httpCookieStore.allCookies()
+        let store = websiteDataStore ?? .default()
+        let cookies = await store.httpCookieStore.allCookies()
         guard !cookies.isEmpty else { return }
         let shared = HTTPCookieStorage.shared
         var groupedByDomain: [String: [HTTPCookie]] = [:]
@@ -48,21 +49,23 @@ enum WebViewCookieBridge {
         }
     }
 
-    static func syncFromWebView(websiteDataStore: WKWebsiteDataStore = .default(), for host: String?) async {
+    static func syncFromWebView(websiteDataStore: WKWebsiteDataStore? = nil, for host: String?) async {
         await syncFromWebView(websiteDataStore: websiteDataStore, for: host.map { [$0] } ?? [])
     }
 
-    static func seedWebView(websiteDataStore: WKWebsiteDataStore = .default(), for url: URL) async {
+    static func seedWebView(websiteDataStore: WKWebsiteDataStore? = nil, for url: URL) async {
+        let store = websiteDataStore ?? .default()
         guard let existing = HTTPCookieStorage.shared.cookies(for: url), !existing.isEmpty else { return }
         for cookie in existing {
-            await websiteDataStore.httpCookieStore.setCookie(cookie)
+            await store.httpCookieStore.setCookie(cookie)
         }
     }
 
     /// Re-hydrates all persisted `WKWebView` + `HTTPCookieStorage` cookies into `CloudHTTPAuthRegistry` on cold launch
     /// so Cloudflare clearances and web-source logins stay active across app restarts.
-    static func hydrateAllPersistedCookies(websiteDataStore: WKWebsiteDataStore = .default()) async {
-        let wkCookies = await websiteDataStore.httpCookieStore.allCookies()
+    static func hydrateAllPersistedCookies(websiteDataStore: WKWebsiteDataStore? = nil) async {
+        let store = websiteDataStore ?? .default()
+        let wkCookies = await store.httpCookieStore.allCookies()
         let sharedCookies = HTTPCookieStorage.shared.cookies ?? []
 
         var mergedByKey: [String: HTTPCookie] = [:]
@@ -104,11 +107,12 @@ enum WebViewCookieBridge {
     /// Summarizes stored cookies matching any of the given hosts for `SourceDetailManagementView`.
     static func cookieSummary(
         forHosts hosts: [String],
-        websiteDataStore: WKWebsiteDataStore = .default()
+        websiteDataStore: WKWebsiteDataStore? = nil
     ) async -> (count: Int, domains: [String]) {
+        let store = websiteDataStore ?? .default()
         let normalized = Set(hosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
         guard !normalized.isEmpty else { return (0, []) }
-        let wkCookies = await websiteDataStore.httpCookieStore.allCookies()
+        let wkCookies = await store.httpCookieStore.allCookies()
         let sharedCookies = HTTPCookieStorage.shared.cookies ?? []
 
         var matchedKeys = Set<String>()
@@ -127,17 +131,18 @@ enum WebViewCookieBridge {
     /// Clears persisted `WKWebView` + `HTTPCookieStorage` cookies and strips `Cookie` headers for the specified hosts.
     static func clearCookies(
         forHosts hosts: [String],
-        websiteDataStore: WKWebsiteDataStore = .default()
+        websiteDataStore: WKWebsiteDataStore? = nil
     ) async {
+        let store = websiteDataStore ?? .default()
         let normalized = Set(hosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
         guard !normalized.isEmpty else { return }
 
-        let wkCookies = await websiteDataStore.httpCookieStore.allCookies()
+        let wkCookies = await store.httpCookieStore.allCookies()
         for cookie in wkCookies {
             let d = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
             guard !d.isEmpty else { continue }
             if normalized.contains(where: { $0 == d || $0.hasSuffix(".\(d)") || d.hasSuffix(".\($0)") }) {
-                await websiteDataStore.httpCookieStore.deleteCookie(cookie)
+                await store.httpCookieStore.deleteCookie(cookie)
             }
         }
         for cookie in HTTPCookieStorage.shared.cookies ?? [] {
