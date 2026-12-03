@@ -3764,7 +3764,7 @@ struct CinemaVLCSurface: UIViewRepresentable {
         if (host.vlcPlayer.drawable as? UIView) !== uiView {
             host.vlcPlayer.drawable = uiView
         }
-        let targetFit: VLCVideoFitMode
+        let targetFit: VLCMediaPlayer.VideoFitMode
         switch aspectMode {
         case .fit: targetFit = .smaller
         case .smartCrop: targetFit = .width
