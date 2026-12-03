@@ -5516,15 +5516,16 @@ enum JSONPathResolver {
                     out.append(s)
                 } else if let nested = elem.array {
                     for sub in nested { appendElem(sub) }
-                } else if let picked = elem["name"]?.stringified
-                            ?? elem["title"]?.stringified
-                            ?? elem["url"]?.stringified
-                            ?? elem["src"]?.stringified
-                            ?? elem["text"]?.stringified
-                            ?? elem["value"]?.stringified
-                            ?? elem["slug"]?.stringified {
-                    let clean = picked.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty { out.append(clean) }
+                } else {
+                    for candidateKey in ["name", "title", "url", "src", "text", "value", "slug"] {
+                        if let raw = elem[candidateKey]?.stringified {
+                            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty {
+                                out.append(clean)
+                                break
+                            }
+                        }
+                    }
                 }
             }
             for elem in arr { appendElem(elem) }
@@ -6150,10 +6151,10 @@ enum DynamicAPIMapper {
                 rating: rating,
                 badge: badge,
                 tags: tags,
+                chapters: bodyText.map { [TextChapter(id: "\(itemID)-c1", title: rawTitle, body: $0)] } ?? [],
                 pageURLs: pages,
                 lyricsURL: lyricsURL,
                 subtitleURL: subtitleURL,
-                chapters: bodyText.map { [TextChapter(id: "\(itemID)-c1", title: rawTitle, body: $0)] } ?? [],
                 duration: duration,
                 artist: artist,
                 album: album,
@@ -6864,8 +6865,8 @@ enum UpstreamRunner {
                         rating: updated.rating,
                         badge: serverLabel.map { String($0.prefix(16)) } ?? (resolvedStream != nil ? "HLS" : nil),
                         tags: updated.tags,
-                        pageURLs: pages,
                         chapters: rowBody.map { [TextChapter(id: "\(work.id)-s\(sIdx)-ep-\(epNum)-c1", title: epTitle, body: $0)] } ?? [],
+                        pageURLs: pages,
                         seriesID: work.id,
                         seriesTitle: updated.title,
                         season: serverBlocks.count > 1 ? (sIdx + 1) : nil,
@@ -7034,7 +7035,7 @@ enum UpstreamRunner {
         case .rest, .graphql:
             let cfg = DynamicAPIConfig.parse(from: upstream.config)
             let template: String? = {
-                if let genre {
+                if genre != nil {
                     if let gTpl = cfg.genreURL, !gTpl.isEmpty { return gTpl }
                     if let sTpl = cfg.searchURL, !sTpl.isEmpty { return sTpl }
                 }
@@ -8887,9 +8888,20 @@ enum LiveMangaSourceEngine {
         if safePage == 1 && query == nil && genre == nil,
            let homeJSON = await fetchJSON("\(base)/home_a"),
            let dataNode = homeJSON["data"] {
-            let combined: [JSONValue] = (sort == .popular
-                ? (dataNode["top_week_mangas"]?.array ?? []) + (dataNode["spotlight_mangas"]?.array ?? []) + (dataNode["new_chapter_mangas"]?.array ?? [])
-                : (dataNode["new_chapter_mangas"]?.array ?? []) + (dataNode["spotlight_mangas"]?.array ?? []) + (dataNode["top_week_mangas"]?.array ?? []))
+            let topWeek = dataNode["top_week_mangas"]?.array ?? []
+            let spotlight = dataNode["spotlight_mangas"]?.array ?? []
+            let newCh = dataNode["new_chapter_mangas"]?.array ?? []
+            var combined: [JSONValue] = []
+            combined.reserveCapacity(topWeek.count + spotlight.count + newCh.count)
+            if sort == .popular {
+                combined.append(contentsOf: topWeek)
+                combined.append(contentsOf: spotlight)
+                combined.append(contentsOf: newCh)
+            } else {
+                combined.append(contentsOf: newCh)
+                combined.append(contentsOf: spotlight)
+                combined.append(contentsOf: topWeek)
+            }
             let items = mapCuuTruyenRows(combined, base: base, upstreamID: upstreamID)
             if !items.isEmpty {
                 return CatalogPageResult(items: items, hasNextPage: true, nextPage: 2, error: nil)
@@ -9672,6 +9684,7 @@ enum StremioAddonEngine {
         let (base, type, id) = (parts[0], parts[1], parts[2])
         let encID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
 
+        @Sendable
         func fetchJSON(_ urlStr: String) async -> JSONValue? {
             guard let u = URL(string: urlStr) else { return nil }
             var req = URLRequest(url: u)
