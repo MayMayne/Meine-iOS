@@ -2445,11 +2445,15 @@ struct PlayerReaderSettingsView: View {
                         }
                     } else {
                         Picker("AI dịch văn bản mặc định", selection: Binding(
-                            get: { app.activeAIProviderInstance?.id ?? app.textCapableAIProviders.first?.id ?? "" },
+                            get: {
+                                app.textCapableAIProviders.first(where: { $0.id == app.activeAIProviderID })?.id
+                                    ?? app.textCapableAIProviders.first?.id
+                                    ?? ""
+                            },
                             set: { app.selectActiveAIProvider($0) }
                         )) {
                             ForEach(app.textCapableAIProviders) { prov in
-                                Text("\(prov.label) · \(prov.effectiveChatModel)").tag(prov.id)
+                                Text("\(prov.label) · \(prov.effectiveTextModel)").tag(prov.id)
                             }
                         }
                     }

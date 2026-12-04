@@ -1613,7 +1613,7 @@ struct MangaReaderView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(app.textCapableAIProviders) { prov in
-                                    let on = app.activeAIProviderInstance?.id == prov.id
+                                    let on = app.activeAIProviderID == prov.id
                                     MeineChoiceChip(
                                         title: prov.label,
                                         systemImage: prov.vendor.symbol,
