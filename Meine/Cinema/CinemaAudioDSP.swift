@@ -2,6 +2,113 @@ import AVFoundation
 import Foundation
 import MediaToolbox
 import os
+import Synchronization
+
+// MARK: - Lock-Free SPSC Float32 Ring Buffer (Zero Allocation on CoreAudio Real-Time Thread)
+
+/// Pre-allocated lock-free single-producer / single-consumer ring buffer for streaming raw mono PCM
+/// from `MTAudioProcessingTap` into the background Live Audio-to-Subtitle worker without locks or heap allocations.
+final class SpeechAudioRingBuffer: @unchecked Sendable {
+    let capacity: Int
+    private let mask: Int
+    private let storage: UnsafeMutablePointer<Float>
+    private let writeCursor = Atomic<Int>(0)
+    private let readCursor = Atomic<Int>(0)
+    private let framesWrittenCounter = Atomic<UInt64>(0)
+    private let sampleRateHz = Atomic<Int>(48_000)
+
+    /// Capacity is rounded up to a power of two (default 262,144 samples ~= 5.4s @ 48kHz).
+    init(powerOfTwoCapacity: Int = 262_144) {
+        var cap = 1024
+        while cap < powerOfTwoCapacity && cap < (1 << 20) { cap <<= 1 }
+        self.capacity = cap
+        self.mask = cap - 1
+        self.storage = UnsafeMutablePointer<Float>.allocate(capacity: cap)
+        self.storage.initialize(repeating: 0, count: cap)
+    }
+
+    deinit {
+        storage.deinitialize(count: capacity)
+        storage.deallocate()
+    }
+
+    var framesWritten: UInt64 {
+        framesWrittenCounter.load(ordering: .relaxed)
+    }
+
+    var availableToRead: Int {
+        let w = writeCursor.load(ordering: .acquiring)
+        let r = readCursor.load(ordering: .relaxed)
+        let diff = w &- r
+        return max(0, min(diff, capacity))
+    }
+
+    var currentSampleRate: Double {
+        Double(max(8_000, sampleRateHz.load(ordering: .relaxed)))
+    }
+
+    func reset() {
+        let w = writeCursor.load(ordering: .acquiring)
+        readCursor.store(w, ordering: .releasing)
+        framesWrittenCounter.store(0, ordering: .relaxed)
+    }
+
+    /// Producer-only (CoreAudio RT thread): records incoming sample rate & begins a contiguous batch write.
+    @inline(__always)
+    func beginWrite(sampleRate: Double) -> Int {
+        if sampleRate >= 8_000 && sampleRate <= 192_000 {
+            sampleRateHz.store(Int(sampleRate.rounded()), ordering: .relaxed)
+        }
+        return writeCursor.load(ordering: .relaxed)
+    }
+
+    @inline(__always)
+    func putSample(_ sample: Float, at cursor: inout Int) {
+        storage[cursor & mask] = sample
+        cursor &+= 1
+    }
+
+    @inline(__always)
+    func commitWrite(newCursor: Int, count: Int) {
+        guard count > 0 else { return }
+        writeCursor.store(newCursor, ordering: .releasing)
+        _ = framesWrittenCounter.wrappingAdd(UInt64(count), ordering: .relaxed)
+    }
+
+    /// Convenience producer write for tests & batch feeds.
+    func write(samples: [Float], sampleRate: Double) {
+        guard !samples.isEmpty else { return }
+        var cur = beginWrite(sampleRate: sampleRate)
+        for s in samples {
+            putSample(s, at: &cur)
+        }
+        commitWrite(newCursor: cur, count: samples.count)
+    }
+
+    /// Consumer-only (serial STT drain queue): reads up to `maxCount` samples into reusable scratch storage.
+    func read(into destination: inout [Float], maxCount: Int) -> (count: Int, sampleRate: Double) {
+        guard maxCount > 0 else { return (0, currentSampleRate) }
+        let w = writeCursor.load(ordering: .acquiring)
+        var r = readCursor.load(ordering: .relaxed)
+        let diff = w &- r
+        if diff <= 0 {
+            return (0, currentSampleRate)
+        }
+        // If producer lapped the consumer, advance read pointer cleanly to newest tail.
+        if diff > capacity {
+            r = w &- capacity
+        }
+        let toRead = min(w &- r, maxCount)
+        if destination.count < toRead {
+            destination = [Float](repeating: 0, count: toRead)
+        }
+        for i in 0..<toRead {
+            destination[i] = storage[(r &+ i) & mask]
+        }
+        readCursor.store(r &+ toRead, ordering: .releasing)
+        return (toRead, currentSampleRate)
+    }
+}
 
 // MARK: - Real-Time Multi-Channel Cinema Audio EQ, Dialogue Clarity, Night Compressor & Volume Boost Limiter
 
@@ -142,50 +249,144 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
     private var tap3Gain: Double = 0.0
     private var surroundChannelGain: Double = 1.0
 
-    typealias SpeechPCMSink = @Sendable (_ monoSamples: [Float], _ sampleRate: Double) -> Void
-    private let speechSinkLock = OSAllocatedUnfairLock<SpeechPCMSink?>(initialState: nil)
+    let speechRing = SpeechAudioRingBuffer()
+    private let speechCaptureEnabled = Atomic<Bool>(false)
 
-    func setSpeechPCMSink(_ sink: SpeechPCMSink?) {
-        speechSinkLock.withLock { $0 = sink }
+    func setSpeechCaptureEnabled(_ enabled: Bool) {
+        if enabled {
+            speechRing.reset()
+        }
+        speechCaptureEnabled.store(enabled, ordering: .releasing)
     }
 
-    func emitSpeechIfNeeded(
+    var speechFramesCaptured: UInt64 {
+        speechRing.framesWritten
+    }
+
+    /// Zero-allocation, lock-free PRE-DSP speech downmix into `speechRing`.
+    /// Supports Float32 & Int16 (interleaved & planar) and Center-weighted 5.1/7.1 dialogue extraction (`0.6*C + 0.2*L + 0.2*R`).
+    func captureSpeechPreDSP(
         bufferList: UnsafeMutableAudioBufferListPointer,
         frameCount: Int,
         isInterleaved: Bool,
+        isFloat32: Bool,
+        isInt16: Bool,
         channels: Int,
         sampleRate: Double
     ) {
         guard frameCount > 0, channels >= 1,
-              let sink = speechSinkLock.withLock({ $0 }) else { return }
-        var mono = [Float](repeating: 0, count: frameCount)
-        if isInterleaved {
-            guard let ptr = bufferList.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
-            if channels == 1 {
-                for i in 0..<frameCount { mono[i] = ptr[i] }
+              speechCaptureEnabled.load(ordering: .acquiring) else { return }
+        guard isFloat32 || isInt16 else { return }
+
+        var cur = speechRing.beginWrite(sampleRate: sampleRate)
+
+        if isFloat32 {
+            if isInterleaved {
+                guard let ptr = bufferList.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        speechRing.putSample(ptr[i], at: &cur)
+                    }
+                } else if channels >= 5 {
+                    for i in 0..<frameCount {
+                        let base = i * channels
+                        let s = 0.20 * ptr[base] + 0.20 * ptr[base + 1] + 0.60 * ptr[base + 2]
+                        speechRing.putSample(s, at: &cur)
+                    }
+                } else if channels == 2 {
+                    for i in 0..<frameCount {
+                        let base = i * 2
+                        speechRing.putSample(0.5 * (ptr[base] + ptr[base + 1]), at: &cur)
+                    }
+                } else {
+                    let inv = 1.0 / Float(channels)
+                    for i in 0..<frameCount {
+                        let base = i * channels
+                        var sum: Float = 0
+                        for c in 0..<channels { sum += ptr[base + c] }
+                        speechRing.putSample(sum * inv, at: &cur)
+                    }
+                }
             } else {
-                let inv = 1.0 / Float(channels)
-                for i in 0..<frameCount {
-                    var sum: Float = 0
-                    let base = i * channels
-                    for c in 0..<channels { sum += ptr[base + c] }
-                    mono[i] = sum * inv
+                let chCount = min(bufferList.count, channels)
+                guard chCount >= 1 else { return }
+                if chCount == 1, let p0 = bufferList[0].mData?.assumingMemoryBound(to: Float.self) {
+                    for i in 0..<frameCount {
+                        speechRing.putSample(p0[i], at: &cur)
+                    }
+                } else if chCount >= 5,
+                          let pL = bufferList[0].mData?.assumingMemoryBound(to: Float.self),
+                          let pR = bufferList[1].mData?.assumingMemoryBound(to: Float.self),
+                          let pC = bufferList[2].mData?.assumingMemoryBound(to: Float.self) {
+                    for i in 0..<frameCount {
+                        speechRing.putSample(0.20 * pL[i] + 0.20 * pR[i] + 0.60 * pC[i], at: &cur)
+                    }
+                } else if chCount >= 2,
+                          let pL = bufferList[0].mData?.assumingMemoryBound(to: Float.self),
+                          let pR = bufferList[1].mData?.assumingMemoryBound(to: Float.self) {
+                    for i in 0..<frameCount {
+                        speechRing.putSample(0.5 * (pL[i] + pR[i]), at: &cur)
+                    }
+                } else {
+                    return
                 }
             }
         } else {
-            let chCount = min(bufferList.count, channels)
-            guard chCount >= 1 else { return }
-            if chCount == 1, let ptr = bufferList[0].mData?.assumingMemoryBound(to: Float.self) {
-                for i in 0..<frameCount { mono[i] = ptr[i] }
+            let scale: Float = 1.0 / 32768.0
+            if isInterleaved {
+                guard let ptr = bufferList.first?.mData?.assumingMemoryBound(to: Int16.self) else { return }
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        speechRing.putSample(Float(ptr[i]) * scale, at: &cur)
+                    }
+                } else if channels >= 5 {
+                    for i in 0..<frameCount {
+                        let base = i * channels
+                        let s = (0.20 * Float(ptr[base]) + 0.20 * Float(ptr[base + 1]) + 0.60 * Float(ptr[base + 2])) * scale
+                        speechRing.putSample(s, at: &cur)
+                    }
+                } else if channels == 2 {
+                    for i in 0..<frameCount {
+                        let base = i * 2
+                        speechRing.putSample(0.5 * (Float(ptr[base]) + Float(ptr[base + 1])) * scale, at: &cur)
+                    }
+                } else {
+                    let inv = scale / Float(channels)
+                    for i in 0..<frameCount {
+                        let base = i * channels
+                        var sum: Float = 0
+                        for c in 0..<channels { sum += Float(ptr[base + c]) }
+                        speechRing.putSample(sum * inv, at: &cur)
+                    }
+                }
             } else {
-                let inv = 1.0 / Float(chCount)
-                for c in 0..<chCount {
-                    guard let ptr = bufferList[c].mData?.assumingMemoryBound(to: Float.self) else { continue }
-                    for i in 0..<frameCount { mono[i] += ptr[i] * inv }
+                let chCount = min(bufferList.count, channels)
+                guard chCount >= 1 else { return }
+                if chCount == 1, let p0 = bufferList[0].mData?.assumingMemoryBound(to: Int16.self) {
+                    for i in 0..<frameCount {
+                        speechRing.putSample(Float(p0[i]) * scale, at: &cur)
+                    }
+                } else if chCount >= 5,
+                          let pL = bufferList[0].mData?.assumingMemoryBound(to: Int16.self),
+                          let pR = bufferList[1].mData?.assumingMemoryBound(to: Int16.self),
+                          let pC = bufferList[2].mData?.assumingMemoryBound(to: Int16.self) {
+                    for i in 0..<frameCount {
+                        let s = (0.20 * Float(pL[i]) + 0.20 * Float(pR[i]) + 0.60 * Float(pC[i])) * scale
+                        speechRing.putSample(s, at: &cur)
+                    }
+                } else if chCount >= 2,
+                          let pL = bufferList[0].mData?.assumingMemoryBound(to: Int16.self),
+                          let pR = bufferList[1].mData?.assumingMemoryBound(to: Int16.self) {
+                    for i in 0..<frameCount {
+                        speechRing.putSample(0.5 * (Float(pL[i]) + Float(pR[i])) * scale, at: &cur)
+                    }
+                } else {
+                    return
                 }
             }
         }
-        sink(mono, sampleRate)
+
+        speechRing.commitWrite(newCursor: cur, count: frameCount)
     }
 
     func update(mode: CinemaAudioMode, volumeBoost: Double) {
@@ -556,6 +757,8 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
             var sampleRate: Double = 48_000
             var isInterleaved: Bool = false
             var isFloat32: Bool = false
+            var isInt16: Bool = false
+            var isPrepared: Bool = false
             var channelCount: Int = 2
             init(_ p: CinemaAudioDSPProcessor) { self.processor = p }
         }
@@ -579,17 +782,36 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
                 box.sampleRate = asbd.mSampleRate > 0 ? asbd.mSampleRate : 48_000
                 box.channelCount = Int(max(1, asbd.mChannelsPerFrame))
                 box.isInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0
-                box.isFloat32 = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0 && asbd.mBitsPerChannel == 32
+                let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+                box.isFloat32 = isFloat && asbd.mBitsPerChannel == 32
+                box.isInt16 = !isFloat && (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0 && asbd.mBitsPerChannel == 16
+                box.isPrepared = true
                 box.processor.prepare(sampleRate: box.sampleRate)
             },
-            unprepare: { _ in },
+            unprepare: { tap in
+                let box = Unmanaged<TapBox>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                box.isPrepared = false
+            },
             process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
                 let status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut)
                 guard status == noErr, numberFramesOut.pointee > 0 else { return }
                 let box = Unmanaged<TapBox>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
-                guard box.isFloat32 else { return }
+                guard box.isPrepared else { return }
                 let count = Int(numberFramesOut.pointee)
                 let abl = UnsafeMutableAudioBufferListPointer(bufferListInOut)
+
+                // Capture clean PRE-DSP dialogue (before Atmos Haas delays, bass boost, or soft limiter!)
+                box.processor.captureSpeechPreDSP(
+                    bufferList: abl,
+                    frameCount: count,
+                    isInterleaved: box.isInterleaved,
+                    isFloat32: box.isFloat32,
+                    isInt16: box.isInt16,
+                    channels: box.channelCount,
+                    sampleRate: box.sampleRate
+                )
+
+                guard box.isFloat32 else { return }
                 if box.isInterleaved {
                     guard let first = abl.first, let data = first.mData else { return }
                     let ptr = data.assumingMemoryBound(to: Float.self)
@@ -597,13 +819,6 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
                 } else {
                     box.processor.processPlanar(bufferList: abl, frameCount: count, sampleRate: box.sampleRate)
                 }
-                box.processor.emitSpeechIfNeeded(
-                    bufferList: abl,
-                    frameCount: count,
-                    isInterleaved: box.isInterleaved,
-                    channels: box.channelCount,
-                    sampleRate: box.sampleRate
-                )
             }
         )
 
@@ -629,9 +844,13 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
     static func applyAudioSessionTuning(for mode: CinemaAudioMode) {
         let session = AVAudioSession.sharedInstance()
         let desiredMode: AVAudioSession.Mode = (mode == .dialogueBoost) ? .spokenAudio : .moviePlayback
-        try? session.setCategory(.playback, mode: desiredMode, options: [])
+        // Do not clobber `.playAndRecord` while live microphone STT is actively capturing audio.
+        if session.category != .playAndRecord {
+            try? session.setCategory(.playback, mode: desiredMode, options: [])
+        }
         if #available(iOS 15.0, *) {
             try? session.setSupportsMultichannelContent(mode.prefersMultichannelSpatial)
         }
+        try? session.setActive(true)
     }
 }

@@ -420,17 +420,28 @@ enum VBookJSRuntime {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Không tìm thấy script \(scriptName) trong plugin \(package.manifest.metadata.name).")
         }
         let expandedCode = preprocessLoads(rawCode, scripts: package.scripts)
-        return await Task.detached(priority: .userInitiated) {
-            runSynchronously(
-                code: expandedCode,
-                pluginID: package.pluginID,
-                baseHost: package.baseHost,
-                arguments: arguments
-            )
-        }.value
+        return await withCheckedContinuation { cont in
+            Self.jsWorkerQueue.async {
+                let result = runSynchronously(
+                    code: expandedCode,
+                    pluginID: package.pluginID,
+                    baseHost: package.baseHost,
+                    arguments: arguments
+                )
+                cont.resume(returning: result)
+            }
+        }
     }
 
-    /// Pure synchronous `JSContext` execution (designed to run inside `Task.detached`, also directly unit-testable!).
+    /// Dedicated concurrent GCD queue for synchronous JavaScriptCore + blocking HTTP bridge calls
+    /// so Swift Concurrency's cooperative thread pool is NEVER starved by `DispatchSemaphore.wait`.
+    private static let jsWorkerQueue = DispatchQueue(
+        label: "app.meine.vbook.js.worker",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    /// Pure synchronous `JSContext` execution (runs on `jsWorkerQueue`, also directly unit-testable!).
     static func runSynchronously(
         code: String,
         pluginID: String,
@@ -507,7 +518,7 @@ enum VBookJSRuntime {
             let method = (parsedOpts["method"] as? String ?? "GET").uppercased()
             req.httpMethod = method
             let timeoutMs = (parsedOpts["timeout"] as? Double) ?? 12_000
-            req.timeoutInterval = min(max(timeoutMs / 1000.0, 4.0), 25.0)
+            req.timeoutInterval = min(max(timeoutMs / 1000.0, 4.0), 20.0)
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
 
             if let hdrs = parsedOpts["headers"] as? [String: Any] {
@@ -516,6 +527,12 @@ enum VBookJSRuntime {
                 }
             }
             CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if req.value(forHTTPHeaderField: "Cookie") == nil,
+               let cookies = HTTPCookieStorage.shared.cookies(for: finalURL), !cookies.isEmpty {
+                for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+            }
 
             if method != "GET" && method != "HEAD" {
                 if let bodyStr = parsedOpts["body"] as? String {
@@ -555,8 +572,16 @@ enum VBookJSRuntime {
             let status = http?.statusCode ?? (box.data != nil ? 200 : 504)
             var respHeaders: [String: String] = [:]
             if let all = http?.allHeaderFields {
+                var strFields: [String: String] = [:]
                 for (k, v) in all {
-                    respHeaders["\(k)".lowercased()] = "\(v)"
+                    let ks = "\(k)"
+                    let vs = "\(v)"
+                    respHeaders[ks.lowercased()] = vs
+                    strFields[ks] = vs
+                }
+                if let respURL = http?.url ?? comps.url {
+                    let newCookies = HTTPCookie.cookies(withResponseHeaderFields: strFields, for: respURL)
+                    for c in newCookies { HTTPCookieStorage.shared.setCookie(c) }
                 }
             }
             let out: [String: Any] = [
@@ -939,6 +964,28 @@ enum VBookJSRuntime {
 
 // MARK: - High-Level vBook Upstream Adapter (Catalog, Search, Detail, Chapters, Video/Audio Tracks)
 
+private actor VBookHomeTabCache {
+    static let shared = VBookHomeTabCache()
+    private struct Entry {
+        let tabs: [JSONValue]
+        let expiresAt: Date
+    }
+    private var cache: [String: Entry] = [:]
+
+    func tabs(for pluginID: String) -> [JSONValue]? {
+        guard let hit = cache[pluginID] else { return nil }
+        if Date() >= hit.expiresAt {
+            cache.removeValue(forKey: pluginID)
+            return nil
+        }
+        return hit.tabs
+    }
+
+    func store(_ tabs: [JSONValue], for pluginID: String) {
+        cache[pluginID] = Entry(tabs: tabs, expiresAt: Date().addingTimeInterval(600))
+    }
+}
+
 enum VBookUpstreamEngine {
     static func fetchCatalogPage(
         upstreamID: String,
@@ -992,10 +1039,21 @@ enum VBookUpstreamEngine {
             }
         }
 
-        // 3) Home tabs -> pick tab matching sort (latest vs popular)
+        // 3) Home tabs (10-min cached so pages 2+ skip re-running home.js!) -> pick tab matching sort
         if let homeFile = pkg.manifest.script["home"] {
-            let homeRes = await VBookJSRuntime.executeScript(named: homeFile, in: pkg)
-            if homeRes.ok, let tabs = homeRes.dataJSON.array, !tabs.isEmpty {
+            let tabs: [JSONValue]?
+            if let cached = await VBookHomeTabCache.shared.tabs(for: pkg.pluginID), !cached.isEmpty {
+                tabs = cached
+            } else {
+                let homeRes = await VBookJSRuntime.executeScript(named: homeFile, in: pkg)
+                if homeRes.ok, let fresh = homeRes.dataJSON.array, !fresh.isEmpty {
+                    await VBookHomeTabCache.shared.store(fresh, for: pkg.pluginID)
+                    tabs = fresh
+                } else {
+                    tabs = nil
+                }
+            }
+            if let tabs, !tabs.isEmpty {
                 let chosenTab: JSONValue = {
                     if sort == .popular, let pop = tabs.first(where: {
                         let t = ($0["title"]?.string ?? "").lowercased()
@@ -1094,23 +1152,45 @@ enum VBookUpstreamEngine {
             }
         }
 
-        // Resolve TOC pages (`page.js` optional -> `toc.js`)
+        // Resolve TOC pages (`page.js` optional -> `toc.js`) in bounded parallel waves of 4 (up to 16 pages / 2,000 chapters)
         var tocURLs = [bookURL]
         if let pageFile = pkg.manifest.script["page"] {
             let pageRes = await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL])
             if pageRes.ok, let arr = pageRes.dataJSON.array {
                 let urls = arr.compactMap(\.string).filter { !$0.isEmpty }
-                if !urls.isEmpty { tocURLs = Array(urls.prefix(6)) } // First 6 TOC pages for fast load
+                if !urls.isEmpty { tocURLs = Array(urls.prefix(16)) }
             }
         }
 
         guard let tocFile = pkg.manifest.script["toc"] else { return updated }
+        var pageResults: [(pageIdx: Int, rows: [JSONValue])] = []
+        pageResults.reserveCapacity(tocURLs.count)
+
+        var waveStart = 0
+        while waveStart < tocURLs.count {
+            let waveEnd = min(waveStart + 4, tocURLs.count)
+            let waveSlice = Array(waveStart..<waveEnd)
+            waveStart = waveEnd
+            let batch = await withTaskGroup(of: (Int, [JSONValue]).self) { group in
+                for pIdx in waveSlice {
+                    let targetTOC = tocURLs[pIdx]
+                    group.addTask {
+                        let tocRes = await VBookJSRuntime.executeScript(named: tocFile, in: pkg, arguments: [targetTOC])
+                        return (pIdx, (tocRes.ok ? tocRes.dataJSON.array : nil) ?? [])
+                    }
+                }
+                var out: [(Int, [JSONValue])] = []
+                for await r in group { out.append(r) }
+                return out
+            }
+            pageResults.append(contentsOf: batch)
+        }
+        pageResults.sort { $0.pageIdx < $1.pageIdx }
+
         var chapters: [CatalogItem] = []
         var chIdx = 0
-        for tocURL in tocURLs {
-            let tocRes = await VBookJSRuntime.executeScript(named: tocFile, in: pkg, arguments: [tocURL])
-            guard tocRes.ok, let arr = tocRes.dataJSON.array else { continue }
-            for row in arr {
+        for pageBlock in pageResults {
+            for row in pageBlock.rows {
                 if row["type"]?.string == "section" { continue }
                 guard let chName = row["name"]?.string, let rawURL = row["url"]?.string, !rawURL.isEmpty else { continue }
                 let rowOrigin = row["host"]?.string.flatMap(URL.init(string:)) ?? origin
@@ -1135,9 +1215,9 @@ enum VBookUpstreamEngine {
                     detailURL: chapScheme
                 ))
                 chIdx += 1
-                if chapters.count >= 600 { break }
+                if chapters.count >= 2_000 { break }
             }
-            if chapters.count >= 600 { break }
+            if chapters.count >= 2_000 { break }
         }
         if !chapters.isEmpty {
             updated.episodes = chapters

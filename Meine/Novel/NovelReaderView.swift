@@ -715,7 +715,11 @@ struct NovelReaderView: View {
 
     private var chapterDrawer: some View {
         let volumes = HeuristicChapterSplitter.groupVolumes(chapters)
-        return VStack(alignment: .leading, spacing: 18) {
+        let indexByID: [String: Int] = Dictionary(
+            chapters.enumerated().map { ($0.element.id, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return LazyVStack(alignment: .leading, spacing: 18) {
             HStack {
                 Text(item.title)
                     .font(.headline)
@@ -727,7 +731,7 @@ struct NovelReaderView: View {
             }
 
             ForEach(volumes) { volume in
-                VStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 8) {
                     if volumes.count > 1 || volume.title != "Mục lục chính" {
                         Text(volume.title)
                             .font(.subheadline.weight(.semibold))
@@ -735,7 +739,7 @@ struct NovelReaderView: View {
                             .padding(.top, 4)
                     }
                     ForEach(volume.chapters) { chapter in
-                        let idx = chapters.firstIndex(where: { $0.id == chapter.id }) ?? 0
+                        let idx = indexByID[chapter.id] ?? 0
                         let isCurrent = idx == chapterIndex
                         let cached = app.translatedChapterIDs.contains(chapter.id)
                         Button {

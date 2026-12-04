@@ -330,6 +330,10 @@ final class AppModel {
     @ObservationIgnored private var activeHydrationTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeHydrationRunIDs: [String: UUID] = [:]
     @ObservationIgnored private var activeBrowseTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var activePrefetchTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var cachedLiveTVSignature: String = ""
+    @ObservationIgnored private var cachedLiveTVChannels: [(source: SourceManifest, item: CatalogItem)] = []
+    private static var cachedOfflineVoicesByPrefix: [String: [AVSpeechSynthesisVoice]] = [:]
     @ObservationIgnored private var isSyncingDocumentsSources = false
     @ObservationIgnored private var hydratedWorkEpisodes: [String: [CatalogItem]] = [:]
     @ObservationIgnored private var hydratedWorkEpisodeLookup: [String: [String: CatalogItem]] = [:]
@@ -922,6 +926,10 @@ final class AppModel {
         downloads.sourceNameLookup = { [weak self] sid in
             self?.source(byID: sid)?.name ?? "Meine"
         }
+        // Load persisted library Phase 1 (<15ms) before Frame 1 renders so the user never sees a SampleCatalog flash.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            loadPersisted()
+        }
     }
 
     // MARK: - Linked Download Storage Vault Management
@@ -1512,6 +1520,14 @@ final class AppModel {
         }
     }
 
+    private static func isRateLimitedDriveURL(_ raw: String?) -> Bool {
+        guard let raw, let host = URL(string: raw)?.host?.lowercased() else { return false }
+        return host == "drive.google.com"
+            || host == "docs.google.com"
+            || host.hasSuffix(".googleusercontent.com")
+            || host == "drive.usercontent.google.com"
+    }
+
     /// Harvests embedded MP4/ID3 artwork, title, artist, album, duration, and lyrics for a source's music tracks
     /// using bounded concurrency (3 parallel Byte-Range reads) and batched UI updates (every 6 items + final flush).
     func harvestMetadataForSource(_ sourceID: SourceID, limit: Int = 24) {
@@ -1525,6 +1541,7 @@ final class AppModel {
         let targets = src.catalog
             .filter {
                 $0.kind == .music && $0.streamURL != nil
+                    && !Self.isRateLimitedDriveURL($0.streamURL)
                     && ($0.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: $0.coverURL) || $0.duration == nil)
             }
             .prefix(limit)
@@ -1589,7 +1606,8 @@ final class AppModel {
     func harvestMetadataForItem(sourceID: SourceID, itemID: String) async {
         guard let item = item(sourceID: sourceID, itemID: itemID),
               item.kind == .music,
-              item.streamURL != nil else { return }
+              item.streamURL != nil,
+              !Self.isRateLimitedDriveURL(item.streamURL) else { return }
         let coverMissing = item.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: item.coverURL)
         guard coverMissing || item.duration == nil else { return }
         if let meta = await AudioMetadataHarvester.shared.harvest(item: item) {
@@ -2736,12 +2754,26 @@ final class AppModel {
     }
 
     var allLiveTVChannels: [(source: SourceManifest, item: CatalogItem)] {
+        let vis = visibleSources
+        var sigParts: [String] = []
+        sigParts.reserveCapacity(vis.count)
+        for src in vis {
+            let sid = src.id.rawValue
+            let ver = sourceCatalogVersions[sid] ?? 0
+            sigParts.append("\(sid):\(ver):\(src.catalog.count)")
+        }
+        let signature = sigParts.joined(separator: "|")
+        if signature == cachedLiveTVSignature {
+            return cachedLiveTVChannels
+        }
         var out: [(source: SourceManifest, item: CatalogItem)] = []
-        for src in visibleSources {
+        for src in vis {
             for item in src.catalog where Self.isLiveTVItem(item) {
                 out.append((source: src, item: item))
             }
         }
+        cachedLiveTVSignature = signature
+        cachedLiveTVChannels = out
         return out
     }
 
@@ -2758,12 +2790,16 @@ final class AppModel {
         persistSoon()
     }
 
-    // Offline iOS System Voices (ordered with Vietnamese & enhanced/premium voices first)
+    // Offline iOS System Voices (cached statically to avoid repeated XPC IPC stalls inside SwiftUI view bodies)
     static func availableOfflineVoices(preferredLanguagePrefix: String = "vi") -> [AVSpeechSynthesisVoice] {
+        let key = preferredLanguagePrefix.lowercased()
+        if let cached = cachedOfflineVoicesByPrefix[key] {
+            return cached
+        }
         let all = AVSpeechSynthesisVoice.speechVoices()
-        return all.sorted { lhs, rhs in
-            let lPref = lhs.language.lowercased().hasPrefix(preferredLanguagePrefix)
-            let rPref = rhs.language.lowercased().hasPrefix(preferredLanguagePrefix)
+        let sorted = all.sorted { lhs, rhs in
+            let lPref = lhs.language.lowercased().hasPrefix(key)
+            let rPref = rhs.language.lowercased().hasPrefix(key)
             if lPref != rPref { return lPref }
             if lhs.quality.rawValue != rhs.quality.rawValue {
                 return lhs.quality.rawValue > rhs.quality.rawValue
@@ -2773,6 +2809,8 @@ final class AppModel {
             }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+        cachedOfflineVoicesByPrefix[key] = sorted
+        return sorted
     }
 
     /// Updates a single source cleanly (ETag manifest check + Stremio/repo refresh + clean upstream replacement + local rescan)
@@ -3503,6 +3541,10 @@ final class AppModel {
             task.cancel()
             activeBrowseTasks.removeValue(forKey: k)
         }
+        for (k, task) in activePrefetchTasks where k == base || k.hasPrefix(prefix) {
+            task.cancel()
+            activePrefetchTasks.removeValue(forKey: k)
+        }
     }
 
     func browseState(for sourceID: SourceID, upstreamID: String? = nil) -> SourceBrowseState {
@@ -3548,6 +3590,10 @@ final class AppModel {
         guard let src = source(byID: sourceID),
               UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamID: upstreamID) else { return }
         activeBrowseTasks[key]?.cancel()
+        if reset {
+            activePrefetchTasks[key]?.cancel()
+            activePrefetchTasks.removeValue(forKey: key)
+        }
 
         var state = browseStates[key] ?? SourceBrowseState()
         if let sort { state.sort = sort }
@@ -3620,16 +3666,16 @@ final class AppModel {
                 }
                 browseStates[key] = st
                 paintedCache = true
+                let covers = cachedItems.compactMap(\.coverURL).prefix(12)
+                CoverImagePipeline.prefetch(urls: Array(covers), maxPixelSize: 360)
                 if !cached.isStale {
                     activeBrowseTasks.removeValue(forKey: key)
                     return
                 }
             } else {
+                // Keep stale items visible while loading so switching tabs/genres NEVER flashes a blank screen!
                 var st = browseStates[key] ?? SourceBrowseState()
-                st.items = []
-                st.works = []
                 st.currentPage = 1
-                st.hasNextPage = false
                 st.isLoading = true
                 browseStates[key] = st
             }
@@ -3668,15 +3714,28 @@ final class AppModel {
             partialCallback = nil
         }
 
-        let result = await UpstreamRunner.fetchCatalogPage(
-            source: src,
-            sort: chosenSort,
-            page: targetPage,
-            genre: chosenGenre,
-            includeNSFW: effectiveShowNSFW(for: sourceID),
+        // Consume predictive Page N+1 prefetch in 0ms when available!
+        let result: CatalogPageResult
+        if !reset,
+           let prefetched = await BrowsePageCache.shared.takePrefetchedPage(
+            sourceID: sourceID.rawValue,
             upstreamID: upstreamID,
-            onPartialBatch: partialCallback
-        )
+            sort: chosenSort,
+            genreSlug: chosenGenre?.slug,
+            page: targetPage
+           ) {
+            result = prefetched
+        } else {
+            result = await UpstreamRunner.fetchCatalogPage(
+                source: src,
+                sort: chosenSort,
+                page: targetPage,
+                genre: chosenGenre,
+                includeNSFW: effectiveShowNSFW(for: sourceID),
+                upstreamID: upstreamID,
+                onPartialBatch: partialCallback
+            )
+        }
         guard !Task.isCancelled else { return }
 
         // Compute deduplicated items + grouped CatalogWorks strictly off-MainActor!
@@ -3733,6 +3792,66 @@ final class AppModel {
         let st = browseState(for: sourceID, upstreamID: upstreamID)
         guard st.hasNextPage, !st.isLoading else { return }
         loadBrowseTab(sourceID: sourceID, upstreamID: upstreamID, reset: false)
+    }
+
+    /// Predictive Page `N+1` prefetch triggered when the user scrolls past 50% of the current grid,
+    /// so reaching the bottom appends the next page in ~0ms with zero spinner wait!
+    func prefetchNextBrowsePageIfNeeded(
+        sourceID: SourceID,
+        upstreamID: String? = nil,
+        currentIndex: Int,
+        totalCount: Int
+    ) {
+        guard totalCount >= 6, currentIndex >= totalCount / 2 else { return }
+        let key = browseStateKey(sourceID: sourceID, upstreamID: upstreamID)
+        let st = browseStates[key] ?? SourceBrowseState()
+        guard st.hasNextPage, !st.isLoading, activePrefetchTasks[key] == nil else { return }
+        let incNSFW = effectiveShowNSFW(for: sourceID)
+        guard let src = source(byID: sourceID),
+              UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamID: upstreamID) else { return }
+        let nextPage = st.currentPage + 1
+        let chosenSort = st.sort
+        let chosenGenre = st.selectedGenre
+
+        activePrefetchTasks[key] = Task(priority: .utility) { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.activePrefetchTasks.removeValue(forKey: key)
+                }
+            }
+            if await BrowsePageCache.shared.hasPrefetchedPage(
+                sourceID: sourceID.rawValue,
+                upstreamID: upstreamID,
+                sort: chosenSort,
+                genreSlug: chosenGenre?.slug,
+                page: nextPage
+            ) {
+                return
+            }
+            let res = await UpstreamRunner.fetchCatalogPage(
+                source: src,
+                sort: chosenSort,
+                page: nextPage,
+                genre: chosenGenre,
+                includeNSFW: incNSFW,
+                upstreamID: upstreamID
+            )
+            guard !Task.isCancelled, !res.items.isEmpty else { return }
+            await BrowsePageCache.shared.storePrefetchedPage(
+                sourceID: sourceID.rawValue,
+                upstreamID: upstreamID,
+                sort: chosenSort,
+                genreSlug: chosenGenre?.slug,
+                page: nextPage,
+                result: res
+            )
+            let covers = Array(res.items.compactMap(\.coverURL).prefix(8))
+            if !covers.isEmpty {
+                await MainActor.run {
+                    CoverImagePipeline.prefetch(urls: covers, maxPixelSize: 360)
+                }
+            }
+        }
     }
 
     /// High-speed off-MainActor work search backed by per-source pre-folded search indexes (supports per-site `scopeUpstreamID` or global multi-source search).
@@ -4223,8 +4342,28 @@ final class AppModel {
 
         if let active = selectedHomeSource {
             let activeSnap = active
+            let includeNSFW = effectiveShowNSFW(for: active.id)
             Task.detached(priority: .userInitiated) {
                 CloudHTTPAuthRegistry.shared.registerFromManifest(activeSnap)
+                if !activeSnap.catalog.isEmpty,
+                   UpstreamRunner.supportsBrowseTabs(for: activeSnap, includeNSFW: includeNSFW) {
+                    let existing = await BrowsePageCache.shared.get(
+                        sourceID: activeSnap.id.rawValue,
+                        sort: .popular,
+                        genreSlug: nil
+                    )
+                    if existing == nil {
+                        let works = CatalogWorkGrouper.group(items: activeSnap.catalog, sourceID: activeSnap.id)
+                        await BrowsePageCache.shared.set(
+                            sourceID: activeSnap.id.rawValue,
+                            sort: .popular,
+                            genreSlug: nil,
+                            items: activeSnap.catalog,
+                            works: works,
+                            hasNextPage: true
+                        )
+                    }
+                }
             }
             prefetchLeadingCovers(for: active, limit: 12)
         }

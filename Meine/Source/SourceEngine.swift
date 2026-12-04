@@ -25,8 +25,10 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
             completionHandler(nil)
             return
         }
+        let oldHost = oldURL.host?.lowercased() ?? ""
+        let newHost = newURL.host?.lowercased() ?? ""
         let sameOrigin = oldScheme == newScheme
-            && oldURL.host?.lowercased() == newURL.host?.lowercased()
+            && oldHost == newHost
             && Self.effectivePort(of: oldURL) == Self.effectivePort(of: newURL)
         let isDowngrade = (oldScheme == "https" && newScheme == "http")
         if sameOrigin && !isDowngrade {
@@ -35,10 +37,28 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
         }
         var sanitized = request
         sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
-        sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         sanitized.setValue(nil, forHTTPHeaderField: "x-goog-api-key")
         sanitized.setValue(nil, forHTTPHeaderField: "x-api-key")
+        let keepCookie = !isDowngrade && Self.isTrustedSameProviderCDNRedirect(from: oldHost, to: newHost)
+        if !keepCookie {
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
         completionHandler(sanitized)
+    }
+
+    private static func isTrustedSameProviderCDNRedirect(from oldHost: String, to newHost: String) -> Bool {
+        if (oldHost == "www.dropbox.com" || oldHost == "dropbox.com" || oldHost.hasSuffix(".dropbox.com"))
+            && (newHost.hasSuffix(".dropboxusercontent.com") || newHost.hasSuffix(".dropbox.com")) {
+            return true
+        }
+        if (oldHost == "drive.google.com" || oldHost.hasSuffix(".google.com") || oldHost.hasSuffix(".googleusercontent.com"))
+            && (newHost.hasSuffix(".googleusercontent.com") || newHost == "drive.google.com") {
+            return true
+        }
+        if oldHost.hasSuffix(".sharepoint.com") && newHost.hasSuffix(".sharepoint.com") {
+            return true
+        }
+        return false
     }
 
     private static func effectivePort(of url: URL) -> Int {
@@ -58,6 +78,7 @@ enum MeineNetwork {
         cfg.httpMaximumConnectionsPerHost = 12
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 60
+        cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 
@@ -71,6 +92,7 @@ enum MeineNetwork {
         cfg.httpMaximumConnectionsPerHost = 12
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 30
+        cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 
@@ -84,6 +106,7 @@ enum MeineNetwork {
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 45
+        cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 
@@ -97,6 +120,7 @@ enum MeineNetwork {
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 120
+        cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 }
@@ -309,12 +333,14 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         return opts
     }
 
-    /// Resolves a VLCKit-compatible URL (embedding HTTP Basic credentials when needed) and `:http-*` options.
+    /// Resolves a VLCKit-compatible URL (embedding HTTP Basic credentials when needed) and valid VLCKit `:http-*` options.
+    /// Note: Custom headers like `Authorization: Bearer` or `Cookie` are relayed via `LocalMediaHeaderProxy` since VLCKit 4 ignores `:http-header=`.
     func vlcMediaURLAndOptions(for url: URL) -> (url: URL, options: [String]) {
+        guard !url.isFileURL else { return (url, []) }
         let extra = headers(for: url)
-        guard !extra.isEmpty, !url.isFileURL else { return (url, []) }
         var effectiveURL = url
         var opts: [String] = []
+        var hasCustomUA = false
         for (k, v) in extra {
             let lower = k.lowercased()
             if lower == "authorization", v.lowercased().hasPrefix("basic ") {
@@ -330,11 +356,17 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
                 }
             } else if lower == "user-agent" {
                 opts.append(":http-user-agent=\(v)")
+                hasCustomUA = true
             } else if lower == "referer" || lower == "referrer" {
                 opts.append(":http-referrer=\(v)")
-            } else {
-                opts.append(":http-header=\(k): \(v)")
             }
+        }
+        let scheme = (effectiveURL.scheme ?? "").lowercased()
+        if scheme == "http" || scheme == "https" {
+            if !hasCustomUA {
+                opts.append(":http-user-agent=Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1")
+            }
+            opts.append(":http-forward-cookies")
         }
         return (effectiveURL, opts)
     }
@@ -424,7 +456,22 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         ]
         for up in source.upstreams where up.kind != .local {
             let creds = Self.resolveCredentials(from: up.config, fallbackKey: srcID)
-            let hdrs = creds.resolvedHTTPHeaders(preferBearer: up.kind != .alist)
+            var hdrs = creds.resolvedHTTPHeaders(preferBearer: up.kind != .alist)
+            // Synthesize Nextcloud public share Basic Auth (`token:password`) on startup so cached streams never 401 after restart
+            if up.kind == .nextcloudPublic, hdrs["Authorization"] == nil,
+               let shareRaw = up.config["url"]?.string ?? up.config["baseURL"]?.string,
+               let shareURL = CloudDriveDetector.normalizedHTTPURL(from: shareRaw),
+               let dav = CloudDriveResolver.buildNextcloudPublicDAV(
+                    from: shareURL,
+                    password: creds.password,
+                    explicitSubpath: up.config["path"]?.string ?? up.config["prefix"]?.string
+               ) {
+                for (k, v) in dav.headers where hdrs[k] == nil { hdrs[k] = v }
+                if let davOrigin = Self.originString(of: dav.url) {
+                    register(urlPrefix: davOrigin, headers: hdrs, sourceID: srcID)
+                }
+                register(urlPrefix: dav.url.absoluteString, headers: hdrs, sourceID: srcID)
+            }
             guard !hdrs.isEmpty else { continue }
 
             var rawURLs: [String] = []
@@ -671,7 +718,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
 
     var hasExpiringDownloadURLs: Bool {
         switch self {
-        case .googleDrivePublic, .oneDrive, .dropbox, .pcloudPublic, .gofile, .alist, .yandexDisk, .mediaFire:
+        case .oneDrive, .dropbox, .pcloudPublic, .gofile, .alist, .yandexDisk, .mediaFire:
             return true
         default:
             return false
@@ -1465,7 +1512,7 @@ indirect enum SDUINode: Codable, Sendable, Equatable {
 
 // MARK: - Work-First Grouping (Collapse Multi-Episode Series / Manga / Novels into 1 Clean Work Card)
 
-struct CatalogWork: Identifiable, Hashable, Sendable {
+struct CatalogWork: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var sourceID: SourceID
     var title: String
@@ -2917,6 +2964,39 @@ enum DrivePublicResolver {
     struct DriveSubfolder: Sendable, Hashable {
         let id: String
         let name: String
+        let resourceKey: String?
+
+        init(id: String, name: String, resourceKey: String? = nil) {
+            self.id = id
+            self.name = name
+            self.resourceKey = resourceKey
+        }
+    }
+
+    private actor DriveDirectURLCache {
+        static let shared = DriveDirectURLCache()
+        private struct Entry {
+            let url: URL
+            let expiresAt: Date
+        }
+        private var cache: [String: Entry] = [:]
+
+        func get(for key: String) -> URL? {
+            guard let hit = cache[key] else { return nil }
+            if Date() >= hit.expiresAt {
+                cache.removeValue(forKey: key)
+                return nil
+            }
+            return hit.url
+        }
+
+        func set(_ url: URL, for key: String, ttl: TimeInterval = 600) {
+            cache[key] = Entry(url: url, expiresAt: Date().addingTimeInterval(ttl))
+            if cache.count > 256 {
+                let now = Date()
+                cache = cache.filter { $0.value.expiresAt > now }
+            }
+        }
     }
 
     static func folderID(from link: String) -> String? {
@@ -2933,17 +3013,183 @@ enum DrivePublicResolver {
         return nil
     }
 
-    /// Uses `drive.usercontent.google.com` with `confirm=t` to skip redirect hops and large-file HTML confirm pages.
-    static func directDownload(fileID: String) -> URL? {
-        URL(string: "https://drive.usercontent.google.com/download?id=\(fileID)&export=download&confirm=t")
+    static func resourceKey(from link: String) -> String? {
+        guard let url = URL(string: link),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let rk = items.first(where: { $0.name.lowercased() == "resourcekey" })?.value,
+              !rk.isEmpty else { return nil }
+        return rk
     }
 
-    static func legacyFallbackDownload(fileID: String) -> URL? {
-        URL(string: "https://drive.google.com/uc?export=download&id=\(fileID)&confirm=t")
+    /// Uses `drive.usercontent.google.com` with `confirm=t` (preserving optional `resourcekey`) to minimize redirect hops.
+    static func directDownload(fileID: String, resourceKey: String? = nil) -> URL? {
+        var str = "https://drive.usercontent.google.com/download?id=\(fileID)&export=download&confirm=t"
+        if let rk = resourceKey, !rk.isEmpty,
+           let enc = rk.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            str += "&resourcekey=\(enc)"
+        }
+        return URL(string: str)
+    }
+
+    static func legacyFallbackDownload(fileID: String, resourceKey: String? = nil) -> URL? {
+        var str = "https://drive.google.com/uc?export=download&id=\(fileID)&confirm=t"
+        if let rk = resourceKey, !rk.isEmpty,
+           let enc = rk.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            str += "&resourcekey=\(enc)"
+        }
+        return URL(string: str)
     }
 
     static func thumbnailURL(fileID: String) -> String {
         "https://drive.google.com/thumbnail?id=\(fileID)&sz=w800"
+    }
+
+    static func isGoogleDriveDownloadURL(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.lowercased()
+        if host == "drive.usercontent.google.com" && path.contains("/download") { return true }
+        if host == "drive.google.com" && (path.hasPrefix("/uc") || path.contains("/file/d/")) { return true }
+        if host == "www.googleapis.com" && path.contains("/drive/v3/files/") { return true }
+        return false
+    }
+
+    /// Pure parser for Google Drive's >100MB virus-scan warning HTML (`<form id="download-form">` hidden inputs `id`/`export`/`confirm`/`uuid`/`at`/`resourcekey`).
+    static func parseConfirmDownloadURL(fromHTML html: String, fallbackFileID: String?, resourceKey: String? = nil) -> URL? {
+        let ns = html as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+
+        // 1) Modern `drive.usercontent.google.com` form: `<form id="download-form" action="..." method="get">`
+        if let formRegex = try? NSRegularExpression(
+            pattern: #"<form[^>]+id=["']download-form["'][^>]*action=["']([^"']+)["'][^>]*>([\s\S]*?)</form>"#,
+            options: [.caseInsensitive]
+        ),
+           let formMatch = formRegex.firstMatch(in: html, range: fullRange),
+           formMatch.numberOfRanges >= 3 {
+            let actionRaw = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: formMatch.range(at: 1)))
+            let formBody = ns.substring(with: formMatch.range(at: 2))
+            if var comps = URLComponents(string: actionRaw) {
+                var queryItems: [URLQueryItem] = comps.queryItems ?? []
+                if let inputRegex = try? NSRegularExpression(
+                    pattern: #"<input[^>]+name=["']([^"']+)["'][^>]+value=["']([^"']*)["']|<input[^>]+value=["']([^"']*)["'][^>]+name=["']([^"']+)["']"#,
+                    options: [.caseInsensitive]
+                ) {
+                    let bNS = formBody as NSString
+                    for m in inputRegex.matches(in: formBody, range: NSRange(location: 0, length: bNS.length)) {
+                        let name: String
+                        let val: String
+                        if m.range(at: 1).location != NSNotFound {
+                            name = bNS.substring(with: m.range(at: 1))
+                            val = MediaFolderGrouper.decodeHTMLEntities(bNS.substring(with: m.range(at: 2)))
+                        } else if m.range(at: 4).location != NSNotFound {
+                            val = MediaFolderGrouper.decodeHTMLEntities(bNS.substring(with: m.range(at: 3)))
+                            name = bNS.substring(with: m.range(at: 4))
+                        } else {
+                            continue
+                        }
+                        if !name.isEmpty {
+                            queryItems.removeAll { $0.name == name }
+                            queryItems.append(URLQueryItem(name: name, value: val))
+                        }
+                    }
+                }
+                if let rk = resourceKey, !rk.isEmpty, !queryItems.contains(where: { $0.name.lowercased() == "resourcekey" }) {
+                    queryItems.append(URLQueryItem(name: "resourcekey", value: rk))
+                }
+                comps.queryItems = queryItems
+                if let finalURL = comps.url {
+                    return finalURL
+                }
+            }
+        }
+
+        // 2) Fallback: extract `uuid=...` or `confirm=...` token directly from HTML links
+        if let fid = fallbackFileID, !fid.isEmpty,
+           let uuidRegex = try? NSRegularExpression(pattern: #"name=["']uuid["'][^>]+value=["']([A-Za-z0-9_-]{8,})["']|[?&]uuid=([A-Za-z0-9_-]{8,})"#, options: [.caseInsensitive]),
+           let m = uuidRegex.firstMatch(in: html, range: fullRange) {
+            let uuid = m.range(at: 1).location != NSNotFound ? ns.substring(with: m.range(at: 1)) : ns.substring(with: m.range(at: 2))
+            var str = "https://drive.usercontent.google.com/download?id=\(fid)&export=download&confirm=t&uuid=\(uuid)"
+            if let rk = resourceKey, !rk.isEmpty { str += "&resourcekey=\(rk)" }
+            return URL(string: str)
+        }
+        return nil
+    }
+
+    /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a real byte-streamable URL (10-min actor cache).
+    /// Returns a clear Vietnamese `errorMessage` if Google Drive rejected the download due to quota or login restrictions.
+    static func resolveDirectPlayableURL(for url: URL) async -> (url: URL, errorMessage: String?) {
+        guard isGoogleDriveDownloadURL(url) else { return (url, nil) }
+        let cacheKey = url.absoluteString
+        if let cached = await DriveDirectURLCache.shared.get(for: cacheKey) {
+            return (cached, nil)
+        }
+
+        let fileID = extractFileID(from: url)
+        let rk = resourceKey(from: url.absoluteString)
+        let probeURL = (url.path.contains("/file/d/"), fileID)
+            .0 ? (fileID.flatMap { directDownload(fileID: $0, resourceKey: rk) } ?? url) : url
+
+        var req = URLRequest(url: probeURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return (probeURL, nil)
+        }
+
+        let finalURL = http.url ?? probeURL
+        let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+
+        // Already a real binary/media stream (200 or 206 non-HTML)!
+        if (200..<300).contains(http.statusCode), !ctype.contains("text/html") {
+            await DriveDirectURLCache.shared.set(finalURL, for: cacheKey)
+            return (finalURL, nil)
+        }
+
+        // Google Drive returned an HTML page (either >100MB virus-scan confirm form, quota exceeded, or sign-in gate)
+        let html = String(data: data.prefix(96_000), encoding: .utf8) ?? ""
+        let lowerHTML = html.lowercased()
+        let finalHost = (finalURL.host ?? "").lowercased()
+
+        if finalHost.contains("accounts.google.com") || lowerHTML.contains("servicelogin") {
+            return (probeURL, "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'.")
+        }
+        if lowerHTML.contains("quota exceeded") || lowerHTML.contains("too many users have viewed or downloaded") || lowerHTML.contains("quá nhiều người dùng") {
+            return (probeURL, "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác.")
+        }
+
+        if let confirmed = parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fileID, resourceKey: rk) {
+            await DriveDirectURLCache.shared.set(confirmed, for: cacheKey)
+            return (confirmed, nil)
+        }
+
+        // If `Range: bytes=0-0` truncated the HTML form before `</form>`, fetch the small HTML page without Range once
+        if ctype.contains("text/html") && data.count < 16 {
+            var fullReq = URLRequest(url: probeURL)
+            fullReq.httpMethod = "GET"
+            fullReq.timeoutInterval = 12
+            fullReq.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            CloudHTTPAuthRegistry.shared.apply(to: &fullReq)
+            if let (fullData, fullResp) = try? await MeineNetwork.apiSession.data(for: fullReq),
+               let fullHTTP = fullResp as? HTTPURLResponse {
+                let fullType = (fullHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                if !fullType.contains("text/html"), (200..<300).contains(fullHTTP.statusCode) {
+                    let resolved = fullHTTP.url ?? probeURL
+                    await DriveDirectURLCache.shared.set(resolved, for: cacheKey)
+                    return (resolved, nil)
+                }
+                let fullHTML = String(data: fullData.prefix(96_000), encoding: .utf8) ?? ""
+                if let confirmed = parseConfirmDownloadURL(fromHTML: fullHTML, fallbackFileID: fileID, resourceKey: rk) {
+                    await DriveDirectURLCache.shared.set(confirmed, for: cacheKey)
+                    return (confirmed, nil)
+                }
+            }
+        }
+
+        return (finalURL, nil)
     }
 
     private static func shouldAttachDriveThumbnail(filename: String) -> Bool {
@@ -2953,7 +3199,7 @@ enum DrivePublicResolver {
             || ext == "pdf"
     }
 
-    /// Extracts file ID from either `drive.usercontent.google.com/download?id=...` or `drive.google.com/uc?id=...`.
+    /// Extracts file ID from either `drive.usercontent.google.com/download?id=...`, `drive.google.com/uc?id=...`, or `/file/d/<id>`.
     static func extractFileID(from url: URL) -> String? {
         let host = (url.host ?? "").lowercased()
         guard host.contains("google.com") || host.contains("googleusercontent.com") else { return nil }
@@ -2969,8 +3215,9 @@ enum DrivePublicResolver {
     }
 
     /// Parses Google Drive `embeddedfolderview` HTML into BOTH files and named nested subfolders.
+    /// Carefully bounds each entry chunk so footer links (`drive.google.com/drive/folders/`) never misclassify the final file!
     static func parseEmbeddedFolderHTMLDetailed(_ html: String) -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolders: [DriveSubfolder]) {
-        let blockPattern = #"id="entry-([A-Za-z0-9_-]{10,})"([\s\S]*?)(?=id="entry-[A-Za-z0-9_-]{10,}"|$)"#
+        let blockPattern = #"id="entry-([A-Za-z0-9_-]{10,})"([\s\S]*?)(?=id="entry-[A-Za-z0-9_-]{10,}"|class="flip-entries-footer"|</body>|$)"#
         guard let blockRegex = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive]),
               let titleRegex = try? NSRegularExpression(pattern: #"<div class="flip-entry-title"[^>]*>([^<]+)</div>"#, options: [.caseInsensitive]) else {
             return ([], [])
@@ -2984,8 +3231,12 @@ enum DrivePublicResolver {
         blockRegex.enumerateMatches(in: html, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
             guard let match, match.numberOfRanges >= 3 else { return }
             let entryID = ns.substring(with: match.range(at: 1))
-            let chunk = ns.substring(with: match.range(at: 2))
+            var chunk = ns.substring(with: match.range(at: 2))
             guard !entryID.isEmpty else { return }
+            // Cap chunk cleanly at the first script/footer boundary so tail page markup never bleeds into the last entry
+            if let cut = chunk.range(of: "<script", options: .caseInsensitive) {
+                chunk = String(chunk[..<cut.lowerBound])
+            }
 
             let cNS = chunk as NSString
             let extractedTitle: String = {
@@ -2995,22 +3246,34 @@ enum DrivePublicResolver {
                 return MediaFolderGrouper.decodeHTMLEntities(rawTitle)
             }()
 
+            // Extract optional `resourcekey` from this entry's href if present
+            let entryRK: String? = {
+                guard let rkMatch = try? NSRegularExpression(pattern: #"resourcekey=([A-Za-z0-9_-]+)"#, options: .caseInsensitive)
+                    .firstMatch(in: chunk, range: NSRange(location: 0, length: cNS.length)),
+                      rkMatch.numberOfRanges >= 2 else { return nil }
+                return cNS.substring(with: rkMatch.range(at: 1))
+            }()
+
+            // Check strictly entryID-specific folder markers (NEVER generic `drive.google.com/drive/folders/`!)
             let isSubfolder = chunk.contains("/drive/folders/\(entryID)")
                 || chunk.contains("folderview?id=\(entryID)")
-                || chunk.contains("drive.google.com/drive/folders/")
+                || chunk.contains("icon_11_collection")
+                || chunk.contains("folder_16")
+                || chunk.contains("application/vnd.google-apps.folder")
             if isSubfolder {
                 if seenFolders.insert(entryID).inserted {
-                    subfolders.append(DriveSubfolder(id: entryID, name: extractedTitle))
+                    subfolders.append(DriveSubfolder(id: entryID, name: extractedTitle, resourceKey: entryRK))
                 }
                 return
             }
 
-            guard !extractedTitle.isEmpty, seenFiles.insert(entryID).inserted, let stream = directDownload(fileID: entryID) else { return }
+            guard !extractedTitle.isEmpty, seenFiles.insert(entryID).inserted,
+                  let stream = directDownload(fileID: entryID, resourceKey: entryRK) else { return }
             files.append(MediaFolderGrouper.RemoteFileEntry(
                 id: "gdrive-\(entryID)",
                 filename: extractedTitle,
                 url: stream.absoluteString,
-                mirrorURL: legacyFallbackDownload(fileID: entryID)?.absoluteString,
+                mirrorURL: legacyFallbackDownload(fileID: entryID, resourceKey: entryRK)?.absoluteString,
                 thumbnailURL: shouldAttachDriveThumbnail(filename: extractedTitle) ? thumbnailURL(fileID: entryID) : nil
             ))
         }
@@ -3033,7 +3296,7 @@ enum DrivePublicResolver {
                 }
                 return String(tail.prefix(900_000))
             }
-            return String(html.prefix(650_000))
+            return String(html.prefix(750_000))
         }()
 
         let rawDecoded = workingSlice
@@ -3042,6 +3305,9 @@ enum DrivePublicResolver {
             .replacingOccurrences(of: #"\x5b"#, with: "[")
             .replacingOccurrences(of: #"\x5d"#, with: "]")
             .replacingOccurrences(of: #"\x27"#, with: "'")
+            .replacingOccurrences(of: #"\x26"#, with: "&")
+            .replacingOccurrences(of: #"\x3d"#, with: "=")
+            .replacingOccurrences(of: #"\x2f"#, with: "/")
             .replacingOccurrences(of: #"\u0026"#, with: "&")
             .replacingOccurrences(of: #"\u003d"#, with: "=")
             .replacingOccurrences(of: #"\/"#, with: "/")
@@ -3098,7 +3364,122 @@ enum DrivePublicResolver {
         return (detailed.files, detailed.subfolders.map(\.id))
     }
 
-    private static func fetchSingleFolderRaw(folderID: String) async -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolders: [DriveSubfolder]) {
+    /// Optional Google Drive API v3 single-file metadata lookup when user provides an API Key (`AIza...`) or OAuth Bearer token.
+    static func fetchSingleFileNameViaAPI(fileID: String, resourceKey: String?, creds: CloudAuthCredentials?) async -> String? {
+        guard let rawToken = creds?.token?.trimmingCharacters(in: .whitespacesAndNewlines), !rawToken.isEmpty else { return nil }
+        let isAPIKey = rawToken.hasPrefix("AIza")
+        var urlStr = "https://www.googleapis.com/drive/v3/files/\(fileID)?fields=id,name,mimeType&supportsAllDrives=true"
+        if isAPIKey, let ek = rawToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            urlStr += "&key=\(ek)"
+        }
+        guard let reqURL = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: reqURL)
+        req.timeoutInterval = 8
+        if !isAPIKey {
+            req.setValue("Bearer \(rawToken)", forHTTPHeaderField: "Authorization")
+        }
+        if let rk = resourceKey, !rk.isEmpty {
+            req.setValue("\(fileID)/\(rk)", forHTTPHeaderField: "X-Goog-Drive-Resource-Keys")
+        }
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let json = JSONValue.decodeFast(from: data),
+              let name = json["name"]?.string, !name.isEmpty else { return nil }
+        return name
+    }
+
+    /// Fast paginated Google Drive API v3 folder listing (`pageSize=1000`) when API Key or OAuth Bearer token is provided.
+    private static func fetchSingleFolderViaAPIv3(
+        folderID: String,
+        resourceKey: String?,
+        token: String
+    ) async -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolders: [DriveSubfolder])? {
+        let isAPIKey = token.hasPrefix("AIza")
+        var files: [MediaFolderGrouper.RemoteFileEntry] = []
+        var subfolders: [DriveSubfolder] = []
+        var pageToken: String? = nil
+        var pageGuard = 0
+        var gotAnySuccess = false
+
+        let rawQuery = "'\(folderID)' in parents and trashed = false"
+        guard let encQuery = rawQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return nil }
+        let fields = "nextPageToken,files(id,name,mimeType,resourceKey,thumbnailLink)"
+
+        while pageGuard < 10 {
+            pageGuard += 1
+            var urlStr = "https://www.googleapis.com/drive/v3/files?q=\(encQuery)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=\(fields)"
+            if isAPIKey, let ek = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                urlStr += "&key=\(ek)"
+            }
+            if let pt = pageToken, !pt.isEmpty, let ept = pt.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                urlStr += "&pageToken=\(ept)"
+            }
+            guard let reqURL = URL(string: urlStr) else { break }
+            var req = URLRequest(url: reqURL)
+            req.timeoutInterval = 10
+            if !isAPIKey {
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            if let rk = resourceKey, !rk.isEmpty {
+                req.setValue("\(folderID)/\(rk)", forHTTPHeaderField: "X-Goog-Drive-Resource-Keys")
+            }
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = JSONValue.decodeFast(from: data),
+                  let arr = json["files"]?.array else {
+                return gotAnySuccess ? (files, subfolders) : nil
+            }
+            gotAnySuccess = true
+            for row in arr {
+                guard let id = row["id"]?.string, let name = row["name"]?.string, !id.isEmpty, !name.isEmpty else { continue }
+                let mime = (row["mimeType"]?.string ?? "").lowercased()
+                let rk = row["resourceKey"]?.string
+                if mime == "application/vnd.google-apps.folder" {
+                    subfolders.append(DriveSubfolder(id: id, name: name, resourceKey: rk))
+                } else {
+                    // For OAuth private files, register Bearer auth on googleapis.com & provide API media stream as mirror
+                    let primaryURL: String
+                    let mirrorURL: String?
+                    if !isAPIKey {
+                        CloudHTTPAuthRegistry.shared.register(host: "www.googleapis.com", headers: ["Authorization": "Bearer \(token)"])
+                        primaryURL = "https://www.googleapis.com/drive/v3/files/\(id)?alt=media&supportsAllDrives=true"
+                        mirrorURL = directDownload(fileID: id, resourceKey: rk)?.absoluteString
+                    } else {
+                        primaryURL = directDownload(fileID: id, resourceKey: rk)?.absoluteString ?? ""
+                        mirrorURL = legacyFallbackDownload(fileID: id, resourceKey: rk)?.absoluteString
+                    }
+                    guard !primaryURL.isEmpty else { continue }
+                    let thumb = row["thumbnailLink"]?.string
+                        ?? (shouldAttachDriveThumbnail(filename: name) ? thumbnailURL(fileID: id) : nil)
+                    files.append(MediaFolderGrouper.RemoteFileEntry(
+                        id: "gdrive-\(id)",
+                        filename: name,
+                        url: primaryURL,
+                        mirrorURL: mirrorURL,
+                        thumbnailURL: thumb
+                    ))
+                }
+            }
+            if let nextPT = json["nextPageToken"]?.string, !nextPT.isEmpty {
+                pageToken = nextPT
+            } else {
+                break
+            }
+        }
+        return gotAnySuccess ? (files, subfolders) : nil
+    }
+
+    private static func fetchSingleFolderRaw(
+        folderID: String,
+        resourceKey: String? = nil,
+        apiToken: String? = nil
+    ) async -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolders: [DriveSubfolder]) {
+        // Fast path: Google Drive API v3 (supports 1000+ items/folder, pagination, and private OAuth folders!)
+        if let token = apiToken, !token.isEmpty,
+           let apiRes = await fetchSingleFolderViaAPIv3(folderID: folderID, resourceKey: resourceKey, token: token) {
+            return apiRes
+        }
+
         var filesByID: [String: MediaFolderGrouper.RemoteFileEntry] = [:]
         var subfoldersByID: [String: DriveSubfolder] = [:]
         var subfolderOrder: [String] = []
@@ -3125,10 +3506,16 @@ enum DrivePublicResolver {
             }
         }
 
+        let rkQuery: String = {
+            guard let rk = resourceKey, !rk.isEmpty,
+                  let enc = rk.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return "" }
+            return "&resourcekey=\(enc)"
+        }()
+
         // Pass 1: Fast lightweight `embeddedfolderview` (~20 KB).
-        if let embedURL = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)#list") {
+        if let embedURL = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)\(rkQuery)#list") {
             var req = URLRequest(url: embedURL)
-            req.timeoutInterval = 12
+            req.timeoutInterval = 10
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             if let (data, response) = try? await MeineNetwork.apiSession.data(for: req),
                (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
@@ -3137,14 +3524,15 @@ enum DrivePublicResolver {
             }
         }
 
-        // Pass 2: Heavy 600 KB `/drive/folders/` fallback ONLY when pass 1 is empty, near the 50-item cap, or contains truncated names.
+        // Pass 2: `/drive/folders/` fallback ONLY when pass 1 is empty, near the 50-item cap, or contains truncated names.
         let totalFound = filesByID.count + subfoldersByID.count
         let hasTruncatedName = filesByID.values.contains(where: { $0.filename.contains("...") || $0.filename.contains("…") })
             || subfoldersByID.values.contains(where: { $0.name.contains("...") || $0.name.contains("…") })
+        let pageRK = rkQuery.isEmpty ? "" : "?\(rkQuery.dropFirst())"
         if totalFound == 0 || totalFound >= 45 || hasTruncatedName,
-           let pageURL = URL(string: "https://drive.google.com/drive/folders/\(folderID)") {
+           let pageURL = URL(string: "https://drive.google.com/drive/folders/\(folderID)\(pageRK)") {
             var req = URLRequest(url: pageURL)
-            req.timeoutInterval = 15
+            req.timeoutInterval = 12
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             if let (data, response) = try? await MeineNetwork.apiSession.data(for: req),
                (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
@@ -3157,15 +3545,18 @@ enum DrivePublicResolver {
         return (Array(filesByID.values), orderedSubs)
     }
 
-    /// Resolves public shared Google Drive folder entries (including nested subfolders up to depth 3 / 48 folders),
+    /// Resolves public/authenticated Google Drive folder entries (including nested subfolders up to depth 3 / 48 folders),
     /// preserving every subfolder's exact name/path so each movie/series/album subfolder renders as its own work,
     /// with progressive `onBatch` streaming on root AND depth-1 waves for sub-second first content.
     static func fetchPublicFolderItems(
         folderID: String,
+        resourceKey: String? = nil,
+        creds: CloudAuthCredentials? = nil,
         onBatch: (@Sendable ([CatalogItem]) async -> Void)? = nil
     ) async -> [CatalogItem] {
         struct FrontierNode: Sendable {
             let id: String
+            let resourceKey: String?
             let path: [String]
         }
         struct FolderFetchResult: Sendable {
@@ -3174,10 +3565,11 @@ enum DrivePublicResolver {
             let subfolders: [DriveSubfolder]
         }
 
+        let apiToken = creds?.token?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rootSeriesID = "gdrive-folder-\(folderID)"
         var allFilesByID: [String: MediaFolderGrouper.RemoteFileEntry] = [:]
         var visitedFolders: Set<String> = [folderID]
-        var frontier: [FrontierNode] = [FrontierNode(id: folderID, path: [])]
+        var frontier: [FrontierNode] = [FrontierNode(id: folderID, resourceKey: resourceKey, path: [])]
         let maxDepth = 3
         let maxFoldersToScan = 48
         var scannedCount = 0
@@ -3199,7 +3591,11 @@ enum DrivePublicResolver {
                 let waveResults = await withTaskGroup(of: FolderFetchResult.self) { group in
                     for node in wave {
                         group.addTask {
-                            let raw = await fetchSingleFolderRaw(folderID: node.id)
+                            let raw = await fetchSingleFolderRaw(
+                                folderID: node.id,
+                                resourceKey: node.resourceKey,
+                                apiToken: apiToken
+                            )
                             return FolderFetchResult(path: node.path, files: raw.files, subfolders: raw.subfolders)
                         }
                     }
@@ -3231,7 +3627,7 @@ enum DrivePublicResolver {
                             if !cleanSubName.isEmpty {
                                 childPath.append(cleanSubName)
                             }
-                            nextFrontier.append(FrontierNode(id: sub.id, path: childPath))
+                            nextFrontier.append(FrontierNode(id: sub.id, resourceKey: sub.resourceKey, path: childPath))
                         }
                     }
                 }
@@ -3691,14 +4087,20 @@ enum CloudDriveResolver {
 
         switch kind {
         case .googleDrivePublic:
+            let resourceKey = DrivePublicResolver.resourceKey(from: rawURL)
             if let folderID = DrivePublicResolver.folderID(from: rawURL) ?? (!rawURL.contains("://") && rawURL.count > 10 ? rawURL : nil) {
-                let items = await DrivePublicResolver.fetchPublicFolderItems(folderID: folderID, onBatch: onBatch)
+                let items = await DrivePublicResolver.fetchPublicFolderItems(
+                    folderID: folderID,
+                    resourceKey: resourceKey,
+                    creds: creds,
+                    onBatch: onBatch
+                )
                 let err = items.isEmpty ? "Không đọc được tệp từ Google Drive. Hãy chắc chắn thư mục đã bật 'Bất kỳ ai có đường liên kết đều có thể xem'." : nil
                 return (seriesPrefix(kind: .googleDrivePublic, canonicalKey: folderID), items, err)
             }
             if let url = CloudDriveDetector.normalizedHTTPURL(from: rawURL),
                let fileID = DrivePublicResolver.extractFileID(from: url) {
-                let items = await fetchGoogleDriveSingleFile(fileID: fileID)
+                let items = await fetchGoogleDriveSingleFile(fileID: fileID, resourceKey: resourceKey, creds: creds)
                 return (seriesPrefix(kind: .googleDrivePublic, canonicalKey: fileID), items, items.isEmpty ? "Không đọc được tệp Google Drive." : nil)
             }
             return (nil, [], "Link Google Drive không hợp lệ.")
@@ -3828,8 +4230,12 @@ enum CloudDriveResolver {
 
         case .gofile:
             guard let url = CloudDriveDetector.normalizedHTTPURL(from: rawURL) else { return (nil, [], "URL Gofile không hợp lệ.") }
-            let entries = await fetchGofileEntries(url: url, creds: creds, maxDepth: maxDepth)
             let prefix = seriesPrefix(kind: .gofile, canonicalKey: url.absoluteString)
+            let entries = await fetchGofileEntries(url: url, creds: creds, maxDepth: maxDepth) { partialEntries in
+                guard let onBatch, !partialEntries.isEmpty else { return }
+                let grouped = MediaFolderGrouper.group(entries: partialEntries, seriesID: prefix, sourceLabel: "Gofile")
+                if !grouped.isEmpty { await onBatch(grouped) }
+            }
             let items = MediaFolderGrouper.group(entries: entries, seriesID: prefix, sourceLabel: "Gofile")
             let err = items.isEmpty ? "Không đọc được thư mục Gofile (kiểm tra link còn hạn hoặc mật khẩu thư mục)." : nil
             return (prefix, items, err)
@@ -3849,7 +4255,11 @@ enum CloudDriveResolver {
         case .mediaFire:
             guard let url = CloudDriveDetector.normalizedHTTPURL(from: rawURL) else { return (nil, [], "URL MediaFire không hợp lệ.") }
             let prefix = seriesPrefix(kind: .mediaFire, canonicalKey: url.absoluteString)
-            let entries = await fetchMediaFireEntries(shareURL: url, maxDepth: maxDepth)
+            let entries = await fetchMediaFireEntries(shareURL: url, maxDepth: maxDepth) { partialEntries in
+                guard let onBatch, !partialEntries.isEmpty else { return }
+                let grouped = MediaFolderGrouper.group(entries: partialEntries, seriesID: prefix, sourceLabel: "MediaFire")
+                if !grouped.isEmpty { await onBatch(grouped) }
+            }
             let items = MediaFolderGrouper.group(entries: entries, seriesID: prefix, sourceLabel: "MediaFire")
             let err = items.isEmpty ? "Không đọc được tệp/thư mục MediaFire." : nil
             return (prefix, items, err)
@@ -3861,27 +4271,60 @@ enum CloudDriveResolver {
 
     // MARK: 1) Google Drive Single File
 
-    private static func fetchGoogleDriveSingleFile(fileID: String) async -> [CatalogItem] {
-        guard let direct = DrivePublicResolver.directDownload(fileID: fileID) else { return [] }
+    private static func fetchGoogleDriveSingleFile(fileID: String, resourceKey: String? = nil, creds: CloudAuthCredentials? = nil) async -> [CatalogItem] {
+        guard let direct = DrivePublicResolver.directDownload(fileID: fileID, resourceKey: resourceKey) else { return [] }
         var filename = "Drive-\(fileID.prefix(8)).mp4"
-        var headReq = URLRequest(url: direct)
-        headReq.httpMethod = "HEAD"
-        headReq.timeoutInterval = 10
-        headReq.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
-        if let (_, resp) = try? await MeineNetwork.apiSession.data(for: headReq),
-           let http = resp as? HTTPURLResponse {
-            if let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
-               let extracted = extractFilenameFromContentDisposition(disp) {
-                filename = extracted
-            } else if let suggested = http.suggestedFilename, !suggested.isEmpty, suggested != "uc" {
-                filename = suggested
+
+        // Try Drive API v3 metadata first when API key or OAuth token is provided
+        if let metaName = await DrivePublicResolver.fetchSingleFileNameViaAPI(fileID: fileID, resourceKey: resourceKey, creds: creds) {
+            filename = metaName
+        } else {
+            var headReq = URLRequest(url: direct)
+            headReq.httpMethod = "HEAD"
+            headReq.timeoutInterval = 8
+            headReq.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
+            if let (_, resp) = try? await MeineNetwork.apiSession.data(for: headReq),
+               let http = resp as? HTTPURLResponse {
+                let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                if let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
+                   let extracted = extractFilenameFromContentDisposition(disp),
+                   !extracted.lowercased().hasSuffix(".html") {
+                    filename = extracted
+                } else if !ctype.contains("text/html"),
+                          let suggested = http.suggestedFilename,
+                          !suggested.isEmpty {
+                    let lowerS = suggested.lowercased()
+                    if lowerS != "uc" && lowerS != "download" && !lowerS.hasSuffix(".html") && !lowerS.hasSuffix(".htm") {
+                        filename = suggested
+                    }
+                }
+            }
+            // If Drive returned an HTML confirm page or generic filename, scrape `<meta property="og:title">` from `/file/d/<id>/view`
+            if filename == "Drive-\(fileID.prefix(8)).mp4",
+               let viewURL = URL(string: "https://drive.google.com/file/d/\(fileID)/view") {
+                var vreq = URLRequest(url: viewURL)
+                vreq.timeoutInterval = 8
+                vreq.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
+                if let (vdata, vresp) = try? await MeineNetwork.apiSession.data(for: vreq),
+                   (200..<300).contains((vresp as? HTTPURLResponse)?.statusCode ?? 0),
+                   let html = String(data: vdata.prefix(120_000), encoding: .utf8),
+                   let m = try? NSRegularExpression(pattern: #"<meta\s+property="og:title"\s+content="([^"]+)""#, options: .caseInsensitive)
+                    .firstMatch(in: html, range: NSRange(location: 0, length: (html as NSString).length)),
+                   m.numberOfRanges >= 2 {
+                    let ogTitle = MediaFolderGrouper.decodeHTMLEntities((html as NSString).substring(with: m.range(at: 1)))
+                        .replacingOccurrences(of: " - Google Drive", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !ogTitle.isEmpty {
+                        filename = (ogTitle as NSString).pathExtension.isEmpty ? "\(ogTitle).mp4" : ogTitle
+                    }
+                }
             }
         }
         let entry = MediaFolderGrouper.RemoteFileEntry(
             id: "gdrive-\(fileID)",
             filename: filename,
             url: direct.absoluteString,
-            mirrorURL: DrivePublicResolver.legacyFallbackDownload(fileID: fileID)?.absoluteString,
+            mirrorURL: DrivePublicResolver.legacyFallbackDownload(fileID: fileID, resourceKey: resourceKey)?.absoluteString,
             thumbnailURL: DrivePublicResolver.thumbnailURL(fileID: fileID)
         )
         return MediaFolderGrouper.group(entries: [entry], seriesID: "gdrive-folder-\(fileID)", sourceLabel: "Google Drive")
@@ -3942,42 +4385,66 @@ enum CloudDriveResolver {
         return String(data: data, encoding: .utf8)
     }
 
+    private actor OneDriveBadgerTokenCache {
+        static let shared = OneDriveBadgerTokenCache()
+        private var token: String?
+        private var expiresAt: Date = .distantPast
+
+        func validToken() async -> String? {
+            if let token, Date() < expiresAt { return token }
+            guard let url = URL(string: "https://api-badgerp.svc.ms/v1.0/token") else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 8
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue(CloudDriveResolver.desktopSafariUA, forHTTPHeaderField: "User-Agent")
+            req.httpBody = Data(#"{"appId":"5cbed6ac-a083-4e14-b191-b4ba07653de2"}"#.utf8)
+            guard let (data, resp) = try? await MeineNetwork.ephemeralSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = JSONValue.decodeFast(from: data),
+                  let fresh = json["token"]?.string, !fresh.isEmpty else { return nil }
+            self.token = fresh
+            self.expiresAt = Date().addingTimeInterval(45 * 60)
+            return fresh
+        }
+    }
+
     private static func fetchOneDriveBadgerToken() async -> String? {
-        guard let url = URL(string: "https://api-badgerp.svc.ms/v1.0/token") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 10
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
-        req.httpBody = Data(#"{"appId":"5cbed6ac-a083-4e14-b191-b4ba07653de2"}"#.utf8)
-        guard let (data, resp) = try? await MeineNetwork.ephemeralSession.data(for: req),
-              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-              let json = JSONValue.decodeFast(from: data) else { return nil }
-        return json["token"]?.string
+        await OneDriveBadgerTokenCache.shared.validToken()
     }
 
     private static func probeOneDriveSharePage(_ url: URL) async -> (finalURL: URL, html: String?, cookieHeader: String?) {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
-        req.timeoutInterval = 14
+        req.timeoutInterval = 12
         req.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
         req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
             return (url, nil, nil)
         }
         let finalURL = resp.url ?? url
-        var cookieHeader: String? = nil
+        var cookieMap: [String: String] = [:]
+        if let stored = HTTPCookieStorage.shared.cookies(for: finalURL) {
+            for c in stored { cookieMap[c.name] = c.value }
+        }
         if let http = resp as? HTTPURLResponse,
            let fields = http.allHeaderFields as? [String: String],
            let respURL = http.url {
-            let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: respURL)
-            if !cookies.isEmpty {
-                cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            for c in HTTPCookie.cookies(withResponseHeaderFields: fields, for: respURL) {
+                cookieMap[c.name] = c.value
             }
         }
+        let cookieHeader: String? = cookieMap.isEmpty ? nil : cookieMap.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
         let snippet = data.count <= 1_500_000 ? String(data: data, encoding: .utf8) : String(data: data.prefix(512_000), encoding: .utf8)
         return (finalURL, snippet, cookieHeader)
+    }
+
+    private enum OneDriveAuthMode: Sendable {
+        case graphV1
+        case sharePoint
+        case badgerV2
+        case legacyV1
     }
 
     private static func fetchOneDriveEntries(
@@ -3987,10 +4454,17 @@ enum CloudDriveResolver {
         onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
     ) async -> [MediaFolderGrouper.RemoteFileEntry] {
         guard let initialURL = CloudDriveDetector.normalizedHTTPURL(from: shareURLString) else { return [] }
-        let probe = await probeOneDriveSharePage(initialURL)
+        let userHeaders = creds.resolvedHTTPHeaders()
+        let hasUserBearer = userHeaders["Authorization"] != nil
+
+        // Probe share page & warm cached Badger token concurrently!
+        async let probeTask = probeOneDriveSharePage(initialURL)
+        async let badgerTask: String? = hasUserBearer ? nil : fetchOneDriveBadgerToken()
+        let probe = await probeTask
         let canonicalURL = probe.finalURL
         let canonicalString = canonicalURL.absoluteString
         let canonicalHost = (canonicalURL.host ?? "").lowercased()
+        let badgerToken: String? = (hasUserBearer || canonicalHost.hasSuffix(".sharepoint.com")) ? nil : await badgerTask
 
         // Collect all candidate share tokens (expanded URL, original URL, decoded `redeem` param if present).
         var candidateTokens: [String] = []
@@ -4023,28 +4497,19 @@ enum CloudDriveResolver {
             }
         }
 
-        // User-supplied headers ONLY (never leak Badger token into legacy `api.onedrive.com/v1.0`!).
-        let userHeaders = creds.resolvedHTTPHeaders()
-        let badgerToken: String? = (userHeaders["Authorization"] == nil && !canonicalHost.hasSuffix(".sharepoint.com"))
-            ? await fetchOneDriveBadgerToken()
-            : nil
-
-        enum OneDriveAuthMode {
-            case sharePoint
-            case badgerV2
-            case legacyV1
-        }
-
-        func buildHeaders(for mode: OneDriveAuthMode) -> [String: String] {
+        let probeCookie = probe.cookieHeader
+        @Sendable func buildHeaders(for mode: OneDriveAuthMode) -> [String: String] {
             var hdrs: [String: String] = [
                 "Accept": "application/json",
                 "User-Agent": desktopSafariUA
             ]
             for (k, v) in userHeaders { hdrs[k] = v }
             switch mode {
+            case .graphV1:
+                break
             case .sharePoint:
                 hdrs["Prefer"] = "autoredeem"
-                if let cookie = probe.cookieHeader, hdrs["Cookie"] == nil {
+                if let cookie = probeCookie, hdrs["Cookie"] == nil {
                     hdrs["Cookie"] = cookie
                 }
             case .badgerV2:
@@ -4059,9 +4524,9 @@ enum CloudDriveResolver {
             return hdrs
         }
 
-        func getJSON(_ url: URL, mode: OneDriveAuthMode) async -> JSONValue? {
+        @Sendable func getJSON(_ url: URL, mode: OneDriveAuthMode) async -> JSONValue? {
             var req = URLRequest(url: url)
-            req.timeoutInterval = 15
+            req.timeoutInterval = 11
             for (k, v) in buildHeaders(for: mode) {
                 req.setValue(v, forHTTPHeaderField: k)
             }
@@ -4070,71 +4535,92 @@ enum CloudDriveResolver {
             return JSONValue.decodeFast(from: data)
         }
 
-        // Candidate API strategies in priority order.
-        var strategies: [(base: String, tok: String, mode: OneDriveAuthMode)] = []
+        // Build candidate API strategies and race them in parallel (first valid root JSON wins & cancels losers!)
+        struct OneDriveStrategy: Sendable {
+            let base: String
+            let tok: String
+            let mode: OneDriveAuthMode
+        }
+        struct RootWin: Sendable {
+            let base: String
+            let tok: String
+            let mode: OneDriveAuthMode
+            let rootJSON: JSONValue
+            let explicitChildren: [JSONValue]?
+            let explicitNextLink: String?
+        }
+
+        var strategies: [OneDriveStrategy] = []
+        if hasUserBearer {
+            for tok in candidateTokens.prefix(2) {
+                strategies.append(OneDriveStrategy(base: "https://graph.microsoft.com/v1.0", tok: tok, mode: .graphV1))
+            }
+        }
         if canonicalHost.hasSuffix(".sharepoint.com") {
-            for tok in candidateTokens {
-                strategies.append(("https://\(canonicalHost)/_api/v2.0", tok, .sharePoint))
+            for tok in candidateTokens.prefix(2) {
+                strategies.append(OneDriveStrategy(base: "https://\(canonicalHost)/_api/v2.0", tok: tok, mode: .sharePoint))
             }
         }
-        for tok in candidateTokens {
-            strategies.append(("https://my.microsoftpersonalcontent.com/_api/v2.0", tok, .badgerV2))
+        for tok in candidateTokens.prefix(2) {
+            strategies.append(OneDriveStrategy(base: "https://my.microsoftpersonalcontent.com/_api/v2.0", tok: tok, mode: .badgerV2))
         }
-        for tok in candidateTokens {
-            strategies.append(("https://api.onedrive.com/v1.0", tok, .legacyV1))
+        for tok in candidateTokens.prefix(2) {
+            strategies.append(OneDriveStrategy(base: "https://api.onedrive.com/v1.0", tok: tok, mode: .legacyV1))
         }
 
-        var activeBase = ""
-        var activeTok = candidateTokens.first ?? encodeOneDriveShareToken(canonicalString)
-        var activeMode: OneDriveAuthMode = .badgerV2
-        var rootJSON: JSONValue? = nil
-        var explicitRootChildren: [JSONValue]? = nil
-        var explicitRootNextLink: String? = nil
-
-        for strat in strategies {
-            // Strategy A: Single-call expanded children + thumbnails
-            if let u = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem?$expand=children($top=200;$expand=thumbnails)"),
-               let json = await getJSON(u, mode: strat.mode) {
-                activeBase = strat.base
-                activeTok = strat.tok
-                activeMode = strat.mode
-                rootJSON = json
-                break
-            }
-            // Strategy B: Single-call expanded children without nested thumbnails
-            if let u = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem?$expand=children"),
-               let json = await getJSON(u, mode: strat.mode) {
-                activeBase = strat.base
-                activeTok = strat.tok
-                activeMode = strat.mode
-                rootJSON = json
-                break
-            }
-            // Strategy C: 2-step `/driveItem` then `/driveItem/children?$top=200` (required on migrated Personal SPO links!)
-            if let u = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem"),
-               let json = await getJSON(u, mode: strat.mode) {
-                activeBase = strat.base
-                activeTok = strat.tok
-                activeMode = strat.mode
-                rootJSON = json
-                if json["folder"] != nil {
-                    if let chURL = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem/children?$top=200"),
-                       let chJSON = await getJSON(chURL, mode: strat.mode),
-                       let vals = chJSON["value"]?.array {
-                        explicitRootChildren = vals
-                        explicitRootNextLink = chJSON["@odata.nextLink"]?.string
-                    } else if let itemID = json["id"]?.string,
-                              let driveID = json["parentReference"]?["driveId"]?.string,
-                              let chURL = URL(string: "\(strat.base)/drives/\(driveID)/items/\(itemID)/children?$top=200"),
-                              let chJSON = await getJSON(chURL, mode: strat.mode),
-                              let vals = chJSON["value"]?.array {
-                        explicitRootChildren = vals
-                        explicitRootNextLink = chJSON["@odata.nextLink"]?.string
+        let winner: RootWin? = await withTaskGroup(of: RootWin?.self) { group in
+            for strat in strategies {
+                group.addTask {
+                    // Try expanded children + thumbnails first; fall back to 2-step `/driveItem` + `/children`
+                    if let u = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem?$expand=children($top=200;$expand=thumbnails)"),
+                       let json = await getJSON(u, mode: strat.mode) {
+                        return RootWin(base: strat.base, tok: strat.tok, mode: strat.mode, rootJSON: json, explicitChildren: nil, explicitNextLink: nil)
                     }
+                    guard !Task.isCancelled else { return nil }
+                    if let u = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem?$expand=children"),
+                       let json = await getJSON(u, mode: strat.mode) {
+                        return RootWin(base: strat.base, tok: strat.tok, mode: strat.mode, rootJSON: json, explicitChildren: nil, explicitNextLink: nil)
+                    }
+                    guard !Task.isCancelled else { return nil }
+                    if let u = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem"),
+                       let json = await getJSON(u, mode: strat.mode) {
+                        var expChildren: [JSONValue]? = nil
+                        var expNext: String? = nil
+                        if json["folder"] != nil {
+                            if let chURL = URL(string: "\(strat.base)/shares/\(strat.tok)/driveItem/children?$top=200"),
+                               let chJSON = await getJSON(chURL, mode: strat.mode),
+                               let vals = chJSON["value"]?.array {
+                                expChildren = vals
+                                expNext = chJSON["@odata.nextLink"]?.string
+                            } else if let itemID = json["id"]?.string,
+                                      let driveID = json["parentReference"]?["driveId"]?.string,
+                                      let chURL = URL(string: "\(strat.base)/drives/\(driveID)/items/\(itemID)/children?$top=200"),
+                                      let chJSON = await getJSON(chURL, mode: strat.mode),
+                                      let vals = chJSON["value"]?.array {
+                                expChildren = vals
+                                expNext = chJSON["@odata.nextLink"]?.string
+                            }
+                        }
+                        return RootWin(base: strat.base, tok: strat.tok, mode: strat.mode, rootJSON: json, explicitChildren: expChildren, explicitNextLink: expNext)
+                    }
+                    return nil
                 }
-                break
             }
+            for await res in group {
+                if let res {
+                    group.cancelAll()
+                    return res
+                }
+            }
+            return nil
         }
+
+        var activeBase = winner?.base ?? ""
+        var activeTok = winner?.tok ?? (candidateTokens.first ?? encodeOneDriveShareToken(canonicalString))
+        var activeMode: OneDriveAuthMode = winner?.mode ?? .badgerV2
+        var rootJSON: JSONValue? = winner?.rootJSON
+        let explicitRootChildren: [JSONValue]? = winner?.explicitChildren
+        let explicitRootNextLink: String? = winner?.explicitNextLink
 
         // Strategy D: Direct `cid` + `resid` + `authkey` query fallback against legacy `api.onedrive.com/v1.0`
         if rootJSON == nil, let cid = queryCID, let resid = queryResid {
@@ -4190,7 +4676,7 @@ enum CloudDriveResolver {
             return []
         }
 
-        // Register required headers for `/content` fallback streams if activeMode uses Badger/cookies
+        // Register required headers for `/content` fallback streams if activeMode uses Badger/cookies/Bearer
         let contentHeaders = buildHeaders(for: activeMode)
         if !contentHeaders.isEmpty, let originURL = URL(string: activeBase),
            let scheme = originURL.scheme, let host = originURL.host {
@@ -4271,50 +4757,69 @@ enum CloudDriveResolver {
             await onEntriesBatch(entries)
         }
 
+        // Parallel subfolder crawl in bounded waves of 4 (4x faster on nested OneDrive libraries!)
+        let baseCopy = activeBase
+        let tokCopy = activeTok
+        let modeCopy = activeMode
+        let legacyAuthSuffix: String = (modeCopy == .legacyV1)
+            ? (queryAuthKey.flatMap { ak in
+                ak.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).map { "&authkey=\($0)" }
+            } ?? "")
+            : ""
         var scannedFolders = 0
         while !folderQueue.isEmpty && scannedFolders < 32 {
-            let next = folderQueue.removeFirst()
-            scannedFolders += 1
+            let waveSize = min(4, min(folderQueue.count, 32 - scannedFolders))
+            let wave = Array(folderQueue.prefix(waveSize))
+            folderQueue.removeFirst(waveSize)
+            scannedFolders += waveSize
 
-            let legacyAuthSuffix: String = (activeMode == .legacyV1)
-                ? (queryAuthKey.flatMap { ak in
-                    ak.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).map { "&authkey=\($0)" }
-                } ?? "")
-                : ""
-            var candidateEndpoints: [URL] = []
-            if let u1 = URL(string: "\(activeBase)/shares/\(activeTok)/items/\(next.id)/children?$top=200&$expand=thumbnails") {
-                candidateEndpoints.append(u1)
-            }
-            if let u2 = URL(string: "\(activeBase)/shares/\(activeTok)/items/\(next.id)/children?$top=200") {
-                candidateEndpoints.append(u2)
-            }
-            if let dID = next.driveID, !dID.isEmpty,
-               let u3 = URL(string: "\(activeBase)/drives/\(dID)/items/\(next.id)/children?$top=200\(legacyAuthSuffix)") {
-                candidateEndpoints.append(u3)
+            let wavePages = await withTaskGroup(of: (path: String?, depth: Int, nodes: [JSONValue]).self) { group in
+                for next in wave {
+                    group.addTask {
+                        var candidateEndpoints: [URL] = []
+                        if let u1 = URL(string: "\(baseCopy)/shares/\(tokCopy)/items/\(next.id)/children?$top=200&$expand=thumbnails") {
+                            candidateEndpoints.append(u1)
+                        }
+                        if let u2 = URL(string: "\(baseCopy)/shares/\(tokCopy)/items/\(next.id)/children?$top=200") {
+                            candidateEndpoints.append(u2)
+                        }
+                        if let dID = next.driveID, !dID.isEmpty,
+                           let u3 = URL(string: "\(baseCopy)/drives/\(dID)/items/\(next.id)/children?$top=200\(legacyAuthSuffix)") {
+                            candidateEndpoints.append(u3)
+                        }
+                        var firstPageJSON: JSONValue? = nil
+                        for ep in candidateEndpoints {
+                            if let json = await getJSON(ep, mode: modeCopy) {
+                                firstPageJSON = json
+                                break
+                            }
+                        }
+                        var collected: [JSONValue] = []
+                        var currentPageJSON = firstPageJSON
+                        var pageGuard = 0
+                        while let pageJSON = currentPageJSON, pageGuard < 5 {
+                            pageGuard += 1
+                            collected.append(contentsOf: pageJSON["value"]?.array ?? [])
+                            if let nextLink = pageJSON["@odata.nextLink"]?.string.flatMap(URL.init(string:)) {
+                                currentPageJSON = await getJSON(nextLink, mode: modeCopy)
+                            } else {
+                                currentPageJSON = nil
+                            }
+                        }
+                        return (next.path, next.depth, collected)
+                    }
+                }
+                var out: [(path: String?, depth: Int, nodes: [JSONValue])] = []
+                for await r in group { out.append(r) }
+                return out
             }
 
-            var firstPageJSON: JSONValue? = nil
-            for ep in candidateEndpoints {
-                if let json = await getJSON(ep, mode: activeMode) {
-                    firstPageJSON = json
-                    break
+            for wp in wavePages {
+                for child in wp.nodes {
+                    ingestNode(child, subfolderPath: wp.path, depth: wp.depth)
                 }
             }
-
-            var currentPageJSON = firstPageJSON
-            var pageGuard = 0
-            while let pageJSON = currentPageJSON, pageGuard < 5 {
-                pageGuard += 1
-                for child in pageJSON["value"]?.array ?? [] {
-                    ingestNode(child, subfolderPath: next.path, depth: next.depth)
-                }
-                if let nextLink = pageJSON["@odata.nextLink"]?.string.flatMap(URL.init(string:)) {
-                    currentPageJSON = await getJSON(nextLink, mode: activeMode)
-                } else {
-                    currentPageJSON = nil
-                }
-            }
-            if scannedFolders % 4 == 0, !entries.isEmpty, !folderQueue.isEmpty, let onEntriesBatch {
+            if !entries.isEmpty, !folderQueue.isEmpty, let onEntriesBatch {
                 await onEntriesBatch(entries)
             }
         }
@@ -4372,47 +4877,90 @@ enum CloudDriveResolver {
         maxDepth: Int,
         onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
     ) async -> [MediaFolderGrouper.RemoteFileEntry] {
-        // 1) Optional Dropbox API v2 when user supplies a Bearer access token
+        // 1) Optional Dropbox API v2 when user supplies a Bearer access token (paginated + parallel temp-link waves of 6!)
         if let token = creds.token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty,
            let apiURL = URL(string: "https://api.dropboxapi.com/2/files/list_folder") {
-            var req = URLRequest(url: apiURL)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 15
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: [
-                "path": "",
-                "shared_link": ["url": urlString],
-                "recursive": true
-            ])
-            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-               let json = JSONValue.decodeFast(from: data),
-               let list = json["entries"]?.array {
-                var out: [MediaFolderGrouper.RemoteFileEntry] = []
+            var fileRows: [(id: String, name: String, pathLower: String, subfolder: String?)] = []
+            var cursor: String? = nil
+            var pageGuard = 0
+            while pageGuard < 10 {
+                pageGuard += 1
+                let reqURL: URL
+                let bodyObj: [String: Any]
+                if let c = cursor, let contURL = URL(string: "https://api.dropboxapi.com/2/files/list_folder/continue") {
+                    reqURL = contURL
+                    bodyObj = ["cursor": c]
+                } else {
+                    reqURL = apiURL
+                    bodyObj = [
+                        "path": "",
+                        "shared_link": ["url": urlString],
+                        "recursive": true
+                    ]
+                }
+                var req = URLRequest(url: reqURL)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 14
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                      let json = JSONValue.decodeFast(from: data),
+                      let list = json["entries"]?.array else { break }
+
                 for row in list where row[".tag"]?.string == "file" {
                     guard let name = row["name"]?.string, let pathLower = row["path_lower"]?.string else { continue }
                     let displayPath = row["path_display"]?.string ?? pathLower
                     let parentSegs = displayPath.split(separator: "/").dropLast().map(String.init)
                     let subfolder = parentSegs.isEmpty ? nil : parentSegs.joined(separator: "/")
-                    if let linkAPI = URL(string: "https://api.dropboxapi.com/2/files/get_temporary_link") {
-                        var lreq = URLRequest(url: linkAPI)
-                        lreq.httpMethod = "POST"
-                        lreq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                        lreq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                        lreq.httpBody = try? JSONSerialization.data(withJSONObject: ["path": pathLower])
-                        if let (ldata, lresp) = try? await MeineNetwork.apiSession.data(for: lreq),
-                           (200..<300).contains((lresp as? HTTPURLResponse)?.statusCode ?? 0),
-                           let lj = JSONValue.decodeFast(from: ldata),
-                           let tempLink = lj["link"]?.string {
-                            out.append(MediaFolderGrouper.RemoteFileEntry(
-                                id: row["id"]?.string ?? pathLower,
-                                filename: name,
-                                url: tempLink,
-                                mirrorURL: nil,
-                                subfolder: subfolder
-                            ))
+                    fileRows.append((row["id"]?.string ?? pathLower, name, pathLower, subfolder))
+                }
+                if json["has_more"]?.bool == true, let nextC = json["cursor"]?.string, !nextC.isEmpty {
+                    cursor = nextC
+                } else {
+                    break
+                }
+            }
+
+            if !fileRows.isEmpty, let linkAPI = URL(string: "https://api.dropboxapi.com/2/files/get_temporary_link") {
+                var out: [MediaFolderGrouper.RemoteFileEntry] = []
+                out.reserveCapacity(fileRows.count)
+                let authTok = token
+                var idx = 0
+                let limit = min(fileRows.count, 240)
+                while idx < limit {
+                    let chunk = Array(fileRows[idx..<min(idx + 6, limit)])
+                    idx += 6
+                    let batch = await withTaskGroup(of: MediaFolderGrouper.RemoteFileEntry?.self) { group in
+                        for item in chunk {
+                            group.addTask {
+                                var lreq = URLRequest(url: linkAPI)
+                                lreq.httpMethod = "POST"
+                                lreq.timeoutInterval = 10
+                                lreq.setValue("Bearer \(authTok)", forHTTPHeaderField: "Authorization")
+                                lreq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                                lreq.httpBody = try? JSONSerialization.data(withJSONObject: ["path": item.pathLower])
+                                guard let (ldata, lresp) = try? await MeineNetwork.apiSession.data(for: lreq),
+                                      (200..<300).contains((lresp as? HTTPURLResponse)?.statusCode ?? 0),
+                                      let lj = JSONValue.decodeFast(from: ldata),
+                                      let tempLink = lj["link"]?.string else { return nil }
+                                return MediaFolderGrouper.RemoteFileEntry(
+                                    id: item.id,
+                                    filename: item.name,
+                                    url: tempLink,
+                                    mirrorURL: nil,
+                                    subfolder: item.subfolder
+                                )
+                            }
                         }
+                        var res: [MediaFolderGrouper.RemoteFileEntry] = []
+                        for await e in group { if let e { res.append(e) } }
+                        return res
+                    }
+                    out.append(contentsOf: batch)
+                    if idx == 6 && idx < limit && !out.isEmpty, let onEntriesBatch {
+                        await onEntriesBatch(out)
                     }
                 }
                 if !out.isEmpty { return out }
@@ -4457,7 +5005,7 @@ enum CloudDriveResolver {
 
         // 3) Public Dropbox folder: GET page to obtain `t` CSRF cookie & HTML
         var pageReq = URLRequest(url: url)
-        pageReq.timeoutInterval = 15
+        pageReq.timeoutInterval = 14
         pageReq.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
         guard let (pageData, pageResp) = try? await MeineNetwork.apiSession.data(for: pageReq),
               let pageHTTP = pageResp as? HTTPURLResponse,
@@ -4503,84 +5051,109 @@ enum CloudDriveResolver {
         var entries: [MediaFolderGrouper.RemoteFileEntry] = []
         var seenURLs = Set<String>()
 
-        // 3a) Official Dropbox web folder JSON endpoint (`POST /list_shared_link_folder_entries`) with pagination + recursive sub_path!
+        // 3a) Official Dropbox web folder JSON endpoint (`POST /list_shared_link_folder_entries`) with concurrent waves of 4!
         if let csrfToken, !linkKey.isEmpty,
            let listAPI = URL(string: "https://www.dropbox.com/list_shared_link_folder_entries") {
             let cookieHeader = cookieHeaderPairs.isEmpty ? "t=\(csrfToken)" : cookieHeaderPairs.joined(separator: "; ")
-            var folderQueue: [(subPath: String, depth: Int)] = [("", 0)]
+            let lk = linkKey
+            let sh = secureHash
+            let lt = linkType
+            let rk = rlkey
+            let refURL = finalPageURL.absoluteString
+            var frontier: [(subPath: String, depth: Int)] = [("", 0)]
             var scannedFolders = 0
 
-            while !folderQueue.isEmpty && scannedFolders < 24 {
-                let current = folderQueue.removeFirst()
-                scannedFolders += 1
-                var voucher: String? = nil
-                var pageGuard = 0
+            while !frontier.isEmpty && scannedFolders < 28 {
+                let remaining = 28 - scannedFolders
+                let wave = Array(frontier.prefix(min(4, remaining)))
+                frontier.removeFirst(wave.count)
+                scannedFolders += wave.count
 
-                while pageGuard < 5 {
-                    pageGuard += 1
-                    var formPairs: [(String, String)] = [
-                        ("is_xhr", "true"),
-                        ("t", csrfToken),
-                        ("link_key", linkKey),
-                        ("link_type", linkType),
-                        ("sub_path", current.subPath)
-                    ]
-                    if !secureHash.isEmpty { formPairs.append(("secure_hash", secureHash)) }
-                    if !rlkey.isEmpty { formPairs.append(("rlkey", rlkey)) }
-                    if let voucher, !voucher.isEmpty { formPairs.append(("voucher", voucher)) }
+                let waveResults = await withTaskGroup(of: (files: [MediaFolderGrouper.RemoteFileEntry], subs: [(String, Int)]).self) { group in
+                    for current in wave {
+                        group.addTask {
+                            var localFiles: [MediaFolderGrouper.RemoteFileEntry] = []
+                            var localSubs: [(String, Int)] = []
+                            var voucher: String? = nil
+                            var pageGuard = 0
 
-                    var req = URLRequest(url: listAPI)
-                    req.httpMethod = "POST"
-                    req.timeoutInterval = 15
-                    req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-                    req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-                    req.setValue(csrfToken, forHTTPHeaderField: "X-Csrf-Token")
-                    req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-                    req.setValue(finalPageURL.absoluteString, forHTTPHeaderField: "Referer")
-                    req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
-                    req.httpBody = formURLEncode(formPairs)
+                            while pageGuard < 5 {
+                                pageGuard += 1
+                                var formPairs: [(String, String)] = [
+                                    ("is_xhr", "true"),
+                                    ("t", csrfToken),
+                                    ("link_key", lk),
+                                    ("link_type", lt),
+                                    ("sub_path", current.subPath)
+                                ]
+                                if !sh.isEmpty { formPairs.append(("secure_hash", sh)) }
+                                if !rk.isEmpty { formPairs.append(("rlkey", rk)) }
+                                if let voucher, !voucher.isEmpty { formPairs.append(("voucher", voucher)) }
 
-                    guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                          (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                          let json = JSONValue.decodeFast(from: data),
-                          let rows = json["entries"]?.array else { break }
+                                var req = URLRequest(url: listAPI)
+                                req.httpMethod = "POST"
+                                req.timeoutInterval = 12
+                                req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+                                req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+                                req.setValue(csrfToken, forHTTPHeaderField: "X-Csrf-Token")
+                                req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+                                req.setValue(refURL, forHTTPHeaderField: "Referer")
+                                req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
+                                req.httpBody = formURLEncode(formPairs)
 
-                    let subfolderLabel = current.subPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    for row in rows {
-                        let name = row["filename"]?.string ?? ""
-                        guard !name.isEmpty else { continue }
-                        if row["is_dir"]?.bool == true {
-                            if current.depth < maxDepth {
-                                let childSub = current.subPath.isEmpty ? "/\(name)" : "\(current.subPath)/\(name)"
-                                folderQueue.append((childSub, current.depth + 1))
+                                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                                      let json = JSONValue.decodeFast(from: data),
+                                      let rows = json["entries"]?.array else { break }
+
+                                let subfolderLabel = current.subPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                                for row in rows {
+                                    let name = row["filename"]?.string ?? ""
+                                    guard !name.isEmpty else { continue }
+                                    if row["is_dir"]?.bool == true {
+                                        if current.depth < maxDepth {
+                                            let childSub = current.subPath.isEmpty ? "/\(name)" : "\(current.subPath)/\(name)"
+                                            localSubs.append((childSub, current.depth + 1))
+                                        }
+                                        continue
+                                    }
+                                    if let href = row["href"]?.string, !href.isEmpty {
+                                        let direct = rewriteDropboxDirectURL(href)
+                                        let thumb = row["thumbnail_url_tmpl"]?.string?
+                                            .replacingOccurrences(of: "{{size}}", with: "w640h480")
+                                        localFiles.append(MediaFolderGrouper.RemoteFileEntry(
+                                            id: String(StableHash.sha256Hex(of: direct).prefix(16)),
+                                            filename: name,
+                                            url: direct,
+                                            mirrorURL: nil,
+                                            subfolder: subfolderLabel.isEmpty ? nil : subfolderLabel,
+                                            thumbnailURL: thumb
+                                        ))
+                                    }
+                                }
+
+                                if json["has_more_entries"]?.bool == true,
+                                   let nextVoucher = json["next_request_voucher"]?.string, !nextVoucher.isEmpty {
+                                    voucher = nextVoucher
+                                } else {
+                                    break
+                                }
                             }
-                            continue
-                        }
-                        if let href = row["href"]?.string, !href.isEmpty {
-                            let direct = rewriteDropboxDirectURL(href)
-                            if seenURLs.insert(direct).inserted {
-                                let thumb = row["thumbnail_url_tmpl"]?.string?
-                                    .replacingOccurrences(of: "{{size}}", with: "w640h480")
-                                entries.append(MediaFolderGrouper.RemoteFileEntry(
-                                    id: String(StableHash.sha256Hex(of: direct).prefix(16)),
-                                    filename: name,
-                                    url: direct,
-                                    mirrorURL: nil,
-                                    subfolder: subfolderLabel.isEmpty ? nil : subfolderLabel,
-                                    thumbnailURL: thumb
-                                ))
-                            }
+                            return (localFiles, localSubs)
                         }
                     }
-
-                    if json["has_more_entries"]?.bool == true,
-                       let nextVoucher = json["next_request_voucher"]?.string, !nextVoucher.isEmpty {
-                        voucher = nextVoucher
-                    } else {
-                        break
-                    }
+                    var out: [(files: [MediaFolderGrouper.RemoteFileEntry], subs: [(String, Int)])] = []
+                    for await r in group { out.append(r) }
+                    return out
                 }
-                if scannedFolders == 1, !entries.isEmpty, !folderQueue.isEmpty, let onEntriesBatch {
+
+                for res in waveResults {
+                    for f in res.files where seenURLs.insert(f.url).inserted {
+                        entries.append(f)
+                    }
+                    frontier.append(contentsOf: res.subs)
+                }
+                if scannedFolders <= 4, !entries.isEmpty, !frontier.isEmpty, let onEntriesBatch {
                     await onEntriesBatch(entries)
                 }
             }
@@ -4758,93 +5331,99 @@ enum CloudDriveResolver {
 
         for depth in 0...maxDepth {
             guard !frontier.isEmpty, scannedDirs < 36 else { break }
-            let batch = Array(frontier.prefix(36 - scannedDirs))
-            scannedDirs += batch.count
-
-            let batchResults = await withTaskGroup(of: (files: [MediaFolderGrouper.RemoteFileEntry], subdirs: [(URL, String?)], status: Int).self) { group in
-                for dir in batch {
-                    group.addTask {
-                        let reqURL = ensureTrailingSlash(dir.url)
-                        var req = URLRequest(url: reqURL)
-                        req.httpMethod = "PROPFIND"
-                        req.timeoutInterval = 15
-                        req.setValue("1", forHTTPHeaderField: "Depth")
-                        req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
-                        req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
-                        req.httpBody = propfindBody
-                        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-
-                        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                              let code = (resp as? HTTPURLResponse)?.statusCode else {
-                            return ([], [], 0)
-                        }
-                        guard (200..<300).contains(code) else {
-                            return ([], [], code)
-                        }
-
-                        let effectiveBase = (resp as? HTTPURLResponse)?.url ?? reqURL
-                        let parsedItems = parseWebDAVResponse(data)
-                        let selfNorm = effectiveBase.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-                        var dirFiles: [MediaFolderGrouper.RemoteFileEntry] = []
-                        var nextDirs: [(URL, String?)] = []
-
-                        for item in parsedItems {
-                            guard let resolved = resolveHrefURL(item.href, relativeTo: effectiveBase) else { continue }
-                            // Enforce same-origin boundary so malicious `<d:href>` cannot exfiltrate Basic Auth to another host
-                            let rootScheme = normalizedRoot.scheme?.lowercased()
-                            let rootHost = normalizedRoot.host?.lowercased()
-                            let rootPort = normalizedRoot.port ?? (rootScheme == "https" ? 443 : 80)
-                            let resScheme = resolved.scheme?.lowercased()
-                            let resHost = resolved.host?.lowercased()
-                            let resPort = resolved.port ?? (resScheme == "https" ? 443 : 80)
-                            guard resScheme == rootScheme, resHost == rootHost, resPort == rootPort else { continue }
-
-                            let itemPathNorm = resolved.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-                            let isDir = item.isCollection || item.href.hasSuffix("/")
-                            // Only skip self entry if it's a directory (allows single-file Nextcloud/WebDAV shares to work!)
-                            if itemPathNorm == selfNorm && isDir { continue }
-
-                            let fallbackName = resolved.lastPathComponent.removingPercentEncoding ?? resolved.lastPathComponent
-                            let name: String = {
-                                if let disp = item.displayName, !disp.isEmpty, !disp.contains("/") {
-                                    // Prefer displayName when URL path lacks an extension (e.g. Nextcloud single-file share)
-                                    if (fallbackName as NSString).pathExtension.isEmpty && !(disp as NSString).pathExtension.isEmpty {
-                                        return disp
-                                    }
-                                }
-                                return fallbackName
-                            }()
-                            if name.isEmpty || name.hasPrefix(".") { continue }
-
-                            if isDir {
-                                let childSub = dir.subfolder.map { "\($0)/\(name)" } ?? name
-                                nextDirs.append((ensureTrailingSlash(resolved), childSub))
-                            } else {
-                                dirFiles.append(MediaFolderGrouper.RemoteFileEntry(
-                                    id: String(StableHash.sha256Hex(of: resolved.absoluteString).prefix(16)),
-                                    filename: name,
-                                    url: resolved.absoluteString,
-                                    mirrorURL: nil,
-                                    subfolder: dir.subfolder
-                                ))
-                            }
-                        }
-                        return (dirFiles, nextDirs, code)
-                    }
-                }
-                var out: [(files: [MediaFolderGrouper.RemoteFileEntry], subdirs: [(URL, String?)], status: Int)] = []
-                for await r in group { out.append(r) }
-                return out
-            }
+            let levelBatch = Array(frontier.prefix(36 - scannedDirs))
+            scannedDirs += levelBatch.count
 
             var nextFrontier: [(URL, String?)] = []
-            for res in batchResults {
-                if res.status != 0 { lastHTTPStatus = res.status }
-                entries.append(contentsOf: res.files)
-                if depth < maxDepth {
-                    for sub in res.subdirs {
-                        let key = sub.0.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-                        if visited.insert(key).inserted { nextFrontier.append(sub) }
+            var waveStart = 0
+            while waveStart < levelBatch.count {
+                let batch = Array(levelBatch[waveStart..<min(waveStart + 6, levelBatch.count)])
+                waveStart += 6
+
+                let batchResults = await withTaskGroup(of: (files: [MediaFolderGrouper.RemoteFileEntry], subdirs: [(URL, String?)], status: Int).self) { group in
+                    for dir in batch {
+                        group.addTask {
+                            let reqURL = ensureTrailingSlash(dir.url)
+                            var req = URLRequest(url: reqURL)
+                            req.httpMethod = "PROPFIND"
+                            req.timeoutInterval = 12
+                            req.setValue("1", forHTTPHeaderField: "Depth")
+                            req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                            req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
+                            req.httpBody = propfindBody
+                            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+
+                            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                                  let code = (resp as? HTTPURLResponse)?.statusCode else {
+                                return ([], [], 0)
+                            }
+                            guard (200..<300).contains(code) else {
+                                return ([], [], code)
+                            }
+
+                            let effectiveBase = (resp as? HTTPURLResponse)?.url ?? reqURL
+                            let parsedItems = parseWebDAVResponse(data)
+                            let selfNorm = effectiveBase.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                            var dirFiles: [MediaFolderGrouper.RemoteFileEntry] = []
+                            var nextDirs: [(URL, String?)] = []
+
+                            for item in parsedItems {
+                                guard let resolved = resolveHrefURL(item.href, relativeTo: effectiveBase) else { continue }
+                                // Enforce same-origin boundary so malicious `<d:href>` cannot exfiltrate Basic Auth to another host
+                                let rootScheme = normalizedRoot.scheme?.lowercased()
+                                let rootHost = normalizedRoot.host?.lowercased()
+                                let rootPort = normalizedRoot.port ?? (rootScheme == "https" ? 443 : 80)
+                                let resScheme = resolved.scheme?.lowercased()
+                                let resHost = resolved.host?.lowercased()
+                                let resPort = resolved.port ?? (resScheme == "https" ? 443 : 80)
+                                guard resScheme == rootScheme, resHost == rootHost, resPort == rootPort else { continue }
+
+                                let itemPathNorm = resolved.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                                let isDir = item.isCollection || item.href.hasSuffix("/")
+                                // Only skip self entry if it's a directory (allows single-file Nextcloud/WebDAV shares to work!)
+                                if itemPathNorm == selfNorm && isDir { continue }
+
+                                let fallbackName = resolved.lastPathComponent.removingPercentEncoding ?? resolved.lastPathComponent
+                                let name: String = {
+                                    if let disp = item.displayName, !disp.isEmpty, !disp.contains("/") {
+                                        // Prefer displayName when URL path lacks an extension (e.g. Nextcloud single-file share)
+                                        if (fallbackName as NSString).pathExtension.isEmpty && !(disp as NSString).pathExtension.isEmpty {
+                                            return disp
+                                        }
+                                    }
+                                    return fallbackName
+                                }()
+                                if name.isEmpty || name.hasPrefix(".") { continue }
+
+                                if isDir {
+                                    let childSub = dir.subfolder.map { "\($0)/\(name)" } ?? name
+                                    nextDirs.append((ensureTrailingSlash(resolved), childSub))
+                                } else {
+                                    dirFiles.append(MediaFolderGrouper.RemoteFileEntry(
+                                        id: String(StableHash.sha256Hex(of: resolved.absoluteString).prefix(16)),
+                                        filename: name,
+                                        url: resolved.absoluteString,
+                                        mirrorURL: nil,
+                                        subfolder: dir.subfolder
+                                    ))
+                                }
+                            }
+                            return (dirFiles, nextDirs, code)
+                        }
+                    }
+                    var out: [(files: [MediaFolderGrouper.RemoteFileEntry], subdirs: [(URL, String?)], status: Int)] = []
+                    for await r in group { out.append(r) }
+                    return out
+                }
+
+                for res in batchResults {
+                    if res.status != 0 { lastHTTPStatus = res.status }
+                    entries.append(contentsOf: res.files)
+                    if depth < maxDepth {
+                        for sub in res.subdirs {
+                            let key = sub.0.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                            if visited.insert(key).inserted { nextFrontier.append(sub) }
+                        }
                     }
                 }
             }
@@ -5419,9 +5998,14 @@ enum CloudDriveResolver {
         return []
     }
 
-    // MARK: 11) Gofile Public Folders (Dynamic live `wt` token + object/array children)
+    // MARK: 11) Gofile Public Folders (Dynamic live `wt` token + parallel subfolder waves)
 
-    private static func fetchGofileEntries(url: URL, creds: CloudAuthCredentials, maxDepth: Int) async -> [MediaFolderGrouper.RemoteFileEntry] {
+    private static func fetchGofileEntries(
+        url: URL,
+        creds: CloudAuthCredentials,
+        maxDepth: Int,
+        onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
+    ) async -> [MediaFolderGrouper.RemoteFileEntry] {
         let parts = url.path.split(separator: "/").map(String.init)
         guard let dIdx = parts.firstIndex(of: "d"), dIdx + 1 < parts.count else { return [] }
         let contentID = parts[dIdx + 1]
@@ -5449,6 +6033,7 @@ enum CloudDriveResolver {
             guard let p = creds.password, !p.isEmpty else { return nil }
             return StableHash.sha256Hex(of: p)
         }()
+        let authTok = token
 
         var entries: [MediaFolderGrouper.RemoteFileEntry] = []
         var visited = Set<String>([contentID])
@@ -5456,58 +6041,86 @@ enum CloudDriveResolver {
 
         for depth in 0...maxDepth {
             guard !frontier.isEmpty else { break }
+            let levelFolders = Array(frontier.prefix(24))
             var nextFrontier: [(String, String?)] = []
-            for folder in frontier.prefix(20) {
-                var endpoint = "https://api.gofile.io/contents/\(folder.id)?wt=\(wt)"
-                if let passwordHash { endpoint += "&password=\(passwordHash)" }
-                guard let reqURL = URL(string: endpoint) else { continue }
-                var req = URLRequest(url: reqURL)
-                req.timeoutInterval = 15
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                req.setValue(wt, forHTTPHeaderField: "X-Website-Token")
-                req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
-                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                      let json = JSONValue.decodeFast(from: data) else { continue }
 
-                var childNodes: [(id: String, node: JSONValue)] = []
-                if let obj = json["data"]?["children"]?.object {
-                    childNodes = obj.map { ($0.key, $0.value) }
-                } else if let arr = json["data"]?["children"]?.array {
-                    childNodes = arr.compactMap { node in
-                        guard let cid = node["id"]?.string else { return nil }
-                        return (cid, node)
-                    }
-                }
+            var waveStart = 0
+            while waveStart < levelFolders.count {
+                let wave = Array(levelFolders[waveStart..<min(waveStart + 4, levelFolders.count)])
+                waveStart += 4
+                let waveResults = await withTaskGroup(of: (files: [MediaFolderGrouper.RemoteFileEntry], subdirs: [(String, String?)]).self) { group in
+                    for folder in wave {
+                        group.addTask {
+                            var endpoint = "https://api.gofile.io/contents/\(folder.id)?wt=\(wt)"
+                            if let passwordHash { endpoint += "&password=\(passwordHash)" }
+                            guard let reqURL = URL(string: endpoint) else { return ([], []) }
+                            var req = URLRequest(url: reqURL)
+                            req.timeoutInterval = 12
+                            req.setValue("Bearer \(authTok)", forHTTPHeaderField: "Authorization")
+                            req.setValue(wt, forHTTPHeaderField: "X-Website-Token")
+                            req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
+                            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                                  let json = JSONValue.decodeFast(from: data) else { return ([], []) }
 
-                for (childID, node) in childNodes {
-                    let type = node["type"]?.string ?? ""
-                    let name = node["name"]?.string ?? ""
-                    if type == "folder", depth < maxDepth, visited.insert(childID).inserted {
-                        let nextSub = folder.subfolder.map { "\($0)/\(name)" } ?? (name.isEmpty ? folder.subfolder : name)
-                        nextFrontier.append((childID, nextSub))
-                    } else if type == "file", let link = node["link"]?.string, !link.isEmpty, !name.isEmpty {
-                        if let linkHost = URL(string: link)?.host {
-                            CloudHTTPAuthRegistry.shared.register(host: linkHost, headers: ["Cookie": "accountToken=\(token)"])
+                            var childNodes: [(id: String, node: JSONValue)] = []
+                            if let obj = json["data"]?["children"]?.object {
+                                childNodes = obj.map { ($0.key, $0.value) }
+                            } else if let arr = json["data"]?["children"]?.array {
+                                childNodes = arr.compactMap { node in
+                                    guard let cid = node["id"]?.string else { return nil }
+                                    return (cid, node)
+                                }
+                            }
+
+                            var localFiles: [MediaFolderGrouper.RemoteFileEntry] = []
+                            var localSubs: [(String, String?)] = []
+                            for (childID, node) in childNodes {
+                                let type = node["type"]?.string ?? ""
+                                let name = node["name"]?.string ?? ""
+                                if type == "folder" {
+                                    let nextSub = folder.subfolder.map { "\($0)/\(name)" } ?? (name.isEmpty ? folder.subfolder : name)
+                                    localSubs.append((childID, nextSub))
+                                } else if type == "file", let link = node["link"]?.string, !link.isEmpty, !name.isEmpty {
+                                    if let linkHost = URL(string: link)?.host {
+                                        CloudHTTPAuthRegistry.shared.register(host: linkHost, headers: ["Cookie": "accountToken=\(authTok)"])
+                                    }
+                                    let thumb = node["thumbnail"]?.string
+                                    localFiles.append(MediaFolderGrouper.RemoteFileEntry(
+                                        id: "gofile-\(childID)",
+                                        filename: name,
+                                        url: link,
+                                        mirrorURL: nil,
+                                        subfolder: folder.subfolder,
+                                        thumbnailURL: (thumb?.isEmpty == false) ? thumb : nil
+                                    ))
+                                }
+                            }
+                            return (localFiles, localSubs)
                         }
-                        let thumb = node["thumbnail"]?.string
-                        entries.append(MediaFolderGrouper.RemoteFileEntry(
-                            id: "gofile-\(childID)",
-                            filename: name,
-                            url: link,
-                            mirrorURL: nil,
-                            subfolder: folder.subfolder,
-                            thumbnailURL: (thumb?.isEmpty == false) ? thumb : nil
-                        ))
+                    }
+                    var out: [(files: [MediaFolderGrouper.RemoteFileEntry], subdirs: [(String, String?)])] = []
+                    for await r in group { out.append(r) }
+                    return out
+                }
+                for res in waveResults {
+                    entries.append(contentsOf: res.files)
+                    if depth < maxDepth {
+                        for sub in res.subdirs where visited.insert(sub.0).inserted {
+                            nextFrontier.append(sub)
+                        }
                     }
                 }
             }
             frontier = nextFrontier
+            if depth == 0, !entries.isEmpty, !frontier.isEmpty, let onEntriesBatch {
+                await onEntriesBatch(entries)
+            }
         }
         return entries
     }
 
-    // MARK: 12) Yandex Disk Public REST API (Keyless)
+    // MARK: 12) Yandex Disk Public REST API (Keyless + Offset Pagination + Parallel Subfolders)
 
     private static func fetchYandexDiskEntries(
         shareURL: URL,
@@ -5522,51 +6135,84 @@ enum CloudDriveResolver {
 
         for depth in 0...maxDepth {
             guard !frontier.isEmpty, scanned < 28 else { break }
-            let batch = Array(frontier.prefix(28 - scanned))
-            scanned += batch.count
+            let levelBatch = Array(frontier.prefix(28 - scanned))
+            scanned += levelBatch.count
 
             var nextFrontier: [(String, String?)] = []
-            for dir in batch {
-                var apiStr = "https://cloud-api.yandex.net/v1/disk/public/resources?public_key=\(encodedKey)&limit=100"
-                if !dir.path.isEmpty, let ep = dir.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                    apiStr += "&path=\(ep)"
-                }
-                guard let reqURL = URL(string: apiStr) else { continue }
-                var req = URLRequest(url: reqURL)
-                req.timeoutInterval = 15
-                req.setValue("application/json", forHTTPHeaderField: "Accept")
-                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                      let json = JSONValue.decodeFast(from: data) else { continue }
+            var waveStart = 0
+            while waveStart < levelBatch.count {
+                let wave = Array(levelBatch[waveStart..<min(waveStart + 4, levelBatch.count)])
+                waveStart += 4
+                let waveResults = await withTaskGroup(of: (files: [MediaFolderGrouper.RemoteFileEntry], subdirs: [(String, String?)]).self) { group in
+                    for dir in wave {
+                        group.addTask {
+                            var dirFiles: [MediaFolderGrouper.RemoteFileEntry] = []
+                            var dirSubs: [(String, String?)] = []
+                            var offset = 0
+                            let pageSize = 100
+                            var pageGuard = 0
+                            while pageGuard < 5 {
+                                pageGuard += 1
+                                var apiStr = "https://cloud-api.yandex.net/v1/disk/public/resources?public_key=\(encodedKey)&limit=\(pageSize)&offset=\(offset)"
+                                if !dir.path.isEmpty, let ep = dir.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                                    apiStr += "&path=\(ep)"
+                                }
+                                guard let reqURL = URL(string: apiStr) else { break }
+                                var req = URLRequest(url: reqURL)
+                                req.timeoutInterval = 12
+                                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                                      let json = JSONValue.decodeFast(from: data) else { break }
 
-                if json["type"]?.string == "file", let fileURL = json["file"]?.string, let name = json["name"]?.string {
-                    entries.append(MediaFolderGrouper.RemoteFileEntry(
-                        id: String(StableHash.sha256Hex(of: fileURL).prefix(16)),
-                        filename: name,
-                        url: fileURL,
-                        mirrorURL: nil,
-                        subfolder: dir.subfolder,
-                        thumbnailURL: json["preview"]?.string
-                    ))
-                    continue
-                }
+                                if json["type"]?.string == "file", let fileURL = json["file"]?.string, let name = json["name"]?.string {
+                                    dirFiles.append(MediaFolderGrouper.RemoteFileEntry(
+                                        id: String(StableHash.sha256Hex(of: fileURL).prefix(16)),
+                                        filename: name,
+                                        url: fileURL,
+                                        mirrorURL: nil,
+                                        subfolder: dir.subfolder,
+                                        thumbnailURL: json["preview"]?.string
+                                    ))
+                                    break
+                                }
 
-                for item in json["_embedded"]?["items"]?.array ?? [] {
-                    let type = item["type"]?.string ?? ""
-                    let name = item["name"]?.string ?? ""
-                    guard !name.isEmpty else { continue }
-                    if type == "dir", depth < maxDepth, let childPath = item["path"]?.string, visited.insert(childPath).inserted {
-                        let nextSub = dir.subfolder.map { "\($0)/\(name)" } ?? name
-                        nextFrontier.append((childPath, nextSub))
-                    } else if type == "file", let fileURL = item["file"]?.string, !fileURL.isEmpty {
-                        entries.append(MediaFolderGrouper.RemoteFileEntry(
-                            id: String(StableHash.sha256Hex(of: "\(dir.path)/\(name)").prefix(16)),
-                            filename: name,
-                            url: fileURL,
-                            mirrorURL: nil,
-                            subfolder: dir.subfolder,
-                            thumbnailURL: item["preview"]?.string
-                        ))
+                                let items = json["_embedded"]?["items"]?.array ?? []
+                                for item in items {
+                                    let type = item["type"]?.string ?? ""
+                                    let name = item["name"]?.string ?? ""
+                                    guard !name.isEmpty else { continue }
+                                    if type == "dir", let childPath = item["path"]?.string {
+                                        let nextSub = dir.subfolder.map { "\($0)/\(name)" } ?? name
+                                        dirSubs.append((childPath, nextSub))
+                                    } else if type == "file", let fileURL = item["file"]?.string, !fileURL.isEmpty {
+                                        dirFiles.append(MediaFolderGrouper.RemoteFileEntry(
+                                            id: String(StableHash.sha256Hex(of: "\(dir.path)/\(name)").prefix(16)),
+                                            filename: name,
+                                            url: fileURL,
+                                            mirrorURL: nil,
+                                            subfolder: dir.subfolder,
+                                            thumbnailURL: item["preview"]?.string
+                                        ))
+                                    }
+                                }
+                                let total = json["_embedded"]?["total"]?.int ?? items.count
+                                offset += items.count
+                                if items.count < pageSize || offset >= total { break }
+                            }
+                            return (dirFiles, dirSubs)
+                        }
+                    }
+                    var out: [(files: [MediaFolderGrouper.RemoteFileEntry], subdirs: [(String, String?)])] = []
+                    for await r in group { out.append(r) }
+                    return out
+                }
+                for res in waveResults {
+                    entries.append(contentsOf: res.files)
+                    if depth < maxDepth {
+                        for sub in res.subdirs where visited.insert(sub.0).inserted {
+                            nextFrontier.append(sub)
+                        }
                     }
                 }
             }
@@ -5578,7 +6224,7 @@ enum CloudDriveResolver {
         return entries
     }
 
-    // MARK: 13) MediaFire Public Folders & Files
+    // MARK: 13) MediaFire Public Folders & Files (Parallel Subfolder Discovery + Streaming Batches)
 
     private static func resolveMediaFireDirectURL(pageURL: String) async -> String? {
         guard let url = URL(string: pageURL) else { return nil }
@@ -5595,7 +6241,11 @@ enum CloudDriveResolver {
         return (html as NSString).substring(with: m.range)
     }
 
-    private static func fetchMediaFireEntries(shareURL: URL, maxDepth: Int) async -> [MediaFolderGrouper.RemoteFileEntry] {
+    private static func fetchMediaFireEntries(
+        shareURL: URL,
+        maxDepth: Int,
+        onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
+    ) async -> [MediaFolderGrouper.RemoteFileEntry] {
         let parts = shareURL.path.split(separator: "/").map(String.init)
         // Single file `/file/<key>/<name>`
         if let fIdx = parts.firstIndex(where: { $0.lowercased() == "file" || $0.lowercased() == "file_premium" }),
@@ -5623,39 +6273,63 @@ enum CloudDriveResolver {
 
         for depth in 0...maxDepth {
             guard !frontier.isEmpty else { break }
+            let levelFolders = Array(frontier.prefix(16))
             var nextFrontier: [(String, String?)] = []
-            for folder in frontier.prefix(16) {
-                if let filesAPI = URL(string: "https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key=\(folder.key)&content_type=files&response_format=json&chunk_size=100"),
-                   let (data, resp) = try? await MeineNetwork.apiSession.data(from: filesAPI),
-                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                   let json = JSONValue.decodeFast(from: data),
-                   let files = json["response"]?["folder_content"]?["files"]?.array {
-                    for f in files {
-                        guard let qk = f["quickkey"]?.string,
-                              let name = f["filename"]?.string,
-                              let pageLink = f["links"]?["normal_download"]?.string else { continue }
-                        filesToResolve.append((qk, name, pageLink, folder.subfolder))
+
+            var waveStart = 0
+            while waveStart < levelFolders.count {
+                let wave = Array(levelFolders[waveStart..<min(waveStart + 4, levelFolders.count)])
+                waveStart += 4
+                let shouldRecurse = depth < maxDepth
+                let waveResults = await withTaskGroup(of: (files: [(String, String, String, String?)], subs: [(String, String?)]).self) { group in
+                    for folder in wave {
+                        group.addTask {
+                            async let filesFetch: [(String, String, String, String?)] = {
+                                guard let filesAPI = URL(string: "https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key=\(folder.key)&content_type=files&response_format=json&chunk_size=100"),
+                                      let (data, resp) = try? await MeineNetwork.apiSession.data(from: filesAPI),
+                                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                                      let json = JSONValue.decodeFast(from: data),
+                                      let files = json["response"]?["folder_content"]?["files"]?.array else { return [] }
+                                return files.compactMap { f in
+                                    guard let qk = f["quickkey"]?.string,
+                                          let name = f["filename"]?.string,
+                                          let pageLink = f["links"]?["normal_download"]?.string else { return nil }
+                                    return (qk, name, pageLink, folder.subfolder)
+                                }
+                            }()
+                            async let subsFetch: [(String, String?)] = {
+                                guard shouldRecurse,
+                                      let foldersAPI = URL(string: "https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key=\(folder.key)&content_type=folders&response_format=json"),
+                                      let (data, resp) = try? await MeineNetwork.apiSession.data(from: foldersAPI),
+                                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                                      let json = JSONValue.decodeFast(from: data),
+                                      let subFolders = json["response"]?["folder_content"]?["folders"]?.array else { return [] }
+                                return subFolders.compactMap { sf in
+                                    guard let fk = sf["folderkey"]?.string, let name = sf["name"]?.string else { return nil }
+                                    let nextSub = folder.subfolder.map { "\($0)/\(name)" } ?? name
+                                    return (fk, nextSub)
+                                }
+                            }()
+                            return await (filesFetch, subsFetch)
+                        }
                     }
+                    var out: [(files: [(String, String, String, String?)], subs: [(String, String?)])] = []
+                    for await r in group { out.append(r) }
+                    return out
                 }
-                if depth < maxDepth,
-                   let foldersAPI = URL(string: "https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key=\(folder.key)&content_type=folders&response_format=json"),
-                   let (data, resp) = try? await MeineNetwork.apiSession.data(from: foldersAPI),
-                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                   let json = JSONValue.decodeFast(from: data),
-                   let subFolders = json["response"]?["folder_content"]?["folders"]?.array {
-                    for sf in subFolders {
-                        guard let fk = sf["folderkey"]?.string, let name = sf["name"]?.string, visited.insert(fk).inserted else { continue }
-                        let nextSub = folder.subfolder.map { "\($0)/\(name)" } ?? name
-                        nextFrontier.append((fk, nextSub))
+                for res in waveResults {
+                    filesToResolve.append(contentsOf: res.files)
+                    for sub in res.subs where visited.insert(sub.0).inserted {
+                        nextFrontier.append(sub)
                     }
                 }
             }
             frontier = nextFrontier
         }
 
-        // Resolve direct download links in bounded concurrency batches (6 concurrent)
+        // Resolve direct download links in bounded concurrency batches (6 concurrent) + progressive first batch
         var entries: [MediaFolderGrouper.RemoteFileEntry] = []
-        let limit = min(filesToResolve.count, 60)
+        let limit = min(filesToResolve.count, 80)
         var idx = 0
         while idx < limit {
             let chunk = Array(filesToResolve[idx..<min(idx + 6, limit)])
@@ -5678,6 +6352,9 @@ enum CloudDriveResolver {
                 return out
             }
             entries.append(contentsOf: batch)
+            if idx == 6 && idx < limit && !entries.isEmpty, let onEntriesBatch {
+                await onEntriesBatch(entries)
+            }
         }
         return entries
     }
@@ -5711,30 +6388,56 @@ enum StreamResolver {
         return nil
     }
 
-    /// Async live failover probe: checks preferred URL first, seamlessly falling back to mirrors on HTTP 403/404/network error.
+    /// Async live failover probe: resolves Google Drive large-file confirm pages, checks preferred URL first,
+    /// rejects `text/html` error/confirm pages, and falls back to mirrors on HTTP 403/404/network error.
     static func resolvePlayable(preferred: URL, mirrors: [URL]) async -> URL {
-        if preferred.isFileURL || mirrors.isEmpty { return preferred }
+        if preferred.isFileURL { return preferred }
+        // Fast path: resolve Google Drive >100MB virus-scan confirm form even when there are no mirrors
+        if DrivePublicResolver.isGoogleDriveDownloadURL(preferred) {
+            let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: preferred)
+            if resolved.errorMessage == nil {
+                return resolved.url
+            }
+            for mirror in mirrors {
+                if DrivePublicResolver.isGoogleDriveDownloadURL(mirror) {
+                    let mRes = await DrivePublicResolver.resolveDirectPlayableURL(for: mirror)
+                    if mRes.errorMessage == nil { return mRes.url }
+                } else {
+                    return mirror
+                }
+            }
+            return resolved.url
+        }
+        if mirrors.isEmpty { return preferred }
         let chain = [preferred] + mirrors
         for candidate in chain {
             if candidate.isFileURL { return candidate }
+            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
+                let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: candidate)
+                if resolved.errorMessage == nil { return resolved.url }
+                continue
+            }
             var req = URLRequest(url: candidate)
             req.httpMethod = "HEAD"
-            req.timeoutInterval = 6
+            req.timeoutInterval = 5
             CloudHTTPAuthRegistry.shared.apply(to: &req)
             if let (_, response) = try? await MeineNetwork.apiSession.data(for: req),
                let http = response as? HTTPURLResponse {
-                if http.statusCode == 200 || http.statusCode == 206 || (200..<400).contains(http.statusCode) {
-                    return candidate
+                let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                let isHTML = ctype.contains("text/html")
+                if !isHTML && (http.statusCode == 200 || http.statusCode == 206 || (200..<400).contains(http.statusCode)) {
+                    return http.url ?? candidate
                 }
-                if http.statusCode == 405 {
+                if http.statusCode == 405 || isHTML {
                     var getReq = URLRequest(url: candidate)
                     getReq.setValue("bytes=0-1", forHTTPHeaderField: "Range")
-                    getReq.timeoutInterval = 6
+                    getReq.timeoutInterval = 5
                     CloudHTTPAuthRegistry.shared.apply(to: &getReq)
                     if let (_, getResp) = try? await MeineNetwork.apiSession.data(for: getReq),
                        let getHTTP = getResp as? HTTPURLResponse,
-                       (200..<400).contains(getHTTP.statusCode) {
-                        return candidate
+                       (200..<400).contains(getHTTP.statusCode),
+                       !(getHTTP.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false) {
+                        return getHTTP.url ?? candidate
                     }
                 }
             }
@@ -6915,7 +7618,7 @@ enum UpstreamRunner {
             }
         }
 
-        // Bounded concurrency (max 6 upstreams at once) + stream fastest site results immediately!
+        // Bounded concurrency (max 6 upstreams at once) + hard per-upstream deadline so one slow/dead mirror never stalls the bundle!
         let maxConcurrent = 6
         let results: [UpstreamResult] = await withTaskGroup(of: UpstreamResult.self) { group in
             var nextIdx = 0
@@ -6924,8 +7627,20 @@ enum UpstreamRunner {
                 let idx = nextIdx
                 let upstream = activeList[idx]
                 nextIdx += 1
+                let deadlineSeconds: Double = upstream.kind.isCloudStorage ? 25.0 : 12.0
                 group.addTask {
-                    await runUpstream(idx: idx, upstream: upstream)
+                    await UpstreamRunner.withHardTimeout(
+                        seconds: deadlineSeconds,
+                        fallback: UpstreamResult(
+                            index: idx,
+                            upstreamID: upstream.id,
+                            seriesPrefix: nil,
+                            items: [],
+                            errorMessage: "Hết thời gian phản hồi (\(Int(deadlineSeconds))s)."
+                        )
+                    ) {
+                        await runUpstream(idx: idx, upstream: upstream)
+                    }
                 }
             }
 
@@ -7169,9 +7884,9 @@ enum UpstreamRunner {
         if let detail = work.detailURL, detail.hasPrefix("xtream://series|") {
             return await XtreamCodesEngine.fetchSeriesDetail(work: work, detailSchemeURL: detail)
         }
-        // 1) Native Manga Engines (`mangadex://`, `otruyen://`, `cuutruyen://`, `wpmanga://`)
+        // 1) Native Manga Engines (`mangadex://`, `otruyen://`, `cuutruyen://`, `comick://`, `wpmanga://`)
         if let detail = work.detailURL,
-           (detail.hasPrefix("mangadex://") || detail.hasPrefix("otruyen://") || detail.hasPrefix("cuutruyen://") || detail.hasPrefix("wpmanga://")) {
+           (detail.hasPrefix("mangadex://") || detail.hasPrefix("otruyen://") || detail.hasPrefix("cuutruyen://") || detail.hasPrefix("comick://") || detail.hasPrefix("wpmanga://")) {
             return await LiveMangaSourceEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
         }
         // 2) Stremio Addon detail (`stremio://meta/...` or `stremio://stream|...`)
@@ -7415,6 +8130,27 @@ enum UpstreamRunner {
         }
     }
 
+    /// Races an async operation against a hard wall-clock deadline and cancels the slower task cleanly so one hung upstream never stalls the source.
+    static func withHardTimeout<T: Sendable>(
+        seconds: Double,
+        fallback: T,
+        operation: @escaping @Sendable () async -> T
+    ) async -> T {
+        let clampedNs = UInt64(max(0.25, seconds) * 1_000_000_000)
+        return await withTaskGroup(of: T.self) { group in
+            group.addTask {
+                await operation()
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: clampedNs)
+                return fallback
+            }
+            let first = await group.next() ?? fallback
+            group.cancelAll()
+            return first
+        }
+    }
+
     /// Fetches a single paginated slice for Popular / Latest (or an optional Genre) across ALL active browseable upstreams (or a single selected site upstream) concurrently.
     /// Emits fast upstream results immediately via `onPartialBatch` so slow mirrors never block fast APIs!
     static func fetchCatalogPage(
@@ -7440,16 +8176,27 @@ enum UpstreamRunner {
         }
 
         if !browseable.isEmpty {
+            let deadline: Double = browseable.count > 1 ? 10.0 : 15.0
             let pages: [(Int, CatalogPageResult)] = await withTaskGroup(of: (Int, CatalogPageResult).self) { group in
                 for (idx, upstream) in browseable.enumerated() {
                     group.addTask {
-                        let res = await fetchSingleUpstreamPage(
-                            sourceName: source.name,
-                            upstream: upstream,
-                            sort: sort,
-                            page: safePage,
-                            genre: genre
-                        )
+                        let res = await withHardTimeout(
+                            seconds: deadline,
+                            fallback: CatalogPageResult(
+                                items: [],
+                                hasNextPage: false,
+                                nextPage: safePage,
+                                error: "Hết thời gian phản hồi (\(Int(deadline))s)."
+                            )
+                        ) {
+                            await fetchSingleUpstreamPage(
+                                sourceName: source.name,
+                                upstream: upstream,
+                                sort: sort,
+                                page: safePage,
+                                genre: genre
+                            )
+                        }
                         return (idx, res)
                     }
                 }
@@ -8615,11 +9362,12 @@ enum MihonRepoParser {
     /// Honest 3-tier iOS compatibility classification so users never install broken Kotlin-only Android APKs expecting native API speed.
     static func compatibilityTier(for source: MihonSourceEntry) -> CompatibilityTier {
         let kind = resolvedEngineKind(for: source)
-        if kind == .mangadex || kind == .cuutruyen || kind == .otruyen || kind == .stremioAddon {
-            return .nativeAPI
-        }
         let lowerURL = source.baseURL.lowercased()
         let lowerName = source.name.lowercased()
+        if kind == .mangadex || kind == .cuutruyen || kind == .otruyen || kind == .stremioAddon
+            || LiveMangaSourceEngine.isComickHost(lowerURL) || lowerName.contains("comick") {
+            return .nativeAPI
+        }
         if knownCompatibleCMSHosts.contains(where: { lowerURL.contains($0) || lowerName.contains($0) }) {
             return .templateCMS
         }
@@ -8774,7 +9522,7 @@ enum SourceBrowseSort: String, CaseIterable, Sendable, Identifiable {
     }
 }
 
-struct SourceGenre: Identifiable, Hashable, Sendable {
+struct SourceGenre: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var name: String
     var slug: String
@@ -8903,26 +9651,109 @@ enum GenreSlugHelper {
     }
 }
 
+/// Lightweight atomic JSON snapshot cache under `Caches/meine-source-snapshots/` powering <10ms instant cold launches,
+/// instant browse-tab SWR painting, and remembered CMS/mirror winners across app restarts.
+enum SourceDiskSnapshotStore {
+    private static func baseDirectory(namespace: String) -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = caches
+            .appendingPathComponent("meine-source-snapshots", isDirectory: true)
+            .appendingPathComponent(namespace, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func fileURL(namespace: String, key: String) -> URL? {
+        guard let dir = baseDirectory(namespace: namespace) else { return nil }
+        return dir.appendingPathComponent("\(StableHash.sha256Hex(of: key)).json")
+    }
+
+    static func read<T: Decodable>(_ type: T.Type, namespace: String, key: String) -> T? {
+        guard let url = fileURL(namespace: namespace, key: key),
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    static func writeSync<T: Encodable>(_ value: T, namespace: String, key: String) {
+        guard let url = fileURL(namespace: namespace, key: key),
+              let data = try? JSONEncoder().encode(value) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func writeAsync<T: Encodable & Sendable>(_ value: T, namespace: String, key: String) {
+        Task.detached(priority: .utility) {
+            Self.writeSync(value, namespace: namespace, key: key)
+        }
+    }
+
+    static func remove(namespace: String, key: String) {
+        guard let url = fileURL(namespace: namespace, key: key) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    static func clearNamespace(_ namespace: String) {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let dir = caches
+            .appendingPathComponent("meine-source-snapshots", isDirectory: true)
+            .appendingPathComponent(namespace, isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    static func clearAll() {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let dir = caches.appendingPathComponent("meine-source-snapshots", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+    }
+}
+
 actor WorkDetailCache {
     static let shared = WorkDetailCache()
+
+    private struct DiskEntry: Codable, Sendable {
+        var work: CatalogWork
+        var expiresAt: Date
+    }
+
     private var entries: [String: (work: CatalogWork, expiresAt: Date)] = [:]
     private var inFlight: [String: Task<CatalogWork?, Never>] = [:]
     private let ttl: TimeInterval = 10 * 60
+    private let diskTTL: TimeInterval = 30 * 60
+    private let diskNamespace = "work-detail"
 
     func get(_ key: String) -> CatalogWork? {
-        guard let hit = entries[key], hit.expiresAt > Date() else {
+        let now = Date()
+        if let hit = entries[key] {
+            if hit.expiresAt > now {
+                return hit.work
+            }
             entries.removeValue(forKey: key)
-            return nil
         }
-        return hit.work
+        if let disk = SourceDiskSnapshotStore.read(DiskEntry.self, namespace: diskNamespace, key: key) {
+            if disk.expiresAt > now {
+                entries[key] = (disk.work, min(disk.expiresAt, now.addingTimeInterval(ttl)))
+                return disk.work
+            }
+            SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: key)
+        }
+        return nil
     }
 
-    func set(_ key: String, work: CatalogWork) {
+    func set(_ key: String, work: CatalogWork, persistSync: Bool = false) {
+        let now = Date()
         if entries.count > 160 {
-            let now = Date()
             entries = entries.filter { $0.value.expiresAt > now }
         }
-        entries[key] = (work, Date().addingTimeInterval(ttl))
+        entries[key] = (work, now.addingTimeInterval(ttl))
+        let diskEntry = DiskEntry(work: work, expiresAt: now.addingTimeInterval(diskTTL))
+        if persistSync {
+            SourceDiskSnapshotStore.writeSync(diskEntry, namespace: diskNamespace, key: key)
+        } else {
+            SourceDiskSnapshotStore.writeAsync(diskEntry, namespace: diskNamespace, key: key)
+        }
     }
 
     func resolveOrJoin(_ key: String, forceRefresh: Bool = false, loader: @Sendable @escaping () async -> CatalogWork?) async -> CatalogWork? {
@@ -8940,6 +9771,7 @@ actor WorkDetailCache {
         entries.removeAll()
         for t in inFlight.values { t.cancel() }
         inFlight.removeAll()
+        SourceDiskSnapshotStore.clearNamespace(diskNamespace)
     }
 }
 
@@ -8987,10 +9819,30 @@ actor MangaChapterPageCache {
 
 actor WPMangaPatternCache {
     static let shared = WPMangaPatternCache()
-    private var entries: [String: (base: String, patternIndex: Int, expiresAt: Date)] = [:]
-    private let ttl: TimeInterval = 24 * 3600
+
+    private struct DiskPatternEntry: Codable, Sendable {
+        var base: String
+        var patternIndex: Int
+        var expiresAt: Date
+    }
+
+    private var entries: [String: DiskPatternEntry] = [:]
+    private var loadedFromDisk = false
+    private let ttl: TimeInterval = 72 * 3600
+    private let diskNamespace = "wp-pattern"
+    private let diskKey = "winners"
+
+    private func ensureLoaded() {
+        guard !loadedFromDisk else { return }
+        loadedFromDisk = true
+        if let disk = SourceDiskSnapshotStore.read([String: DiskPatternEntry].self, namespace: diskNamespace, key: diskKey) {
+            let now = Date()
+            entries = disk.filter { $0.value.expiresAt > now }
+        }
+    }
 
     func winner(forBases bases: [String], mode: String) -> (base: String, patternIndex: Int)? {
+        ensureLoaded()
         let now = Date()
         for base in bases {
             let key = "\(base)|\(mode)"
@@ -9002,97 +9854,244 @@ actor WPMangaPatternCache {
     }
 
     func record(base: String, mode: String, patternIndex: Int) {
-        entries["\(base)|\(mode)"] = (base, patternIndex, Date().addingTimeInterval(ttl))
+        ensureLoaded()
+        let now = Date()
+        entries["\(base)|\(mode)"] = DiskPatternEntry(base: base, patternIndex: patternIndex, expiresAt: now.addingTimeInterval(ttl))
+        if entries.count > 240 {
+            entries = entries.filter { $0.value.expiresAt > now }
+        }
+        SourceDiskSnapshotStore.writeAsync(entries, namespace: diskNamespace, key: diskKey)
     }
 
     func invalidate(base: String, mode: String) {
+        ensureLoaded()
         entries.removeValue(forKey: "\(base)|\(mode)")
+        SourceDiskSnapshotStore.writeAsync(entries, namespace: diskNamespace, key: diskKey)
     }
 }
 
 actor SourceGenreCache {
     static let shared = SourceGenreCache()
+
+    private struct DiskGenres: Codable, Sendable {
+        var genres: [SourceGenre]
+        var expiresAt: Date
+    }
+
     private var entries: [String: (genres: [SourceGenre], expiresAt: Date)] = [:]
-    private let ttl: TimeInterval = 12 * 3600
+    private let ttl: TimeInterval = 24 * 3600
+    private let diskNamespace = "source-genres"
 
     func get(_ sourceID: String) -> [SourceGenre]? {
-        guard let hit = entries[sourceID], hit.expiresAt > Date() else {
+        let now = Date()
+        if let hit = entries[sourceID] {
+            if hit.expiresAt > now {
+                return hit.genres
+            }
             entries.removeValue(forKey: sourceID)
-            return nil
         }
-        return hit.genres
+        if let disk = SourceDiskSnapshotStore.read(DiskGenres.self, namespace: diskNamespace, key: sourceID) {
+            if disk.expiresAt > now, !disk.genres.isEmpty {
+                entries[sourceID] = (disk.genres, disk.expiresAt)
+                return disk.genres
+            }
+            SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: sourceID)
+        }
+        return nil
     }
 
     func set(_ sourceID: String, genres: [SourceGenre]) {
         guard !genres.isEmpty else { return }
-        entries[sourceID] = (genres, Date().addingTimeInterval(ttl))
+        let exp = Date().addingTimeInterval(ttl)
+        entries[sourceID] = (genres, exp)
+        SourceDiskSnapshotStore.writeAsync(DiskGenres(genres: genres, expiresAt: exp), namespace: diskNamespace, key: sourceID)
     }
 
     func clear(sourceID: String) {
         entries.removeValue(forKey: sourceID)
+        SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: sourceID)
     }
 
     func clearAll() {
         entries.removeAll()
+        SourceDiskSnapshotStore.clearNamespace(diskNamespace)
     }
 }
 
-/// 5-minute Stale-While-Revalidate cache for Browse Tabs (`Phổ biến` / `Mới nhất` / `Thể loại`),
-/// giving <5ms instant tab switching with zero blank flash!
+/// Persistent Stale-While-Revalidate cache for Browse Tabs (`Phổ biến` / `Mới nhất` / `Thể loại`) plus predictive Page `N+1` prefetch,
+/// giving <5ms instant cold-launch & tab switching with zero blank flash!
 actor BrowsePageCache {
     static let shared = BrowsePageCache()
 
-    struct CachedPage: Sendable {
+    struct CachedPage: Codable, Sendable {
         var items: [CatalogItem]
         var works: [CatalogWork]
         var hasNextPage: Bool
         var fetchedAt: Date
     }
 
+    private struct PrefetchedSlice: Sendable {
+        var result: CatalogPageResult
+        var fetchedAt: Date
+    }
+
     private var entries: [String: CachedPage] = [:]
+    private var prefetchedPages: [String: PrefetchedSlice] = [:]
+    private var keyIndexBySource: [String: Set<String>] = [:]
     private let softTTL: TimeInterval = 5 * 60
     private let hardTTL: TimeInterval = 30 * 60
+    private let diskHardTTL: TimeInterval = 24 * 3600
+    private let prefetchTTL: TimeInterval = 3 * 60
+    private let diskNamespace = "browse-page"
 
     static func cacheKey(sourceID: String, upstreamID: String? = nil, sort: SourceBrowseSort, genreSlug: String?) -> String {
         "\(sourceID)|\(upstreamID ?? "")|\(sort.rawValue)|\(genreSlug ?? "")"
     }
 
-    func get(sourceID: String, upstreamID: String? = nil, sort: SourceBrowseSort, genreSlug: String?) -> (page: CachedPage, isStale: Bool)? {
-        let key = Self.cacheKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug)
-        guard let hit = entries[key] else { return nil }
-        let age = Date().timeIntervalSince(hit.fetchedAt)
-        if age > hardTTL {
-            entries.removeValue(forKey: key)
-            return nil
-        }
-        return (hit, age > softTTL)
+    static func prefetchKey(sourceID: String, upstreamID: String? = nil, sort: SourceBrowseSort, genreSlug: String?, page: Int) -> String {
+        "\(cacheKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug))|p\(page)"
     }
 
-    func set(sourceID: String, upstreamID: String? = nil, sort: SourceBrowseSort, genreSlug: String?, items: [CatalogItem], works: [CatalogWork], hasNextPage: Bool) {
+    func get(sourceID: String, upstreamID: String? = nil, sort: SourceBrowseSort, genreSlug: String?) -> (page: CachedPage, isStale: Bool)? {
+        let key = Self.cacheKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug)
+        let now = Date()
+        if let hit = entries[key] {
+            let age = now.timeIntervalSince(hit.fetchedAt)
+            if age <= hardTTL {
+                return (hit, age > softTTL)
+            }
+            entries.removeValue(forKey: key)
+        }
+        if let disk = SourceDiskSnapshotStore.read(CachedPage.self, namespace: diskNamespace, key: key),
+           !disk.items.isEmpty {
+            let age = now.timeIntervalSince(disk.fetchedAt)
+            if age <= diskHardTTL {
+                entries[key] = disk
+                keyIndexBySource[sourceID, default: []].insert(key)
+                return (disk, age > softTTL)
+            }
+            SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: key)
+        }
+        return nil
+    }
+
+    func set(
+        sourceID: String,
+        upstreamID: String? = nil,
+        sort: SourceBrowseSort,
+        genreSlug: String?,
+        items: [CatalogItem],
+        works: [CatalogWork],
+        hasNextPage: Bool,
+        persistSync: Bool = false
+    ) {
         guard !items.isEmpty else { return }
         if entries.count > 80 {
             let cutoff = Date().addingTimeInterval(-hardTTL)
             entries = entries.filter { $0.value.fetchedAt > cutoff }
         }
         let key = Self.cacheKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug)
-        entries[key] = CachedPage(items: items, works: works, hasNextPage: hasNextPage, fetchedAt: Date())
+        let page = CachedPage(items: items, works: works, hasNextPage: hasNextPage, fetchedAt: Date())
+        entries[key] = page
+        keyIndexBySource[sourceID, default: []].insert(key)
+        if persistSync {
+            SourceDiskSnapshotStore.writeSync(page, namespace: diskNamespace, key: key)
+        } else {
+            SourceDiskSnapshotStore.writeAsync(page, namespace: diskNamespace, key: key)
+        }
+    }
+
+    func storePrefetchedPage(
+        sourceID: String,
+        upstreamID: String? = nil,
+        sort: SourceBrowseSort,
+        genreSlug: String?,
+        page: Int,
+        result: CatalogPageResult
+    ) {
+        guard !result.items.isEmpty else { return }
+        let now = Date()
+        if prefetchedPages.count > 24 {
+            prefetchedPages = prefetchedPages.filter { now.timeIntervalSince($0.value.fetchedAt) <= prefetchTTL }
+        }
+        let pKey = Self.prefetchKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug, page: page)
+        prefetchedPages[pKey] = PrefetchedSlice(result: result, fetchedAt: now)
+    }
+
+    func takePrefetchedPage(
+        sourceID: String,
+        upstreamID: String? = nil,
+        sort: SourceBrowseSort,
+        genreSlug: String?,
+        page: Int
+    ) -> CatalogPageResult? {
+        let pKey = Self.prefetchKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug, page: page)
+        guard let slice = prefetchedPages.removeValue(forKey: pKey) else { return nil }
+        guard Date().timeIntervalSince(slice.fetchedAt) <= prefetchTTL else { return nil }
+        return slice.result
+    }
+
+    func hasPrefetchedPage(
+        sourceID: String,
+        upstreamID: String? = nil,
+        sort: SourceBrowseSort,
+        genreSlug: String?,
+        page: Int
+    ) -> Bool {
+        let pKey = Self.prefetchKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug, page: page)
+        guard let slice = prefetchedPages[pKey] else { return false }
+        return Date().timeIntervalSince(slice.fetchedAt) <= prefetchTTL
+    }
+
+    /// Evicts in-memory entries only (useful for deterministic disk-snapshot verification tests).
+    func clearMemoryOnly() {
+        entries.removeAll()
+        prefetchedPages.removeAll()
     }
 
     func clear(sourceID: String) {
         let prefix = "\(sourceID)|"
         entries = entries.filter { !$0.key.hasPrefix(prefix) }
+        prefetchedPages = prefetchedPages.filter { !$0.key.hasPrefix(prefix) }
+        if let keys = keyIndexBySource.removeValue(forKey: sourceID) {
+            for k in keys {
+                SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: k)
+            }
+        }
     }
 
     func clearAll() {
         entries.removeAll()
+        prefetchedPages.removeAll()
+        keyIndexBySource.removeAll()
+        SourceDiskSnapshotStore.clearNamespace(diskNamespace)
     }
 }
 
 actor CuuTruyenMirrorCache {
     static let shared = CuuTruyenMirrorCache()
-    private var cachedWinner: (base: String, expiresAt: Date)?
+
+    private struct DiskWinner: Codable, Sendable {
+        var base: String
+        var expiresAt: Date
+    }
+
+    private var cachedWinner: DiskWinner?
+    private var loadedFromDisk = false
+    private let diskNamespace = "cuutruyen-mirror"
+    private let diskKey = "winner"
+
+    private func ensureLoaded() {
+        guard !loadedFromDisk else { return }
+        loadedFromDisk = true
+        if let disk = SourceDiskSnapshotStore.read(DiskWinner.self, namespace: diskNamespace, key: diskKey),
+           disk.expiresAt > Date() {
+            cachedWinner = disk
+        }
+    }
 
     func winner(for candidates: [String]) -> String? {
+        ensureLoaded()
         guard let hit = cachedWinner, hit.expiresAt > Date(), candidates.contains(hit.base) else {
             return nil
         }
@@ -9100,11 +10099,18 @@ actor CuuTruyenMirrorCache {
     }
 
     func recordWinner(_ base: String) {
-        cachedWinner = (base, Date().addingTimeInterval(30 * 60))
+        let winner = DiskWinner(base: base, expiresAt: Date().addingTimeInterval(24 * 3600))
+        cachedWinner = winner
+        loadedFromDisk = true
+        SourceDiskSnapshotStore.writeAsync(winner, namespace: diskNamespace, key: diskKey)
     }
 
     func invalidate(_ base: String) {
-        if cachedWinner?.base == base { cachedWinner = nil }
+        ensureLoaded()
+        if cachedWinner?.base == base {
+            cachedWinner = nil
+            SourceDiskSnapshotStore.remove(namespace: diskNamespace, key: diskKey)
+        }
     }
 }
 
@@ -9309,9 +10315,21 @@ enum LiveMangaSourceEngine {
             let mangaID = parts.last ?? ""
             return await fetchCuuTruyenDetail(work: work, baseAPI: base, mangaID: mangaID)
         }
+        if detailSchemeURL.hasPrefix("comick://manga|") {
+            let rest = String(detailSchemeURL.dropFirst("comick://manga|".count))
+            let parts = rest.split(separator: "|", maxSplits: 2).map(String.init)
+            let slug = parts.count > 0 ? parts[0] : ""
+            let hid = parts.count > 1 ? parts[1] : slug
+            let lang = parts.count > 2 ? parts[2] : "en"
+            return await fetchComickDetail(work: work, slug: slug, hid: hid, lang: lang)
+        }
         if detailSchemeURL.hasPrefix("wpmanga://manga|") {
             let pageURL = String(detailSchemeURL.dropFirst("wpmanga://manga|".count))
-            return await fetchWPMangaDetail(work: work, pageURLString: pageURL)
+            return await fetchWPMangaDetail(work: work, pageURLString: pageURL, isAnime: false)
+        }
+        if detailSchemeURL.hasPrefix("wpmanga://anime|") {
+            let pageURL = String(detailSchemeURL.dropFirst("wpmanga://anime|".count))
+            return await fetchWPMangaDetail(work: work, pageURLString: pageURL, isAnime: true)
         }
         return nil
     }
@@ -9899,81 +10917,402 @@ enum LiveMangaSourceEngine {
         return updated
     }
 
-    // MARK: Universal WP-Manga / Themesia / NetTruyen / WeebCentral / MangaPill HTML Engine (Concurrent Racing + Pattern Cache)
+    // MARK: Native Comick REST API (`api.comick.fun` / `api.comick.io`)
 
-    private static func parseWPMangaHTML(
+    static func isComickHost(_ rawBase: String) -> Bool {
+        let lower = rawBase.lowercased()
+        return lower.contains("comick.io") || lower.contains("comick.fun") || lower.contains("comick.cc")
+    }
+
+    static func parseComickSearchResponse(
+        _ json: JSONValue,
+        upstreamID: String,
+        sourceName: String,
+        lang: String
+    ) -> [CatalogItem] {
+        guard let arr = json.array else { return [] }
+        var out: [CatalogItem] = []
+        out.reserveCapacity(arr.count)
+        for row in arr {
+            guard let title = row["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { continue }
+            let slug = row["slug"]?.string ?? ""
+            let hid = row["hid"]?.string ?? slug
+            guard !hid.isEmpty else { continue }
+            let coverKey = row["md_covers"]?.array?.first?["b2key"]?.string
+            let coverURL = coverKey.map { "https://meo.comick.pictures/\($0)" }
+            let desc = row["desc"]?.string
+            out.append(CatalogItem(
+                id: "\(upstreamID)-cmk-\(hid)",
+                title: title,
+                subtitle: sourceName,
+                kind: .manga,
+                symbol: MediaKind.manga.symbol,
+                coverURL: coverURL,
+                synopsis: desc,
+                badge: "COMICK",
+                tags: ["Manga", "Comick"],
+                seriesID: "cmk-\(hid)",
+                seriesTitle: title,
+                detailURL: "comick://manga|\(slug)|\(hid)|\(lang)"
+            ))
+        }
+        return out
+    }
+
+    private static func fetchComickList(
+        upstreamID: String,
+        config: JSONValue,
+        query: String?,
+        sort: SourceBrowseSort,
+        page: Int,
+        genre: SourceGenre?
+    ) async -> CatalogPageResult {
+        let safePage = max(1, page)
+        let lang = config["lang"]?.string ?? "en"
+        let sourceName = config["sourceName"]?.string ?? "Comick"
+        var qParts = ["page=\(safePage)", "limit=30", "tachiyomi=true"]
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            qParts.append("q=\(enc)")
+        } else {
+            qParts.append(sort == .popular ? "sort=user_follow_count" : "sort=uploaded")
+        }
+        if let genre, !genre.slug.isEmpty,
+           let encG = genre.slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            qParts.append("genres=\(encG)")
+        }
+        let qStr = qParts.joined(separator: "&")
+        for apiBase in ["https://api.comick.fun", "https://api.comick.io"] {
+            guard let url = URL(string: "\(apiBase)/v1.0/search?\(qStr)") else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 10
+            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = JSONValue.decodeFast(from: data) else { continue }
+            let items = parseComickSearchResponse(json, upstreamID: upstreamID, sourceName: sourceName, lang: lang)
+            if !items.isEmpty {
+                return CatalogPageResult(items: items, hasNextPage: items.count >= 20, nextPage: safePage + 1, error: nil)
+            }
+        }
+        return CatalogPageResult(items: [], hasNextPage: false, nextPage: safePage, error: "Không kết nối được Comick API.")
+    }
+
+    static func fetchComickDetail(work: CatalogWork, slug: String, hid: String, lang: String) async -> CatalogWork? {
+        var resolvedHID = hid
+        var updated = work
+        for apiBase in ["https://api.comick.fun", "https://api.comick.io"] {
+            if !slug.isEmpty, let metaURL = URL(string: "\(apiBase)/comic/\(slug)?tachiyomi=true") {
+                var mReq = URLRequest(url: metaURL)
+                mReq.timeoutInterval = 10
+                mReq.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+                if let (mData, mResp) = try? await MeineNetwork.apiSession.data(for: mReq),
+                   (200..<300).contains((mResp as? HTTPURLResponse)?.statusCode ?? 0),
+                   let mJSON = JSONValue.decodeFast(from: mData),
+                   let comic = mJSON["comic"] {
+                    if let h = comic["hid"]?.string, !h.isEmpty { resolvedHID = h }
+                    if let d = comic["desc"]?.string, !d.isEmpty { updated.synopsis = d }
+                    if let coverKey = comic["md_covers"]?.array?.first?["b2key"]?.string {
+                        updated.coverURL = "https://meo.comick.pictures/\(coverKey)"
+                    }
+                    if let genresArr = comic["md_comic_md_genres"]?.array {
+                        let gNames = genresArr.compactMap { $0["md_genres"]?["name"]?.string }.filter { !$0.isEmpty }
+                        if !gNames.isEmpty { updated.genres = gNames }
+                    }
+                }
+            }
+            guard !resolvedHID.isEmpty else { continue }
+            let langParam = (lang == "all" || lang.isEmpty) ? "" : "&lang=\(lang)"
+            var rows: [JSONValue] = []
+            for p in 1...4 {
+                guard let chURL = URL(string: "\(apiBase)/comic/\(resolvedHID)/chapters?limit=100&page=\(p)\(langParam)&chap-order=1") else { break }
+                var req = URLRequest(url: chURL)
+                req.timeoutInterval = 10
+                req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                      let json = JSONValue.decodeFast(from: data),
+                      let list = json["chapters"]?.array, !list.isEmpty else { break }
+                rows.append(contentsOf: list)
+                if list.count < 100 { break }
+            }
+            if !rows.isEmpty {
+                var seenChap = Set<String>()
+                var chapters: [(order: Double, item: CatalogItem)] = []
+                for (idx, row) in rows.enumerated() {
+                    guard let chHID = row["hid"]?.string, !chHID.isEmpty else { continue }
+                    let chapStr = row["chap"]?.string ?? "\(idx + 1)"
+                    let dedupKey = "\(chapStr)|\(row["lang"]?.string ?? "")"
+                    guard seenChap.insert(dedupKey).inserted else { continue }
+                    let chTitle = row["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let display = chTitle.isEmpty ? "Chapter \(chapStr)" : "Ch.\(chapStr) — \(chTitle)"
+                    let orderVal = Double(chapStr) ?? Double(idx + 1)
+                    chapters.append((
+                        order: orderVal,
+                        item: CatalogItem(
+                            id: "cmk-ch-\(chHID)",
+                            title: display,
+                            subtitle: row["group_name"]?.array?.first?.string ?? "Comick",
+                            kind: .manga,
+                            symbol: MediaKind.manga.symbol,
+                            coverURL: updated.coverURL,
+                            badge: "Ch.\(chapStr)",
+                            tags: ["Manga", "Comick"],
+                            seriesID: updated.id,
+                            seriesTitle: updated.title,
+                            episode: Int(orderVal.rounded()),
+                            detailURL: "comick://chapter|\(chHID)"
+                        )
+                    ))
+                }
+                chapters.sort { $0.order < $1.order }
+                updated.episodes = chapters.map(\.item)
+                return updated
+            }
+        }
+        return nil
+    }
+
+    static func resolveComickChapterPages(chapterHID: String) async -> [String] {
+        for apiBase in ["https://api.comick.fun", "https://api.comick.io"] {
+            guard let url = URL(string: "\(apiBase)/chapter/\(chapterHID)?tachiyomi=true") else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12
+            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let json = JSONValue.decodeFast(from: data),
+                  let imgs = json["chapter"]?["md_images"]?.array else { continue }
+            let pages = imgs.compactMap { row -> String? in
+                guard let key = row["b2key"]?.string, !key.isEmpty else { return nil }
+                return "https://meo.comick.pictures/\(key)"
+            }
+            if !pages.isEmpty { return pages }
+        }
+        return []
+    }
+
+    // MARK: DOM-Powered Auto-Fingerprinting CMS Engine (Madara · Themesia · WPComics/NetTruyen · MangaBox · Iken · WeebCentral · Anikku Anime)
+
+    enum MangaCMSFamily: String, Codable, Sendable {
+        case madara
+        case themesia
+        case wpComics
+        case mangaBox
+        case blogger
+        case iken
+        case weebCentral
+        case generic
+    }
+
+    static func fingerprintCMS(html: String, url: URL) -> MangaCMSFamily {
+        let lowerURL = url.absoluteString.lowercased()
+        let sample = String(html.prefix(120_000)).lowercased()
+        if lowerURL.contains("weebcentral") { return .weebCentral }
+        if sample.contains("wp-manga") || sample.contains("page-item-detail") || sample.contains("c-tabs-item__content") {
+            return .madara
+        }
+        if sample.contains("ts_reader") || sample.contains("listupd") && sample.contains("bsx") {
+            return .themesia
+        }
+        if sample.contains("modulecontent") || sample.contains("figcaption") && sample.contains("jtip")
+            || lowerURL.contains("nettruyen") || lowerURL.contains("nhattruyen") || lowerURL.contains("truyenqq")
+            || lowerURL.contains("baotangtruyen") {
+            return .wpComics
+        }
+        if sample.contains("content-genres-item") || sample.contains("list-truyen-item-wrap")
+            || lowerURL.contains("mangakakalot") || lowerURL.contains("manganato") || lowerURL.contains("mangabat") {
+            return .mangaBox
+        }
+        if sample.contains("zeistmanga") || sample.contains("blogger.com/feeds") {
+            return .blogger
+        }
+        if lowerURL.contains("asuracomic") || lowerURL.contains("flamecomics") || sample.contains("heancms") {
+            return .iken
+        }
+        return .generic
+    }
+
+    /// Strict lazy-load image extractor (`data-original` > `data-src` > `data-lazy-src` > `data-cdn` > `data-sv1` > `srcset` > `src`)
+    /// that rejects inline SVG/GIF placeholders, spinners, icons, and site logos.
+    static func extractBestImageURL(from imgNode: HTMLNode, relativeTo baseURL: URL) -> String? {
+        let orderedAttrs = ["data-original", "data-src", "data-lazy-src", "data-cdn", "data-sv1", "data-cfsrc", "data-url", "src"]
+        var candidates: [String] = []
+        for attrName in orderedAttrs {
+            let v = imgNode.attr(attrName).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !v.isEmpty { candidates.append(v) }
+        }
+        let srcset = imgNode.attr("srcset").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !srcset.isEmpty {
+            if let firstPart = srcset.split(separator: ",").first {
+                let firstURL = firstPart.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").first.map(String.init) ?? ""
+                if !firstURL.isEmpty { candidates.append(firstURL) }
+            }
+        }
+        for raw in candidates {
+            let decoded = MediaFolderGrouper.decodeHTMLEntities(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = decoded.lowercased()
+            if lower.isEmpty || lower.hasPrefix("data:image/svg") || lower.hasPrefix("data:image/gif")
+                || lower.contains("blank.gif") || lower.contains("loading.gif") || lower.contains("loader.gif")
+                || lower.contains("placeholder") || lower.contains("pixel.png") || lower.contains("transparent.png")
+                || lower.contains("/logo") || lower.contains("favicon") {
+                continue
+            }
+            if let abs = URL(string: decoded, relativeTo: baseURL)?.absoluteURL {
+                return abs.absoluteString
+            }
+        }
+        return nil
+    }
+
+    /// Extracts decimal chapter numbers (`Ch. 10.5` -> `10.5`) so half-chapters sort cleanly between integer chapters!
+    static func parseDecimalChapterNumber(from text: String, urlString: String = "") -> Double? {
+        let targets = [text, urlString]
+        let patterns = [
+            #"(?i)(?:chapter|chap|chương|chuong|ep|tập|tap|ch)[\s._:\-]*([0-9]+(?:\.[0-9]+)?)"#,
+            #"(?i)\b([0-9]+(?:\.[0-9]+)?)\b"#
+        ]
+        for target in targets where !target.isEmpty {
+            let ns = target as NSString
+            let range = NSRange(location: 0, length: ns.length)
+            for pat in patterns {
+                if let rx = try? NSRegularExpression(pattern: pat),
+                   let m = rx.firstMatch(in: target, range: range),
+                   m.numberOfRanges >= 2 {
+                    let numStr = ns.substring(with: m.range(at: 1))
+                    if let val = Double(numStr), val < 50_000 {
+                        return val
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func parseWPMangaHTML(
         _ html: String,
         targetURL: URL,
         rawBase: String,
         upstreamID: String,
-        sourceName: String
+        sourceName: String,
+        isAnime: Bool = false
     ) -> [CatalogItem] {
-        guard let fastAnchorRegex else { return [] }
-        let ns = html as NSString
+        let cms = fingerprintCMS(html: html, url: targetURL)
+        let doc = HTMLParser.parse(html)
+        let baseLower = rawBase.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let itemKind: MediaKind = isAnime ? .cinema : .manga
+        let detailPrefix = isAnime ? "wpmanga://anime|" : "wpmanga://manga|"
+        let badgeLabel = isAnime ? "ANIME" : cms.rawValue.uppercased()
+
         var items: [CatalogItem] = []
         var seenURLs = Set<String>()
 
-        for m in fastAnchorRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 3 {
-            let attrs = ns.substring(with: m.range(at: 1))
-            let inner = ns.substring(with: m.range(at: 2))
-            guard inner.contains("<img") || inner.contains("<IMG") else { continue }
+        func isInvalidWorkLink(_ linkStr: String) -> Bool {
+            let lower = linkStr.lowercased()
+            let trimmed = lower.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if trimmed == baseLower || lower.hasPrefix("javascript:") || lower.hasPrefix("#") { return true }
+            let blockedTokens = [
+                "/login", "/register", "/sign-in", "/signup", "/tag/", "/the-loai/", "/genre/",
+                "/manga-genre/", "/author/", "/artist/", "/contact", "/privacy", "/dmca",
+                "/chapter-", "/chap-", "/chuong-", "/read-", "/account", "/bookmark", "/history"
+            ]
+            return blockedTokens.contains { lower.contains($0) }
+        }
 
-            let attrsNS = attrs as NSString
-            guard let hrefAttrRegex,
-                  let hm = hrefAttrRegex.firstMatch(in: attrs, range: NSRange(location: 0, length: attrsNS.length)),
-                  hm.numberOfRanges >= 2 else { continue }
-            let rawHref = MediaFolderGrouper.decodeHTMLEntities(attrsNS.substring(with: hm.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
-
-            let innerNS = inner as NSString
-            guard let imgSrcAttrRegex,
-                  let im = imgSrcAttrRegex.firstMatch(in: inner, range: NSRange(location: 0, length: innerNS.length)),
-                  im.numberOfRanges >= 2 else { continue }
-            let rawImg = MediaFolderGrouper.decodeHTMLEntities(innerNS.substring(with: im.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
-
-            guard let absLink = URL(string: rawHref, relativeTo: targetURL)?.absoluteURL else { continue }
+        func appendWork(href: String, rawTitle: String, cover: String?) {
+            guard !href.isEmpty,
+                  let absLink = URL(string: href, relativeTo: targetURL)?.absoluteURL else { return }
             let linkStr = absLink.absoluteString
-            let linkLower = linkStr.lowercased()
-            if linkLower.contains("/login") || linkLower.contains("/register") || linkLower.contains("javascript:")
-                || linkLower.contains("/tag/") || linkLower.contains("/the-loai/") || linkLower == rawBase.lowercased() + "/" {
-                continue
-            }
-            guard seenURLs.insert(linkStr).inserted else { continue }
-
-            let absImg = URL(string: rawImg, relativeTo: targetURL)?.absoluteString ?? rawImg
-            let imgLower = absImg.lowercased()
-            if imgLower.contains("logo") || imgLower.contains("icon") || imgLower.hasPrefix("data:image/svg") {
-                continue
-            }
-
-            let fullAnchor = attrs + " " + inner
-            let fullNS = fullAnchor as NSString
-            var title = ""
-            if let titleAttrRegex,
-               let tm = titleAttrRegex.firstMatch(in: fullAnchor, range: NSRange(location: 0, length: fullNS.length)),
-               tm.numberOfRanges >= 2 {
-                title = MediaFolderGrouper.decodeHTMLEntities(fullNS.substring(with: tm.range(at: 1)))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if title.isEmpty {
-                title = stripHTML(inner)
-            }
-            if title.count < 2 { continue }
-
+            guard !isInvalidWorkLink(linkStr), seenURLs.insert(linkStr).inserted else { return }
+            let cleanTitle = MediaFolderGrouper.decodeHTMLEntities(rawTitle)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleanTitle.count >= 2 else { return }
             let itemHash = String(StableHash.sha256Hex(of: linkStr).prefix(12))
             items.append(CatalogItem(
                 id: "\(upstreamID)-wp-\(itemHash)",
-                title: String(title.prefix(120)),
+                title: String(cleanTitle.prefix(120)),
                 subtitle: sourceName,
-                kind: .manga,
-                symbol: MediaKind.manga.symbol,
-                coverURL: absImg,
-                badge: "WEB",
-                tags: ["Manga", sourceName],
+                kind: itemKind,
+                symbol: itemKind.symbol,
+                coverURL: cover,
+                badge: badgeLabel,
+                tags: [isAnime ? "Anime" : "Manga", sourceName],
                 seriesID: "wp-\(itemHash)",
-                seriesTitle: String(title.prefix(120)),
-                detailURL: "wpmanga://manga|\(linkStr)"
+                seriesTitle: String(cleanTitle.prefix(120)),
+                detailURL: "\(detailPrefix)\(linkStr)"
             ))
-            if items.count >= 40 { break }
+        }
+
+        // Phase 1: Structural CMS-specific card extraction via HTMLParser (fixes NetTruyen <figcaption>, Madara .post-title, Themesia .bsx, MangaBox!)
+        let cardSelectors: [String]
+        let titleSelectors: [String]
+        switch cms {
+        case .wpComics:
+            cardSelectors = ["div.items div.item", ".list_grid .book_item", "figure", ".item-update"]
+            titleSelectors = ["figcaption h3 a", "h3 a", ".book_name a", ".jtip", "a[title]"]
+        case .madara:
+            cardSelectors = [".page-item-detail", ".c-tabs-item__content", ".manga-item", ".item-summary"]
+            titleSelectors = [".post-title h3 a", ".post-title h4 a", ".post-title a", "h3 a", "a[title]"]
+        case .themesia:
+            cardSelectors = [".listupd .bsx", ".utao .uta", ".bs", ".bsx"]
+            titleSelectors = [".tt", ".bigor .tt", ".luf a.series", "h4", "a[title]"]
+        case .mangaBox:
+            cardSelectors = [".content-genres-item", ".list-truyen-item-wrap", ".story_item", ".search-story-item"]
+            titleSelectors = ["h3 a", ".genres-item-name", ".story_name a", "a[title]"]
+        case .iken, .weebCentral:
+            cardSelectors = ["article", ".grid a", "a[href*='/series/']", "a[href*='/manga/']", "a[href*='/comic/']"]
+            titleSelectors = ["h2", "h3", "span.font-bold", "span.block", "a[title]"]
+        case .blogger, .generic:
+            cardSelectors = [".page-item-detail", ".bsx", "div.items div.item", "article", ".film-poster", ".flw-item", ".movie-item"]
+            titleSelectors = [".post-title a", ".tt", "figcaption h3 a", ".film-name a", "h3 a", "h2 a", "a[title]"]
+        }
+
+        for cardSel in cardSelectors {
+            let cards = doc.select(cardSel)
+            guard !cards.isEmpty else { continue }
+            for card in cards {
+                let anchor: HTMLNode? = (card.tagName == "a")
+                    ? card
+                    : (card.selectFirst("h3 a") ?? card.selectFirst(".post-title a") ?? card.selectFirst(".film-name a") ?? card.selectFirst("a[href]"))
+                guard let a = anchor else { continue }
+                let href = a.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
+                let img = card.selectFirst("img")
+                let cover = img.flatMap { extractBestImageURL(from: $0, relativeTo: targetURL) }
+
+                var title = ""
+                for tSel in titleSelectors {
+                    if let tNode = card.selectFirst(tSel) {
+                        let candidate = tNode.text().isEmpty ? tNode.attr("title") : tNode.text()
+                        if candidate.count >= 2 {
+                            title = candidate
+                            break
+                        }
+                    }
+                }
+                if title.isEmpty { title = a.attr("title") }
+                if title.isEmpty, let img { title = img.attr("alt") }
+                if title.isEmpty { title = a.text() }
+                appendWork(href: href, rawTitle: title, cover: cover)
+                if items.count >= 48 { break }
+            }
+            if items.count >= 4 { break }
+        }
+
+        // Phase 2: Resilient anchor+img DOM fallback if site uses custom class names
+        if items.count < 4 {
+            for a in doc.select("a[href]") {
+                guard let img = a.selectFirst("img"),
+                      let cover = extractBestImageURL(from: img, relativeTo: targetURL) else { continue }
+                let href = a.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
+                var title = a.attr("title")
+                if title.isEmpty { title = img.attr("alt") }
+                if title.isEmpty { title = a.text() }
+                appendWork(href: href, rawTitle: title, cover: cover)
+                if items.count >= 48 { break }
+            }
         }
         return items
     }
@@ -9997,8 +11336,15 @@ enum LiveMangaSourceEngine {
         guard let firstBase = bases.first, let firstOrigin = URL(string: firstBase) else {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Thiếu baseURL nguồn truyện.")
         }
+
+        // Fast native API route for Comick (`comick.io` / `comick.fun`)
+        if bases.contains(where: { isComickHost($0) }) {
+            return await fetchComickList(upstreamID: upstreamID, config: config, query: query, sort: sort, page: page, genre: genre)
+        }
+
         let safePage = max(1, page)
-        let sourceName = config["sourceName"]?.string ?? firstOrigin.host ?? "Manga Web"
+        let isAnime = config["isAnime"]?.bool == true || config["defaultKind"]?.string == "cinema"
+        let sourceName = config["sourceName"]?.string ?? firstOrigin.host ?? (isAnime ? "Anime Web" : "Manga Web")
         let modeKey = (query?.isEmpty == false) ? "search" : (genre != nil ? "genre" : sort.rawValue)
 
         func candidateURLs(for rawBase: String, originURL: URL) -> [URL] {
@@ -10008,6 +11354,8 @@ enum LiveMangaSourceEngine {
                 var urls: [URL?] = [
                     URL(string: "\(rawBase)/?s=\(enc)&post_type=wp-manga&paged=\(safePage)"),
                     URL(string: "\(rawBase)/tim-truyen?keyword=\(enc)&page=\(safePage)"),
+                    URL(string: "\(rawBase)/tim-kiem.html?q=\(enc)"),
+                    URL(string: "\(rawBase)/search?keyword=\(enc)&page=\(safePage)"),
                     URL(string: "\(rawBase)/search?q=\(enc)"),
                     URL(string: "\(rawBase)/?s=\(enc)")
                 ]
@@ -10021,30 +11369,58 @@ enum LiveMangaSourceEngine {
                     URL(string: "\(rawBase)/manga-genre/\(slug)/page/\(safePage)/"),
                     URL(string: "\(rawBase)/the-loai/\(slug)?page=\(safePage)"),
                     URL(string: "\(rawBase)/genre/\(slug)/page/\(safePage)/"),
-                    URL(string: "\(rawBase)/genres/\(slug)?page=\(safePage)")
+                    URL(string: "\(rawBase)/genres/\(slug)?page=\(safePage)"),
+                    URL(string: "\(rawBase)/the-loai/\(slug)/trang-\(safePage).html")
                 ].compactMap { $0 }
+            } else if isAnime {
+                if safePage == 1 {
+                    return [
+                        URL(string: "\(rawBase)/home"),
+                        URL(string: "\(rawBase)/recently-updated"),
+                        URL(string: "\(rawBase)/popular"),
+                        URL(string: "\(rawBase)/anime"),
+                        originURL
+                    ].compactMap { $0 }
+                } else {
+                    return [
+                        URL(string: "\(rawBase)/recently-updated?page=\(safePage)"),
+                        URL(string: "\(rawBase)/popular?page=\(safePage)"),
+                        URL(string: "\(rawBase)/anime?page=\(safePage)"),
+                        URL(string: "\(rawBase)/page/\(safePage)/")
+                    ].compactMap { $0 }
+                }
             } else {
                 let order = sort == .popular ? "views" : "latest"
                 if safePage == 1 {
                     var urls: [URL?] = [
                         URL(string: "\(rawBase)/manga/?m_orderby=\(order)"),
                         URL(string: "\(rawBase)/manga/?order=\(sort == .popular ? "popular" : "update")"),
+                        URL(string: "\(rawBase)/tim-truyen?status=-1&sort=\(sort == .popular ? "10" : "0")&page=1"),
+                        URL(string: "\(rawBase)/genre-all/1\(sort == .popular ? "?type=topview" : "")"),
                         originURL,
                         URL(string: "\(rawBase)/truyen-tranh/")
                     ]
-                    if lowerBase.contains("mangapill") {
+                    if lowerBase.contains("truyenqq") {
+                        urls.insert(URL(string: "\(rawBase)/\(sort == .popular ? "top-thang" : "truyen-moi-cap-nhat").html"), at: 0)
+                    } else if lowerBase.contains("mangapill") {
                         urls.insert(URL(string: "\(rawBase)/chapters"), at: 0)
                     } else if lowerBase.contains("weebcentral") {
                         urls.insert(URL(string: "\(rawBase)/hot-updates"), at: 0)
                     }
                     return urls.compactMap { $0 }
                 } else {
-                    return [
+                    var urls: [URL?] = [
                         URL(string: "\(rawBase)/manga/page/\(safePage)/?m_orderby=\(order)"),
                         URL(string: "\(rawBase)/manga/?page=\(safePage)&order=\(sort == .popular ? "popular" : "update")"),
+                        URL(string: "\(rawBase)/tim-truyen?status=-1&sort=\(sort == .popular ? "10" : "0")&page=\(safePage)"),
+                        URL(string: "\(rawBase)/genre-all/\(safePage)\(sort == .popular ? "?type=topview" : "")"),
                         URL(string: "\(rawBase)/page/\(safePage)/"),
                         URL(string: "\(rawBase)/truyen-tranh?page=\(safePage)")
-                    ].compactMap { $0 }
+                    ]
+                    if lowerBase.contains("truyenqq") {
+                        urls.insert(URL(string: "\(rawBase)/\(sort == .popular ? "top-thang" : "truyen-moi-cap-nhat")/trang-\(safePage).html"), at: 0)
+                    }
+                    return urls.compactMap { $0 }
                 }
             }
         }
@@ -10061,7 +11437,7 @@ enum LiveMangaSourceEngine {
                   let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
                 return []
             }
-            return parseWPMangaHTML(html, targetURL: targetURL, rawBase: rawBase, upstreamID: upstreamID, sourceName: sourceName)
+            return parseWPMangaHTML(html, targetURL: targetURL, rawBase: rawBase, upstreamID: upstreamID, sourceName: sourceName, isAnime: isAnime)
         }
 
         // 1) Fast path: try previously cached winning (base, patternIndex) in 1 single RTT!
@@ -10080,8 +11456,8 @@ enum LiveMangaSourceEngine {
             }
         }
 
-        // 2) Concurrent race across candidate URLs per base (5.5s worst-case instead of 40–80s serial!)
-        for rawBase in bases {
+        // 2) Concurrent race across top bases + candidate URLs (5.5s worst-case!)
+        for rawBase in bases.prefix(3) {
             guard let originURL = URL(string: rawBase) else { continue }
             if let host = originURL.host {
                 CloudHTTPAuthRegistry.shared.register(host: host, headers: ["Referer": "\(rawBase)/", "User-Agent": browserUA])
@@ -10115,46 +11491,78 @@ enum LiveMangaSourceEngine {
         )
     }
 
-    private static func parseWPMangaChapters(from html: String, baseURL: URL, work: CatalogWork) -> [CatalogItem] {
-        guard let linkRegex = chapterLinkRegex else { return [] }
-        let ns = html as NSString
-        var chapters: [CatalogItem] = []
+    static func parseWPMangaChapters(from html: String, baseURL: URL, work: CatalogWork, isAnime: Bool = false) -> [CatalogItem] {
+        let doc = HTMLParser.parse(html)
+        let scopedSelectors = isAnime
+            ? ["#list-episode a[href]", ".list-episode a[href]", ".eplister a[href]", ".ss-list a[href]", ".episodes-list a[href]", ".list-server a[href]", "a[href]"]
+            : ["#chapterlist a[href]", ".listing-chapters_wrap a[href]", ".list-chapter a[href]", ".works-chapter-list a[href]", ".row-content-chapter a[href]", ".eplister a[href]", "a[href]"]
+
+        var entries: [(order: Double, idx: Int, item: CatalogItem)] = []
         var seen = Set<String>()
 
-        for m in linkRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 3 {
-            let rawHref = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: m.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawText = stripHTML(ns.substring(with: m.range(at: 2)))
-            let lowerHref = rawHref.lowercased()
-            let lowerText = rawText.lowercased()
-            let looksLikeChapter = lowerHref.contains("chapter") || lowerHref.contains("chap-") || lowerHref.contains("chuong-")
-                || lowerHref.contains("/chapters/")
-                || lowerText.contains("chapter") || lowerText.contains("chap ") || lowerText.contains("chương ")
-            guard looksLikeChapter, !rawText.isEmpty, rawText.count <= 80,
-                  let absURL = URL(string: rawHref, relativeTo: baseURL)?.absoluteURL,
-                  seen.insert(absURL.absoluteString).inserted else { continue }
+        for sel in scopedSelectors {
+            let anchors = doc.select(sel)
+            let isFallbackAll = (sel == "a[href]")
+            if isFallbackAll && !entries.isEmpty { break }
+            for a in anchors {
+                let rawHref = MediaFolderGrouper.decodeHTMLEntities(a.attr("href")).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawText = a.text().isEmpty ? a.attr("title") : a.text()
+                guard !rawHref.isEmpty, !rawHref.hasPrefix("#"), !rawHref.hasPrefix("javascript:"),
+                      !rawText.isEmpty, rawText.count <= 96,
+                      let absURL = URL(string: rawHref, relativeTo: baseURL)?.absoluteURL else { continue }
+                let lowerHref = absURL.absoluteString.lowercased()
+                let lowerText = rawText.lowercased()
 
-            let parsed = LocalFolderScanner.parseFilename(rawText)
-            let chHash = String(StableHash.sha256Hex(of: absURL.absoluteString).prefix(10))
-            chapters.append(CatalogItem(
-                id: "wp-ch-\(chHash)",
-                title: rawText,
-                subtitle: baseURL.host ?? "Manga Web",
-                kind: .manga,
-                symbol: MediaKind.manga.symbol,
-                coverURL: work.coverURL,
-                badge: parsed.episode.map { "Ch.\($0)" } ?? "CH",
-                tags: ["Manga"],
-                seriesID: work.id,
-                seriesTitle: work.title,
-                episode: parsed.episode,
-                detailURL: "wpmanga://chapter|\(absURL.absoluteString)"
-            ))
+                if isFallbackAll {
+                    if isAnime {
+                        let looksLikeEp = lowerHref.contains("tap-") || lowerHref.contains("episode") || lowerHref.contains("ep-")
+                            || lowerHref.contains("/watch/") || lowerText.contains("tập ") || lowerText.contains("ep ") || lowerText.contains("episode")
+                        if !looksLikeEp { continue }
+                    } else {
+                        let looksLikeChapter = lowerHref.contains("chapter") || lowerHref.contains("chap-") || lowerHref.contains("chuong-")
+                            || lowerHref.contains("/chapters/") || lowerHref.contains("/read/")
+                            || lowerText.contains("chapter") || lowerText.contains("chap ") || lowerText.contains("chương ")
+                        if !looksLikeChapter { continue }
+                    }
+                }
+                guard seen.insert(absURL.absoluteString).inserted else { continue }
+
+                let decNum = parseDecimalChapterNumber(from: rawText, urlString: absURL.lastPathComponent)
+                let intEp = decNum.map { Int($0.rounded(.down)) } ?? LocalFolderScanner.parseFilename(rawText).episode
+                let badgeStr: String = {
+                    if let d = decNum {
+                        let formatted = (d.truncatingRemainder(dividingBy: 1) == 0) ? "\(Int(d))" : String(format: "%.1f", d)
+                        return isAnime ? "Tập \(formatted)" : "Ch.\(formatted)"
+                    }
+                    return isAnime ? "EP" : "CH"
+                }()
+                let chHash = String(StableHash.sha256Hex(of: absURL.absoluteString).prefix(10))
+                let item = CatalogItem(
+                    id: "wp-ch-\(chHash)",
+                    title: rawText,
+                    subtitle: baseURL.host ?? (isAnime ? "Anime Web" : "Manga Web"),
+                    kind: isAnime ? .cinema : .manga,
+                    symbol: (isAnime ? MediaKind.cinema : MediaKind.manga).symbol,
+                    coverURL: work.coverURL,
+                    badge: badgeStr,
+                    tags: [isAnime ? "Anime" : "Manga"],
+                    seriesID: work.id,
+                    seriesTitle: work.title,
+                    episode: intEp,
+                    detailURL: isAnime ? "wpmanga://anime-ep|\(absURL.absoluteString)" : "wpmanga://chapter|\(absURL.absoluteString)"
+                )
+                entries.append((order: decNum ?? Double(entries.count + 100_000), idx: entries.count, item: item))
+            }
+            if !entries.isEmpty && !isFallbackAll { break }
         }
-        chapters.sort { ($0.episode ?? Int.max) < ($1.episode ?? Int.max) }
-        return chapters
+        entries.sort { lhs, rhs in
+            if lhs.order != rhs.order { return lhs.order < rhs.order }
+            return lhs.idx < rhs.idx
+        }
+        return entries.map(\.item)
     }
 
-    private static func fetchWPMangaDetail(work: CatalogWork, pageURLString: String) async -> CatalogWork? {
+    private static func fetchWPMangaDetail(work: CatalogWork, pageURLString: String, isAnime: Bool = false) async -> CatalogWork? {
         guard let url = URL(string: pageURLString) else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 12
@@ -10167,8 +11575,9 @@ enum LiveMangaSourceEngine {
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let html = String(data: data, encoding: .utf8) else { return nil }
 
-        var chapters = parseWPMangaChapters(from: html, baseURL: url, work: work)
-        if chapters.count < 2 {
+        var chapters = parseWPMangaChapters(from: html, baseURL: url, work: work, isAnime: isAnime)
+        if !isAnime && chapters.count < 2 {
+            // 1) Modern Madara AJAX endpoint: `POST <mangaURL>/ajax/chapters/`
             let ajaxURLStr = pageURLString.hasSuffix("/") ? "\(pageURLString)ajax/chapters/" : "\(pageURLString)/ajax/chapters/"
             if let ajaxURL = URL(string: ajaxURLStr) {
                 var ajaxReq = URLRequest(url: ajaxURL)
@@ -10176,13 +11585,50 @@ enum LiveMangaSourceEngine {
                 ajaxReq.timeoutInterval = 8
                 ajaxReq.setValue(browserUA, forHTTPHeaderField: "User-Agent")
                 ajaxReq.setValue(pageURLString, forHTTPHeaderField: "Referer")
+                ajaxReq.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
                 CloudHTTPAuthRegistry.shared.apply(to: &ajaxReq)
                 if let (aData, aResp) = try? await MeineNetwork.apiSession.data(for: ajaxReq),
                    (200..<300).contains((aResp as? HTTPURLResponse)?.statusCode ?? 0),
                    let ajaxHTML = String(data: aData, encoding: .utf8), ajaxHTML.contains("<a") {
                     let ajaxChapters = parseWPMangaChapters(from: ajaxHTML, baseURL: url, work: work)
-                    if ajaxChapters.count > chapters.count {
-                        chapters = ajaxChapters
+                    if ajaxChapters.count > chapters.count { chapters = ajaxChapters }
+                }
+            }
+            // 2) Classic Madara `POST /wp-admin/admin-ajax.php` (`action=manga_get_chapters&manga=<postID>`)
+            if chapters.count < 2,
+               let scheme = url.scheme, let host = url.host,
+               let adminAjaxURL = URL(string: "\(scheme)://\(host)/wp-admin/admin-ajax.php") {
+                let ns = html as NSString
+                let idPatterns = [
+                    #"id=["']manga-chapters-holder["'][^>]+data-id=["'](\d+)["']"#,
+                    #"data-id=["'](\d+)["'][^>]+id=["']manga-chapters-holder["']"#,
+                    #"postid-(\d+)"#,
+                    #"manga_id\s*[:=]\s*["']?(\d+)"#
+                ]
+                var postID: String?
+                for pat in idPatterns {
+                    if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+                       let m = rx.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
+                       m.numberOfRanges >= 2 {
+                        postID = ns.substring(with: m.range(at: 1))
+                        break
+                    }
+                }
+                if let postID, !postID.isEmpty {
+                    var wpReq = URLRequest(url: adminAjaxURL)
+                    wpReq.httpMethod = "POST"
+                    wpReq.timeoutInterval = 8
+                    wpReq.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+                    wpReq.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+                    wpReq.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+                    wpReq.setValue(pageURLString, forHTTPHeaderField: "Referer")
+                    wpReq.httpBody = Data("action=manga_get_chapters&manga=\(postID)".utf8)
+                    CloudHTTPAuthRegistry.shared.apply(to: &wpReq)
+                    if let (wData, wResp) = try? await MeineNetwork.apiSession.data(for: wpReq),
+                       (200..<300).contains((wResp as? HTTPURLResponse)?.statusCode ?? 0),
+                       let wpHTML = String(data: wData, encoding: .utf8), wpHTML.contains("<a") {
+                        let wpChapters = parseWPMangaChapters(from: wpHTML, baseURL: url, work: work)
+                        if wpChapters.count > chapters.count { chapters = wpChapters }
                     }
                 }
             }
@@ -10202,6 +11648,68 @@ enum LiveMangaSourceEngine {
         guard !chapters.isEmpty else { return nil }
         updated.episodes = chapters
         return updated
+    }
+
+    /// Resolves an Anikku/Aniyomi HTML anime episode page (`wpmanga://anime-ep|<url>`) into a playable `.m3u8`/`.mp4` stream URL
+    /// by inspecting `<video><source>`, inline JS stream strings, and one-hop player `<iframe>` embeds.
+    static func resolveAnimeEpisodeStream(detailSchemeURL: String) async -> (streamURL: String, headers: [String: String])? {
+        let pageURLStr = detailSchemeURL.hasPrefix("wpmanga://anime-ep|")
+            ? String(detailSchemeURL.dropFirst("wpmanga://anime-ep|".count))
+            : detailSchemeURL
+        guard let pageURL = URL(string: pageURLStr) else { return nil }
+        let originReferer = (pageURL.scheme != nil && pageURL.host != nil) ? "\(pageURL.scheme!)://\(pageURL.host!)/" : pageURLStr
+
+        func extractDirectStream(from html: String, base: URL) -> String? {
+            let doc = HTMLParser.parse(html)
+            for src in doc.select("video source[src], video[src]") {
+                let raw = src.attr("src").trimmingCharacters(in: .whitespacesAndNewlines)
+                if let abs = URL(string: raw, relativeTo: base)?.absoluteURL {
+                    return abs.absoluteString
+                }
+            }
+            let unescaped = html
+                .replacingOccurrences(of: #"\/"#, with: "/")
+                .replacingOccurrences(of: #"\u0026"#, with: "&")
+            let streamRx = try? NSRegularExpression(
+                pattern: #"https?://[^"'\s<>]+\.(?:m3u8|mp4)(?:\?[^"'\s<>]*)?"#,
+                options: [.caseInsensitive]
+            )
+            if let streamRx,
+               let m = streamRx.firstMatch(in: unescaped, range: NSRange(location: 0, length: (unescaped as NSString).length)) {
+                return MediaFolderGrouper.decodeHTMLEntities((unescaped as NSString).substring(with: m.range))
+            }
+            return nil
+        }
+
+        func fetchHTML(_ target: URL, referer: String) async -> String? {
+            var req = URLRequest(url: target)
+            req.timeoutInterval = 10
+            req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+
+        guard let html = await fetchHTML(pageURL, referer: originReferer) else { return nil }
+        if let direct = extractDirectStream(from: html, base: pageURL) {
+            return (direct, ["Referer": originReferer, "User-Agent": browserUA])
+        }
+
+        // One-hop iframe embed extraction
+        let doc = HTMLParser.parse(html)
+        for frame in doc.select("iframe[src], iframe[data-src]").prefix(3) {
+            let raw = frame.attr("src").isEmpty ? frame.attr("data-src") : frame.attr("src")
+            guard !raw.isEmpty,
+                  let frameURL = URL(string: raw, relativeTo: pageURL)?.absoluteURL else { continue }
+            let frameRef = (frameURL.scheme != nil && frameURL.host != nil) ? "\(frameURL.scheme!)://\(frameURL.host!)/" : originReferer
+            if let frameHTML = await fetchHTML(frameURL, referer: pageURL.absoluteString),
+               let stream = extractDirectStream(from: frameHTML, base: frameURL) {
+                return (stream, ["Referer": frameRef, "User-Agent": browserUA])
+            }
+        }
+        return nil
     }
 }
 
@@ -10296,8 +11804,14 @@ enum MangaChapterPageResolver {
             }
         }
 
-        // 4) Suwayomi Server chapter (`suwayomi://chapter|<baseURL>|<mangaID>|<chapterIndex>|<pageCount>`)
-        if detail.hasPrefix("suwayomi://chapter|") {
+        // 3b) Comick native REST chapter (`comick://chapter|<hid>`)
+        if detail.hasPrefix("comick://chapter|") {
+            let hid = String(detail.dropFirst("comick://chapter|".count))
+            return await LiveMangaSourceEngine.resolveComickChapterPages(chapterHID: hid)
+        }
+
+        // 4) Suwayomi Server chapter (`suwayomi://chapter|...` or GraphQL `suwayomi://gql-chapter|...`)
+        if detail.hasPrefix("suwayomi://chapter|") || detail.hasPrefix("suwayomi://gql-chapter|") {
             return await SuwayomiEngine.resolveChapterPages(detailSchemeURL: detail)
         }
 
@@ -10366,7 +11880,7 @@ enum MangaChapterPageResolver {
         return extractHTMLChapterImages(html: html, pageURL: url)
     }
 
-    private static func extractHTMLChapterImages(html: String, pageURL: URL) -> [String] {
+    static func extractHTMLChapterImages(html: String, pageURL: URL) -> [String] {
         let referer = (pageURL.scheme != nil && pageURL.host != nil) ? "\(pageURL.scheme!)://\(pageURL.host!)/" : pageURL.absoluteString
         var registeredHosts = Set<String>()
         func registerHostOnce(_ abs: URL) {
@@ -10398,20 +11912,80 @@ enum MangaChapterPageResolver {
             }
         }
 
-        // Strategy B: Hoisted `<img data-src|src>` extractor with deduplicated host registration
-        guard let imgRegex = chapterImgRegex else { return [] }
-        let ns = html as NSString
+        // Strategy B: Madara `chapter_preloaded_images` & JS `imgHttps` / `chapterImages` arrays
+        if html.contains("chapter_preloaded_images") || html.contains("imgHttps") || html.contains("chapterImages") {
+            let patterns = [
+                #"(?s)chapter_preloaded_images\s*=\s*(\[[^\]]+\]|\{[^}]+\})"#,
+                #"(?s)(?:var|let|const)\s+(?:imgHttps|chapterImages|lstImages)\s*=\s*(\[[^\]]+\])"#
+            ]
+            let ns = html as NSString
+            for pat in patterns {
+                guard let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+                      let m = rx.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
+                      m.numberOfRanges >= 2 else { continue }
+                let rawBlock = ns.substring(with: m.range(at: 1))
+                    .replacingOccurrences(of: #"\/"#, with: "/")
+                if let urlRx = try? NSRegularExpression(pattern: #"https?://[^"'\s,\]]+\.(?:jpg|jpeg|png|webp|avif)[^"'\s,\]]*"#, options: [.caseInsensitive]) {
+                    let bNS = rawBlock as NSString
+                    var pages: [String] = []
+                    var seen = Set<String>()
+                    for um in urlRx.matches(in: rawBlock, range: NSRange(location: 0, length: bNS.length)) {
+                        let rawURL = MediaFolderGrouper.decodeHTMLEntities(bNS.substring(with: um.range))
+                        guard let abs = URL(string: rawURL, relativeTo: pageURL)?.absoluteURL,
+                              seen.insert(abs.absoluteString).inserted else { continue }
+                        registerHostOnce(abs)
+                        pages.append(abs.absoluteString)
+                    }
+                    if !pages.isEmpty { return pages }
+                }
+            }
+        }
+
+        // Strategy C: DOM-scoped reader containers FIRST (eliminates ads, site logos, and related-manga covers!)
+        let doc = HTMLParser.parse(html)
+        let readerSelectors = [
+            "#readerarea img",
+            ".reading-content img",
+            ".page-chapter img",
+            ".container-chapter-reader img",
+            ".chapter-content img",
+            ".vung-doc img",
+            ".chapter_content img",
+            "#chapter-content img",
+            ".box_doc img",
+            ".viewer-cnt img",
+            ".comic_wraCon img"
+        ]
+        for sel in readerSelectors {
+            let nodes = doc.select(sel)
+            guard !nodes.isEmpty else { continue }
+            var scopedPages: [String] = []
+            var seen = Set<String>()
+            for img in nodes {
+                guard let resolved = LiveMangaSourceEngine.extractBestImageURL(from: img, relativeTo: pageURL),
+                      let abs = URL(string: resolved) else { continue }
+                let lower = resolved.lowercased()
+                if lower.contains("donate") || lower.contains("credit") || lower.contains("discord") { continue }
+                registerHostOnce(abs)
+                if seen.insert(abs.absoluteString).inserted {
+                    scopedPages.append(abs.absoluteString)
+                }
+            }
+            if !scopedPages.isEmpty { return scopedPages }
+        }
+
+        // Strategy D: Whole-page DOM `<img>` fallback with strict lazy-attr priority & ad/icon rejection
         var pages: [String] = []
         var seen = Set<String>()
-        for m in imgRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 2 {
-            let raw = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: m.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
-            let lower = raw.lowercased()
-            if lower.hasPrefix("data:") || lower.contains("logo") || lower.contains("avatar")
-                || lower.contains("banner") || lower.contains("icon") || lower.contains("favicon")
-                || lower.contains("ads") || lower.hasSuffix(".svg") || lower.hasSuffix(".gif") {
+        for img in doc.select("img") {
+            guard let resolved = LiveMangaSourceEngine.extractBestImageURL(from: img, relativeTo: pageURL),
+                  let abs = URL(string: resolved) else { continue }
+            let lower = resolved.lowercased()
+            if lower.contains("logo") || lower.contains("avatar") || lower.contains("banner")
+                || lower.contains("icon") || lower.contains("favicon") || lower.contains("ads")
+                || lower.hasSuffix(".svg") || lower.hasSuffix(".gif") {
                 continue
             }
-            guard let abs = URL(string: raw, relativeTo: pageURL)?.absoluteURL else { continue }
             registerHostOnce(abs)
             if seen.insert(abs.absoluteString).inserted {
                 pages.append(abs.absoluteString)
@@ -10855,32 +12429,68 @@ enum OPDSEngine {
         )
     }
 
+    private actor OPDSFeedCache {
+        static let shared = OPDSFeedCache()
+        private var entries: [String: (items: [CatalogItem], expiresAt: Date)] = [:]
+        private var inFlight: [String: Task<(items: [CatalogItem], error: String?), Never>] = [:]
+        private let ttl: TimeInterval = 5 * 60
+
+        func resolveOrJoin(
+            key: String,
+            loader: @escaping @Sendable () async -> (items: [CatalogItem], error: String?)
+        ) async -> (items: [CatalogItem], error: String?) {
+            let now = Date()
+            if let hit = entries[key], hit.expiresAt > now {
+                return (hit.items, nil)
+            }
+            if let existing = inFlight[key] {
+                return await existing.value
+            }
+            let task = Task<(items: [CatalogItem], error: String?), Never> {
+                await loader()
+            }
+            inFlight[key] = task
+            let res = await task.value
+            inFlight.removeValue(forKey: key)
+            if !res.items.isEmpty {
+                if entries.count > 32 {
+                    entries = entries.filter { $0.value.expiresAt > now }
+                }
+                entries[key] = (res.items, now.addingTimeInterval(ttl))
+            }
+            return res
+        }
+    }
+
     static func fetchCatalog(upstreamID: String, config: JSONValue) async -> (items: [CatalogItem], error: String?) {
         guard let urlStr = config["url"]?.string ?? config["baseURL"]?.string,
               let url = URL(string: urlStr) else {
             return ([], "Thiếu URL OPDS.")
         }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 15
-        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        req.setValue("application/opds+json, application/atom+xml, application/xml, */*", forHTTPHeaderField: "Accept")
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
-            return ([], "Không thể kết nối máy chủ OPDS.")
-        }
+        let cacheKey = "\(upstreamID)|\(urlStr)"
+        return await OPDSFeedCache.shared.resolveOrJoin(key: cacheKey) {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/opds+json, application/atom+xml, application/xml, */*", forHTTPHeaderField: "Accept")
+            CloudHTTPAuthRegistry.shared.apply(to: &req)
+            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
+                return ([], "Không thể kết nối máy chủ OPDS.")
+            }
 
-        // OPDS 2.0 JSON
-        if let json = JSONValue.decodeFast(from: data), let pubs = json["publications"]?.array {
-            let items = parseOPDS2Publications(pubs, origin: url, upstreamID: upstreamID)
-            return (items, items.isEmpty ? "OPDS 2.0 không có ấn phẩm nào." : nil)
+            // OPDS 2.0 JSON
+            if let json = JSONValue.decodeFast(from: data), let pubs = json["publications"]?.array {
+                let items = parseOPDS2Publications(pubs, origin: url, upstreamID: upstreamID)
+                return (items, items.isEmpty ? "OPDS 2.0 không có ấn phẩm nào." : nil)
+            }
+            // OPDS 1.2 Atom XML
+            if let xml = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                let items = parseOPDS1Atom(xml: xml, origin: url, upstreamID: upstreamID)
+                return (items, items.isEmpty ? "OPDS không có sách đọc trực tiếp." : nil)
+            }
+            return ([], "Định dạng OPDS không hợp lệ.")
         }
-        // OPDS 1.2 Atom XML
-        if let xml = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-            let items = parseOPDS1Atom(xml: xml, origin: url, upstreamID: upstreamID)
-            return (items, items.isEmpty ? "OPDS không có sách đọc trực tiếp." : nil)
-        }
-        return ([], "Định dạng OPDS không hợp lệ.")
     }
 
     static func search(upstreamID: String, config: JSONValue, query: String) async -> (items: [CatalogItem], error: String?) {
@@ -11268,18 +12878,116 @@ enum SuwayomiEngine {
               let sid = config["sourceID"]?.string, !sid.isEmpty else {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Thiếu baseURL hoặc sourceID Suwayomi.")
         }
+        let safePage = max(1, page)
+        // 1) Try modern Suwayomi GraphQL (`/api/graphql`) first
+        let gqlType = sort == .popular ? "POPULAR" : "LATEST"
+        if let gqlRes = await fetchGraphQLMangaList(
+            base: base,
+            sourceID: sid,
+            type: gqlType,
+            queryText: nil,
+            upstreamID: upstreamID,
+            page: safePage
+        ) {
+            return gqlRes
+        }
+        // 2) Legacy `/api/v1` REST fallback
         let endpoint = sort == .popular
-            ? "\(base)/api/v1/source/\(sid)/popular/\(max(1, page))"
-            : "\(base)/api/v1/source/\(sid)/latest/\(max(1, page))"
-        return await fetchMangaList(urlStr: endpoint, base: base, upstreamID: upstreamID, page: page)
+            ? "\(base)/api/v1/source/\(sid)/popular/\(safePage)"
+            : "\(base)/api/v1/source/\(sid)/latest/\(safePage)"
+        return await fetchMangaList(urlStr: endpoint, base: base, upstreamID: upstreamID, page: safePage)
     }
 
     static func search(upstreamID: String, config: JSONValue, query: String, page: Int) async -> (items: [CatalogItem], error: String?) {
         guard let base = config["baseURL"]?.string?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
               let sid = config["sourceID"]?.string, !sid.isEmpty,
               let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return ([], nil) }
-        let res = await fetchMangaList(urlStr: "\(base)/api/v1/source/\(sid)/search?searchTerm=\(enc)&pageNum=\(max(1, page))", base: base, upstreamID: "\(upstreamID)-s", page: page)
+        let safePage = max(1, page)
+        if let gqlRes = await fetchGraphQLMangaList(
+            base: base,
+            sourceID: sid,
+            type: "SEARCH",
+            queryText: query,
+            upstreamID: "\(upstreamID)-s",
+            page: safePage
+        ) {
+            return (gqlRes.items, gqlRes.error)
+        }
+        let res = await fetchMangaList(urlStr: "\(base)/api/v1/source/\(sid)/search?searchTerm=\(enc)&pageNum=\(safePage)", base: base, upstreamID: "\(upstreamID)-s", page: safePage)
         return (res.items, res.error)
+    }
+
+    private static func postGraphQL(base: String, query: String, variables: [String: Any]) async -> JSONValue? {
+        guard let url = URL(string: "\(base)/api/graphql") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 14
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        let payload: [String: Any] = ["query": query, "variables": variables]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let json = JSONValue.decodeFast(from: data),
+              json["data"] != nil else { return nil }
+        return json["data"]
+    }
+
+    /// Pure parser for Suwayomi GraphQL `fetchSourceManga` response payload (directly unit-testable!).
+    static func parseGraphQLMangaList(dataNode: JSONValue, base: String, upstreamID: String, page: Int) -> CatalogPageResult? {
+        guard let node = dataNode["fetchSourceManga"],
+              let list = node["mangas"]?.array else { return nil }
+        let fallbackOrigin = URL(string: base)
+        let items: [CatalogItem] = list.compactMap { row in
+            guard let mid = row["id"]?.stringified, let title = row["title"]?.string, !title.isEmpty else { return nil }
+            let thumb = row["thumbnailUrl"]?.string.flatMap { DynamicAPIMapper.resolveAssetURL($0, baseURL: base, fallbackOrigin: fallbackOrigin) }
+            return CatalogItem(
+                id: "\(upstreamID)-suw-\(mid)",
+                title: title,
+                subtitle: row["author"]?.string ?? "Suwayomi",
+                kind: .manga,
+                symbol: MediaKind.manga.symbol,
+                coverURL: thumb,
+                synopsis: row["description"]?.string,
+                status: row["status"]?.string,
+                author: row["author"]?.string,
+                genres: row["genre"]?.array?.compactMap(\.string) ?? [],
+                badge: "SUW",
+                tags: ["Manga", "Suwayomi"],
+                seriesID: "suw-\(mid)",
+                seriesTitle: title,
+                detailURL: "suwayomi://manga|\(base)|\(mid)"
+            )
+        }
+        let hasNext = node["hasNextPage"]?.bool ?? (items.count >= 16)
+        return CatalogPageResult(items: items, hasNextPage: hasNext, nextPage: page + 1, error: nil)
+    }
+
+    private static func fetchGraphQLMangaList(
+        base: String,
+        sourceID: String,
+        type: String,
+        queryText: String?,
+        upstreamID: String,
+        page: Int
+    ) async -> CatalogPageResult? {
+        let mutation = """
+        mutation FetchSourceManga($input: FetchSourceMangaInput!) {
+          fetchSourceManga(input: $input) {
+            hasNextPage
+            mangas { id title thumbnailUrl author description status genre }
+          }
+        }
+        """
+        var inputObj: [String: Any] = [
+            "source": sourceID,
+            "type": type,
+            "page": page
+        ]
+        if let queryText, !queryText.isEmpty { inputObj["query"] = queryText }
+        guard let dataNode = await postGraphQL(base: base, query: mutation, variables: ["input": inputObj]) else { return nil }
+        return parseGraphQLMangaList(dataNode: dataNode, base: base, upstreamID: upstreamID, page: page)
     }
 
     private static func fetchMangaList(urlStr: String, base: String, upstreamID: String, page: Int) async -> CatalogPageResult {
@@ -11324,9 +13032,84 @@ enum SuwayomiEngine {
         let rest = String(detailSchemeURL.dropFirst("suwayomi://manga|".count))
         let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
         guard parts.count == 2 else { return nil }
+        let base = parts[0]
+        let midStr = parts[1]
 
+        // 1) Modern Suwayomi GraphQL chapters (`fetchChapters` / `manga.chapters.nodes`)
+        if let midInt = Int(midStr) {
+            let gqlQuery: String
+            if forceOnline {
+                gqlQuery = """
+                mutation FetchChapters($id: Int!) {
+                  fetchChapters(input: { mangaId: $id }) {
+                    chapters { id sourceOrder name chapterNumber pageCount }
+                  }
+                }
+                """
+            } else {
+                gqlQuery = """
+                query GetChapters($id: Int!) {
+                  manga(id: $id) {
+                    chapters(orderBy: SOURCE_ORDER, orderByType: ASC) {
+                      nodes { id sourceOrder name chapterNumber pageCount }
+                    }
+                  }
+                }
+                """
+            }
+            if let dataNode = await postGraphQL(base: base, query: gqlQuery, variables: ["id": midInt]) {
+                var nodes = (forceOnline
+                    ? dataNode["fetchChapters"]?["chapters"]?.array
+                    : dataNode["manga"]?["chapters"]?["nodes"]?.array) ?? []
+                if nodes.isEmpty && !forceOnline {
+                    let fetchMut = """
+                    mutation FetchChapters($id: Int!) {
+                      fetchChapters(input: { mangaId: $id }) {
+                        chapters { id sourceOrder name chapterNumber pageCount }
+                      }
+                    }
+                    """
+                    if let onlineNode = await postGraphQL(base: base, query: fetchMut, variables: ["id": midInt]) {
+                        nodes = onlineNode["fetchChapters"]?["chapters"]?.array ?? []
+                    }
+                }
+                if !nodes.isEmpty {
+                    var updated = work
+                    let sortedNodes = nodes.sorted {
+                        ($0["sourceOrder"]?.int ?? Int.max) < ($1["sourceOrder"]?.int ?? Int.max)
+                    }
+                    let chapters: [CatalogItem] = sortedNodes.enumerated().compactMap { idx, row in
+                        guard let chID = row["id"]?.int else { return nil }
+                        let chOrd = row["sourceOrder"]?.int ?? (idx + 1)
+                        let name = row["name"]?.string ?? "Chương \(chOrd)"
+                        let pageCount = row["pageCount"]?.int ?? 0
+                        return CatalogItem(
+                            id: "suw-\(midStr)-gql-\(chID)",
+                            title: name,
+                            subtitle: pageCount > 0 ? "\(pageCount) trang · Suwayomi" : "Suwayomi",
+                            kind: .manga,
+                            symbol: MediaKind.manga.symbol,
+                            coverURL: updated.coverURL,
+                            badge: "Ch.\(chOrd)",
+                            tags: ["Manga"],
+                            seriesID: updated.id,
+                            seriesTitle: updated.title,
+                            episode: idx + 1,
+                            episodeTotal: sortedNodes.count,
+                            detailURL: "suwayomi://gql-chapter|\(base)|\(chID)|\(pageCount)"
+                        )
+                    }
+                    if !chapters.isEmpty {
+                        updated.episodes = chapters
+                        return updated
+                    }
+                }
+            }
+        }
+
+        // 2) Legacy `/api/v1` REST fallback
         func fetchRows(online: Bool) async -> [JSONValue]? {
-            guard let url = URL(string: "\(parts[0])/api/v1/manga/\(parts[1])/chapters?onlineFetch=\(online ? "true" : "false")") else { return nil }
+            guard let url = URL(string: "\(base)/api/v1/manga/\(midStr)/chapters?onlineFetch=\(online ? "true" : "false")") else { return nil }
             var req = URLRequest(url: url)
             req.timeoutInterval = online ? 14 : 6
             CloudHTTPAuthRegistry.shared.apply(to: &req)
@@ -11351,7 +13134,7 @@ enum SuwayomiEngine {
             let name = row["name"]?.string ?? "Chương \(chIdx)"
             let pageCount = row["pageCount"]?.int ?? 0
             return CatalogItem(
-                id: "suw-\(parts[1])-ch-\(chIdx)",
+                id: "suw-\(midStr)-ch-\(chIdx)",
                 title: name,
                 subtitle: pageCount > 0 ? "\(pageCount) trang · Suwayomi" : "Suwayomi",
                 kind: .manga,
@@ -11363,7 +13146,7 @@ enum SuwayomiEngine {
                 seriesTitle: updated.title,
                 episode: idx + 1,
                 episodeTotal: rows.count,
-                detailURL: "suwayomi://chapter|\(parts[0])|\(parts[1])|\(chIdx)|\(pageCount)"
+                detailURL: "suwayomi://chapter|\(base)|\(midStr)|\(chIdx)|\(pageCount)"
             )
         }
         if !chapters.isEmpty { updated.episodes = chapters }
@@ -11371,6 +13154,26 @@ enum SuwayomiEngine {
     }
 
     static func resolveChapterPages(detailSchemeURL: String) async -> [String] {
+        // Modern GraphQL chapter pages (`suwayomi://gql-chapter|<base>|<chapterId>|<pageCount>`)
+        if detailSchemeURL.hasPrefix("suwayomi://gql-chapter|") {
+            let rest = String(detailSchemeURL.dropFirst("suwayomi://gql-chapter|".count))
+            let parts = rest.split(separator: "|", maxSplits: 2).map(String.init)
+            guard parts.count >= 2, let chID = Int(parts[1]) else { return [] }
+            let base = parts[0]
+            let mutation = """
+            mutation FetchChapterPages($id: Int!) {
+              fetchChapterPages(input: { chapterId: $id }) { pages }
+            }
+            """
+            if let dataNode = await postGraphQL(base: base, query: mutation, variables: ["id": chID]),
+               let rawPages = dataNode["fetchChapterPages"]?["pages"]?.array?.compactMap(\.string),
+               !rawPages.isEmpty {
+                let origin = URL(string: base)
+                return rawPages.compactMap { DynamicAPIMapper.resolveAssetURL($0, baseURL: base, fallbackOrigin: origin) }
+            }
+            return []
+        }
+
         let rest = String(detailSchemeURL.dropFirst("suwayomi://chapter|".count))
         let parts = rest.split(separator: "|", maxSplits: 3).map(String.init)
         guard parts.count >= 3 else { return [] }

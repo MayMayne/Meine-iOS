@@ -2270,7 +2270,7 @@ struct PlayerReaderSettingsView: View {
                     }
 
                     Picker("Kiểu che chữ thoại", selection: $app.mangaTranslationSettings.maskStyle) {
-                        ForEach(MangaMaskStyle.allCases) { style in
+                        ForEach(MangaMaskStyle.uiChoices) { style in
                             Text(style.label).tag(style)
                         }
                     }

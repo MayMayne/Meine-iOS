@@ -1073,12 +1073,15 @@ enum MangaMaskStyle: String, CaseIterable, Identifiable, Codable, Hashable, Send
 
     var id: String { rawValue }
 
+    /// Active user-selectable redraw modes (legacy `.translucent` is excluded so masks are always 100% opaque).
+    static let uiChoices: [MangaMaskStyle] = [.tightTextFit, .adaptive, .cleanWhite]
+
     var label: String {
         switch self {
-        case .tightTextFit: return "Che sát chữ +1–2px (Khuyên dùng)"
-        case .adaptive: return "Tự khớp màu cả khung thoại"
-        case .cleanWhite: return "Che trắng cả khung thoại"
-        case .translucent: return "Bán trong suốt dịu mắt"
+        case .tightTextFit: return "Tự động (Che kín khung · +1–2px ngoài khung)"
+        case .adaptive: return "Khớp màu kín khung thoại"
+        case .cleanWhite: return "Trắng kín khung thoại"
+        case .translucent: return "Khớp màu kín khung thoại"
         }
     }
 }

@@ -2,8 +2,9 @@ import AVFoundation
 import Foundation
 import Observation
 import Speech
+import Synchronization
 
-// MARK: - Live Audio-to-Subtitle Speech-to-Text Engine (AVPlayer Internal Tap + Mic VLC Fallback + Whisper)
+// MARK: - Live Audio-to-Subtitle Speech-to-Text Engine (Lock-Free Ring Tap + VAD + Mic Fallback + AI Translation + Whisper)
 
 enum LiveSTTLanguage: String, CaseIterable, Identifiable, Sendable {
     case japanese = "ja-JP"
@@ -45,12 +46,65 @@ enum LiveSTTMode: String, Sendable {
     }
 }
 
-/// Thread-safe feeder forwarding Float32 mono audio buffers into the active `SFSpeechAudioBufferRecognitionRequest`.
+enum LiveSTTTranslationEngine: String, CaseIterable, Identifiable, Sendable {
+    case aiHybrid
+    case ai
+    case googleFast
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .aiHybrid: return "AI + Nhanh"
+        case .ai: return "AI Ngữ cảnh"
+        case .googleFast: return "Google Nhanh"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .aiHybrid: return "sparkles"
+        case .ai: return "brain.head.profile"
+        case .googleFast: return "bolt.fill"
+        }
+    }
+}
+
+struct LiveSTTTranslationContext: Sendable {
+    var movieTitle: String = ""
+    var aiConfig: AIGatewayConfig = .empty
+    var storyContext: StoryAIContext? = nil
+
+    var hasConfiguredAI: Bool {
+        let base = aiConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = aiConfig.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = aiConfig.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !base.isEmpty && !model.isEmpty && (!key.isEmpty || aiConfig.provider == .antigravity)
+    }
+}
+
+/// Off-RT serial audio pump: drains `SpeechAudioRingBuffer` every 40ms on a dedicated serial queue,
+/// downsamples cleanly to 16kHz mono, gates on playback state & RMS+hangover VAD, and feeds `SFSpeechAudioBufferRecognitionRequest`.
 private final class SpeechRequestFeeder: @unchecked Sendable {
     private let lock = NSLock()
+    private let drainQueue = DispatchQueue(label: "meine.live-stt.drain", qos: .userInitiated)
+    private var drainTimer: DispatchSourceTimer?
+    private weak var boundRing: SpeechAudioRingBuffer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var cachedFormat: AVAudioFormat?
-    private var cachedSampleRate: Double = 0
+
+    // Reusable off-RT buffers (zero per-tick heap allocations)
+    private let targetSampleRate: Double = 16_000
+    private let targetFormat: AVAudioFormat? = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 16_000,
+        channels: 1,
+        interleaved: false
+    )
+    private var rawScratch: [Float] = [Float](repeating: 0, count: 8192)
+    private var downsampledScratch: [Float] = [Float](repeating: 0, count: 4096)
+    private var vadHangoverRemainingMs: Double = 0
+    private let isPlaybackActiveFlag = Atomic<Bool>(true)
+    private let lastVoiceTimestampNs = Atomic<UInt64>(0)
 
     func setRequest(_ req: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
@@ -58,30 +112,101 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
         lock.unlock()
     }
 
-    func append(monoSamples: [Float], sampleRate: Double) {
-        guard !monoSamples.isEmpty, sampleRate > 4000 else { return }
+    func setPlaybackActive(_ active: Bool) {
+        isPlaybackActiveFlag.store(active, ordering: .relaxed)
+    }
+
+    /// Milliseconds elapsed since VAD last detected dialogue energy.
+    var msSinceLastVoice: Double {
+        let last = lastVoiceTimestampNs.load(ordering: .relaxed)
+        guard last > 0 else { return 0 }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now >= last else { return 0 }
+        return Double(now - last) / 1_000_000.0
+    }
+
+    func startDraining(ring: SpeechAudioRingBuffer) {
+        stopDraining()
+        boundRing = ring
+        vadHangoverRemainingMs = 1_200
+        lastVoiceTimestampNs.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed)
+
+        let timer = DispatchSource.makeTimerSource(queue: drainQueue)
+        timer.schedule(deadline: .now() + .milliseconds(40), repeating: .milliseconds(40), leeway: .milliseconds(8))
+        timer.setEventHandler { [weak self] in
+            self?.drainOnce()
+        }
+        drainTimer = timer
+        timer.resume()
+    }
+
+    func stopDraining() {
+        drainQueue.sync {
+            drainTimer?.cancel()
+            drainTimer = nil
+            boundRing = nil
+        }
+    }
+
+    private func drainOnce() {
+        guard let ring = boundRing else { return }
+        let (count, sr) = ring.read(into: &rawScratch, maxCount: 8192)
+        guard count > 0, sr >= 8_000 else { return }
+
+        // Pause gate: discard buffered audio while video is paused so Apple Speech never stalls or hallucinates.
+        guard isPlaybackActiveFlag.load(ordering: .relaxed) else { return }
+
+        // Downsample linearly to 16kHz mono (optimal for Apple Speech & lowest CPU).
+        let outCount: Int
+        if abs(sr - targetSampleRate) < 100 {
+            outCount = min(count, downsampledScratch.count)
+            for i in 0..<outCount {
+                downsampledScratch[i] = rawScratch[i]
+            }
+        } else {
+            let ratio = sr / targetSampleRate
+            let projected = max(1, Int(Double(count) / ratio))
+            outCount = min(projected, downsampledScratch.count)
+            let maxIdx = count - 1
+            for i in 0..<outCount {
+                let srcPos = Double(i) * ratio
+                let idx0 = min(maxIdx, Int(srcPos))
+                let idx1 = min(maxIdx, idx0 + 1)
+                let frac = Float(srcPos - Double(idx0))
+                downsampledScratch[i] = rawScratch[idx0] * (1.0 - frac) + rawScratch[idx1] * frac
+            }
+        }
+        guard outCount > 0 else { return }
+
+        // Lightweight RMS + 1.2s hangover VAD so pure silent stretches don't burn Apple's 60s window budget.
+        var sumSq: Float = 0
+        for i in 0..<outCount {
+            let s = downsampledScratch[i]
+            sumSq += s * s
+        }
+        let rms = sqrt(sumSq / Float(outCount))
+        let chunkMs = (Double(outCount) / targetSampleRate) * 1000.0
+        if rms > 0.0045 {
+            vadHangoverRemainingMs = 1_200
+            lastVoiceTimestampNs.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed)
+        } else if vadHangoverRemainingMs > 0 {
+            vadHangoverRemainingMs = max(0, vadHangoverRemainingMs - chunkMs)
+        } else {
+            return
+        }
+
         lock.lock()
         let activeReq = request
-        guard let activeReq else {
-            lock.unlock()
-            return
-        }
-        if cachedFormat == nil || abs(cachedSampleRate - sampleRate) > 1.0 {
-            cachedFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
-            cachedSampleRate = sampleRate
-        }
-        let fmt = cachedFormat
         lock.unlock()
-
-        guard let fmt,
-              let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(monoSamples.count)) else {
+        guard let activeReq, let fmt = targetFormat,
+              let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(outCount)) else {
             return
         }
-        pcm.frameLength = AVAudioFrameCount(monoSamples.count)
-        if let channel = pcm.floatChannelData?[0] {
-            monoSamples.withUnsafeBufferPointer { src in
+        pcm.frameLength = AVAudioFrameCount(outCount)
+        if let ch = pcm.floatChannelData?[0] {
+            downsampledScratch.withUnsafeBufferPointer { src in
                 if let base = src.baseAddress {
-                    channel.update(from: base, count: monoSamples.count)
+                    ch.update(from: base, count: outCount)
                 }
             }
         }
@@ -89,6 +214,25 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
     }
 
     func append(pcmBuffer: AVAudioPCMBuffer) {
+        guard isPlaybackActiveFlag.load(ordering: .relaxed) else { return }
+        if let ch = pcmBuffer.floatChannelData?[0] {
+            let n = Int(pcmBuffer.frameLength)
+            if n > 0 {
+                var sumSq: Float = 0
+                let strideStep = max(1, n / 128)
+                var sampled = 0
+                var idx = 0
+                while idx < n {
+                    let s = ch[idx]
+                    sumSq += s * s
+                    sampled += 1
+                    idx += strideStep
+                }
+                if sampled > 0 && sqrt(sumSq / Float(sampled)) > 0.0045 {
+                    lastVoiceTimestampNs.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed)
+                }
+            }
+        }
         lock.lock()
         let activeReq = request
         lock.unlock()
@@ -104,6 +248,8 @@ final class LiveAudioSubtitleEngine {
     var mode: LiveSTTMode = .internalAudioTap
     var language: LiveSTTLanguage = .japanese
     var autoTranslateToVietnamese = false
+    var translationEngine: LiveSTTTranslationEngine = .aiHybrid
+    var isUsingAIForCurrentCaption = false
     var statusMessage: String? = nil
     var liveText: String = ""
     var translatedLiveText: String = ""
@@ -126,40 +272,116 @@ final class LiveAudioSubtitleEngine {
     @ObservationIgnored private var activeRequest: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var activeTask: SFSpeechRecognitionTask?
     @ObservationIgnored private var rotationTask: Task<Void, Never>?
-    @ObservationIgnored private var translateTask: Task<Void, Never>?
+    @ObservationIgnored private var watchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var captionTTLTask: Task<Void, Never>?
+    @ObservationIgnored private var fastTranslateTask: Task<Void, Never>?
+    @ObservationIgnored private var aiTranslateTask: Task<Void, Never>?
     @ObservationIgnored private var micEngine: AVAudioEngine?
     @ObservationIgnored private var lastTranslatedSource: String = ""
-    @ObservationIgnored private var sessionToken: Int = 0
+    @ObservationIgnored private var sessionToken: UInt64 = 0
+    @ObservationIgnored private var windowToken: UInt64 = 0
+    @ObservationIgnored private var windowStartedAt: Date = .distantPast
+    @ObservationIgnored private var consecutiveErrorCount: Int = 0
+    @ObservationIgnored private var translationSeqID: UInt64 = 0
+    @ObservationIgnored private var lastAppliedAISeqID: UInt64 = 0
+    @ObservationIgnored private var recentTranslationHistory: [(source: String, translated: String)] = []
     @ObservationIgnored private var timeProvider: (@MainActor () -> Double)?
+    @ObservationIgnored private var playingProvider: (@MainActor () -> Bool)?
+    @ObservationIgnored private var translationContextProvider: (@MainActor () -> LiveSTTTranslationContext)?
+    @ObservationIgnored private weak var boundDSP: CinemaAudioDSPProcessor?
+    @ObservationIgnored private var usedMicrophoneAudioSession = false
+    @ObservationIgnored private var notificationObservers: [NSObjectProtocol] = []
+
+    /// Updates playback state gate from CinemaPlayerView's play/pause transitions.
+    func setPlaybackActive(_ playing: Bool) {
+        feeder.setPlaybackActive(playing)
+    }
+
+    /// Configures live translation context provider (AI config + story glossary/pronouns + movie title).
+    func setTranslationContextProvider(_ provider: (@MainActor () -> LiveSTTTranslationContext)?) {
+        translationContextProvider = provider
+    }
+
+    /// Resets session & accumulated cues when switching to a new movie/episode.
+    func resetForNewMedia(dsp: CinemaAudioDSPProcessor?) {
+        stop(dsp: dsp)
+        generatedCues = []
+        recentTranslationHistory = []
+        statusMessage = nil
+    }
 
     // MARK: - Pure Testable Helpers
 
-    static func buildWAVData(monoSamples: [Float], sampleRate: Int = 16_000) -> Data {
+    /// Selects the effective translation path based on user preference and whether an AI provider is configured.
+    nonisolated static func resolveEffectiveTranslationEngine(
+        preferred: LiveSTTTranslationEngine,
+        hasConfiguredAI: Bool
+    ) -> LiveSTTTranslationEngine {
+        switch preferred {
+        case .googleFast:
+            return .googleFast
+        case .ai:
+            return hasConfiguredAI ? .ai : .googleFast
+        case .aiHybrid:
+            return hasConfiguredAI ? .aiHybrid : .googleFast
+        }
+    }
+
+    /// Computes bounded exponential backoff delay (seconds) for recognition recovery.
+    nonisolated static func backoffDelaySeconds(consecutiveErrors: Int) -> Double {
+        switch consecutiveErrors {
+        case ...1: return 0.4
+        case 2: return 1.2
+        default: return 3.0
+        }
+    }
+
+    /// Builds a valid 16-bit mono PCM WAV buffer in a single contiguous allocation (zero per-sample Data allocs).
+    nonisolated static func buildWAVData(monoSamples: [Float], sampleRate: Int = 16_000) -> Data {
         let safeRate = max(8_000, sampleRate)
         let pcmByteCount = monoSamples.count * 2
-        var wav = Data(capacity: 44 + pcmByteCount)
-        func ascii(_ s: String) { wav.append(contentsOf: s.utf8) }
-        func le32(_ v: UInt32) { var x = v.littleEndian; wav.append(Data(bytes: &x, count: 4)) }
-        func le16(_ v: UInt16) { var x = v.littleEndian; wav.append(Data(bytes: &x, count: 2)) }
+        let totalSize = 44 + pcmByteCount
+        var wav = Data(count: totalSize)
+        wav.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            func writeASCII(_ s: StaticString, at offset: Int) {
+                s.withUTF8Buffer { bytes in
+                    base.advanced(by: offset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+                }
+            }
+            func writeLE32(_ value: UInt32, at offset: Int) {
+                var le = value.littleEndian
+                withUnsafeBytes(of: &le) { src in
+                    base.advanced(by: offset).copyMemory(from: src.baseAddress!, byteCount: 4)
+                }
+            }
+            func writeLE16(_ value: UInt16, at offset: Int) {
+                var le = value.littleEndian
+                withUnsafeBytes(of: &le) { src in
+                    base.advanced(by: offset).copyMemory(from: src.baseAddress!, byteCount: 2)
+                }
+            }
 
-        ascii("RIFF")
-        le32(UInt32(36 + pcmByteCount))
-        ascii("WAVE")
-        ascii("fmt ")
-        le32(16)
-        le16(1) // PCM
-        le16(1) // Mono
-        le32(UInt32(safeRate))
-        le32(UInt32(safeRate * 2))
-        le16(2)
-        le16(16)
-        ascii("data")
-        le32(UInt32(pcmByteCount))
+            writeASCII("RIFF", at: 0)
+            writeLE32(UInt32(36 + pcmByteCount), at: 4)
+            writeASCII("WAVE", at: 8)
+            writeASCII("fmt ", at: 12)
+            writeLE32(16, at: 16)
+            writeLE16(1, at: 20) // PCM
+            writeLE16(1, at: 22) // Mono
+            writeLE32(UInt32(safeRate), at: 24)
+            writeLE32(UInt32(safeRate * 2), at: 28)
+            writeLE16(2, at: 32)
+            writeLE16(16, at: 34)
+            writeASCII("data", at: 36)
+            writeLE32(UInt32(pcmByteCount), at: 40)
 
-        for sample in monoSamples {
-            let clamped = max(-1.0, min(1.0, sample.isFinite ? sample : 0))
-            var int16 = Int16((clamped * Float(Int16.max)).rounded()).littleEndian
-            wav.append(Data(bytes: &int16, count: 2))
+            let pcmPtr = base.advanced(by: 44).assumingMemoryBound(to: Int16.self)
+            for i in 0..<monoSamples.count {
+                let s = monoSamples[i]
+                let clamped = max(-1.0, min(1.0, s.isFinite ? s : 0))
+                pcmPtr[i] = Int16((clamped * Float(Int16.max)).rounded()).littleEndian
+            }
         }
         return wav
     }
@@ -193,15 +415,40 @@ final class LiveAudioSubtitleEngine {
         return out
     }
 
+    /// Exports accumulated live cues as standard UTF-8 `.srt` text.
+    static func formatSRT(cues: [SubtitleCue]) -> String {
+        func stamp(_ seconds: Double) -> String {
+            let safe = max(0, seconds)
+            let totalMs = Int((safe * 1000.0).rounded())
+            let hrs = totalMs / 3_600_000
+            let mins = (totalMs % 3_600_000) / 60_000
+            let secs = (totalMs % 60_000) / 1000
+            let ms = totalMs % 1000
+            return String(format: "%02d:%02d:%02d,%03d", hrs, mins, secs, ms)
+        }
+        return cues.enumerated().map { idx, cue in
+            "\(idx + 1)\n\(stamp(cue.start)) --> \(stamp(cue.end))\n\(cue.text)"
+        }.joined(separator: "\n\n")
+    }
+
+    func exportGeneratedSRT() -> String {
+        Self.formatSRT(cues: generatedCues)
+    }
+
     // MARK: - Live AVPlayer Internal PCM Tap STT (Zero Microphone Needed)
 
     func startInternalAudioTap(
         dsp: CinemaAudioDSPProcessor,
+        isPlaying: (@MainActor () -> Bool)? = nil,
         getCurrentTime: @escaping @MainActor () -> Double
     ) async {
         stop(dsp: dsp)
         mode = .internalAudioTap
+        boundDSP = dsp
         timeProvider = getCurrentTime
+        playingProvider = isPlaying
+        feeder.setPlaybackActive(isPlaying?() ?? true)
+
         guard await ensureSpeechAuthorization() else {
             statusMessage = "Chưa cấp quyền Nhận dạng giọng nói trong Cài đặt iOS"
             return
@@ -211,37 +458,45 @@ final class LiveAudioSubtitleEngine {
             statusMessage = "Nhận dạng giọng nói \(language.title) tạm không khả dụng"
             return
         }
+        rec.defaultTaskHint = .dictation
         recognizer = rec
         isRunning = true
-        statusMessage = "Đang nghe âm thanh gốc (\(language.title))…"
+        consecutiveErrorCount = 0
+        let onDeviceTag = rec.supportsOnDeviceRecognition ? " · On-Device" : ""
+        statusMessage = "Đang nghe âm thanh gốc (\(language.title)\(onDeviceTag))…"
         sessionToken &+= 1
         let token = sessionToken
 
-        let localFeeder = feeder
-        dsp.setSpeechPCMSink { samples, sampleRate in
-            localFeeder.append(monoSamples: samples, sampleRate: sampleRate)
-        }
+        dsp.setSpeechCaptureEnabled(true)
+        feeder.startDraining(ring: dsp.speechRing)
+        installAudioSessionObservers()
 
-        beginRecognitionWindow(token: token)
+        beginRecognitionWindow(token: token, gracefulClosePrevious: false)
         startSessionRotationLoop(token: token)
+        startTapHealthWatchdog(token: token, dsp: dsp)
     }
 
-    // MARK: - Live VLC Microphone Fallback STT
+    // MARK: - Live VLC / HLS Microphone Fallback STT
 
     func startMicrophoneFallback(
         dsp: CinemaAudioDSPProcessor?,
+        isPlaying: (@MainActor () -> Bool)? = nil,
         getCurrentTime: @escaping @MainActor () -> Double
     ) async {
         stop(dsp: dsp)
         mode = .microphoneFallback
+        boundDSP = dsp
         timeProvider = getCurrentTime
+        playingProvider = isPlaying
+        feeder.setPlaybackActive(isPlaying?() ?? true)
+
         guard await ensureSpeechAuthorization() else {
             statusMessage = "Chưa cấp quyền Nhận dạng giọng nói"
             return
         }
         let micOK = await ensureMicrophoneAuthorization()
         guard micOK else {
-            statusMessage = "Chưa cấp quyền Micro cho luồng VLC"
+            statusMessage = "Chưa cấp quyền Micro cho luồng này"
             return
         }
         let loc = Locale(identifier: language.rawValue)
@@ -249,20 +504,27 @@ final class LiveAudioSubtitleEngine {
             statusMessage = "Nhận dạng giọng nói \(language.title) tạm không khả dụng"
             return
         }
+        rec.defaultTaskHint = .dictation
         recognizer = rec
 
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(
                 .playAndRecord,
-                mode: .default,
+                mode: .measurement,
                 options: [.defaultToSpeaker, .allowBluetoothA2DP, .mixWithOthers]
             )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            usedMicrophoneAudioSession = true
 
             let engine = AVAudioEngine()
             let input = engine.inputNode
             let format = input.outputFormat(forBus: 0)
+            guard format.sampleRate > 0 && format.channelCount > 0 else {
+                stop(dsp: dsp)
+                statusMessage = "Micro chưa sẵn sàng (tần số mẫu 0 Hz)"
+                return
+            }
             let localFeeder = feeder
             input.installTap(onBus: 0, bufferSize: 2048, format: format) { buf, _ in
                 localFeeder.append(pcmBuffer: buf)
@@ -271,10 +533,14 @@ final class LiveAudioSubtitleEngine {
             try engine.start()
             micEngine = engine
             isRunning = true
-            statusMessage = "Đang nghe qua Micro (\(language.title))…"
+            consecutiveErrorCount = 0
+
+            let headphoneHint = Self.isHeadphoneOutputActive() ? " (đang cắm tai nghe — Micro khó nghe loa)" : ""
+            statusMessage = "Đang nghe qua Micro (\(language.title))\(headphoneHint)"
             sessionToken &+= 1
             let token = sessionToken
-            beginRecognitionWindow(token: token)
+            installAudioSessionObservers()
+            beginRecognitionWindow(token: token, gracefulClosePrevious: false)
             startSessionRotationLoop(token: token)
         } catch {
             stop(dsp: dsp)
@@ -298,7 +564,9 @@ final class LiveAudioSubtitleEngine {
             statusMessage = "Không đọc được track âm thanh từ tệp"
             return []
         }
-        let wav = Self.buildWAVData(monoSamples: samples, sampleRate: 16_000)
+        let wav = await Task.detached(priority: .userInitiated) {
+            Self.buildWAVData(monoSamples: samples, sampleRate: 16_000)
+        }.value
         do {
             let srt = try await AIGatewayClient.shared.transcribeAudio(wavData: wav, language: language.rawValue, using: config)
             let cues = SubtitleParser.parse(srt)
@@ -317,11 +585,22 @@ final class LiveAudioSubtitleEngine {
 
     func stop(dsp: CinemaAudioDSPProcessor?) {
         sessionToken &+= 1
-        dsp?.setSpeechPCMSink(nil)
+        windowToken &+= 1
+        dsp?.setSpeechCaptureEnabled(false)
+        boundDSP?.setSpeechCaptureEnabled(false)
+        feeder.stopDraining()
         rotationTask?.cancel()
         rotationTask = nil
-        translateTask?.cancel()
-        translateTask = nil
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        captionTTLTask?.cancel()
+        captionTTLTask = nil
+        fastTranslateTask?.cancel()
+        fastTranslateTask = nil
+        aiTranslateTask?.cancel()
+        aiTranslateTask = nil
+        removeAudioSessionObservers()
+
         if let engine = micEngine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -334,20 +613,138 @@ final class LiveAudioSubtitleEngine {
         activeTask = nil
         recognizer = nil
         isRunning = false
+        isUsingAIForCurrentCaption = false
+        consecutiveErrorCount = 0
         liveText = ""
         translatedLiveText = ""
         lastTranslatedSource = ""
+
+        if usedMicrophoneAudioSession {
+            usedMicrophoneAudioSession = false
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try? session.setActive(true)
+        }
     }
 
-    // MARK: - Internal Session & Rotation
+    // MARK: - Tap-Health Watchdog (HLS / Unsupported Audio Tap Auto-Fallback)
 
-    private func beginRecognitionWindow(token: Int) {
+    private func startTapHealthWatchdog(token: UInt64, dsp: CinemaAudioDSPProcessor) {
+        watchdogTask?.cancel()
+        let startFrames = dsp.speechFramesCaptured
+        watchdogTask = Task { @MainActor [weak self] in
+            // Give AVPlayer 2.5s of active playback to deliver PCM frames into MTAudioProcessingTap.
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning, self.mode == .internalAudioTap else { return }
+            let playing = self.playingProvider?() ?? true
+            guard playing else { return }
+            if dsp.speechFramesCaptured == startFrames {
+                if Self.isHeadphoneOutputActive() {
+                    self.statusMessage = "Luồng HLS không hỗ trợ tách âm nội bộ — hãy rút tai nghe để dùng Micro hoặc nạp phụ đề"
+                } else {
+                    self.statusMessage = "Luồng không xuất PCM nội bộ — tự động chuyển sang Micro…"
+                    let tp = self.timeProvider ?? { 0 }
+                    let pp = self.playingProvider
+                    await self.startMicrophoneFallback(dsp: dsp, isPlaying: pp, getCurrentTime: tp)
+                }
+            }
+        }
+    }
+
+    private static func isHeadphoneOutputActive() -> Bool {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        for out in outputs {
+            switch out.portType {
+            case .headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .usbAudio:
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    // MARK: - Audio Session Interruption & Route Observers
+
+    private func installAudioSessionObservers() {
+        removeAudioSessionObservers()
+        let nc = NotificationCenter.default
+        let intrObs = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+            let optRaw = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, let typeRaw,
+                      let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+                if type == .began {
+                    self.feeder.setPlaybackActive(false)
+                } else if type == .ended {
+                    let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume)
+                    self.feeder.setPlaybackActive(shouldResume || (self.playingProvider?() ?? true))
+                    if self.mode == .microphoneFallback, let engine = self.micEngine, !engine.isRunning {
+                        try? engine.start()
+                    }
+                    self.beginRecognitionWindow(token: self.sessionToken, gracefulClosePrevious: true)
+                }
+            }
+        }
+        let routeObs = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.mode == .microphoneFallback else { return }
+                if Self.isHeadphoneOutputActive() {
+                    self.statusMessage = "Đang dùng Micro (\(self.language.title)) — đang cắm tai nghe nên khó thu loa"
+                } else {
+                    self.statusMessage = "Đang nghe qua Micro (\(self.language.title))…"
+                }
+            }
+        }
+        notificationObservers = [intrObs, routeObs]
+    }
+
+    private func removeAudioSessionObservers() {
+        let nc = NotificationCenter.default
+        for obs in notificationObservers {
+            nc.removeObserver(obs)
+        }
+        notificationObservers.removeAll()
+    }
+
+    // MARK: - Internal Session & Smooth Window Rotation (Per-Window Token Isolation)
+
+    private func beginRecognitionWindow(token: UInt64, gracefulClosePrevious: Bool) {
         guard token == sessionToken, isRunning, let recognizer else { return }
-        activeTask?.cancel()
-        activeRequest?.endAudio()
+
+        // Increment per-window token BEFORE closing previous task so its late cancellation error is 100% ignored!
+        windowToken &+= 1
+        let wToken = windowToken
+        windowStartedAt = Date()
+
+        let previousRequest = activeRequest
+        let previousTask = activeTask
+        activeRequest = nil
+        activeTask = nil
+
+        if gracefulClosePrevious {
+            previousRequest?.endAudio()
+            previousTask?.finish()
+        } else {
+            previousRequest?.endAudio()
+            previousTask?.cancel()
+        }
 
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
+        req.taskHint = .dictation
+        if recognizer.supportsOnDeviceRecognition {
+            req.requiresOnDeviceRecognition = true
+        }
         if #available(iOS 16.0, *) {
             req.addsPunctuation = true
         }
@@ -360,28 +757,62 @@ final class LiveAudioSubtitleEngine {
             let isFinal = result?.isFinal ?? false
             let hasError = error != nil
             Task { @MainActor [weak self] in
-                guard let self, self.sessionToken == token, self.isRunning else { return }
+                guard let self,
+                      self.sessionToken == token,
+                      self.windowToken == wToken,
+                      self.isRunning else { return }
+
                 if !transcript.isEmpty {
+                    self.consecutiveErrorCount = 0
                     self.handleTranscriptUpdate(transcript, isFinal: isFinal)
                 }
-                if isFinal || hasError {
-                    try? await Task.sleep(for: .milliseconds(160))
-                    guard self.sessionToken == token, self.isRunning else { return }
-                    self.beginRecognitionWindow(token: token)
+
+                if isFinal {
+                    self.consecutiveErrorCount = 0
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard self.sessionToken == token,
+                          self.windowToken == wToken,
+                          self.isRunning else { return }
+                    self.beginRecognitionWindow(token: token, gracefulClosePrevious: false)
+                } else if hasError {
+                    self.consecutiveErrorCount += 1
+                    let delaySec = Self.backoffDelaySeconds(consecutiveErrors: self.consecutiveErrorCount)
+                    try? await Task.sleep(for: .milliseconds(Int(delaySec * 1000)))
+                    guard self.sessionToken == token,
+                          self.windowToken == wToken,
+                          self.isRunning else { return }
+                    self.beginRecognitionWindow(token: token, gracefulClosePrevious: false)
                 }
             }
         }
     }
 
-    private func startSessionRotationLoop(token: Int) {
+    private func startSessionRotationLoop(token: UInt64) {
         rotationTask?.cancel()
         rotationTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(45))
+                try? await Task.sleep(for: .seconds(2))
                 guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning else { break }
-                // Cleanly restart recognition before Apple's 60s on-device/server task limit cuts off audio
-                self.beginRecognitionWindow(token: token)
+                if let playing = self.playingProvider?() {
+                    self.feeder.setPlaybackActive(playing)
+                }
+                let age = Date().timeIntervalSince(self.windowStartedAt)
+                // Prefer rotating on a natural silence pause between 32s and 48s; hard-rotate before Apple's 60s cutoff.
+                let naturalPause = age >= 32 && self.feeder.msSinceLastVoice >= 650
+                if naturalPause || age >= 48 {
+                    self.beginRecognitionWindow(token: token, gracefulClosePrevious: true)
+                }
             }
+        }
+    }
+
+    private func scheduleCaptionTTL(token: UInt64) {
+        captionTTLTask?.cancel()
+        captionTTLTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(4500))
+            guard let self, !Task.isCancelled, self.sessionToken == token else { return }
+            self.liveText = ""
+            self.translatedLiveText = ""
         }
     }
 
@@ -400,31 +831,120 @@ final class LiveAudioSubtitleEngine {
         }()
 
         liveText = displaySlice
+        scheduleCaptionTTL(token: sessionToken)
+
         if isFinal {
             let nowTime = timeProvider?() ?? 0
-            generatedCues = Self.mergeLiveCue(existing: generatedCues, text: displaySlice, at: nowTime)
+            let cueText = (autoTranslateToVietnamese && language != .vietnamese && !translatedLiveText.isEmpty)
+                ? translatedLiveText
+                : displaySlice
+            generatedCues = Self.mergeLiveCue(existing: generatedCues, text: cueText, at: nowTime)
         }
 
         guard autoTranslateToVietnamese && language != .vietnamese else {
             translatedLiveText = ""
+            isUsingAIForCurrentCaption = false
             return
         }
-        guard displaySlice != lastTranslatedSource else { return }
+        guard displaySlice != lastTranslatedSource || isFinal else { return }
         lastTranslatedSource = displaySlice
-        scheduleLiveTranslation(for: displaySlice)
+        scheduleLiveTranslation(for: displaySlice, isFinal: isFinal)
     }
 
-    private func scheduleLiveTranslation(for phrase: String) {
-        translateTask?.cancel()
-        translateTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(260))
-            guard let self, !Task.isCancelled, self.isRunning else { return }
-            if let hits = try? await NonAITranslator.translateGoogleWeb([phrase], targetLang: "vi"),
-               let first = hits.first?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !first.isEmpty {
-                if !Task.isCancelled && self.liveText == phrase {
-                    self.translatedLiveText = first
+    private func scheduleLiveTranslation(for phrase: String, isFinal: Bool) {
+        translationSeqID &+= 1
+        let seqID = translationSeqID
+        let token = sessionToken
+        let ctx = translationContextProvider?() ?? LiveSTTTranslationContext()
+        let effectiveEngine = Self.resolveEffectiveTranslationEngine(
+            preferred: translationEngine,
+            hasConfiguredAI: ctx.hasConfiguredAI
+        )
+        let sourceLangTitle = language.title
+        let historySnap = recentTranslationHistory
+
+        fastTranslateTask?.cancel()
+        if effectiveEngine == .googleFast || effectiveEngine == .aiHybrid {
+            let debounceMs: Int = isFinal ? 30 : 140
+            fastTranslateTask = Task { @MainActor [weak self] in
+                if debounceMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(debounceMs))
                 }
+                guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
+                if let hits = try? await NonAITranslator.translateGoogleWeb([phrase], targetLang: "vi"),
+                   let first = hits.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !first.isEmpty {
+                    // Never overwrite a newer AI refinement with a slower Google draft!
+                    guard !Task.isCancelled, self.sessionToken == token, seqID >= self.lastAppliedAISeqID else { return }
+                    self.translatedLiveText = first
+                    self.isUsingAIForCurrentCaption = false
+                    if effectiveEngine == .googleFast && isFinal {
+                        self.recordTranslationHistory(source: phrase, translated: first)
+                    }
+                }
+            }
+        }
+
+        aiTranslateTask?.cancel()
+        if effectiveEngine == .ai || effectiveEngine == .aiHybrid {
+            let looksCompleteClause = isFinal
+                || phrase.hasSuffix(".") || phrase.hasSuffix("?") || phrase.hasSuffix("!")
+                || phrase.hasSuffix("。") || phrase.hasSuffix("？") || phrase.hasSuffix("！")
+                || phrase.count >= 28
+            let aiDebounceMs: Int = isFinal ? 40 : (looksCompleteClause ? 280 : 520)
+
+            aiTranslateTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(aiDebounceMs))
+                guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
+                do {
+                    let translated = try await AIGatewayClient.shared.translateLiveSubtitle(
+                        phrase: phrase,
+                        sourceLanguage: sourceLangTitle,
+                        movieTitle: ctx.movieTitle,
+                        context: ctx.storyContext,
+                        recentHistory: historySnap,
+                        using: ctx.aiConfig
+                    )
+                    let clean = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !Task.isCancelled,
+                          self.sessionToken == token,
+                          !clean.isEmpty,
+                          seqID >= self.lastAppliedAISeqID else { return }
+                    self.lastAppliedAISeqID = seqID
+                    self.translatedLiveText = clean
+                    self.isUsingAIForCurrentCaption = true
+                    if isFinal || looksCompleteClause {
+                        self.recordTranslationHistory(source: phrase, translated: clean)
+                    }
+                    if isFinal {
+                        let nowTime = self.timeProvider?() ?? 0
+                        self.generatedCues = Self.mergeLiveCue(existing: self.generatedCues, text: clean, at: nowTime)
+                    }
+                } catch {
+                    // In pure `.ai` mode, gracefully fall back to Google if AI hits a temporary rate-limit/timeout
+                    if effectiveEngine == .ai,
+                       let hits = try? await NonAITranslator.translateGoogleWeb([phrase], targetLang: "vi"),
+                       let first = hits.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !first.isEmpty,
+                       !Task.isCancelled, self.sessionToken == token, seqID >= self.lastAppliedAISeqID {
+                        self.translatedLiveText = first
+                        self.isUsingAIForCurrentCaption = false
+                    }
+                }
+            }
+        }
+    }
+
+    private func recordTranslationHistory(source: String, translated: String) {
+        let s = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, !t.isEmpty else { return }
+        if recentTranslationHistory.last?.source == s {
+            recentTranslationHistory[recentTranslationHistory.count - 1] = (s, t)
+        } else {
+            recentTranslationHistory.append((s, t))
+            if recentTranslationHistory.count > 6 {
+                recentTranslationHistory.removeFirst(recentTranslationHistory.count - 6)
             }
         }
     }

@@ -256,7 +256,7 @@ struct LiveTVHubView: View {
                 .foregroundStyle(app.theme.inkColor)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                LazyHStack(spacing: 12) {
                     ForEach(favoriteChannels) { entry in
                         Button {
                             playChannel(source: entry.source, item: entry.item)
@@ -293,9 +293,9 @@ struct LiveTVHubView: View {
                             }
                             .frame(width: 126, alignment: .leading)
                             .padding(8)
-                            .meineSurface(.card, cornerRadius: 14, border: app.theme.hairlineBorderColor)
+                            .meineSurface(.scrollCard, cornerRadius: 14, border: app.theme.hairlineBorderColor)
                         }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                        .buttonStyle(TactileCardButtonStyle())
                     }
                 }
             }
@@ -303,7 +303,7 @@ struct LiveTVHubView: View {
     }
 
     private var channelListSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        LazyVStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("\(filteredChannels.count) kênh")
                     .font(.caption.weight(.semibold))

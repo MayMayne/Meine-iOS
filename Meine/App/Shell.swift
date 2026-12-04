@@ -250,10 +250,8 @@ private struct BottomChromeOverlay: View {
             if !shouldHide {
                 NowPlayingMiniBarSlot()
                 MeineFloatingTabBar(selection: $selection)
-                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.30, dampingFraction: 0.86), value: shouldHide)
     }
 }
 
@@ -498,7 +496,6 @@ private struct MeineFloatingTabBar: View {
                                     activeShape.fill(dark ? Color.white.opacity(0.12) : Color.black.opacity(0.07))
                                 }
                             }
-                            .matchedGeometryEffect(id: "meine.tab.indicator", in: tabNS)
                         }
                     }
                     .contentShape(Rectangle())
@@ -514,7 +511,6 @@ private struct MeineFloatingTabBar: View {
         .frame(maxWidth: compact ? 248 : .infinity)
         .padding(.horizontal, compact ? 44 : 14)
         .padding(.bottom, compact ? 4 : 6)
-        .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.28, dampingFraction: 0.84), value: compact)
     }
 }
 
@@ -957,13 +953,6 @@ struct HomeView: View {
                         selectedCategory = "Tất cả"
                         activeFilterTags.removeAll()
                         browseGenreExpanded = false
-                        app.prefetchLeadingCovers(for: src, limit: 12)
-                        if UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id)) {
-                            app.loadGenresIfNeeded(sourceID: src.id)
-                        }
-                        if src.catalog.contains(where: { $0.kind == .music }) {
-                            app.harvestMetadataForSource(src.id)
-                        }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: sym)
@@ -981,7 +970,6 @@ struct HomeView: View {
                             if isSelected {
                                 pillShape
                                     .fill(accent)
-                                    .matchedGeometryEffect(id: "homeSourcePill", in: homePillNS)
                             } else {
                                 pillShape
                                     .fill(unselectedFill)
@@ -989,7 +977,7 @@ struct HomeView: View {
                             }
                         }
                     }
-                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    .buttonStyle(TactileCardButtonStyle())
                     .accessibilityLabel("Nguồn \(src.name)")
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
@@ -998,10 +986,8 @@ struct HomeView: View {
                     let isGroupSelected = app.isMergedHome && app.activeMergeGroupID == group.id
                     Button {
                         HapticTap.selection()
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                            app.activateMergeGroup(group)
-                            app.isMergedHome = true
-                        }
+                        app.activateMergeGroup(group)
+                        app.isMergedHome = true
                         selectedCategory = "Tất cả"
                         activeFilterTags.removeAll()
                         browseGenreExpanded = false
@@ -1022,7 +1008,6 @@ struct HomeView: View {
                             if isGroupSelected {
                                 pillShape
                                     .fill(app.theme.filledAccentColor)
-                                    .matchedGeometryEffect(id: "homeSourcePill", in: homePillNS)
                             } else {
                                 pillShape
                                     .fill(unselectedFill)
@@ -1030,7 +1015,7 @@ struct HomeView: View {
                             }
                         }
                     }
-                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    .buttonStyle(TactileCardButtonStyle())
                     .accessibilityLabel("Nhóm gộp \(group.name)")
                     .accessibilityAddTraits(isGroupSelected ? .isSelected : [])
                 }
@@ -1045,10 +1030,8 @@ struct HomeView: View {
                             activeSheet = .mergedConfig
                         } else {
                             HapticTap.selection()
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                                app.activeMergeGroupID = nil
-                                app.isMergedHome = true
-                            }
+                            app.activeMergeGroupID = nil
+                            app.isMergedHome = true
                             app.persistSoon()
                         }
                     } label: {
@@ -1066,7 +1049,6 @@ struct HomeView: View {
                             if on {
                                 pillShape
                                     .fill(app.theme.filledAccentColor)
-                                    .matchedGeometryEffect(id: "homeSourcePill", in: homePillNS)
                             } else {
                                 pillShape
                                     .fill(unselectedFill)
@@ -1074,7 +1056,7 @@ struct HomeView: View {
                             }
                         }
                     }
-                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    .buttonStyle(TactileCardButtonStyle())
                     .accessibilityLabel("Gộp nhiều nguồn")
                     .accessibilityAddTraits(on ? .isSelected : [])
                 }
@@ -1258,6 +1240,14 @@ struct HomeView: View {
                             source: source,
                             works: browseWorks,
                             columns: adaptiveColumns(for: viewportWidth, base: baseCols),
+                            onPrefetchIndex: browseState.hasNextPage ? { idx, total in
+                                app.prefetchNextBrowsePageIfNeeded(
+                                    sourceID: source.id,
+                                    upstreamID: activeUpstreamID,
+                                    currentIndex: idx,
+                                    totalCount: total
+                                )
+                            } : nil,
                             onNearEnd: browseState.hasNextPage ? {
                                 app.loadNextBrowsePage(sourceID: source.id, upstreamID: activeUpstreamID)
                             } : nil
@@ -2103,6 +2093,7 @@ struct HomeView: View {
         source: SourceManifest,
         works: [CatalogWork],
         columns: Int,
+        onPrefetchIndex: ((Int, Int) -> Void)? = nil,
         onNearEnd: (() -> Void)? = nil
     ) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
@@ -2121,6 +2112,9 @@ struct HomeView: View {
                             let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
                             CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
                         }
+                    }
+                    if let onPrefetchIndex {
+                        onPrefetchIndex(idx, works.count)
                     }
                     if let onNearEnd, works.count >= 4, idx >= max(0, works.count - 8) {
                         onNearEnd()
@@ -2171,9 +2165,7 @@ struct HomeView: View {
                             let picked = app.mergedTemplate == tpl
                             Button {
                                 HapticTap.selection()
-                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                                    app.mergedTemplate = tpl
-                                }
+                                app.mergedTemplate = tpl
                                 app.persistSoon()
                             } label: {
                                 HStack(spacing: 6) {
@@ -2189,7 +2181,6 @@ struct HomeView: View {
                                     if picked {
                                         Capsule()
                                             .fill(app.theme.filledAccentColor)
-                                            .matchedGeometryEffect(id: "mergedTplPill", in: homePillNS)
                                     } else {
                                         Capsule()
                                             .fill(app.theme.chipUnselectedFill)
@@ -3263,7 +3254,7 @@ private struct SourceSearchOverlayView: View {
     @State private var query = ""
     @State private var selectedKind: MediaKind? = nil
     @State private var localResults: [(SourceID, CatalogWork)] = []
-    @State private var remoteResults: [(SourceID, CatalogItem)] = []
+    @State private var remoteResults: [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] = []
     @State private var localSearching = false
     @State private var apiSearching = false
     @State private var apiErrors: [String] = []
@@ -3320,9 +3311,9 @@ private struct SourceSearchOverlayView: View {
         let localWorkKeys = Set(filteredLocal.flatMap { pair in
             pair.1.episodes.map { "\(pair.0.rawValue)::\($0.id)" } + ["\(pair.0.rawValue)::\(pair.1.primaryItem.id)"]
         })
-        let remoteOnlyHits = remoteResults.filter {
-            !localWorkKeys.contains("\($0.0.rawValue)::\($0.1.id)")
-                && (selectedKind == nil || $0.1.kind == selectedKind)
+        let remoteOnlyHits = remoteResults.filter { entry in
+            !localWorkKeys.contains("\(entry.sourceID.rawValue)::\(entry.item.id)")
+                && (selectedKind == nil || entry.item.kind == selectedKind)
         }
         let scopedSourceID: SourceID? = (scopeMode == .currentSite && !isMergedHome)
             ? currentSourceID
@@ -3516,15 +3507,7 @@ private struct SourceSearchOverlayView: View {
                         return (key, pair.0, pair.1)
                     }
                 }()
-                let stableRemote: [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] = {
-                    var seen = Set<String>()
-                    return remoteOnlyHits.compactMap { pair in
-                        let key = "r::\(pair.0.rawValue)::\(pair.1.id)"
-                        guard seen.insert(key).inserted else { return nil }
-                        let work = CatalogWorkGrouper.buildWork(from: [pair.1], sourceID: pair.0)
-                        return (key, pair.0, pair.1, work)
-                    }
-                }()
+                let stableRemote = remoteOnlyHits
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(stableLocal, id: \.id) { entry in
                         NavigationLink(value: Route.entry(for: entry.work)) {
@@ -3591,9 +3574,7 @@ private struct SourceSearchOverlayView: View {
                     guard !apiErrors.isEmpty else { return }
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
                     guard !Task.isCancelled else { return }
-                    withAnimation(.easeOut(duration: 0.22)) {
-                        apiErrors = []
-                    }
+                    apiErrors = []
                 }
             }
 
@@ -3606,6 +3587,21 @@ private struct SourceSearchOverlayView: View {
                 apiErrors = []
                 localSearching = false
                 apiSearching = false
+            }
+
+            private nonisolated static func buildRemoteEntries(
+                _ rawHits: [(SourceID, CatalogItem)]
+            ) -> [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] {
+                var seen = Set<String>()
+                var out: [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] = []
+                out.reserveCapacity(rawHits.count)
+                for pair in rawHits {
+                    let key = "r::\(pair.0.rawValue)::\(pair.1.id)"
+                    guard seen.insert(key).inserted else { continue }
+                    let work = CatalogWorkGrouper.buildWork(from: [pair.1], sourceID: pair.0)
+                    out.append((key, pair.0, pair.1, work))
+                }
+                return out
             }
 
             private func triggerSearch(immediate: Bool) {
@@ -3650,10 +3646,18 @@ private struct SourceSearchOverlayView: View {
                     remoteResults = []
                     let result = await app.liveSearchAPI(trimmed, scopeSourceIDs: scope, scopeUpstreamID: upScope) { batch in
                         guard gen == searchGen else { return }
-                        remoteResults.append(contentsOf: batch)
+                        let builtBatch = Self.buildRemoteEntries(batch)
+                        var seen = Set(remoteResults.map(\.id))
+                        for entry in builtBatch where seen.insert(entry.id).inserted {
+                            remoteResults.append(entry)
+                        }
                     }
                     guard !Task.isCancelled, gen == searchGen else { return }
-                    remoteResults = result.hits
+                    let builtFinal = await Task.detached(priority: .userInitiated) {
+                        Self.buildRemoteEntries(result.hits)
+                    }.value
+                    guard !Task.isCancelled, gen == searchGen else { return }
+                    remoteResults = builtFinal
                     apiErrors = result.errors
                     apiSearching = false
                 }
@@ -3931,22 +3935,8 @@ struct XyrisCardDeck: View {
                             }
                         }
                         .modifier(ConditionalGlassCard(enabled: !isAccentSurface, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor))
-                        .shadow(color: .black.opacity(isAccentSurface ? 0.16 : 0.08), radius: 12, y: 6)
                     }
                     .buttonStyle(TactileCardButtonStyle())
-                    .scrollTransition(.interactive, axis: .horizontal) { [reduced = reduceMotion] content, phase in
-                        let scale: CGFloat = (reduced || phase.isIdentity) ? 1.0 : 0.93
-                        let angle: Double = reduced ? 0.0 : phase.value * -10.0
-                        let alpha: Double = (reduced || phase.isIdentity) ? 1.0 : 0.84
-                        return content
-                            .scaleEffect(scale)
-                            .rotation3DEffect(
-                                .degrees(angle),
-                                axis: (x: 0, y: 1, z: 0),
-                                perspective: 0.65
-                            )
-                            .opacity(alpha)
-                    }
                 }
             }
             .padding(.vertical, 6)
@@ -4232,7 +4222,7 @@ private struct SDUISourceTabsView: View {
                         let on = idx == safeIdx
                         Button {
                             HapticTap.selection()
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) { activeTabIndex = idx }
+                            activeTabIndex = idx
                         } label: {
                             VStack(spacing: 6) {
                                 HStack(spacing: 6) {
@@ -4252,7 +4242,6 @@ private struct SDUISourceTabsView: View {
                                         Rectangle()
                                             .fill(accent)
                                             .frame(height: 2.5)
-                                            .matchedGeometryEffect(id: "sduiUnderlineTab", in: sduiTabNS)
                                     }
                                 }
                             }
@@ -5134,7 +5123,7 @@ private struct SDUIParallaxBanner: View {
                     .font(.system(size: 34, weight: .light))
                     .foregroundStyle(app.theme.filledAccentColor)
                     .frame(width: 60, height: 60)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.title)
@@ -5154,11 +5143,6 @@ private struct SDUIParallaxBanner: View {
             .padding(18)
         }
         .frame(height: height)
-        .visualEffect { [reduce = reduceMotion] content, proxy in
-            if reduce { return content.offset(y: 0) }
-            let minY = proxy.frame(in: .scrollView).minY
-            return content.offset(y: minY > 0 ? -minY * 0.14 : 0)
-        }
     }
 }
 
@@ -5481,7 +5465,6 @@ struct VaultView: View {
                         if selected {
                             app.theme.pillShape()
                                 .fill(app.theme.filledAccentColor)
-                                .matchedGeometryEffect(id: "vaultTabPill", in: vaultTabNS)
                         }
                     }
                 }

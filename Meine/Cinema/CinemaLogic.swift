@@ -45,9 +45,52 @@ enum CinemaFormatSupport {
         "divx", "xvid", "mpd", "iso", "mxf", "wtv", "nut"
     ]
 
-    static func requiresExtendedDecoder(_ url: URL?) -> Bool {
-        guard let url else { return false }
-        return extendedVideoExtensions.contains(url.pathExtension.lowercased())
+    static func normalizedFormatToken(badge: String?, url: URL?) -> String {
+        if let url {
+            let ext = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !ext.isEmpty && ext != "download" && ext != "uc" && ext != "php" && ext != "html" {
+                return ext
+            }
+        }
+        if let badge {
+            let parts = badge
+                .lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            let known: Set<String> = [
+                "mp4", "m4v", "mov", "m3u8", "mkv", "avi", "flv", "f4v", "wmv",
+                "asf", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "3gp", "ogv", "vob", "mpd"
+            ]
+            for token in parts where known.contains(token) {
+                return token
+            }
+        }
+        return ""
+    }
+
+    static func requiresExtendedDecoder(_ url: URL?, badge: String? = nil) -> Bool {
+        let token = normalizedFormatToken(badge: badge, url: url)
+        guard !token.isEmpty else { return false }
+        return extendedVideoExtensions.contains(token)
+    }
+
+    static func mimeType(forBadge badge: String?, url: URL?) -> String? {
+        let token = normalizedFormatToken(badge: badge, url: url)
+        switch token {
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "m3u8": return "application/vnd.apple.mpegurl"
+        case "mkv": return "video/x-matroska"
+        case "webm": return "video/webm"
+        case "avi": return "video/x-msvideo"
+        case "ts", "m2ts", "mts": return "video/MP2T"
+        case "flv", "f4v": return "video/x-flv"
+        case "wmv", "asf": return "video/x-ms-wmv"
+        case "mpg", "mpeg", "mpe": return "video/mpeg"
+        case "3gp": return "video/3gpp"
+        case "ogv": return "video/ogg"
+        default: return nil
+        }
     }
 }
 

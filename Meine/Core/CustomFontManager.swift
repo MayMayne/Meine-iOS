@@ -108,20 +108,20 @@ enum CustomFontManager {
             packTag: "SJ",
             visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light)
         ),
-        // Narration (Dẫn chuyện · Khung vuông)
-        BundledComicFontSpec(
-            fileName: "ComicNarration_Amsterdam.ttf",
-            displayName: "Amsterdam Editorial",
-            role: .narration,
-            packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular)
-        ),
+        // Narration (Dẫn chuyện · Khung vuông) — Fleche first (true mixed-case Vietnamese)
         BundledComicFontSpec(
             fileName: "ComicNarration_Fleche.ttf",
             displayName: "Fleche Narrative",
             role: .narration,
             packTag: "UEE",
             visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicNarration_Amsterdam.ttf",
+            displayName: "Amsterdam Editorial",
+            role: .narration,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular, isAllCaps: true)
         ),
         // Horror (Kinh dị · Đe doạ)
         BundledComicFontSpec(
@@ -138,20 +138,20 @@ enum CustomFontManager {
             packTag: "UEE",
             visualProfile: FontVisualProfile(strokeStyle: .horror, weight: .heavy)
         ),
-        // Cute / Chibi (Chibi · Dễ thương)
-        BundledComicFontSpec(
-            fileName: "ComicCute_Bouncy.ttf",
-            displayName: "SJ Bouncy",
-            role: .cute,
-            packTag: "SJ",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold)
-        ),
+        // Cute / Chibi (Chibi · Dễ thương) — Redpaws first (true mixed-case Vietnamese)
         BundledComicFontSpec(
             fileName: "ComicCute_Redpaws.ttf",
             displayName: "SJ Redpaws",
             role: .cute,
             packTag: "SJ",
             visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicCute_Bouncy.ttf",
+            displayName: "SJ Bouncy",
+            role: .cute,
+            packTag: "SJ",
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold, isAllCaps: true)
         ),
         // System / Game (Hệ thống · Game)
         BundledComicFontSpec(
@@ -348,33 +348,42 @@ enum CustomFontManager {
         }
         guard !pool.isEmpty else { return defaultBundledComicFont(for: role) }
 
+        // STRICT ROLE GATE: always match within the semantic role's candidates first so
+        // Shout never renders in Cute Chibi, and System/Narration/Horror never lose to Dialogue!
+        let rolePool = pool.filter { $0.suggestedRole == role }
+        let candidates = rolePool.isEmpty ? pool : rolePool
+
         var bestRecord: CustomFontRecord? = nil
         var bestScore = Int.min
-        for rec in pool {
+        for rec in candidates {
             let p = visualProfile(for: rec)
             var score = 0
+            if rec.suggestedRole == role { score += 100 }
             if p.strokeStyle == originalProfile.strokeStyle {
-                score += 40
+                score += 24
             } else if (p.strokeStyle == .brush && originalProfile.strokeStyle == .horror)
                         || (p.strokeStyle == .horror && originalProfile.strokeStyle == .brush)
                         || (p.strokeStyle == .handwritten && originalProfile.strokeStyle == .sans)
                         || (p.strokeStyle == .sans && originalProfile.strokeStyle == .handwritten) {
-                score += 12
+                score += 8
             }
 
             let wDiff = abs(p.weight.rank - originalProfile.weight.rank)
             if wDiff == 0 {
-                score += 20
+                score += 14
             } else if wDiff == 1 {
-                score += 10
+                score += 6
             }
 
-            if p.isItalic == originalProfile.isItalic { score += 15 }
-            if rec.suggestedRole == role { score += 25 }
+            if p.isItalic == originalProfile.isItalic { score += 12 }
             if p.isAllCaps == originalProfile.isAllCaps || rec.isAllCapsOnly == originalProfile.isAllCaps {
-                score += 10
+                score += 8
             }
-            if !rec.isBundled { score += 4 }
+            // Prefer true mixed-case fonts for Vietnamese prose narration/dialogue/cute unless original is clearly all-caps
+            if !originalProfile.isAllCaps && !rec.isAllCapsOnly && (role == .dialogue || role == .narration || role == .thought || role == .cute) {
+                score += 14
+            }
+            if !rec.isBundled { score += 6 }
 
             if score > bestScore {
                 bestScore = score
@@ -626,12 +635,29 @@ enum CustomFontManager {
         let lowerCov = measure(vietnameseLowerProbe)
         let upperCov = measure(vietnameseUpperProbe)
 
-        // Check if 'a' and 'A' map to the same glyph ID (classic all-caps comic lettering font)
-        var pairChars: [UniChar] = [0x0061, 0x0041]
-        var pairGlyphs: [CGGlyph] = [0, 0]
-        _ = CTFontGetGlyphsForCharacters(ctFont, &pairChars, &pairGlyphs, 2)
-        let sameCaseGlyph = pairGlyphs[0] != 0 && pairGlyphs[0] == pairGlyphs[1]
-        let isAllCaps = sameCaseGlyph || (upperCov >= 0.88 && lowerCov < 0.45)
+        // Check both identical glyph IDs AND identical glyph bounding boxes ('a'/'A', 'e'/'E', 'n'/'N')
+        // so comic fonts with duplicated uppercase outlines in lowercase slots are caught reliably!
+        var sampleChars: [UniChar] = [0x0061, 0x0041, 0x0065, 0x0045, 0x006E, 0x004E]
+        var sampleGlyphs = [CGGlyph](repeating: 0, count: 6)
+        _ = CTFontGetGlyphsForCharacters(ctFont, &sampleChars, &sampleGlyphs, 6)
+        let sameCaseGlyph = sampleGlyphs[0] != 0 && sampleGlyphs[0] == sampleGlyphs[1]
+        var sameCaseBBox = false
+        if !sameCaseGlyph && sampleGlyphs.allSatisfy({ $0 != 0 }) {
+            var rects = [CGRect](repeating: .zero, count: 6)
+            _ = CTFontGetBoundingRectsForGlyphs(ctFont, .horizontal, &sampleGlyphs, &rects, 6)
+            var matchedPairs = 0
+            for pair in 0..<3 {
+                let lo = rects[pair * 2]
+                let hi = rects[pair * 2 + 1]
+                if hi.height > 1 && hi.width > 1,
+                   abs(lo.height - hi.height) / hi.height < 0.04,
+                   abs(lo.width - hi.width) / hi.width < 0.05 {
+                    matchedPairs += 1
+                }
+            }
+            sameCaseBBox = matchedPairs == 3
+        }
+        let isAllCaps = sameCaseGlyph || sameCaseBBox || (upperCov >= 0.88 && lowerCov < 0.45)
         let effective = isAllCaps ? upperCov : max(lowerCov, (lowerCov + upperCov) * 0.5)
         return VietnameseProbeMetrics(
             lowerCoverage: lowerCov,
@@ -665,6 +691,20 @@ enum CustomFontManager {
         }
     }
 
+    /// Resolves a registered custom UIFont reliably (tries exact PostScript name, then CoreText descriptor lookup).
+    static func resolveCustomUIFont(postScriptName ps: String, size: CGFloat) -> UIFont? {
+        if let direct = UIFont(name: ps, size: size) {
+            return direct
+        }
+        let desc = CTFontDescriptorCreateWithNameAndSize(ps as CFString, size)
+        let ct = CTFontCreateWithFontDescriptor(desc, size, nil)
+        let actualPS = CTFontCopyPostScriptName(ct) as String
+        if actualPS.caseInsensitiveCompare(ps) == .orderedSame {
+            return ct as UIFont
+        }
+        return nil
+    }
+
     /// Fixed-size SwiftUI font for manga speech bubbles (exact pixel match with `comicUIFont`, no Dynamic Type jump).
     static func fixedComicFont(
         postScriptName: String?,
@@ -673,11 +713,12 @@ enum CustomFontManager {
         role: MangaFontRole = .dialogue
     ) -> Font {
         let clamped = max(5.5, min(size, 52.0))
-        if let ps = postScriptName, !ps.isEmpty, UIFont(name: ps, size: clamped) != nil {
-            var f = Font.custom(ps, fixedSize: clamped)
-            if emphasis == .italic { f = f.italic() }
-            if emphasis == .bold || emphasis == .boldUppercase { f = f.weight(.bold) }
-            return f
+        if let ps = postScriptName, !ps.isEmpty, let ui = resolveCustomUIFont(postScriptName: ps, size: clamped) {
+            if emphasis == .italic,
+               let italicDesc = ui.fontDescriptor.withSymbolicTraits(ui.fontDescriptor.symbolicTraits.union(.traitItalic)) {
+                return Font(UIFont(descriptor: italicDesc, size: clamped))
+            }
+            return Font(ui)
         }
         let design: Font.Design = {
             switch role {
@@ -700,7 +741,7 @@ enum CustomFontManager {
         role: MangaFontRole = .dialogue
     ) -> UIFont {
         let clamped = max(5.5, min(size, 52.0))
-        if let ps = postScriptName, !ps.isEmpty, let custom = UIFont(name: ps, size: clamped) {
+        if let ps = postScriptName, !ps.isEmpty, let custom = resolveCustomUIFont(postScriptName: ps, size: clamped) {
             if emphasis == .italic, let desc = custom.fontDescriptor.withSymbolicTraits(custom.fontDescriptor.symbolicTraits.union(.traitItalic)) {
                 return UIFont(descriptor: desc, size: clamped)
             }

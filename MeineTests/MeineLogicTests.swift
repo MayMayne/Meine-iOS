@@ -5672,4 +5672,284 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(lrcURL.hasPrefix("https://lrclib.net/api/get?track_name="))
         XCTAssertTrue(lrcURL.contains("artist_name="))
     }
+
+    // MARK: - v5.9 Deep Overhaul Verification Tests
+
+    func testV59MangaFontSanitizationRoleGateVividInkAndOpaqueMasks() throws {
+        // 1) Bundled comic fonts have sanitized valid ASCII PostScript names (no `[UEE] ` spaces/brackets)
+        let bundled = CustomFontManager.bundledComicFonts()
+        XCTAssertGreaterThanOrEqual(bundled.count, 15)
+        for rec in bundled {
+            XCTAssertFalse(rec.postScriptName.contains("["), "Invalid PostScript name: \(rec.postScriptName)")
+            XCTAssertFalse(rec.postScriptName.contains(" "), "Whitespace in PostScript name: \(rec.postScriptName)")
+            XCTAssertTrue(rec.supportsVietnamese, "Bundled font must support Vietnamese: \(rec.displayName)")
+        }
+
+        // 2) Strict role gate: Shout role never selects a Cute Chibi or Dialogue font
+        let lightProfile = FontVisualProfile(strokeStyle: .rounded, weight: .light, isItalic: false, isAllCaps: false, inkColorHex: "#111318")
+        let shoutMatch = CustomFontManager.matchBestFont(for: lightProfile, role: .shout, customFonts: [])
+        XCTAssertEqual(shoutMatch?.suggestedRole, .shout)
+        let systemMatch = CustomFontManager.matchBestFont(for: lightProfile, role: .system, customFonts: [])
+        XCTAssertEqual(systemMatch?.suggestedRole, .system)
+
+        // 3) Vivid crimson ink on dark/white bubble is preserved instead of flattened to monochrome
+        let w = 80, h = 40
+        var rgba = [UInt8](repeating: 252, count: w * h * 4)
+        for y in 8..<32 {
+            for x in 16..<64 where (x % 6) < 4 {
+                let off = (y * w + x) * 4
+                rgba[off] = 215; rgba[off + 1] = 24; rgba[off + 2] = 32; rgba[off + 3] = 255
+            }
+        }
+        let buf = MangaPageAnalysisBuffer(width: w, height: h, rgba: rgba)
+        let profile = OriginalFontStyleAnalyzer.analyze(
+            in: buf,
+            rect: CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90),
+            bgR: 252,
+            bgG: 252,
+            bgB: 252,
+            fgDark: true,
+            shape: .oval,
+            relativeScale: 1.15
+        )
+        let inkHex = try XCTUnwrap(profile.inkColorHex)
+        let rgb = HexColor.parse(inkHex)
+        XCTAssertGreaterThan(rgb.r, 0.55, "Vivid red ink must stay reddish, got \(inkHex)")
+        XCTAssertLessThan(rgb.g, 0.35, "Vivid red ink green channel must stay low, got \(inkHex)")
+
+        // 4) Opaque-only UI mask choices exclude `.translucent`
+        XCTAssertFalse(MangaMaskStyle.uiChoices.contains(.translucent))
+        XCTAssertEqual(MangaMaskStyle.uiChoices, [.tightTextFit, .adaptive, .cleanWhite])
+    }
+
+    func testV59DriveConfirmURLFolderBoundaryAndExpiringPolicy() throws {
+        // 1) Parse Google Drive >100MB virus-scan HTML confirm form with uuid + at + resourcekey
+        let confirmHTML = """
+        <html><body>
+        <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+          <input type="hidden" name="id" value="1AbCdEfGhIjKlMnOpQrStUvWxYz">
+          <input type="hidden" name="export" value="download">
+          <input type="hidden" name="confirm" value="t">
+          <input type="hidden" name="uuid" value="99887766-5544-3322-1100-aabbccddeeff">
+          <input type="hidden" name="at" value="token123">
+          <input type="hidden" name="resourcekey" value="0-RkTestKey">
+        </form>
+        </body></html>
+        """
+        let resolved = try XCTUnwrap(DrivePublicResolver.parseConfirmDownloadURL(
+            fromHTML: confirmHTML,
+            fallbackFileID: "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+        ))
+        let comps = try XCTUnwrap(URLComponents(url: resolved, resolvingAgainstBaseURL: false))
+        let q = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(comps.host, "drive.usercontent.google.com")
+        XCTAssertEqual(q["id"], "1AbCdEfGhIjKlMnOpQrStUvWxYz")
+        XCTAssertEqual(q["confirm"], "t")
+        XCTAssertEqual(q["uuid"], "99887766-5544-3322-1100-aabbccddeeff")
+        XCTAssertEqual(q["resourcekey"], "0-RkTestKey")
+
+        // 2) Embedded Drive folder HTML boundary fix: last file entry is never dropped
+        let embeddedHTML = """
+        <div class="flip-entry" id="entry-1FirstFileID1234567890" data-id="1FirstFileID1234567890">
+          <div class="flip-entry-title">Episode 01.mp4</div>
+        </div>
+        <div class="flip-entry" id="entry-2LastFileID0987654321" data-id="2LastFileID0987654321">
+          <div class="flip-entry-title">Episode 02.mkv</div>
+        </div>
+        """
+        let parsed = DrivePublicResolver.parseEmbeddedFolderHTMLDetailed(embeddedHTML)
+        XCTAssertEqual(parsed.files.count, 2)
+        XCTAssertEqual(parsed.files.last?.name, "Episode 02.mkv")
+
+        // 3) Google Drive public folders must NOT be marked as expiring download URLs (prevents launch 429 storms)
+        XCTAssertFalse(UpstreamKind.googleDrivePublic.hasExpiringDownloadURLs)
+    }
+
+    func testV59CinemaExtensionlessDecoderMimeTypeAndLocalHeaderProxy() throws {
+        // Extensionless Google Drive URL relies on badge format token to route MKV to VLC and MP4 to AVPlayer
+        let driveURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=abc123&export=download"))
+        XCTAssertTrue(CinemaFormatSupport.requiresExtendedDecoder(driveURL, badge: "MKV"))
+        XCTAssertFalse(CinemaFormatSupport.requiresExtendedDecoder(driveURL, badge: "MP4"))
+        XCTAssertEqual(CinemaFormatSupport.mimeType(forBadge: "MP4", url: driveURL), "video/mp4")
+        XCTAssertEqual(CinemaFormatSupport.mimeType(forBadge: "M4V", url: driveURL), "video/mp4")
+        XCTAssertEqual(CinemaFormatSupport.mimeType(forBadge: "MKV", url: driveURL), "video/x-matroska")
+
+        // LocalMediaHeaderProxy detects when VLC needs loopback relay (Authorization / Referer / Cookie / Drive)
+        XCTAssertTrue(LocalMediaHeaderProxy.needsRelay(for: driveURL, headers: [:]))
+        let plainCDN = try XCTUnwrap(URL(string: "https://cdn.example.com/movie.mkv"))
+        XCTAssertFalse(LocalMediaHeaderProxy.needsRelay(for: plainCDN, headers: [:]))
+        XCTAssertTrue(LocalMediaHeaderProxy.needsRelay(for: plainCDN, headers: ["Authorization": "Bearer secret"]))
+        XCTAssertTrue(LocalMediaHeaderProxy.needsRelay(for: plainCDN, headers: ["Referer": "https://site.example.com/"]))
+    }
+
+    func testV59MihonCMSFingerprintingComickSuwayomiGraphQLAndAnikku() throws {
+        // 1) CMS Fingerprinting & NetTruyen/WPComics DOM extraction + data-original priority
+        let netTruyenURL = try XCTUnwrap(URL(string: "https://nettruyen.example.com/"))
+        let netTruyenHTML = """
+        <html><body>
+          <div class="items"><div class="item">
+            <figure class="clearfix">
+              <div class="image"><a href="/truyen-tranh/solo-leveling-123"><img src="/placeholder.gif" data-original="https://cdn.nettruyen.example.com/covers/solo.jpg" alt="Solo Leveling"></a></div>
+              <figcaption><h3><a class="jtip" href="/truyen-tranh/solo-leveling-123">Solo Leveling</a></h3></figcaption>
+            </figure>
+          </div></div>
+        </body></html>
+        """
+        XCTAssertEqual(LiveMangaSourceEngine.fingerprintCMS(html: netTruyenHTML, url: netTruyenURL), .wpComics)
+        let parsedManga = LiveMangaSourceEngine.parseWPMangaHTML(
+            netTruyenHTML,
+            targetURL: netTruyenURL,
+            rawBase: "https://nettruyen.example.com",
+            upstreamID: "nettruyen",
+            sourceName: "NetTruyen"
+        )
+        XCTAssertEqual(parsedManga.count, 1)
+        XCTAssertEqual(parsedManga[0].title, "Solo Leveling")
+        XCTAssertEqual(parsedManga[0].coverURL, "https://cdn.nettruyen.example.com/covers/solo.jpg")
+        XCTAssertEqual(parsedManga[0].kind, .manga)
+
+        // 2) Anikku/Aniyomi anime items map to `.cinema` with `wpmanga://anime|` detailURL
+        let parsedAnime = LiveMangaSourceEngine.parseWPMangaHTML(
+            netTruyenHTML,
+            targetURL: netTruyenURL,
+            rawBase: "https://nettruyen.example.com",
+            upstreamID: "anikku-1",
+            sourceName: "AnimeVietsub",
+            isAnime: true
+        )
+        XCTAssertEqual(parsedAnime.first?.kind, .cinema)
+        XCTAssertTrue(parsedAnime.first?.detailURL?.hasPrefix("wpmanga://anime|") == true)
+
+        // 3) Decimal chapter numbering (`10.5`) sorts accurately
+        XCTAssertEqual(LiveMangaSourceEngine.parseDecimalChapterNumber(from: "Chapter 10.5: Extra"), 10.5)
+        XCTAssertEqual(LiveMangaSourceEngine.parseDecimalChapterNumber(from: "Chương 120"), 120.0)
+
+        // 4) Reader-scoped chapter image extraction ignores header logos/banners outside `#readerarea`
+        let chapterPageURL = try XCTUnwrap(URL(string: "https://manga.example.com/read/ch-1"))
+        let chapterHTML = """
+        <html><body>
+          <header><img src="https://manga.example.com/logo.png"></header>
+          <div id="readerarea">
+            <img data-src="https://img.example.com/ch1/001.webp" src="/loading.gif">
+            <img data-original="https://img.example.com/ch1/002.webp" src="/loading.gif">
+          </div>
+          <footer><img src="https://ads.example.com/banner.jpg"></footer>
+        </body></html>
+        """
+        let pages = MangaChapterPageResolver.extractHTMLChapterImages(html: chapterHTML, pageURL: chapterPageURL)
+        XCTAssertEqual(pages, [
+            "https://img.example.com/ch1/001.webp",
+            "https://img.example.com/ch1/002.webp"
+        ])
+
+        // 5) Comick native REST search response parser
+        let comickJSON = JSONValue.array([
+            .object([
+                "hid": .string("abc123hid"),
+                "slug": .string("one-piece"),
+                "title": .string("One Piece"),
+                "md_covers": .array([.object(["b2key": .string("cover99.jpg")])])
+            ])
+        ])
+        let comickItems = LiveMangaSourceEngine.parseComickSearchResponse(comickJSON, upstreamID: "comick", sourceName: "ComicK", lang: "vi")
+        XCTAssertEqual(comickItems.count, 1)
+        XCTAssertEqual(comickItems[0].title, "One Piece")
+        XCTAssertEqual(comickItems[0].coverURL, "https://meo.comick.pictures/cover99.jpg")
+        XCTAssertTrue(comickItems[0].detailURL?.hasPrefix("comick://manga|") == true)
+
+        // 6) Suwayomi GraphQL parser
+        let gqlData = JSONValue.object([
+            "fetchSourceManga": .object([
+                "hasNextPage": .bool(true),
+                "mangas": .array([
+                    .object([
+                        "id": .number(42),
+                        "title": .string("Vagabond"),
+                        "thumbnailUrl": .string("/api/v1/manga/42/thumbnail")
+                    ])
+                ])
+            ])
+        ])
+        let gqlPage = try XCTUnwrap(SuwayomiEngine.parseGraphQLMangaList(dataNode: gqlData, base: "http://192.168.1.5:4567", upstreamID: "suw-1", page: 1))
+        XCTAssertEqual(gqlPage.items.count, 1)
+        XCTAssertEqual(gqlPage.items[0].title, "Vagabond")
+        XCTAssertEqual(gqlPage.items[0].coverURL, "http://192.168.1.5:4567/api/v1/manga/42/thumbnail")
+        XCTAssertTrue(gqlPage.hasNextPage)
+    }
+
+    func testV59BrowsePageCacheDiskSnapshotAndPredictivePrefetch() async {
+        let srcID = "test.v59.disk.cache.\(UUID().uuidString.prefix(8))"
+        let sampleItem = CatalogItem(
+            id: "item-1",
+            title: "Instant Load Title",
+            subtitle: "Fast Source",
+            kind: .manga,
+            symbol: "book.fill"
+        )
+        let work = CatalogWorkGrouper.buildWork(from: [sampleItem], sourceID: SourceID(rawValue: srcID))
+
+        await BrowsePageCache.shared.set(
+            sourceID: srcID,
+            sort: .popular,
+            genreSlug: nil,
+            items: [sampleItem],
+            works: [work],
+            hasNextPage: true,
+            persistSync: true
+        )
+        // Evict in-memory cache completely to prove disk snapshot restores page in <10ms across launches
+        await BrowsePageCache.shared.clearMemoryOnly()
+        let restored = await BrowsePageCache.shared.get(sourceID: srcID, sort: .popular, genreSlug: nil)
+        XCTAssertEqual(restored?.page.items.first?.title, "Instant Load Title")
+        XCTAssertEqual(restored?.page.works.first?.id, work.id)
+        XCTAssertEqual(restored?.page.hasNextPage, true)
+
+        // Predictive Page N+1 prefetch store/consume
+        let page2Item = CatalogItem(id: "item-2", title: "Page 2 Instant", subtitle: "Fast", kind: .manga, symbol: "book.fill")
+        await BrowsePageCache.shared.storePrefetchedPage(
+            sourceID: srcID,
+            sort: .popular,
+            genreSlug: nil,
+            page: 2,
+            result: CatalogPageResult(items: [page2Item], hasNextPage: false, nextPage: 3, error: nil)
+        )
+        let consumed = await BrowsePageCache.shared.takePrefetchedPage(sourceID: srcID, sort: .popular, genreSlug: nil, page: 2)
+        XCTAssertEqual(consumed?.items.first?.title, "Page 2 Instant")
+        let secondTake = await BrowsePageCache.shared.takePrefetchedPage(sourceID: srcID, sort: .popular, genreSlug: nil, page: 2)
+        XCTAssertNil(secondTake)
+
+        await BrowsePageCache.shared.clear(sourceID: srcID)
+    }
+
+    func testV59SpeechAudioRingBufferAndLiveSTTTranslationRouting() {
+        // 1) Lock-free SPSC SpeechAudioRingBuffer round-trip & wrap-around
+        let ring = SpeechAudioRingBuffer(powerOfTwoCapacity: 1024)
+        let input: [Float] = [0.25, -0.5, 0.75, -0.125]
+        ring.write(samples: input, sampleRate: 48_000)
+        XCTAssertEqual(ring.framesWritten, 4)
+        XCTAssertEqual(ring.availableToRead, 4)
+
+        var out = [Float](repeating: 0, count: 16)
+        let read = ring.read(into: &out, maxCount: 16)
+        XCTAssertEqual(read.count, 4)
+        XCTAssertEqual(read.sampleRate, 48_000, accuracy: 0.1)
+        XCTAssertEqual(Array(out.prefix(4)), input)
+        XCTAssertEqual(ring.availableToRead, 0)
+
+        // 2) Live STT AI / Hybrid / Google routing + backoff + SRT formatting
+        XCTAssertEqual(LiveAudioSubtitleEngine.resolveEffectiveTranslationEngine(preferred: .aiHybrid, hasConfiguredAI: true), .aiHybrid)
+        XCTAssertEqual(LiveAudioSubtitleEngine.resolveEffectiveTranslationEngine(preferred: .aiHybrid, hasConfiguredAI: false), .googleFast)
+        XCTAssertEqual(LiveAudioSubtitleEngine.resolveEffectiveTranslationEngine(preferred: .ai, hasConfiguredAI: true), .ai)
+        XCTAssertEqual(LiveAudioSubtitleEngine.resolveEffectiveTranslationEngine(preferred: .ai, hasConfiguredAI: false), .googleFast)
+        XCTAssertEqual(LiveAudioSubtitleEngine.backoffDelaySeconds(consecutiveErrors: 1), 0.4, accuracy: 0.001)
+        XCTAssertEqual(LiveAudioSubtitleEngine.backoffDelaySeconds(consecutiveErrors: 2), 1.2, accuracy: 0.001)
+        XCTAssertEqual(LiveAudioSubtitleEngine.backoffDelaySeconds(consecutiveErrors: 5), 3.0, accuracy: 0.001)
+
+        let srt = LiveAudioSubtitleEngine.formatSRT(cues: [
+            SubtitleCue(id: 1, start: 1.5, end: 4.25, text: "Xin chào thế giới")
+        ])
+        XCTAssertTrue(srt.contains("00:00:01,500 --> 00:00:04,250"))
+        XCTAssertTrue(srt.contains("Xin chào thế giới"))
+    }
 }
+

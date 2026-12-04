@@ -133,13 +133,6 @@ struct AppleMusicStageView: View {
                 size: artSize,
                 cornerRadius: 18
             )
-            .scaleEffect(isPlaying ? 1.0 : 0.87)
-            .shadow(
-                color: Color.black.opacity(isPlaying ? 0.48 : 0.24),
-                radius: isPlaying ? 38 : 18,
-                y: isPlaying ? 20 : 10
-            )
-            .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.48, dampingFraction: 0.74), value: isPlaying)
             .onTapGesture {
                 HapticTap.selection()
                 onTapArtwork()
@@ -172,7 +165,7 @@ struct AppleMusicStageView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(isBookmarked ? accent : stageInk)
                         .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
+                        .background(stageInk.opacity(0.12), in: Circle())
                         .overlay(Circle().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.65))
                 }
                 .buttonStyle(.plain)
@@ -186,7 +179,7 @@ struct AppleMusicStageView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(stageInk)
                         .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
+                        .background(stageInk.opacity(0.12), in: Circle())
                         .overlay(Circle().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.65))
                 }
                 .buttonStyle(.plain)
@@ -241,7 +234,6 @@ struct SpotifyStageView: View {
                 size: artSize,
                 cornerRadius: 14
             )
-            .shadow(color: .black.opacity(0.40), radius: 26, y: 14)
 
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -301,29 +293,21 @@ struct SpotifyStageView: View {
                         }
 
                         if isSynced {
-                            ZStack(alignment: .leading) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text((currentLyric?.isEmpty == false) ? (currentLyric ?? "") : "♪ …")
-                                        .font(.subheadline.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    if let nextLyric, !nextLyric.isEmpty {
-                                        Text(nextLyric)
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(.white.opacity(0.68))
-                                            .lineLimit(1)
-                                    }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text((currentLyric?.isEmpty == false) ? (currentLyric ?? "") : "♪ …")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let nextLyric, !nextLyric.isEmpty {
+                                    Text(nextLyric)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.white.opacity(0.68))
+                                        .lineLimit(1)
                                 }
-                                .id(activeLineID)
-                                .transition(reduceMotion ? .opacity : .asymmetric(
-                                    insertion: .opacity.combined(with: .offset(y: 6)),
-                                    removal: .opacity.combined(with: .offset(y: -6))
-                                ))
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.30, dampingFraction: 0.86), value: activeLineID)
                         } else if let unsyncedPreview {
                             Text(unsyncedPreview)
                                 .font(.subheadline.weight(.semibold))
@@ -380,13 +364,7 @@ struct VinylTurntableStageView: View {
     var body: some View {
         VStack(spacing: 14) {
             ZStack(alignment: .topTrailing) {
-                TimelineView(.animation(paused: !isPlaying || reduceMotion || scenePhase != .active)) { ctx in
-                    let angle = reduceMotion ? 0 : rotationClock.degrees(at: ctx.date, isPlaying: isPlaying, speedRate: speedRate)
-                    vinylPlatter
-                        .drawingGroup()
-                        .rotationEffect(.degrees(angle))
-                }
-                .shadow(color: Color.black.opacity(0.42), radius: 26, y: 14)
+                vinylPlatter
                 .onTapGesture {
                     HapticTap.selection()
                     onTapDisc()
@@ -501,7 +479,6 @@ struct VinylTurntableStageView: View {
             .offset(y: 10)
         }
         .rotationEffect(.degrees(isPlaying ? 18 : -10), anchor: .top)
-        .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.55, dampingFraction: 0.76), value: isPlaying)
     }
 }
 
@@ -630,29 +607,25 @@ struct EverPlayStudioStageView: View {
                     .lineLimit(1)
             }
 
-            // Live Real-Time 16-Bar Spectrum driven directly by MeineAudioDSPProcessor!
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying || reduceMotion || scenePhase != .active)) { _ in
-                let bars = isPlaying ? engine.spectrumBars() : Array(repeating: Float(0.12), count: 16)
-                HStack(alignment: .bottom, spacing: 4) {
-                    ForEach(Array(bars.enumerated()), id: \.offset) { idx, level in
-                        let h = max(6, CGFloat(level) * 44)
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: [accent, stageInk.opacity(0.85)],
-                                    startPoint: .bottom,
-                                    endPoint: .top
-                                )
+            let bars: [Float] = isPlaying ? engine.spectrumBars() : Array(repeating: Float(0.14), count: 16)
+            HStack(alignment: .bottom, spacing: 4) {
+                ForEach(Array(bars.enumerated()), id: \.offset) { _, level in
+                    let h = max(6, CGFloat(level) * 44)
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [accent, stageInk.opacity(0.85)],
+                                startPoint: .bottom,
+                                endPoint: .top
                             )
-                            .frame(maxWidth: .infinity, minHeight: 6, maxHeight: h)
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: level)
-                    }
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 6, maxHeight: h)
                 }
-                .frame(height: 46)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(stageInk.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
+            .frame(height: 46)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(stageInk.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
             // One-Tap Quick Vibe & Spatial Strip
             ScrollView(.horizontal, showsIndicators: false) {
@@ -804,7 +777,6 @@ struct AudioTimelineScrubber: View {
                             onCommitSeek(target)
                         }
                 )
-                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.80), value: isDragging)
             }
             .frame(height: 44)
             .accessibilityElement(children: .ignore)
@@ -866,19 +838,15 @@ struct AnimatedTemplateIconStrip: View {
                         let isSelected = selected == tpl
                         Button {
                             HapticTap.selection()
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.36, dampingFraction: 0.78)) {
-                                onSelect(tpl)
-                            }
+                            onSelect(tpl)
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: tpl.symbol)
                                     .font(.caption.weight(.semibold))
-                                    .symbolEffect(.bounce, value: reduceMotion ? false : isSelected)
                                 if isSelected {
                                     Text(tpl.shortName)
                                         .font(.caption2.weight(.bold))
                                         .lineLimit(1)
-                                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.85)))
                                 }
                             }
                             .foregroundStyle(isSelected ? stageInverseInk : stageInk.opacity(0.76))
@@ -889,7 +857,6 @@ struct AnimatedTemplateIconStrip: View {
                                     Capsule()
                                         .fill(stageInk)
                                         .padding(.vertical, 3)
-                                        .matchedGeometryEffect(id: "activeTemplateCapsule", in: highlightNS)
                                 }
                             }
                             .contentShape(Rectangle())
@@ -902,13 +869,11 @@ struct AnimatedTemplateIconStrip: View {
                 }
                 .padding(.horizontal, 3)
             }
-            .background(.ultraThinMaterial, in: Capsule())
+            .background(stageInk.opacity(0.10), in: Capsule())
             .overlay(Capsule().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.6))
             .frame(maxWidth: 262, maxHeight: 44)
             .onChange(of: selected) { _, next in
-                withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.82)) {
-                    proxy.scrollTo(next, anchor: .center)
-                }
+                proxy.scrollTo(next, anchor: .center)
             }
         }
     }
@@ -955,13 +920,7 @@ struct CDCrystalStageView: View {
                             )
                     )
 
-                TimelineView(.animation(paused: !isPlaying || reduceMotion || scenePhase != .active)) { ctx in
-                    let angle = reduceMotion ? 0 : rotationClock.degrees(at: ctx.date, isPlaying: isPlaying, speedRate: speedRate)
-                    crystalDisc(size: clampedDisc)
-                        .drawingGroup()
-                        .rotationEffect(.degrees(angle * 1.15))
-                }
-                .shadow(color: (palette.first ?? accent).opacity(0.34), radius: 28, y: 12)
+                crystalDisc(size: clampedDisc)
                 .onTapGesture {
                     HapticTap.selection()
                     onTapDisc()
@@ -1097,110 +1056,80 @@ struct AirPodsSpatialStageView: View {
         VStack(spacing: 18) {
             Spacer(minLength: 4)
 
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying || reduceMotion || scenePhase != .active)) { ctx in
-                let bars = isPlaying ? engine.spectrumBars() : Array(repeating: Float(0.10), count: 16)
-                let energy = CGFloat(bars.prefix(6).reduce(0, +) / 6.0)
-                let floatOffset: CGFloat = (isPlaying && !reduceMotion)
-                    ? CGFloat(sin(ctx.date.timeIntervalSinceReferenceDate * 2.2) * 5.0)
-                    : 0
+            ZStack {
+                ForEach(0..<3, id: \.self) { ringIdx in
+                    let baseSize = CGFloat(158 + ringIdx * 42)
+                    Circle()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [accent.opacity(0.48 - Double(ringIdx) * 0.13), stageInk.opacity(0.12)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.4
+                        )
+                        .frame(width: baseSize, height: baseSize)
+                        .opacity(isPlaying ? (0.80 - Double(ringIdx) * 0.20) : 0.22)
+                }
 
-                ZStack {
-                    // Concentric Spatial Audio soundwave rings reacting live to DSP energy
-                    ForEach(0..<3, id: \.self) { ringIdx in
-                        let baseSize = CGFloat(158 + ringIdx * 42)
-                        let pulse = isPlaying ? (1.0 + energy * CGFloat(0.10 + Double(ringIdx) * 0.05)) : 0.94
-                        Circle()
-                            .strokeBorder(
+                VStack(spacing: -6) {
+                    HStack(spacing: 28) {
+                        airPodBud(mirrored: false)
+                            .offset(y: isPlaying ? -10 : 12)
+                        airPodBud(mirrored: true)
+                            .offset(y: isPlaying ? -10 : 12)
+                    }
+                    .opacity(isPlaying ? 1.0 : 0.35)
+
+                    ZStack(alignment: .top) {
+                        RoundedRectangle(cornerRadius: 30, style: .continuous)
+                            .fill(
                                 LinearGradient(
-                                    colors: [accent.opacity(0.48 - Double(ringIdx) * 0.13), stageInk.opacity(0.12)],
+                                    colors: [Color(hex: "#F8FAFC"), Color(hex: "#E2E8F0"), Color(hex: "#CBD5E1")],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 1.4
+                                )
                             )
-                            .frame(width: baseSize, height: baseSize)
-                            .scaleEffect(pulse)
-                            .opacity(isPlaying ? (0.85 - Double(ringIdx) * 0.22) : 0.22)
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: energy)
-                    }
+                            .frame(width: 148, height: 108)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 30, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.2)
+                            )
 
-                    // Sculpted AirPods Pro Case + Floating Earpieces
-                    VStack(spacing: -6) {
-                        // Floating dual AirPods rising subtly when case opens
-                        HStack(spacing: 28) {
-                            airPodBud(mirrored: false)
-                                .offset(y: isPlaying ? (-10 + floatOffset) : 14)
-                                .rotationEffect(.degrees(isPlaying ? -9 : 0))
-                            airPodBud(mirrored: true)
-                                .offset(y: isPlaying ? (-10 - floatOffset) : 14)
-                                .rotationEffect(.degrees(isPlaying ? 9 : 0))
-                        }
-                        .opacity(isPlaying ? 1.0 : 0.35)
-                        .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.55, dampingFraction: 0.72), value: isPlaying)
-
-                        // Sleek Ceramic White Charging Case
-                        ZStack(alignment: .top) {
-                            // Case body
-                            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        VStack(spacing: 0) {
+                            RoundedRectangle(cornerRadius: 24, style: .continuous)
                                 .fill(
                                     LinearGradient(
-                                        colors: [Color(hex: "#F8FAFC"), Color(hex: "#E2E8F0"), Color(hex: "#CBD5E1")],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
+                                        colors: [Color.white, Color(hex: "#E8EEF5")],
+                                        startPoint: .top,
+                                        endPoint: .bottom
                                     )
                                 )
-                                .frame(width: 148, height: 108)
+                                .frame(width: 146, height: 34)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 30, style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.2)
+                                    Capsule()
+                                        .fill(Color.black.opacity(0.14))
+                                        .frame(width: 34, height: 3)
+                                        .offset(y: 12)
                                 )
-                                .shadow(color: .black.opacity(0.32), radius: 20, y: 12)
 
-                            // Case lid seam & hinged top cap
-                            VStack(spacing: 0) {
-                                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [Color.white, Color(hex: "#E8EEF5")],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
-                                    .frame(width: 146, height: 34)
-                                    .overlay(
-                                        Capsule()
-                                            .fill(Color.black.opacity(0.14))
-                                            .frame(width: 34, height: 3)
-                                            .offset(y: 12)
-                                    )
-                                    .rotation3DEffect(
-                                        .degrees(isPlaying ? -42 : 0),
-                                        axis: (x: 1, y: 0, z: 0),
-                                        anchor: .top,
-                                        perspective: 0.5
-                                    )
-                                    .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.52, dampingFraction: 0.76), value: isPlaying)
+                            Spacer()
 
-                                Spacer()
-
-                                // Status LED + compact spatial glyph
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(isPlaying ? Color.green : Color.orange)
-                                        .frame(width: 6, height: 6)
-                                        .shadow(color: (isPlaying ? Color.green : Color.orange).opacity(0.8), radius: 4)
-                                    Text(isPlaying ? "SPATIAL AUDIO" : "STANDBY")
-                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(Color(hex: "#475569"))
-                                }
-                                .padding(.bottom, 16)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(isPlaying ? Color.green : Color.orange)
+                                    .frame(width: 6, height: 6)
+                                Text(isPlaying ? "SPATIAL AUDIO" : "STANDBY")
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(Color(hex: "#475569"))
                             }
-                            .frame(width: 148, height: 108)
+                            .padding(.bottom, 16)
                         }
+                        .frame(width: 148, height: 108)
                     }
                 }
-                .frame(height: 242)
             }
+            .frame(height: 242)
             .contentShape(Rectangle())
             .onTapGesture {
                 HapticTap.selection()
@@ -1558,35 +1487,32 @@ struct CassetteDeckStageView: View {
                     .background(Color(hex: "#F8F5EE"), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .padding(.horizontal, 16)
 
-                    // Clear Recessed Tape Window with Dual Spinning Reels
-                    TimelineView(.animation(paused: !isPlaying || reduceMotion || scenePhase != .active)) { ctx in
-                        let angle = reduceMotion ? 0 : rotationClock.degrees(at: ctx.date, isPlaying: isPlaying, speedRate: speedRate) * 2.2
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color.black.opacity(0.55))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .strokeBorder(.white.opacity(0.18), lineWidth: 1)
-                                )
+                    // Clear Recessed Tape Window with Static Reels
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.black.opacity(0.55))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(.white.opacity(0.18), lineWidth: 1)
+                            )
 
-                            HStack(spacing: deckW * 0.16) {
-                                cassetteReel(tapeDiameter: leftTapeSize, angle: angle)
-                                cassetteReel(tapeDiameter: rightTapeSize, angle: angle * 1.08)
-                            }
-                            .clipped()
+                        HStack(spacing: deckW * 0.16) {
+                            cassetteReel(tapeDiameter: leftTapeSize, angle: 0)
+                            cassetteReel(tapeDiameter: rightTapeSize, angle: 18)
+                        }
+                        .clipped()
 
-                            // Center graduated tape meter tick bar
-                            HStack(spacing: 5) {
-                                ForEach(0..<5, id: \.self) { _ in
-                                    Rectangle()
-                                        .fill(.white.opacity(0.28))
-                                        .frame(width: 1.5, height: 10)
-                                }
+                        // Center graduated tape meter tick bar
+                        HStack(spacing: 5) {
+                            ForEach(0..<5, id: \.self) { _ in
+                                Rectangle()
+                                    .fill(.white.opacity(0.28))
+                                    .frame(width: 1.5, height: 10)
                             }
                         }
-                        .frame(height: deckH * 0.42)
-                        .padding(.horizontal, 22)
                     }
+                    .frame(height: deckH * 0.42)
+                    .padding(.horizontal, 22)
 
                     // Bottom Magnetic Head Bridge
                     HStack(spacing: 24) {
@@ -1640,7 +1566,7 @@ struct CassetteDeckStageView: View {
                 )
                 .frame(width: tapeDiameter, height: tapeDiameter)
 
-            // White toothed inner hub rotating smoothly
+            // White toothed inner hub
             ZStack {
                 Circle()
                     .fill(Color(hex: "#E2E8F0"))
@@ -1662,7 +1588,7 @@ struct CassetteDeckStageView: View {
     }
 }
 
-// MARK: - Template 10: Loa Hi-Fi Studio (Real-Time Bass-Reactive Acoustic Woofer Cone + VU Halo!)
+// MARK: - Template 10: Loa Hi-Fi Studio (Crisp Static Acoustic Woofer)
 
 struct HiFiSpeakerStageView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -1688,92 +1614,76 @@ struct HiFiSpeakerStageView: View {
         VStack(spacing: 16) {
             Spacer(minLength: 2)
 
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying || reduceMotion || scenePhase != .active)) { _ in
-                let bars = isPlaying ? engine.spectrumBars() : Array(repeating: Float(0.08), count: 16)
-                let bassEnergy = CGFloat(bars.prefix(4).reduce(0, +) / 4.0)
-                let highEnergy = CGFloat(bars.suffix(4).reduce(0, +) / 4.0)
-                let coneScale: CGFloat = (isPlaying && !reduceMotion) ? (1.0 + bassEnergy * 0.085) : 1.0
+            VStack(spacing: 14) {
+                // Silk-dome Tweeter + Waveguide
+                ZStack {
+                    Circle()
+                        .fill(Color(hex: "#0B0E14"))
+                        .frame(width: 50, height: 50)
+                        .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [Color(hex: "#334155"), Color(hex: "#0F172A")],
+                                center: .topLeading,
+                                startRadius: 2,
+                                endRadius: 16
+                            )
+                        )
+                        .frame(width: 24, height: 24)
+                }
 
-                VStack(spacing: 14) {
-                    // Silk-dome Tweeter + Waveguide
+                // Large Carbon Woofer + VU Ring
+                ZStack {
+                    Circle()
+                        .strokeBorder(accent.opacity(isPlaying ? 0.58 : 0.16), lineWidth: 2.5)
+                        .frame(width: wooferSize + 12, height: wooferSize + 12)
+
+                    Circle()
+                        .fill(Color(hex: "#0A0D12"))
+                        .frame(width: wooferSize, height: wooferSize)
+                        .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+
                     ZStack {
-                        Circle()
-                            .fill(Color(hex: "#0B0E14"))
-                            .frame(width: 50, height: 50)
-                            .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 1))
                         Circle()
                             .fill(
                                 RadialGradient(
-                                    colors: [Color(hex: "#334155"), Color(hex: "#0F172A")],
-                                    center: .topLeading,
-                                    startRadius: 2,
-                                    endRadius: 16
+                                    colors: [Color(hex: "#27303F"), Color(hex: "#11161F"), Color(hex: "#1E2532")],
+                                    center: .center,
+                                    startRadius: wooferSize * 0.10,
+                                    endRadius: wooferSize * 0.46
                                 )
                             )
-                            .frame(width: 24, height: 24)
-                            .scaleEffect((isPlaying && !reduceMotion) ? (1.0 + highEnergy * 0.06) : 1.0)
-                    }
+                            .frame(width: wooferSize * 0.84, height: wooferSize * 0.84)
 
-                    // Large Bass-Reactive Carbon Woofer + Luminous VU Ring
-                    ZStack {
-                        // LED VU Halo
                         Circle()
-                            .strokeBorder(accent.opacity(isPlaying ? (0.35 + Double(bassEnergy) * 0.65) : 0.14), lineWidth: 2.5)
-                            .frame(width: wooferSize + 12, height: wooferSize + 12)
-                            .shadow(color: accent.opacity(isPlaying ? Double(bassEnergy) * 0.7 : 0), radius: 14)
-
-                        // Rubber surround
-                        Circle()
-                            .fill(Color(hex: "#0A0D12"))
-                            .frame(width: wooferSize, height: wooferSize)
-                            .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
-
-                        // Pulsing acoustic woofer diaphragm
-                        ZStack {
-                            Circle()
-                                .fill(
-                                    RadialGradient(
-                                        colors: [Color(hex: "#27303F"), Color(hex: "#11161F"), Color(hex: "#1E2532")],
-                                        center: .center,
-                                        startRadius: wooferSize * 0.10,
-                                        endRadius: wooferSize * 0.46
-                                    )
+                            .fill(
+                                RadialGradient(
+                                    colors: [Color(hex: "#475569"), Color(hex: "#0F172A")],
+                                    center: .topLeading,
+                                    startRadius: 3,
+                                    endRadius: wooferSize * 0.20
                                 )
-                                .frame(width: wooferSize * 0.84, height: wooferSize * 0.84)
-
-                            // Center dust cap with subtle metallic sheen
-                            Circle()
-                                .fill(
-                                    RadialGradient(
-                                        colors: [Color(hex: "#475569"), Color(hex: "#0F172A")],
-                                        center: .topLeading,
-                                        startRadius: 3,
-                                        endRadius: wooferSize * 0.20
-                                    )
-                                )
-                                .frame(width: wooferSize * 0.34, height: wooferSize * 0.34)
-                                .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
-                        }
-                        .scaleEffect(coneScale)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: coneScale)
+                            )
+                            .frame(width: wooferSize * 0.34, height: wooferSize * 0.34)
+                            .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
                     }
                 }
-                .padding(.vertical, 18)
-                .frame(width: cabW)
-                .background(
-                    LinearGradient(
-                        colors: [Color(hex: "#1F2633"), Color(hex: "#121720")],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    in: RoundedRectangle(cornerRadius: 28, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .strokeBorder(.white.opacity(0.18), lineWidth: 1.2)
-                )
-                .shadow(color: .black.opacity(0.45), radius: 24, y: 14)
             }
+            .padding(.vertical, 18)
+            .frame(width: cabW)
+            .background(
+                LinearGradient(
+                    colors: [Color(hex: "#1F2633"), Color(hex: "#121720")],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 28, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .strokeBorder(.white.opacity(0.18), lineWidth: 1.2)
+            )
             .onTapGesture {
                 HapticTap.selection()
                 onTapSpeaker()

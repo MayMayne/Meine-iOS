@@ -671,25 +671,25 @@ actor AIGatewayClient {
         let extraSection = contextBlocks.isEmpty ? "" : ("\n\n" + contextBlocks.joined(separator: "\n\n"))
 
         let systemPrompt = """
-        You are an elite manga/manhwa/webtoon translator & professional comic letterer translating into \(targetLanguage) for series "\(seriesTitle)".
-        Translate each bubble naturally, idiomatically, and concisely so it fits cleanly inside comic balloons while strictly preserving character names, pronouns, relationships, and scene continuity.
+        You are an elite manga/manhwa/webtoon translator & comic letterer translating into \(targetLanguage) for "\(seriesTitle)".
+        Translate each bubble naturally and concisely within maxC so it fits cleanly inside comic balloons while locking character names, pronouns, and scene continuity.
 
-        STRICT COMIC FONT ROLE DECISION MATRIX — choose "r" carefully for EVERY bubble (do NOT default everything to "dialogue"!):
-        - "dialogue": Normal spoken speech inside standard oval/round speech bubbles (e="normal", o="none").
-        - "shout": Screaming, anger, battle cries, shock, spiky/burst bubbles, scale>=1.35, or multiple "!"/"?!" (e="boldUppercase", o="none" or "comicStroke" on art).
-        - "thought": Inner monologue, quiet whisper, parenthesized "(...)" text, hesitant "..." speech, cloud/dashed bubbles, or small scale<=0.82 (e="italic", o="none").
-        - "narration": Rectangular/square caption boxes (shape=rectBox), narrator commentary, time/location cards ("3 năm sau…"), or formal exposition (e="normal", a="leading" if long, o="none").
-        - "horror": Dark/black background bubbles (bg=dark) with menacing, eerie, threatening, trembling, or psychological dread lines (e="normal" or "bold", o="horrorGlow").
-        - "cute": Chibi, teasing, flirty, cheerful, sweet lines with "~", "♡", "♪", playful giggles, or comedy moments (e="normal", o="none").
-        - "system": RPG status windows, game notifications, "[...]"/"【...】" brackets, skills, quests, levels, AI/robot/hologram readouts (e="bold", o="none" or "comicStroke").
-        - "sfx": Floating sound effects / onomatopoeia drawn over artwork (bg=art/floating, short katakana/hangul/action sounds like BÙM, XOẸT, RẦM, THÌNH THỊCH) (e="boldUppercase", o="comicStroke").
+        ROLE MATRIX ("r"):
+        - dialogue: normal speech in oval bubbles
+        - shout: yelling, battle cry, shock, spiky bubbles, scale>=1.35, "!!"/"?!" (e="boldUppercase", o="comicStroke" if bg=art)
+        - thought: inner monologue, whisper, "(...)", hesitant "...", scale<=0.82 (e="italic")
+        - narration: rectBox caption, narrator, time/place card (a="leading" if long)
+        - horror: dark bubble + menacing/eerie/dread threat (o="horrorGlow")
+        - cute: chibi, teasing, sweet, "~"/"♡"/"♪"
+        - system: RPG status/quest/level/bracket "[...]"/"【...】"
+        - sfx: floating sound effects over art (e="boldUppercase", o="comicStroke")
 
-        Pick emphasis "e" (normal|bold|italic|uppercase|boldUppercase), align "a" (center|leading), outline "o" (none|subtleHalo|comicStroke|horrorGlow).
-        Keep Vietnamese wording concise inside maxC (when given) so tall narrow speech bubbles never overflow, and match typography style hinted by font= when present.
-        Set "skip":true ONLY for scanlation watermarks, website URLs, page numbers, or OCR garbage.\(extraSection)
+        e: normal|bold|italic|uppercase|boldUppercase. a: center|leading. o: none|subtleHalo|comicStroke|horrorGlow.
+        Set "skip":true ONLY for watermarks/URLs/page numbers/OCR junk.
+        OMIT keys equal to defaults (r="dialogue", e="normal", a="center", o="none", skip=false) to keep JSON ultra-compact.\(extraSection)
 
-        Return ONLY valid compact JSON with NO markdown or commentary:
-        {"b":[{"i":0,"t":"translated","r":"dialogue","e":"normal","a":"center","o":"none","skip":false}]}
+        Return ONLY valid compact JSON:
+        {"b":[{"i":0,"t":"translated"}]}
         """
 
         let userLines = bubbles.map { b -> String in
@@ -731,20 +731,98 @@ actor AIGatewayClient {
             customFontHints: customFontHints
         )
 
-        let rawReply = try await completeRaw(system: prompts.system, user: prompts.user, using: cfg)
+        let rawReply = try await completeRaw(system: prompts.system, user: prompts.user, using: cfg, jsonMode: true)
         return Self.parseStructuredMangaResponse(rawReply, inputs: bubbles)
     }
 
-    private func completeRaw(system: String, user: String, using cfg: AIGatewayConfig) async throws -> String {
+    /// Low-latency single-line/clause cinema subtitle translation using configured AI provider, story glossary/pronouns, and recent dialogue history.
+    func translateLiveSubtitle(
+        phrase: String,
+        sourceLanguage: String,
+        movieTitle: String,
+        context: StoryAIContext?,
+        recentHistory: [(source: String, translated: String)],
+        using overrideConfig: AIGatewayConfig? = nil
+    ) async throws -> String {
+        let cleanPhrase = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPhrase.isEmpty else { return "" }
+        let cfg = overrideConfig ?? config
+
+        var systemLines: [String] = [
+            "Bạn là biên dịch viên phụ đề phim chuyên nghiệp. Dịch câu thoại từ \(sourceLanguage) sang tiếng Việt tự nhiên, ngắn gọn (tối đa 2 dòng), đúng sắc thái nhân vật.",
+            "Chỉ trả về DUY NHẤT câu dịch tiếng Việt, KHÔNG giải thích, KHÔNG ngoặc kép, KHÔNG đánh số."
+        ]
+        if !movieTitle.isEmpty {
+            systemLines.append("Phim: \(movieTitle)")
+        }
+        if let ctx = context {
+            if !ctx.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                systemLines.append("Bối cảnh: \(ctx.summary.prefix(240))")
+            }
+            if !ctx.pronounRules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                systemLines.append("Xưng hô: \(ctx.pronounRules.prefix(240))")
+            }
+            if !ctx.glossary.isEmpty {
+                let pairs = ctx.glossary.prefix(16).map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+                systemLines.append("Thuật ngữ/Tên riêng: \(pairs)")
+            }
+            if !ctx.negative.isEmpty {
+                systemLines.append("Tránh dịch: \(ctx.negative.prefix(8).joined(separator: ", "))")
+            }
+        }
+
+        var userParts: [String] = []
+        if !recentHistory.isEmpty {
+            let hist = recentHistory.suffix(6).map { "[\($0.source)] -> \($0.translated)" }.joined(separator: "\n")
+            userParts.append("Các câu thoại trước:\n\(hist)")
+        }
+        userParts.append("Câu cần dịch:\n\(cleanPhrase)")
+
+        let raw = try await completeRaw(
+            system: systemLines.joined(separator: "\n"),
+            user: userParts.joined(separator: "\n\n"),
+            using: cfg,
+            jsonMode: false,
+            timeoutSeconds: 8
+        )
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```") {
+            let lines = cleaned.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
+            cleaned = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if cleaned.count >= 2 && ((cleaned.hasPrefix("\"") && cleaned.hasSuffix("\"")) || (cleaned.hasPrefix("“") && cleaned.hasSuffix("”"))) {
+            cleaned = String(cleaned.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned
+    }
+
+    private func completeRaw(system: String, user: String, using cfg: AIGatewayConfig, jsonMode: Bool = false, timeoutSeconds: TimeInterval = 90) async throws -> String {
         let url = try translateEndpoint(for: cfg)
         hostsCalled.append(url.host ?? url.absoluteString)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 90
+        request.timeoutInterval = timeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let ua = cfg.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
             request.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+
+        let lowerModel = cfg.model.lowercased()
+        let isGemini25Thinking = lowerModel.contains("gemini-2.5") || lowerModel.contains("gemini-3") || lowerModel.contains("thinking")
+        let isOpenAIReasoning = lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4") || lowerModel.contains("gpt-5")
+
+        func buildGeminiGenConfig() -> JSONValue {
+            var gc: [String: JSONValue] = ["temperature": .number(0.2)]
+            if jsonMode {
+                gc["responseMimeType"] = .string("application/json")
+            }
+            if isGemini25Thinking && !lowerModel.contains("pro") {
+                gc["thinkingConfig"] = .object(["thinkingBudget": .number(0)])
+            } else if isGemini25Thinking {
+                gc["thinkingConfig"] = .object(["thinkingBudget": .number(128)])
+            }
+            return .object(gc)
         }
 
         let payload: [String: JSONValue]
@@ -762,18 +840,22 @@ actor AIGatewayClient {
                     "request": .object([
                         "systemInstruction": .object(["parts": .array([.object(["text": .string(system)])])]),
                         "contents": .array([.object(["role": .string("user"), "parts": .array([.object(["text": .string(user)])])])]),
-                        "generationConfig": .object(["temperature": .number(0.25)])
+                        "generationConfig": buildGeminiGenConfig()
                     ])
                 ]
             } else {
-                payload = [
+                var p: [String: JSONValue] = [
                     "model": .string(cfg.model),
-                    "temperature": .number(0.25),
+                    "temperature": .number(0.2),
                     "messages": .array([
                         .object(["role": .string("system"), "content": .string(system)]),
                         .object(["role": .string("user"), "content": .string(user)])
                     ])
                 ]
+                if jsonMode {
+                    p["response_format"] = .object(["type": .string("json_object")])
+                }
+                payload = p
             }
         case .gemini:
             if !cfg.apiKey.isEmpty {
@@ -786,7 +868,7 @@ actor AIGatewayClient {
             payload = [
                 "systemInstruction": .object(["parts": .array([.object(["text": .string(system)])])]),
                 "contents": .array([.object(["role": .string("user"), "parts": .array([.object(["text": .string(user)])])])]),
-                "generationConfig": .object(["temperature": .number(0.25)])
+                "generationConfig": buildGeminiGenConfig()
             ]
         case .claude:
             if !cfg.apiKey.isEmpty {
@@ -800,8 +882,8 @@ actor AIGatewayClient {
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             payload = [
                 "model": .string(cfg.model),
-                "max_tokens": .number(2048),
-                "temperature": .number(0.25),
+                "max_tokens": .number(4096),
+                "temperature": .number(0.2),
                 "system": .string(system),
                 "messages": .array([
                     .object(["role": .string("user"), "content": .string(user)])
@@ -827,7 +909,7 @@ actor AIGatewayClient {
                     request.setValue(acct, forHTTPHeaderField: "ChatGPT-Account-Id")
                     request.setValue("responses=experimental", forHTTPHeaderField: "OpenAI-Beta")
                 }
-                payload = [
+                var p: [String: JSONValue] = [
                     "model": .string(cfg.model),
                     "instructions": .string(system),
                     "input": .array([
@@ -836,15 +918,26 @@ actor AIGatewayClient {
                     "stream": .bool(true),
                     "store": .bool(false)
                 ]
+                if isOpenAIReasoning {
+                    p["reasoning"] = .object(["effort": .string("minimal")])
+                }
+                payload = p
             } else {
-                payload = [
+                var p: [String: JSONValue] = [
                     "model": .string(cfg.model),
-                    "temperature": .number(0.25),
+                    "temperature": .number(0.2),
                     "messages": .array([
                         .object(["role": .string("system"), "content": .string(system)]),
                         .object(["role": .string("user"), "content": .string(user)])
                     ])
                 ]
+                if jsonMode && !isOpenAIReasoning {
+                    p["response_format"] = .object(["type": .string("json_object")])
+                }
+                if isOpenAIReasoning {
+                    p["reasoning_effort"] = .string("minimal")
+                }
+                payload = p
             }
         }
 

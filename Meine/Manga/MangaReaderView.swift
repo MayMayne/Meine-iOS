@@ -813,6 +813,7 @@ struct MangaReaderView: View {
         )) {
             ForEach(0..<chapter.pageCount, id: \.self) { index in
                 pageSlot(chapter: chapter, index: index, width: max(120, size.width - CGFloat(horizontalPadding * 2)), height: size.height, stageSize: size)
+                    .environment(\.layoutDirection, .leftToRight)
                     .frame(width: size.width, height: size.height)
                     .tag(index)
             }
@@ -1689,14 +1690,14 @@ struct MangaReaderView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Kiểu che chữ gốc (OCR)").font(.subheadline.weight(.semibold))
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                    ForEach(MangaMaskStyle.allCases) { mStyle in
+                    ForEach(MangaMaskStyle.uiChoices) { mStyle in
                         let selected = model.mangaTranslationSettings.maskStyle == mStyle
                         let shortTitle: String = {
                             switch mStyle {
-                            case .tightTextFit: return "Sát chữ (+1–2px)"
-                            case .adaptive: return "Khớp màu khung"
-                            case .cleanWhite: return "Trắng toàn khung"
-                            case .translucent: return "Bán trong suốt"
+                            case .tightTextFit: return "Che kín + viền 1–2px"
+                            case .adaptive: return "Che kín khớp màu"
+                            case .cleanWhite: return "Che kín trắng sạch"
+                            case .translucent: return "Che kín khớp màu"
                             }
                         }()
                         Button {
@@ -2168,29 +2169,33 @@ struct MangaReaderView: View {
             .prefix(12)
             .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
 
-        lookaheadTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            // Prefetch next 2 pages smoothly so swiping/scrolling feels instant!
-            for offset in 0..<2 {
-                let targetIdx = nextPageIndex + offset
-                guard targetIdx < pageCount, !Task.isCancelled else { break }
-                guard let nextImg = await cache.image(at: targetIdx, autoCrop: crop) else { continue }
-                guard !Task.isCancelled else { break }
-                let key = await cache.pageCacheKey(at: targetIdx)
-                _ = try? await MangaBubbleTranslationEngine.shared.translatePage(
-                    image: nextImg,
-                    pageKey: key,
-                    seriesTitle: title,
-                    targetLanguage: lang,
-                    backend: backend,
-                    ocrSpeed: speed,
-                    sourceLanguage: srcLang,
-                    autoCrop: crop,
-                    isRTLPage: isRTL,
-                    storyContext: ctx,
-                    customFontHints: fontHints,
-                    aiConfig: aiCfg
-                )
+        lookaheadTask = Task.detached(priority: .userInitiated) {
+            let targets = (0..<3).map { nextPageIndex + $0 }.filter { $0 >= 0 && $0 < pageCount }
+            guard !targets.isEmpty else { return }
+            // Prefetch & translate next 3 pages concurrently so turning pages renders instantly!
+            await withTaskGroup(of: Void.self) { group in
+                for targetIdx in targets {
+                    group.addTask {
+                        guard !Task.isCancelled else { return }
+                        guard let nextImg = await cache.image(at: targetIdx, autoCrop: crop) else { return }
+                        guard !Task.isCancelled else { return }
+                        let key = await cache.pageCacheKey(at: targetIdx)
+                        _ = try? await MangaBubbleTranslationEngine.shared.translatePage(
+                            image: nextImg,
+                            pageKey: key,
+                            seriesTitle: title,
+                            targetLanguage: lang,
+                            backend: backend,
+                            ocrSpeed: speed,
+                            sourceLanguage: srcLang,
+                            autoCrop: crop,
+                            isRTLPage: isRTL,
+                            storyContext: ctx,
+                            customFontHints: fontHints,
+                            aiConfig: aiCfg
+                        )
+                    }
+                }
             }
         }
     }
@@ -2235,25 +2240,55 @@ struct MangaReaderView: View {
         turboTask = Task {
             var completedSoFar = 0
             var cacheHitsSoFar = 0
-            let waveSize = 48
+            // First mini-wave = 4 pages for instant on-screen results, then 12-page streaming waves!
+            var cursor = 0
+            var isFirstWave = true
 
-            for waveStart in stride(from: 0, to: orderedIndices.count, by: waveSize) {
+            while cursor < orderedIndices.count {
                 if Task.isCancelled { break }
-                let waveIndices = Array(orderedIndices[waveStart..<min(orderedIndices.count, waveStart + waveSize)])
+                let waveSize = isFirstWave ? 4 : 12
+                isFirstWave = false
+                let waveIndices = Array(orderedIndices[cursor..<min(orderedIndices.count, cursor + waveSize)])
+                cursor += waveIndices.count
 
-                // Load wave page bitmaps concurrently without exhausting jetsam on huge 1000-page omnibuses
+                // Fetch wave bitmaps concurrently (bounded 6 at a time) instead of blocking serially!
+                var loadedMap: [Int: (pageKey: String, image: UIImage)] = [:]
+                await withTaskGroup(of: (Int, String, UIImage)?.self) { group in
+                    var nextPos = 0
+                    let initial = min(6, waveIndices.count)
+                    for _ in 0..<initial {
+                        let idx = waveIndices[nextPos]
+                        nextPos += 1
+                        group.addTask {
+                            guard !Task.isCancelled, let img = await cache.image(at: idx, autoCrop: crop) else { return nil }
+                            let pKey = await cache.pageCacheKey(at: idx)
+                            return (idx, pKey, img)
+                        }
+                    }
+                    while let item = await group.next() {
+                        if let item { loadedMap[item.0] = (item.1, item.2) }
+                        if nextPos < waveIndices.count && !Task.isCancelled {
+                            let idx = waveIndices[nextPos]
+                            nextPos += 1
+                            group.addTask {
+                                guard !Task.isCancelled, let img = await cache.image(at: idx, autoCrop: crop) else { return nil }
+                                let pKey = await cache.pageCacheKey(at: idx)
+                                return (idx, pKey, img)
+                            }
+                        }
+                    }
+                }
+                if Task.isCancelled { break }
+
                 var wavePages: [(index: Int, pageKey: String, image: UIImage)] = []
                 wavePages.reserveCapacity(waveIndices.count)
                 for idx in waveIndices {
-                    if Task.isCancelled { break }
-                    if let img = await cache.image(at: idx, autoCrop: crop) {
-                        let pKey = await cache.pageCacheKey(at: idx)
-                        wavePages.append((index: idx, pageKey: pKey, image: img))
+                    if let hit = loadedMap[idx] {
+                        wavePages.append((index: idx, pageKey: hit.pageKey, image: hit.image))
                     } else {
                         completedSoFar += 1
                     }
                 }
-                if Task.isCancelled { break }
 
                 if !wavePages.isEmpty {
                     let baseCompleted = completedSoFar
@@ -2284,12 +2319,15 @@ struct MangaReaderView: View {
                                     elapsedSeconds: elapsed,
                                     isDone: false
                                 )
-                                uiState.revision &+= 1
                             }
                         }
                     )
                     completedSoFar = min(totalCount, baseCompleted + waveResult.completedPages)
                     cacheHitsSoFar = baseHits + waveResult.cacheHits
+                    await MainActor.run {
+                        guard uiState.activeRunID == runID else { return }
+                        uiState.revision &+= 1
+                    }
                 }
             }
 
@@ -2845,6 +2883,32 @@ struct MangaFontRoleStudioSheet: View {
                     )
                     .tint(app.theme.filledAccentColor)
 
+                    if !app.mangaTranslationSettings.autoSelectRoleFonts {
+                        let currentSingle = allFonts.first(where: { $0.postScriptName == app.mangaTranslationSettings.singleOverrideFontPSName })
+                            ?? CustomFontManager.defaultBundledComicFont(for: .dialogue)
+                        HStack {
+                            Text("Font cố định cho tất cả ô thoại")
+                                .font(.subheadline)
+                            Spacer()
+                            Menu {
+                                Button("Mặc định (Pulp Fiction)") {
+                                    app.mangaTranslationSettings.singleOverrideFontPSName = nil
+                                    app.persistSoon()
+                                }
+                                ForEach(allFonts) { fontRec in
+                                    Button(fontRec.displayName) {
+                                        app.mangaTranslationSettings.singleOverrideFontPSName = fontRec.postScriptName
+                                        app.persistSoon()
+                                    }
+                                }
+                            } label: {
+                                Text(currentSingle?.displayName ?? "Mặc định")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                        }
+                    }
+
                     Button {
                         HapticTap.light()
                         showFontPicker = true
@@ -2861,7 +2925,7 @@ struct MangaFontRoleStudioSheet: View {
                 } header: {
                     Text("Tự động chọn & Nhập font")
                 } footer: {
-                    Text("Meine có sẵn \(CustomFontManager.bundledComicFonts().count) font Việt hóa chuyên dụng cho truyện tranh (UEE/SJ). Bạn có thể chọn nhiều file .ttf/.otf hoặc file .zip nén nguyên thư mục font.")
+                    Text("Sẵn \(CustomFontManager.bundledComicFonts().count) font Việt hóa chuyên dụng. Hỗ trợ .ttf, .otf, .zip.")
                 }
 
                 Section("Phân bổ font theo 8 loại lời thoại") {

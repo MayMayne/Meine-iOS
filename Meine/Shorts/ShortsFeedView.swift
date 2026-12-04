@@ -1363,21 +1363,13 @@ private struct ShortsHeartBurstView: View {
                     endPoint: .bottom
                 )
             )
-            .shadow(color: Color(hex: "#FF2D55").opacity(0.45), radius: 14, y: 4)
-            .rotationEffect(.degrees(reduceMotion ? 0 : burst.angle))
-            .scaleEffect(reduceMotion ? 1.0 : (faded ? 1.38 : (popped ? 1.0 : 0.35)))
-            .offset(y: (faded && !reduceMotion) ? -42 : 0)
             .opacity(faded ? 0.0 : (popped ? 0.96 : 0.0))
             .position(burst.location)
             .onAppear {
-                withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.24, dampingFraction: 0.62)) {
-                    popped = true
-                }
+                popped = true
                 Task {
                     try? await Task.sleep(nanoseconds: 340_000_000)
-                    withAnimation(.easeOut(duration: 0.36)) {
-                        faded = true
-                    }
+                    faded = true
                 }
             }
     }
@@ -1386,34 +1378,11 @@ private struct ShortsHeartBurstView: View {
 // MARK: - Spinning Mini Audio Disc (Retains Exact Angle on Pause)
 
 private struct ShortsSpinningDisc: View {
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var coverURL: String?
     var spinning: Bool
-    @State private var pausedAngle: Double = 0
-    @State private var spinStartDate: Date? = nil
 
     var body: some View {
-        let shouldSpin = spinning && !reduceMotion && scenePhase == .active
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldSpin)) { ctx in
-            let currentAngle: Double = {
-                guard shouldSpin, let start = spinStartDate else { return pausedAngle }
-                return pausedAngle + ctx.date.timeIntervalSince(start) * 45.0
-            }()
-            discBody
-                .rotationEffect(.degrees(currentAngle))
-        }
-        .onAppear {
-            if shouldSpin { spinStartDate = Date() }
-        }
-        .onChange(of: shouldSpin) { _, nowSpinning in
-            if nowSpinning {
-                spinStartDate = Date()
-            } else if let start = spinStartDate {
-                pausedAngle = (pausedAngle + Date().timeIntervalSince(start) * 45.0).truncatingRemainder(dividingBy: 360.0)
-                spinStartDate = nil
-            }
-        }
+        discBody
     }
 
     private var discBody: some View {

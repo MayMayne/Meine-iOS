@@ -607,6 +607,304 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     }
 }
 
+// MARK: - Localhost HTTP Byte-Range Header Relay for VLCKit (Fixes Dropped :http-header= Auth/Cookie/Referer)
+
+/// Lightweight loopback HTTP proxy on `127.0.0.1` that streams remote media with `Range:` byte-range support
+/// while injecting `CloudHTTPAuthRegistry` headers (`Authorization`, `Cookie`, `Referer`, `Origin`, `User-Agent`)
+/// that VLCKit 4 cannot pass natively.
+final class LocalMediaHeaderProxy: @unchecked Sendable {
+    static let shared = LocalMediaHeaderProxy()
+
+    private let queue = DispatchQueue(label: "app.meine.media.header.proxy", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var listener: NWListener?
+    private var listeningPort: UInt16 = 0
+    private var isStarting = false
+    private var startToken: UInt64 = 0
+    private var pendingStarts: [CheckedContinuation<UInt16, Never>] = []
+
+    private init() {}
+
+    /// Returns `true` when the URL requires custom HTTP headers (`Authorization: Bearer`, `Cookie`, `Origin`, etc.)
+    /// that VLCKit 4's media options cannot reliably transmit.
+    static func needsRelay(for url: URL, headers: [String: String]) -> Bool {
+        guard !url.isFileURL,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return false }
+        if url.host == "127.0.0.1" || url.host == "localhost" { return false }
+        for (k, v) in headers {
+            let lower = k.lowercased()
+            if lower == "cookie" || lower == "origin" || lower == "x-api-key" || lower == "x-goog-api-key" {
+                return true
+            }
+            if lower == "authorization" && !v.lowercased().hasPrefix("basic ") {
+                return true
+            }
+            if lower != "user-agent" && lower != "referer" && lower != "referrer" && lower != "authorization" {
+                return true
+            }
+        }
+        // Also check shared cookie jar for Google Drive / SharePoint / Dropbox session cookies
+        if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
+            let host = (url.host ?? "").lowercased()
+            if host.contains("sharepoint.com") || host.contains("dropbox") || host.contains("gofile.io") {
+                return true
+            }
+        }
+        return false
+    }
+
+    func relayedURL(for upstreamURL: URL) async -> URL {
+        guard let scheme = upstreamURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              upstreamURL.host != "127.0.0.1" else { return upstreamURL }
+        let port = await ensureStarted()
+        guard port > 0 else { return upstreamURL }
+        let encoded = Data(upstreamURL.absoluteString.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let ext = upstreamURL.pathExtension.isEmpty ? "" : ".\(upstreamURL.pathExtension)"
+        return URL(string: "http://127.0.0.1:\(port)/relay\(ext)?u=\(encoded)") ?? upstreamURL
+    }
+
+    private func decodeBase64URL(_ raw: String) -> URL? {
+        var b64 = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+        guard let data = Data(base64Encoded: b64),
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        return URL(string: str)
+    }
+
+    private func finishPendingStarts(port: UInt16) {
+        stateLock.lock()
+        let waiting = pendingStarts
+        pendingStarts.removeAll()
+        isStarting = false
+        stateLock.unlock()
+        for cont in waiting { cont.resume(returning: port) }
+    }
+
+    private func tearDown(expectedToken: UInt64?) {
+        stateLock.lock()
+        if let expectedToken, startToken != expectedToken {
+            stateLock.unlock()
+            return
+        }
+        let old = listener
+        listener = nil
+        listeningPort = 0
+        let waiting = pendingStarts
+        pendingStarts.removeAll()
+        isStarting = false
+        stateLock.unlock()
+        old?.stateUpdateHandler = nil
+        old?.newConnectionHandler = nil
+        old?.cancel()
+        for cont in waiting { cont.resume(returning: 0) }
+    }
+
+    private func ensureStarted() async -> UInt16 {
+        stateLock.lock()
+        let existing = listeningPort
+        stateLock.unlock()
+        if existing > 0 { return existing }
+
+        return await withCheckedContinuation { cont in
+            stateLock.lock()
+            if listeningPort > 0 {
+                let p = listeningPort
+                stateLock.unlock()
+                cont.resume(returning: p)
+                return
+            }
+            pendingStarts.append(cont)
+            if isStarting {
+                stateLock.unlock()
+                return
+            }
+            isStarting = true
+            startToken &+= 1
+            let token = startToken
+            stateLock.unlock()
+
+            queue.async { [weak self] in
+                guard let self else { return }
+                do {
+                    let params = NWParameters.tcp
+                    params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+                    let newListener = try NWListener(using: params)
+                    newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                        guard let self else { return }
+                        switch state {
+                        case .ready:
+                            let port = newListener?.port?.rawValue ?? 0
+                            self.stateLock.lock()
+                            if self.startToken == token { self.listeningPort = port }
+                            self.stateLock.unlock()
+                            self.finishPendingStarts(port: port)
+                        case .waiting, .failed, .cancelled:
+                            self.tearDown(expectedToken: token)
+                        default:
+                            break
+                        }
+                    }
+                    newListener.newConnectionHandler = { [weak self] conn in
+                        self?.handleConnection(conn)
+                    }
+                    self.stateLock.lock()
+                    self.listener = newListener
+                    self.stateLock.unlock()
+                    newListener.start(queue: self.queue)
+
+                    self.queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                        guard let self else { return }
+                        self.stateLock.lock()
+                        let stillWaiting = self.isStarting && self.startToken == token && self.listeningPort == 0
+                        self.stateLock.unlock()
+                        if stillWaiting { self.tearDown(expectedToken: token) }
+                    }
+                } catch {
+                    self.tearDown(expectedToken: token)
+                }
+            }
+        }
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
+            guard let self, let data, let reqText = String(data: data, encoding: .utf8) else {
+                conn.cancel()
+                return
+            }
+            let lines = reqText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
+            guard let firstLine = lines.first else {
+                self.sendSimple(conn: conn, status: "400 Bad Request")
+                return
+            }
+            let parts = firstLine.split(separator: " ")
+            guard parts.count >= 2 else {
+                self.sendSimple(conn: conn, status: "400 Bad Request")
+                return
+            }
+            let method = String(parts[0]).uppercased()
+            guard method == "GET" || method == "HEAD",
+                  let comps = URLComponents(string: "http://127.0.0.1\(parts[1])"),
+                  let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
+                  let upstream = self.decodeBase64URL(encoded) else {
+                self.sendSimple(conn: conn, status: "400 Bad Request")
+                return
+            }
+
+            var clientRange: String?
+            for line in lines.dropFirst() {
+                if line.isEmpty { break }
+                if let colon = line.firstIndex(of: ":") {
+                    let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    if name == "range" {
+                        clientRange = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    }
+                }
+            }
+
+            let relayTask = Task {
+                await self.relayStream(upstream: upstream, method: method, rangeHeader: clientRange, conn: conn)
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .cancelled, .failed:
+                    relayTask.cancel()
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func relayStream(upstream: URL, method: String, rangeHeader: String?, conn: NWConnection) async {
+        var req = URLRequest(url: upstream)
+        req.httpMethod = method
+        req.timeoutInterval = 25
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        }
+        if let rangeHeader, !rangeHeader.isEmpty {
+            req.setValue(rangeHeader, forHTTPHeaderField: "Range")
+        }
+
+        do {
+            let (bytes, resp) = try await MeineNetwork.apiSession.bytes(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                sendSimple(conn: conn, status: "502 Bad Gateway")
+                return
+            }
+            let statusReason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            var headerLines = ["HTTP/1.1 \(http.statusCode) \(statusReason)"]
+            let forwardHeaders = ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]
+            var hasAcceptRanges = false
+            for key in forwardHeaders {
+                if let val = http.value(forHTTPHeaderField: key), !val.isEmpty {
+                    headerLines.append("\(key): \(val)")
+                    if key.lowercased() == "accept-ranges" { hasAcceptRanges = true }
+                }
+            }
+            if !hasAcceptRanges {
+                headerLines.append("Accept-Ranges: bytes")
+            }
+            headerLines.append("Connection: close")
+            let headerBlob = Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+            guard await sendChunk(headerBlob, on: conn) else {
+                conn.cancel()
+                return
+            }
+            if method == "HEAD" {
+                conn.cancel()
+                return
+            }
+
+            var chunk = Data()
+            chunk.reserveCapacity(65_536)
+            for try await byte in bytes {
+                if Task.isCancelled { break }
+                chunk.append(byte)
+                if chunk.count >= 65_536 {
+                    let ok = await sendChunk(chunk, on: conn)
+                    chunk.removeAll(keepingCapacity: true)
+                    if !ok { break }
+                }
+            }
+            if !chunk.isEmpty && !Task.isCancelled {
+                _ = await sendChunk(chunk, on: conn)
+            }
+            conn.cancel()
+        } catch {
+            sendSimple(conn: conn, status: "502 Bad Gateway")
+        }
+    }
+
+    private func sendChunk(_ data: Data, on conn: NWConnection) async -> Bool {
+        await withCheckedContinuation { cont in
+            conn.send(content: data, completion: .contentProcessed { err in
+                cont.resume(returning: err == nil)
+            })
+        }
+    }
+
+    private func sendSimple(conn: NWConnection, status: String) {
+        let payload = Data("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        conn.send(content: payload, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+}
+
 // MARK: - Tier 2: Anti-Loop Burn-In Interstitial Ad Detector (Center-Zone Vision OCR + Lookahead Probe)
 
 enum BurnInAdDecision: Equatable, Sendable {

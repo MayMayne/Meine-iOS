@@ -1018,27 +1018,36 @@ struct AudioMixStudioSheet: View {
     }
 
     private var waveformCanvas: some View {
-        GeometryReader { geo in
-            let w = max(geo.size.width, 1)
-            let dur = max(trackDuration, 0.1)
-            let startFrac = trimStart / dur
-            let endFrac = trimEnd / dur
+        let dur = max(trackDuration, 0.1)
+        let startFrac = trimStart / dur
+        let endFrac = trimEnd / dur
+        let bars = waveform
+        let activeColor = app.theme.filledAccentColor
+        let inactiveColor = Color.secondary.opacity(0.28)
 
+        return GeometryReader { geo in
+            let w = max(geo.size.width, 1)
             ZStack(alignment: .leading) {
-                HStack(alignment: .center, spacing: 2) {
-                    ForEach(Array(waveform.enumerated()), id: \.offset) { idx, level in
-                        let frac = Double(idx) / Double(max(1, waveform.count - 1))
+                Canvas { context, size in
+                    let count = max(1, bars.count)
+                    let spacing: CGFloat = 2
+                    let barW = max(1.5, (size.width - CGFloat(count - 1) * spacing) / CGFloat(count))
+                    let midY = size.height * 0.5
+                    for idx in 0..<count {
+                        let frac = Double(idx) / Double(max(1, count - 1))
                         let inRange = frac >= startFrac && frac <= endFrac
-                        Capsule()
-                            .fill(inRange ? app.theme.filledAccentColor : Color.secondary.opacity(0.28))
-                            .frame(maxWidth: .infinity, minHeight: 8, maxHeight: max(10, CGFloat(level) * geo.size.height))
+                        let h = max(8, min(size.height, CGFloat(bars[idx]) * size.height))
+                        let x = CGFloat(idx) * (barW + spacing)
+                        let rect = CGRect(x: x, y: midY - h * 0.5, width: barW, height: h)
+                        let path = Path(roundedRect: rect, cornerRadius: barW * 0.5)
+                        context.fill(path, with: .color(inRange ? activeColor : inactiveColor))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(app.theme.filledAccentColor, lineWidth: 2)
-                    .background(app.theme.filledAccentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .strokeBorder(activeColor, lineWidth: 2)
+                    .background(activeColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .frame(width: max(8, w * CGFloat(endFrac - startFrac)), height: geo.size.height)
                     .offset(x: w * CGFloat(startFrac))
             }

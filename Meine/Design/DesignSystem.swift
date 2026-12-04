@@ -1347,35 +1347,32 @@ struct SheetFeedbackBanner: View {
     }
 }
 
-// MARK: - Fluid 120fps ProMotion Choreography & Tactile Interaction System
+// MARK: - Zero-Lag Instant Interaction System (Dynamic Animations Disabled)
 
 enum MeineMotion {
-    static let revealCurve = Animation.spring(response: 0.48, dampingFraction: 0.84, blendDuration: 0.08)
-    static let quickState = Animation.spring(response: 0.30, dampingFraction: 0.84)
-    static let drawerSpring = Animation.spring(response: 0.36, dampingFraction: 0.84)
-    static let pillSpring = Animation.spring(response: 0.32, dampingFraction: 0.78)
-    static let cardPress = Animation.spring(response: 0.22, dampingFraction: 0.76)
-    static let reducedFade = Animation.easeOut(duration: 0.16)
+    static let revealCurve = Animation.linear(duration: 0.01)
+    static let quickState = Animation.linear(duration: 0.01)
+    static let drawerSpring = Animation.linear(duration: 0.01)
+    static let pillSpring = Animation.linear(duration: 0.01)
+    static let cardPress = Animation.linear(duration: 0.01)
+    static let reducedFade = Animation.linear(duration: 0.01)
 
     static func staggerDelay(for index: Int) -> Double {
-        min(Double(max(0, index)) * 0.045, 0.24)
+        0
     }
 }
 
-/// Tactile iOS card/row press button style with crisp spring scale feedback (feels alive at 120Hz).
+/// Crisp zero-animation card press style (instant opacity feedback, zero spring/scale overhead).
 struct TactileCardButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    var pressScale: CGFloat = 0.975
+    var pressScale: CGFloat = 1.0
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect((configuration.isPressed && !reduceMotion) ? pressScale : 1.0)
-            .opacity(configuration.isPressed ? 0.90 : 1.0)
-            .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.cardPress, value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
     }
 }
 
-/// Instant, zero-stutter entrance modifier (avoids hidden-opacity sleep delays during source switches).
+/// Instant, zero-stutter entrance modifier.
 struct ProgressiveRevealModifier: ViewModifier {
     var index: Int
     var active: Bool
@@ -1386,48 +1383,20 @@ struct ProgressiveRevealModifier: ViewModifier {
     }
 }
 
-/// Silky 120fps GPU-only scroll depth reveal (uses transform + opacity ONLY — zero per-frame Gaussian blur lag!).
+/// Zero-overhead passthrough (scrollTransition disabled for maximum 120Hz scroll smoothness).
 struct ScrollRevealModifier: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func body(content: Content) -> some View {
-        let reduced = reduceMotion
-        content.scrollTransition(
-            .interactive(timingCurve: .easeOut).threshold(.visible(0.18)),
-            axis: .vertical
-        ) { view, phase in
-            if reduced || phase.isIdentity {
-                return view
-                    .opacity(1.0)
-                    .scaleEffect(1.0, anchor: .center)
-                    .offset(y: 0.0)
-            } else if phase == .bottomTrailing {
-                let p = min(max(phase.value, 0.0), 1.0)
-                return view
-                    .opacity(1.0 - p * 0.65)
-                    .scaleEffect(CGFloat(1.0 - p * 0.045), anchor: .center)
-                    .offset(y: CGFloat(p * 20.0))
-            } else {
-                let p = min(max(-phase.value, 0.0), 1.0)
-                return view
-                    .opacity(1.0 - p * 0.25)
-                    .scaleEffect(CGFloat(1.0 - p * 0.02), anchor: .center)
-                    .offset(y: CGFloat(-p * 6.0))
-            }
-        }
+        content
     }
 }
 
-// MARK: - GPU Home Canvas Backdrops (Ánh Kim, Matrix Rain, Hollow Gradient, Aurora, Personal Photo, HSB)
+// MARK: - Crisp Static Home Canvas Backdrops (Zero Continuous Shader Loops)
 
 struct MetallicSilkBackdropView: View {
     var finish: MetallicFinish
     var dark: Bool = false
-    var animated: Bool = true
-    var paused: Bool = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var startDate = Date()
+    var animated: Bool = false
+    var paused: Bool = true
 
     var body: some View {
         let stops = dark ? finish.darkStops : finish.lightStops
@@ -1435,64 +1404,24 @@ struct MetallicSilkBackdropView: View {
         let midCol = Color(hex: stops.mid)
         let shadowCol = Color(hex: stops.shadow)
         let specCol = Color(hex: stops.specular)
-        let shouldRun = animated && !paused && !reduceMotion && scenePhase == .active
 
-        if reduceMotion || !animated {
-            LinearGradient(
-                colors: [specCol.opacity(0.96), baseCol, midCol, shadowCol],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-        } else {
-            GeometryReader { geo in
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldRun)) { ctx in
-                    let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                    Rectangle()
-                        .fill(baseCol)
-                        .colorEffect(
-                            ShaderLibrary.meineMetallicSilk(
-                                .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                .float(elapsed),
-                                .color(baseCol),
-                                .color(midCol),
-                                .color(shadowCol),
-                                .color(specCol),
-                                .float(stops.iridescence),
-                                .float(stops.shimmer)
-                            )
-                        )
-                }
-            }
-            .ignoresSafeArea()
-        }
+        LinearGradient(
+            colors: [specCol.opacity(0.96), baseCol, midCol, shadowCol],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .ignoresSafeArea()
     }
 }
 
-/// Full-bleed adaptive Home & App Canvas: renders each of the 10 paradigms' genuine tactile worlds
-/// (including zero-clock Brushed Aluminum & Swiss Paper shaders) while honoring active dark/light source polarity & pigment,
-/// and automatically pausing animated GPU shaders during scroll flings, search, or full-screen playback.
+/// Full-bleed adaptive Home & App Canvas rendered purely with zero-clock static gradients for lag-free UI performance.
 struct MetallicCanvasBackground: View {
     @Environment(AppModel.self) private var app
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
-    var animated: Bool = true
-    @State private var startDate = Date()
-    private let scrollGate = ScrollMotionGate.shared
+    var animated: Bool = false
 
     private var paletteTri: (Color, Color, Color) {
         let p = app.theme.homeEffectPalette
         return (Color(hex: p.primaryHex), Color(hex: p.secondaryHex), Color(hex: p.tertiaryHex))
-    }
-
-    private var shouldRunShader: Bool {
-        animated
-            && !reduceMotion
-            && scenePhase == .active
-            && !scrollGate.isScrolling
-            && !app.isInMediaPlayer
-            && !app.presentMiniPlayer
-            && !app.isSearchingSource
     }
 
     private var effectiveDark: Bool {
@@ -1521,31 +1450,17 @@ struct MetallicCanvasBackground: View {
             }
             .ignoresSafeArea()
         case .hiFiStudio:
-            GeometryReader { geo in
-                Rectangle()
-                    .fill(dark ? (srcColor ?? Color(hex: "#12151C")) : (srcColor ?? Color(hex: "#E8EAEE")))
-                    .colorEffect(
-                        ShaderLibrary.meineBrushedAluminum(
-                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                            .color(dark ? (srcColor ?? Color(hex: "#151820")) : (srcColor ?? Color(hex: "#E4E7EC"))),
-                            .color(dark ? Color(hex: "#CBD5E1") : Color.white)
-                        )
-                    )
-            }
+            LinearGradient(
+                colors: dark
+                    ? [srcColor ?? Color(hex: "#161A23"), Color(hex: "#0F1219"), Color(hex: "#191E28")]
+                    : [srcColor ?? Color(hex: "#ECEEF2"), Color(hex: "#DFE3EA"), Color(hex: "#ECEEF2")],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
             .ignoresSafeArea()
         case .minimalInk:
-            GeometryReader { geo in
-                Rectangle()
-                    .fill(dark ? (srcColor ?? Color(hex: "#121317")) : (srcColor ?? Color(hex: "#F7F5F0")))
-                    .colorEffect(
-                        ShaderLibrary.meinePaperGrain(
-                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                            .color(dark ? (srcColor ?? Color(hex: "#121317")) : (srcColor ?? Color(hex: "#F7F5F0"))),
-                            .color(dark ? Color.white : Color(hex: "#141518"))
-                        )
-                    )
-            }
-            .ignoresSafeArea()
+            (dark ? (srcColor ?? Color(hex: "#121317")) : (srcColor ?? Color(hex: "#F7F5F0")))
+                .ignoresSafeArea()
         case .cyberpunk:
             LinearGradient(
                 colors: dark
@@ -1611,7 +1526,6 @@ struct MetallicCanvasBackground: View {
     }
 
     var body: some View {
-        let shouldAnimate = shouldRunShader
         let dark = effectiveDark
         let srcColor = activeSourceBgHex.map(Color.init(hex:))
         Group {
@@ -1627,258 +1541,62 @@ struct MetallicCanvasBackground: View {
                 }
 
             case .metallicSilk:
-                switch app.theme.uiTemplate {
-                case .cyberpunk:
-                    if reduceMotion || !animated || !dark {
-                        templateSignatureStaticBackdrop
-                    } else {
-                        GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
-                                let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                                Rectangle()
-                                    .fill(srcColor ?? Color(hex: "#03060C"))
-                                    .colorEffect(
-                                        ShaderLibrary.meineCyberGrid(
-                                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                            .float(elapsed),
-                                            .color(Color(hex: "#00F0FF")),
-                                            .color(Color(hex: "#38BDF8"))
-                                        )
-                                    )
-                            }
-                        }
-                        .ignoresSafeArea()
-                    }
-                case .y3kChrome:
-                    if reduceMotion || !animated {
-                        templateSignatureStaticBackdrop
-                    } else {
-                        GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
-                                let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                                Rectangle()
-                                    .fill(dark ? (srcColor ?? Color(hex: "#0E111A")) : (srcColor ?? Color(hex: "#E6ECF5")))
-                                    .colorEffect(
-                                        ShaderLibrary.meineY3KMercury(
-                                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                            .float(elapsed),
-                                            .color(dark ? (srcColor ?? Color(hex: "#0B0E16")) : (srcColor ?? Color(hex: "#CBD5E1"))),
-                                            .color(dark ? Color(hex: "#45526B") : Color(hex: "#E2E8F0")),
-                                            .color(Color(hex: "#F8FAFC"))
-                                        )
-                                    )
-                            }
-                        }
-                        .ignoresSafeArea()
-                    }
-                case .frutigerAero:
-                    if reduceMotion || !animated {
-                        templateSignatureStaticBackdrop
-                    } else {
-                        GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
-                                let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                                Rectangle()
-                                    .fill(dark ? (srcColor ?? Color(hex: "#061B2B")) : (srcColor ?? Color(hex: "#E4F7FF")))
-                                    .colorEffect(
-                                        ShaderLibrary.meineAeroCaustics(
-                                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                            .float(elapsed),
-                                            .color(dark ? (srcColor ?? Color(hex: "#061B2B")) : (srcColor ?? Color(hex: "#E6F8FF"))),
-                                            .color(dark ? Color(hex: "#0C3D5E") : Color(hex: "#B5EAFF")),
-                                            .color(dark ? Color(hex: "#0D4A42") : Color(hex: "#A8F5CA"))
-                                        )
-                                    )
-                            }
-                        }
-                        .ignoresSafeArea()
-                    }
-                case .neoBrutal:
-                    if reduceMotion || !animated {
-                        templateSignatureStaticBackdrop
-                    } else {
-                        GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimate)) { ctx in
-                                let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                                Rectangle()
-                                    .fill(dark ? (srcColor ?? Color(hex: "#141413")) : (srcColor ?? Color(hex: "#FFF8E7")))
-                                    .colorEffect(
-                                        ShaderLibrary.meineBrutalHalftone(
-                                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                            .float(elapsed),
-                                            .color(dark ? (srcColor ?? Color(hex: "#141413")) : (srcColor ?? Color(hex: "#FFF8E7"))),
-                                            .color(dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518")),
-                                            .color(dark ? Color(hex: "#FF595E") : Color(hex: "#E63946"))
-                                        )
-                                    )
-                            }
-                        }
-                        .ignoresSafeArea()
-                    }
-                case .artDeco:
-                    if reduceMotion || !animated || !dark {
-                        templateSignatureStaticBackdrop
-                    } else {
-                        GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimate)) { ctx in
-                                let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                                Rectangle()
-                                    .fill(srcColor ?? Color(hex: "#061412"))
-                                    .colorEffect(
-                                        ShaderLibrary.meineDecoSunburst(
-                                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                            .float(elapsed),
-                                            .color(srcColor ?? Color(hex: "#061412")),
-                                            .color(Color(hex: "#D4AF37")),
-                                            .color(Color(hex: "#F5D67B"))
-                                        )
-                                    )
-                            }
-                        }
-                        .ignoresSafeArea()
-                    }
-                case .retroCRT:
-                    if reduceMotion || !animated || !dark {
-                        templateSignatureStaticBackdrop
-                    } else {
-                        GeometryReader { geo in
-                            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
-                                let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                                Rectangle()
-                                    .fill(srcColor ?? Color(hex: "#0B0804"))
-                                    .colorEffect(
-                                        ShaderLibrary.meineAmberCRT(
-                                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                            .float(elapsed),
-                                            .color(srcColor ?? Color(hex: "#0B0804")),
-                                            .color(Color(hex: "#FFB000")),
-                                            .color(Color(hex: "#FFD966"))
-                                        )
-                                    )
-                            }
-                        }
-                        .ignoresSafeArea()
-                    }
-                case .cinemaOLED, .hiFiStudio, .minimalInk:
-                    templateSignatureStaticBackdrop
-                case .liquidGlass:
-                    if app.theme.metallicFinish == .none {
-                        templateSignatureStaticBackdrop
-                    } else {
-                        ZStack {
-                            MetallicSilkBackdropView(
-                                finish: app.theme.metallicFinish,
-                                dark: dark,
-                                animated: animated,
-                                paused: !shouldAnimate
+                if app.theme.uiTemplate == .liquidGlass && app.theme.metallicFinish != .none {
+                    ZStack {
+                        MetallicSilkBackdropView(
+                            finish: app.theme.metallicFinish,
+                            dark: dark,
+                            animated: false,
+                            paused: true
+                        )
+                        if let srcColor {
+                            srcColor.opacity(dark ? 0.56 : 0.42).ignoresSafeArea()
+                        } else {
+                            LinearGradient(
+                                colors: dark
+                                    ? [Color.black.opacity(0.14), Color.clear, Color.black.opacity(0.18)]
+                                    : [Color.white.opacity(0.10), Color.clear, Color.white.opacity(0.06)],
+                                startPoint: .top,
+                                endPoint: .bottom
                             )
-                            if let srcColor {
-                                srcColor.opacity(dark ? 0.56 : 0.42).ignoresSafeArea()
-                            } else {
-                                LinearGradient(
-                                    colors: dark
-                                        ? [Color.black.opacity(0.14), Color.clear, Color.black.opacity(0.18)]
-                                        : [Color.white.opacity(0.10), Color.clear, Color.white.opacity(0.06)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .ignoresSafeArea()
-                            }
+                            .ignoresSafeArea()
                         }
                     }
+                } else {
+                    templateSignatureStaticBackdrop
                 }
 
             case .matrixRain:
                 let pal = app.theme.homeEffectPalette
-                let headCol = pal == .albumAuto ? Color(hex: "#B7FFCF") : Color(hex: pal.tertiaryHex)
                 let trailCol = pal == .albumAuto ? Color(hex: "#00E65A") : Color(hex: pal.primaryHex)
-                if reduceMotion || !animated {
-                    LinearGradient(
-                        colors: [Color(hex: "#030B06"), trailCol.opacity(0.24), Color(hex: "#020604")],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .ignoresSafeArea()
-                } else {
-                    GeometryReader { geo in
-                        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
-                            let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                            Rectangle()
-                                .fill(.black)
-                                .colorEffect(
-                                    ShaderLibrary.meineMatrixRain(
-                                        .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                        .float(elapsed),
-                                        .color(headCol),
-                                        .color(trailCol)
-                                    )
-                                )
-                        }
-                    }
-                    .ignoresSafeArea()
-                }
+                LinearGradient(
+                    colors: [Color(hex: "#030B06"), trailCol.opacity(0.24), Color(hex: "#020604")],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
 
             case .hollowGradient:
-                let (c0, c1, c2) = paletteTri
-                if reduceMotion || !animated {
-                    ZStack {
-                        Color(hex: "#05070E")
-                        RadialGradient(
-                            colors: [Color.clear, c0.opacity(0.35), c1.opacity(0.45)],
-                            center: .center,
-                            startRadius: 80,
-                            endRadius: 340
-                        )
-                    }
-                    .ignoresSafeArea()
-                } else {
-                    GeometryReader { geo in
-                        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
-                            let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                            Rectangle()
-                                .fill(.black)
-                                .colorEffect(
-                                    ShaderLibrary.meineHollowGradient(
-                                        .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                        .float(elapsed),
-                                        .color(c0),
-                                        .color(c1),
-                                        .color(c2)
-                                    )
-                                )
-                        }
-                    }
-                    .ignoresSafeArea()
+                let (c0, c1, _) = paletteTri
+                ZStack {
+                    Color(hex: "#05070E")
+                    RadialGradient(
+                        colors: [Color.clear, c0.opacity(0.35), c1.opacity(0.45)],
+                        center: .center,
+                        startRadius: 80,
+                        endRadius: 340
+                    )
                 }
+                .ignoresSafeArea()
 
             case .auroraHalo:
-                let (c0, c1, c2) = paletteTri
-                if reduceMotion || !animated {
-                    LinearGradient(
-                        colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    .ignoresSafeArea()
-                } else {
-                    GeometryReader { geo in
-                        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { ctx in
-                            let elapsed = Float(ctx.date.timeIntervalSince(startDate))
-                            Rectangle()
-                                .fill(.black)
-                                .colorEffect(
-                                    ShaderLibrary.meineAuroraHalo(
-                                        .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                                        .float(elapsed),
-                                        .color(c0),
-                                        .color(c1),
-                                        .color(c2)
-                                    )
-                                )
-                        }
-                    }
-                    .ignoresSafeArea()
-                }
+                let (c0, _, _) = paletteTri
+                LinearGradient(
+                    colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .ignoresSafeArea()
 
             case .personalPhoto:
                 ZStack {
@@ -2442,13 +2160,7 @@ struct MeineButtonStyle: ButtonStyle {
             )
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
-            .offset(
-                x: brutalPress ? 2.5 : 0,
-                y: brutalPress ? 2.5 : ((tpl == .hiFiStudio && configuration.isPressed && !reduceMotion) ? 1.0 : 0)
-            )
-            .scaleEffect(tpl == .neoBrutal ? 1.0 : (configuration.isPressed && !reduceMotion ? 0.975 : 1.0))
-            .opacity(isEnabled ? (configuration.isPressed && tpl != .neoBrutal ? 0.84 : 1.0) : 0.45)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.45)
     }
 }
 
@@ -2553,8 +2265,7 @@ struct MeinePlayerControlStyle: ButtonStyle {
                     .overlay(shape.strokeBorder(stageInk.opacity(0.16), lineWidth: 0.75))
             }
         }
-        .scaleEffect(configuration.isPressed && !reduceMotion ? 0.92 : 1.0)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
+        .opacity(configuration.isPressed ? 0.82 : 1.0)
     }
 }
 
@@ -3053,7 +2764,7 @@ private struct MeineSurfaceModifier: ViewModifier {
                         ),
                         lineWidth: 1.2
                     )
-                    if role == .card || role == .scrollCard || role == .floatingChrome {
+                    if role == .card || role == .floatingChrome {
                         DecoDoubleFrameOverlay(color: Color(hex: "#F5D67B").opacity(dark ? 0.72 : 0.58), step: role == .floatingChrome ? 6 : 8)
                     }
                 } else if tpl == .retroCRT {
@@ -3104,10 +2815,10 @@ private struct MeineSurfaceModifier: ViewModifier {
                 }
             }
             .shadow(
-                color: shadowCol,
-                radius: shadowRadius,
-                x: tpl == .neoBrutal ? 4.0 : 0,
-                y: tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 3 : 0)
+                color: (role == .scrollCard || (shadowRadius <= 0 && tpl != .neoBrutal)) ? .clear : shadowCol,
+                radius: role == .scrollCard ? 0 : shadowRadius,
+                x: (role == .scrollCard || tpl != .neoBrutal) ? 0 : 4.0,
+                y: role == .scrollCard ? 0 : (tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 3 : 0))
             )
     }
 
@@ -3322,9 +3033,7 @@ private struct TactileIconButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.90 : 1.0)
             .opacity(configuration.isPressed ? 0.72 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 

@@ -557,7 +557,7 @@ struct AudioPlayerView: View {
                 persist()
                 lastSaved = now
             }
-            let sleepNanos: UInt64 = (engine.playing || engine.isBuffering || scrubPreview != nil) ? 40_000_000 : 250_000_000
+            let sleepNanos: UInt64 = (engine.playing || engine.isBuffering || scrubPreview != nil) ? 200_000_000 : 400_000_000
             try? await Task.sleep(nanoseconds: sleepNanos)
         }
     }
@@ -839,9 +839,7 @@ struct AudioPlayerView: View {
                     ForEach(AudioLandscapeTemplate.allCases) { tpl in
                         Button {
                             HapticTap.selection()
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.30, dampingFraction: 0.82)) {
-                                landscapeTemplate = tpl
-                            }
+                            landscapeTemplate = tpl
                             app.audioLandscapeTemplate = tpl
                             app.persistSoon()
                             scheduleLandscapeAutoHide()
@@ -1227,43 +1225,38 @@ struct AudioPlayerView: View {
     private func landscapeStandByVinyl(size: CGSize, sideInset: CGFloat, topInset: CGFloat, bottomInset: CGFloat) -> some View {
         let discSize = min(size.height * 0.84, size.width * 0.36, 310)
         return HStack(spacing: 30) {
-            TimelineView(.animation(paused: !engine.playing || reduceMotion || scenePhase != .active)) { ctx in
-                let angle = reduceMotion ? 0 : vinylClock.degrees(at: ctx.date, isPlaying: engine.playing, speedRate: engine.effectiveVarispeedRate)
-                ZStack {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [Color(hex: "#2B2D36"), Color(hex: "#101218"), Color(hex: "#07080C")],
-                                center: .center,
-                                startRadius: discSize * 0.14,
-                                endRadius: discSize * 0.50
-                            )
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color(hex: "#2B2D36"), Color(hex: "#101218"), Color(hex: "#07080C")],
+                            center: .center,
+                            startRadius: discSize * 0.14,
+                            endRadius: discSize * 0.50
                         )
-                        .overlay {
-                            ForEach([0.46, 0.39, 0.32, 0.25], id: \.self) { frac in
-                                Circle()
-                                    .stroke(Color.white.opacity(0.08), lineWidth: 0.8)
-                                    .frame(width: discSize * frac * 2, height: discSize * frac * 2)
-                            }
-                        }
-                        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
-
-                    PlayerCoverArtView(
-                        artwork: displayedArtwork,
-                        fallbackSymbol: current.symbol,
-                        palette: meshColors,
-                        size: discSize * 0.44,
-                        cornerRadius: discSize * 0.22
                     )
-                    .overlay(Circle().stroke(Color.white.opacity(0.26), lineWidth: 1.5))
+                    .overlay {
+                        ForEach([0.46, 0.39, 0.32, 0.25], id: \.self) { frac in
+                            Circle()
+                                .stroke(Color.white.opacity(0.08), lineWidth: 0.8)
+                                .frame(width: discSize * frac * 2, height: discSize * frac * 2)
+                        }
+                    }
 
-                    Circle()
-                        .fill(Color.black.opacity(0.85))
-                        .frame(width: discSize * 0.08, height: discSize * 0.08)
-                }
-                .frame(width: discSize, height: discSize)
-                .rotationEffect(.degrees(angle))
+                PlayerCoverArtView(
+                    artwork: displayedArtwork,
+                    fallbackSymbol: current.symbol,
+                    palette: meshColors,
+                    size: discSize * 0.44,
+                    cornerRadius: discSize * 0.22
+                )
+                .overlay(Circle().stroke(Color.white.opacity(0.26), lineWidth: 1.5))
+
+                Circle()
+                    .fill(Color.black.opacity(0.85))
+                    .frame(width: discSize * 0.08, height: discSize * 0.08)
             }
+            .frame(width: discSize, height: discSize)
 
             VStack(alignment: .leading, spacing: 12) {
                 Spacer(minLength: 0)
@@ -1375,7 +1368,6 @@ struct AudioPlayerView: View {
                     RoundedRectangle(cornerRadius: 22, style: .continuous)
                         .stroke(Color.white.opacity(0.20), lineWidth: 1.2)
                 )
-                .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
 
             HStack(spacing: 18) {
                 PlayerCoverArtView(
@@ -1399,28 +1391,22 @@ struct AudioPlayerView: View {
                             .lineLimit(1)
                     }
 
-                    TimelineView(.animation(paused: !engine.playing || reduceMotion || scenePhase != .active)) { ctx in
-                        let t = ctx.date.timeIntervalSince(startTime)
-                        let deg = reduceMotion ? 0 : (engine.playing ? (t * 95).truncatingRemainder(dividingBy: 360) : 0)
-                        HStack(spacing: 14) {
-                            cassetteSpoolIcon(size: spoolSize, angle: deg)
-                            HStack(alignment: .bottom, spacing: 3.5) {
-                                ForEach(0..<16, id: \.self) { idx in
-                                    let wave = engine.playing && !reduceMotion
-                                        ? abs(sin(t * 4.4 + Double(idx) * 0.58))
-                                        : 0.22
-                                    Capsule()
-                                        .fill(idx > 11 ? lyricHighlightAccent : Color.white.opacity(0.84))
-                                        .frame(width: 4, height: CGFloat(7 + wave * Double(spoolSize * 0.68)))
-                                }
+                    HStack(spacing: 14) {
+                        cassetteSpoolIcon(size: spoolSize, angle: 0)
+                        HStack(alignment: .bottom, spacing: 3.5) {
+                            ForEach(0..<16, id: \.self) { idx in
+                                let level: Double = engine.playing ? (0.28 + 0.52 * abs(sin(Double(idx) * 0.65))) : 0.20
+                                Capsule()
+                                    .fill(idx > 11 ? lyricHighlightAccent : Color.white.opacity(0.84))
+                                    .frame(width: 4, height: CGFloat(7 + level * Double(spoolSize * 0.68)))
                             }
-                            .frame(height: spoolSize * 0.84, alignment: .bottom)
-                            cassetteSpoolIcon(size: spoolSize, angle: deg)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .frame(height: spoolSize * 0.84, alignment: .bottom)
+                        cassetteSpoolIcon(size: spoolSize, angle: 0)
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     Text(embeddedArtist ?? current.artist ?? current.subtitle)
                         .font(.caption.weight(.medium))
@@ -1642,11 +1628,9 @@ struct AudioPlayerView: View {
         }
         app.audioLyricDisplayStyle = style
         app.persistSoon()
-        withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.42, dampingFraction: 0.82)) {
-            lyricViewStyle = style
-            isImmersiveFullScreen = false
-            lyricsFull = true
-        }
+        lyricViewStyle = style
+        isImmersiveFullScreen = false
+        lyricsFull = true
         fullScreenHintTask?.cancel()
         showFullScreenExitHint = false
     }
@@ -1704,7 +1688,6 @@ struct AudioPlayerView: View {
 
     @ViewBuilder
     private func backdropView(size: CGSize) -> some View {
-        let pauseAmbientShader = !engine.playing || scenePhase != .active
         switch backdropMode {
         case .blurredArtwork:
             let c0 = meshColors.indices.contains(0) ? meshColors[0] : Color(hex: "#16324F")
@@ -1747,120 +1730,36 @@ struct AudioPlayerView: View {
             .allowsHitTesting(false)
 
         case .bokehOrbs:
-            let (c0, c1, c2) = resolvedEffectTriColors()
-            if reduceMotion {
-                LinearGradient(colors: [Color(hex: "#080C18"), c0.opacity(0.28), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-            } else {
-                GeometryReader { bgGeo in
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: pauseAmbientShader)) { context in
-                        let elapsed = Float(context.date.timeIntervalSince(startTime))
-                        Rectangle()
-                            .fill(.black)
-                            .colorEffect(
-                                ShaderLibrary.meineBokehOrbs(
-                                    .float2(Float(max(bgGeo.size.width, 1)), Float(max(bgGeo.size.height, 1))),
-                                    .float(elapsed),
-                                    .color(c0),
-                                    .color(c1),
-                                    .color(c2)
-                                )
-                            )
-                    }
-                }
+            let (c0, _, _) = resolvedEffectTriColors()
+            LinearGradient(colors: [Color(hex: "#080C18"), c0.opacity(0.28), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
-            }
 
         case .nebulaMist:
-            let (c0, c1, c2) = resolvedEffectTriColors()
-            if reduceMotion {
-                LinearGradient(colors: [Color(hex: "#070914"), c1.opacity(0.32), Color(hex: "#05070E")], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-            } else {
-                GeometryReader { bgGeo in
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: pauseAmbientShader)) { context in
-                        let elapsed = Float(context.date.timeIntervalSince(startTime))
-                        Rectangle()
-                            .fill(.black)
-                            .colorEffect(
-                                ShaderLibrary.meineNebulaMist(
-                                    .float2(Float(max(bgGeo.size.width, 1)), Float(max(bgGeo.size.height, 1))),
-                                    .float(elapsed),
-                                    .color(c0),
-                                    .color(c1),
-                                    .color(c2)
-                                )
-                            )
-                    }
-                }
+            let (_, c1, _) = resolvedEffectTriColors()
+            LinearGradient(colors: [Color(hex: "#070914"), c1.opacity(0.32), Color(hex: "#05070E")], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
-            }
 
         case .prismWave:
-            let (c0, c1, c2) = resolvedEffectTriColors()
-            if reduceMotion {
-                LinearGradient(colors: [Color(hex: "#070B16"), c2.opacity(0.30), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-            } else {
-                GeometryReader { bgGeo in
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: pauseAmbientShader)) { context in
-                        let elapsed = Float(context.date.timeIntervalSince(startTime))
-                        Rectangle()
-                            .fill(.black)
-                            .colorEffect(
-                                ShaderLibrary.meinePrismWave(
-                                    .float2(Float(max(bgGeo.size.width, 1)), Float(max(bgGeo.size.height, 1))),
-                                    .float(elapsed),
-                                    .color(c0),
-                                    .color(c1),
-                                    .color(c2)
-                                )
-                            )
-                    }
-                }
+            let (_, _, c2) = resolvedEffectTriColors()
+            LinearGradient(colors: [Color(hex: "#070B16"), c2.opacity(0.30), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
-            }
 
         case .hollowGradient:
-            let (c0, c1, c2) = resolvedEffectTriColors()
-            if reduceMotion {
-                ZStack {
-                    Color(hex: "#05070E")
-                    RadialGradient(
-                        colors: [Color.clear, c0.opacity(0.35), c1.opacity(0.45)],
-                        center: .center,
-                        startRadius: min(size.width, size.height) * 0.24,
-                        endRadius: max(size.width, size.height) * 0.65
-                    )
-                }
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-            } else {
-                GeometryReader { bgGeo in
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: pauseAmbientShader)) { context in
-                        let elapsed = Float(context.date.timeIntervalSince(startTime))
-                        Rectangle()
-                            .fill(.black)
-                            .colorEffect(
-                                ShaderLibrary.meineHollowGradient(
-                                    .float2(Float(max(bgGeo.size.width, 1)), Float(max(bgGeo.size.height, 1))),
-                                    .float(elapsed),
-                                    .color(c0),
-                                    .color(c1),
-                                    .color(c2)
-                                )
-                            )
-                    }
-                }
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            let (c0, c1, _) = resolvedEffectTriColors()
+            ZStack {
+                Color(hex: "#05070E")
+                RadialGradient(
+                    colors: [Color.clear, c0.opacity(0.35), c1.opacity(0.45)],
+                    center: .center,
+                    startRadius: min(size.width, size.height) * 0.24,
+                    endRadius: max(size.width, size.height) * 0.65
+                )
             }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
 
         case .metallicSilk:
             let chosenFinish = app.theme.metallicFinish == .none ? .pearlOpal : app.theme.metallicFinish
@@ -1868,7 +1767,7 @@ struct AudioPlayerView: View {
                 MetallicSilkBackdropView(
                     finish: chosenFinish,
                     dark: app.theme.isDarkHSBCanvas,
-                    animated: engine.playing && scenePhase == .active
+                    animated: false
                 )
                 (app.theme.isDarkHSBCanvas ? Color.black.opacity(0.24) : Color.white.opacity(0.20))
             }
@@ -1877,59 +1776,18 @@ struct AudioPlayerView: View {
             .allowsHitTesting(false)
 
         case .auroraHalo:
-            let (c0, c1, c2) = resolvedEffectTriColors()
-            if reduceMotion {
-                LinearGradient(colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-            } else {
-                GeometryReader { bgGeo in
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: pauseAmbientShader)) { context in
-                        let elapsed = Float(context.date.timeIntervalSince(startTime))
-                        Rectangle()
-                            .fill(.black)
-                            .colorEffect(
-                                ShaderLibrary.meineAuroraHalo(
-                                    .float2(Float(max(bgGeo.size.width, 1)), Float(max(bgGeo.size.height, 1))),
-                                    .float(elapsed),
-                                    .color(c0),
-                                    .color(c1),
-                                    .color(c2)
-                                )
-                            )
-                    }
-                }
+            let (c0, _, _) = resolvedEffectTriColors()
+            LinearGradient(colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
-            }
 
         case .fluidMesh:
             let c0 = meshColors.indices.contains(0) ? meshColors[0] : Color(hex: "#16324F")
             let c1 = meshColors.indices.contains(1) ? meshColors[1] : Color(hex: "#219EBC")
             let c2 = meshColors.indices.contains(2) ? meshColors[2] : Color(hex: "#0D1B2A")
-            let c3 = meshColors.indices.contains(3) ? meshColors[3] : Color(hex: "#3A5A78")
-            if reduceMotion {
-                LinearGradient(colors: [c0, c1, c2], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .ignoresSafeArea()
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: pauseAmbientShader)) { context in
-                    let elapsed = Float(context.date.timeIntervalSince(startTime))
-                    Rectangle()
-                        .fill(.black)
-                        .colorEffect(
-                            ShaderLibrary.meineFluidMesh(
-                                .float2(Float(max(size.width, 1)), Float(max(size.height, 1))),
-                                .float(elapsed),
-                                .color(c0),
-                                .color(c1),
-                                .color(c2),
-                                .color(c3)
-                            )
-                        )
-                }
+            LinearGradient(colors: [c0, c1, c2], startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
-            }
 
         case .solidHSB:
             app.theme.backgroundColor.ignoresSafeArea()
@@ -2209,11 +2067,9 @@ struct AudioPlayerView: View {
                 } label: {
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                         .font(.headline.weight(.bold))
-                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                         .foregroundStyle(stageInk)
                         .frame(width: 46, height: 46)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .background(stageInk.opacity(0.16), in: Circle())
+                        .background(stageInk.opacity(0.18), in: Circle())
                         .overlay(
                             Circle()
                                 .strokeBorder(
@@ -2536,7 +2392,6 @@ struct AudioPlayerView: View {
                     Image(systemName: (isSelected || hasIndicator) ? (activeSymbol ?? symbol) : symbol)
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(isSelected ? stageInk : stageInk.opacity(0.84))
-                        .symbolEffect(.bounce, value: reduceMotion ? false : isSelected)
                         .frame(height: 22)
                     if hasIndicator && !isSelected {
                         Circle()
@@ -2815,7 +2670,6 @@ struct AudioPlayerView: View {
                         )
                 )
             }
-            .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.42, dampingFraction: 0.80), value: playerTemplate)
         }
     }
 
@@ -2823,7 +2677,7 @@ struct AudioPlayerView: View {
 
     private var queuePanel: some View {
         ScrollView {
-            VStack(spacing: 8) {
+            LazyVStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Text("Hàng đợi (\(queueEntries.count))")
                         .font(.caption.weight(.bold))
@@ -3044,15 +2898,10 @@ struct AudioPlayerView: View {
                 } else {
                     VStack(spacing: 12) {
                         HStack(spacing: 10) {
-                            ForEach(0..<3, id: \.self) { i in
+                            ForEach(0..<3, id: \.self) { _ in
                                 Circle()
-                                    .fill(lyricHighlightAccent.opacity(0.85))
-                                    .frame(width: 10, height: 10)
-                                    .scaleEffect(engine.playing ? 1.0 : 0.65)
-                                    .animation(
-                                        reduceMotion ? nil : .easeInOut(duration: 0.72).repeatForever(autoreverses: true).delay(Double(i) * 0.2),
-                                        value: engine.playing
-                                    )
+                                    .fill(lyricHighlightAccent.opacity(engine.playing ? 0.85 : 0.45))
+                                    .frame(width: 9, height: 9)
                             }
                         }
                         if let first = lines.first {
@@ -3066,7 +2915,6 @@ struct AudioPlayerView: View {
                     .id(-1)
                 }
             }
-            .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.44, dampingFraction: 0.82), value: currentActive)
 
             // Upcoming 2 Lines Preview (tap to jump ahead or exit in portrait full-screen)
             VStack(spacing: 10) {
@@ -3203,18 +3051,12 @@ struct AudioPlayerView: View {
                             }
                         }
 
-                        // Subtle breathing 3-dot intro cue while waiting for first synced lyric sentence
                         if lyricsAreSynced && currentActive < 0 {
                             HStack(spacing: 8) {
-                                ForEach(0..<3, id: \.self) { i in
+                                ForEach(0..<3, id: \.self) { _ in
                                     Circle()
-                                        .fill(stageInk.opacity(0.65))
+                                        .fill(stageInk.opacity(engine.playing ? 0.65 : 0.35))
                                         .frame(width: 8, height: 8)
-                                        .scaleEffect(engine.playing ? 1.0 : 0.7)
-                                        .animation(
-                                            reduceMotion ? nil : .easeInOut(duration: 0.7).repeatForever(autoreverses: true).delay(Double(i) * 0.18),
-                                            value: engine.playing
-                                        )
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: effectiveCentered ? .center : .leading)
@@ -3229,9 +3071,6 @@ struct AudioPlayerView: View {
                             let lineOpacity: Double = !lyricsAreSynced
                                 ? 0.92
                                 : (isActive ? 1.0 : max(fullScreenFlow ? 0.24 : 0.30, (displayStyle == .bilingualFocus ? 0.66 : 0.58) - Double(distance) * 0.11))
-                            let flipDegrees: Double = (displayStyle == .kineticFlip && lyricsAreSynced && !isActive && !reduceMotion)
-                                ? max(-48, min(48, Double(signedDistance) * -15.0))
-                                : 0.0
 
                             // Active line uses crisp 1.0 scale (NEVER > 1.0!) so text NEVER overflows or clips horizontally at screen edges!
                             lyricRowView(
@@ -3243,8 +3082,6 @@ struct AudioPlayerView: View {
                             )
                             .padding(.horizontal, fullScreenFlow ? 10 : 4)
                             .opacity(lineOpacity)
-                            .scaleEffect((lyricsAreSynced && isActive) ? 1.0 : (displayStyle == .bilingualFocus ? 0.96 : 0.93), anchor: effectiveCentered ? .center : .leading)
-                            .rotation3DEffect(.degrees(flipDegrees), axis: (x: 1, y: 0, z: 0), perspective: 0.48)
                             .frame(maxWidth: .infinity, alignment: effectiveCentered ? .center : .leading)
                             .id(line.id)
                             .contentShape(Rectangle())
@@ -3263,7 +3100,6 @@ struct AudioPlayerView: View {
                                     seekTrack(to: max(0, line.time - lyricTimeOffset))
                                 }
                             }
-                            .animation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.42, dampingFraction: 0.82), value: currentActive)
                         }
                         Color.clear.frame(height: fullScreenFlow ? 190 : (lyricsFull ? 84 : 18))
                     }
@@ -3295,9 +3131,7 @@ struct AudioPlayerView: View {
             }
             .onChange(of: currentActive) { _, id in
                 guard lyricsAreSynced, id >= 0 else { return }
-                withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.46, dampingFraction: 0.84)) {
-                    proxy.scrollTo(id, anchor: .center)
-                }
+                proxy.scrollTo(id, anchor: .center)
             }
         }
     }
@@ -3468,11 +3302,9 @@ struct AudioPlayerView: View {
                     }
 
                     if lyricSyncMode == .wordSynced && isActive && !line.words.isEmpty {
-                        TimelineView(.animation(paused: !engine.playing || scrubPreview != nil || scenePhase != .active)) { ctx in
-                            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
-                            wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: lyricHighlightAccent)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        let liveNow = (scrubPreview ?? engine.seconds) + lyricTimeOffset
+                        wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: lyricHighlightAccent)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text(line.text)
                             .font(font.weight(isActive ? .bold : .regular))
@@ -3494,11 +3326,9 @@ struct AudioPlayerView: View {
         case .bilingualFocus:
             VStack(alignment: .leading, spacing: 8) {
                 if lyricSyncMode == .wordSynced && isActive && !line.words.isEmpty {
-                    TimelineView(.animation(paused: !engine.playing || scrubPreview != nil || scenePhase != .active)) { ctx in
-                        let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
-                        wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: lyricHighlightAccent)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    let liveNow = (scrubPreview ?? engine.seconds) + lyricTimeOffset
+                    wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: lyricHighlightAccent)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text(line.text)
                         .font(font.weight(isActive ? .bold : .semibold))
@@ -3527,11 +3357,9 @@ struct AudioPlayerView: View {
         case .standard, .fullScreenFlow, .centerSpotlight:
             VStack(alignment: centered ? .center : .leading, spacing: 6) {
                 if lyricSyncMode == .wordSynced && isActive && !line.words.isEmpty {
-                    TimelineView(.animation(paused: !engine.playing || scrubPreview != nil || scenePhase != .active)) { ctx in
-                        let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
-                        wordSyncedText(words: line.words, now: liveNow, font: font)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    let liveNow = (scrubPreview ?? engine.seconds) + lyricTimeOffset
+                    wordSyncedText(words: line.words, now: liveNow, font: font)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text(line.text)
                         .font(font.weight(isActive ? .bold : .medium))
@@ -3555,282 +3383,92 @@ struct AudioPlayerView: View {
         }
     }
 
-    // MARK: - 5 Animated Kinetic Lyric Effects (Zero Horizontal Clip, Full-Screen & Inline Identical!)
+    // MARK: - Crisp Zero-Animation Active Lyric Styles
 
-    /// 1. Wave Ripple ("Sóng chữ"): multi-line wrapping Text where each word rides a smooth audio-synced sine crest.
     @ViewBuilder
     private func waveRippleText(line: LyricLine, font: Font) -> some View {
-        let duration = lineDuration(for: line)
         let accent = lyricHighlightAccent
-        let pauseTimeline = !engine.playing || scrubPreview != nil || reduceMotion || scenePhase != .active
-        let tokens: [String] = {
-            if !line.words.isEmpty {
-                return line.words.enumerated().map { idx, w in
-                    idx + 1 < line.words.count ? w.displaySegment : w.text
-                }
-            }
-            let parts = line.text.split(separator: " ").map(String.init)
-            return parts.enumerated().map { idx, w in idx + 1 < parts.count ? "\(w) " : w }
-        }()
-
-        TimelineView(.animation(paused: pauseTimeline)) { ctx in
-            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
-            let progress = reduceMotion ? 1.0 : min(max((liveNow - line.time) / duration, 0.0), 1.0)
-            let crestPos = progress * Double(max(1, tokens.count))
-
-            let composed: Text = tokens.enumerated().reduce(Text("")) { acc, pair in
-                let idx = pair.offset
-                let token = pair.element
-                let dist = abs(Double(idx) + 0.5 - crestPos)
-                let wave = reduceMotion ? 0.0 : max(0.0, cos(min(dist * 1.15, .pi / 2.0)))
-                let passed = Double(idx) < crestPos
-                let offset = CGFloat(wave * 5.2)
-                let color: Color = wave > 0.45 ? accent : (passed ? stageInk : stageInk.opacity(0.38))
-                return acc + Text(token)
-                    .font(font.weight(passed || wave > 0.35 ? .bold : .medium))
-                    .foregroundColor(color)
-                    .baselineOffset(offset)
-            }
-
-            composed
+        if lyricSyncMode == .wordSynced && !line.words.isEmpty {
+            let liveNow = (scrubPreview ?? engine.seconds) + lyricTimeOffset
+            wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: accent)
                 .fixedSize(horizontal: false, vertical: true)
-                .shadow(color: accent.opacity(0.28), radius: 8, y: 1)
+        } else {
+            Text(line.text)
+                .font(font.weight(.bold))
+                .foregroundStyle(stageInk)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    /// 2. Typewriter Neon ("Đánh máy Neon"): progressive character reveal synced to timing with pulsing neon cursor & zero layout jump.
     @ViewBuilder
     private func typewriterGlowText(line: LyricLine, font: Font) -> some View {
-        let duration = lineDuration(for: line)
-        let accent = lyricHighlightAccent
-        let pauseTimeline = !engine.playing || scrubPreview != nil || reduceMotion || scenePhase != .active
-        let chars = Array(line.text)
-
-        TimelineView(.animation(paused: pauseTimeline)) { ctx in
-            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
-            let progress = reduceMotion ? 1.0 : min(max((liveNow - line.time) / max(0.35, duration * 0.92), 0.0), 1.0)
-            let revealedCount = max(1, min(chars.count, Int((Double(chars.count) * progress).rounded(.up))))
-            let shown = String(chars.prefix(revealedCount))
-            let hidden = String(chars.dropFirst(revealedCount))
-            let blink = (Int(ctx.date.timeIntervalSinceReferenceDate * 3.0) % 2) == 0
-
-            let composed: Text = Text(shown)
-                .font(font.weight(.bold))
-                .foregroundColor(stageInk)
-            + (revealedCount < chars.count && !reduceMotion
-               ? Text("▍").font(font.weight(.bold)).foregroundColor(blink ? accent : accent.opacity(0.25))
-               : Text(""))
-            + Text(hidden)
-                .font(font.weight(.medium))
-                .foregroundColor(stageInk.opacity(0.20))
-
-            composed
-                .fixedSize(horizontal: false, vertical: true)
-                .shadow(color: accent.opacity(0.42), radius: 10, y: 0)
-        }
+        Text(line.text)
+            .font(font.weight(.bold))
+            .foregroundColor(stageInk)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// 3. Comet Sweep ("Sao băng"): luminous comet light beam glides horizontally across the active sentence with a glowing tail.
     @ViewBuilder
     private func cometSweepText(line: LyricLine, font: Font) -> some View {
-        let duration = lineDuration(for: line)
         let accent = lyricHighlightAccent
-        let pauseTimeline = !engine.playing || scrubPreview != nil || reduceMotion || scenePhase != .active
-
-        TimelineView(.animation(paused: pauseTimeline)) { ctx in
-            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
-            let progress = reduceMotion ? 1.0 : min(max((liveNow - line.time) / duration, 0.0), 1.0)
-
-            VStack(spacing: 8) {
-                if reduceMotion {
-                    Text(line.text)
-                        .font(font.weight(.bold))
-                        .foregroundStyle(stageInk)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .shadow(color: accent.opacity(0.38), radius: 8, y: 0)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.bold))
-                        .foregroundStyle(stageInk.opacity(0.30))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .overlay {
-                            let head = max(0.02, min(0.98, progress))
-                            let tail = max(0.0, head - 0.34)
-                            Text(line.text)
-                                .font(font.weight(.bold))
-                                .foregroundStyle(
-                                    LinearGradient(
-                                        stops: [
-                                            .init(color: stageInk.opacity(0.88), location: 0),
-                                            .init(color: stageInk, location: tail),
-                                            .init(color: accent, location: max(tail, head - 0.06)),
-                                            .init(color: .white, location: head),
-                                            .init(color: .clear, location: min(1.0, head + 0.04))
-                                        ],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                                .fixedSize(horizontal: false, vertical: true)
-                                .shadow(color: accent.opacity(0.45), radius: 9, y: 0)
-                        }
-                }
-
-                // Luminous comet spark track
-                GeometryReader { g in
-                    let x = g.size.width * CGFloat(progress)
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(stageInk.opacity(0.14))
-                            .frame(height: 2.5)
-                        Capsule()
-                            .fill(LinearGradient(colors: [.clear, accent, .white], startPoint: .leading, endPoint: .trailing))
-                            .frame(width: max(12, x), height: 2.5)
-                        if !reduceMotion && progress > 0.02 && progress < 0.99 {
-                            Circle()
-                                .fill(Color.white)
-                                .frame(width: 6, height: 6)
-                                .shadow(color: accent, radius: 5)
-                                .offset(x: max(0, x - 3))
-                        }
-                    }
-                }
-                .frame(maxWidth: 210, minHeight: 6, maxHeight: 6)
-            }
+        VStack(spacing: 8) {
+            Text(line.text)
+                .font(font.weight(.bold))
+                .foregroundStyle(stageInk)
+                .fixedSize(horizontal: false, vertical: true)
+            Capsule()
+                .fill(LinearGradient(colors: [accent.opacity(0.45), accent], startPoint: .leading, endPoint: .trailing))
+                .frame(maxWidth: 160, minHeight: 2.5, maxHeight: 2.5)
         }
     }
 
-    /// 4. Liquid Pulse ("Nhịp tim"): rhythmic acoustic heartbeat aura + live 5-bar micro spectrum under the active lyric.
     @ViewBuilder
     private func liquidPulseText(line: LyricLine, font: Font) -> some View {
         let accent = lyricHighlightAccent
-        let pauseTimeline = !engine.playing || scrubPreview != nil || reduceMotion || scenePhase != .active
-
-        TimelineView(.animation(paused: pauseTimeline)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
-            let pulse = reduceMotion ? 0.5 : (0.5 + 0.5 * sin(t * 2.0 * .pi * 1.65))
-
-            VStack(spacing: 10) {
-                Group {
-                    if lyricSyncMode == .wordSynced && !line.words.isEmpty {
-                        wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: accent)
-                    } else {
-                        Text(line.text)
-                            .font(font.weight(.bold))
-                            .foregroundStyle(stageInk)
-                    }
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .shadow(color: accent.opacity(0.24 + pulse * 0.36), radius: 6 + CGFloat(pulse * 8), y: 0)
-
-                HStack(spacing: 5) {
-                    ForEach(0..<5, id: \.self) { idx in
-                        let wave = reduceMotion ? 0.5 : (0.35 + 0.65 * abs(sin(t * 4.4 + Double(idx) * 0.85)))
-                        Capsule()
-                            .fill(LinearGradient(colors: [accent, stageInk.opacity(0.85)], startPoint: .bottom, endPoint: .top))
-                            .frame(width: 3.5, height: CGFloat(5 + wave * 11))
-                    }
-                }
-                .frame(height: 16)
+        let liveNow = (scrubPreview ?? engine.seconds) + lyricTimeOffset
+        Group {
+            if lyricSyncMode == .wordSynced && !line.words.isEmpty {
+                wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: accent)
+            } else {
+                Text(line.text)
+                    .font(font.weight(.bold))
+                    .foregroundStyle(stageInk)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(accent.opacity(0.07 + pulse * 0.07))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(accent.opacity(0.20 + pulse * 0.22), lineWidth: 0.9)
-                    )
-            )
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(accent.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(accent.opacity(0.28), lineWidth: 0.9)
+                )
+        )
     }
 
-    /// Real-time karaoke sweep: uses word-level timings when available (TTML/YRC/KRC/QRC/ELRC)
-    /// and computes smooth live interpolated horizontal gradient sweep for standard line-synced `.lrc`.
     @ViewBuilder
     private func karaokeSweepText(line: LyricLine, font: Font, centered: Bool, showGlowBar: Bool) -> some View {
-        let duration = lineDuration(for: line)
         let accent = lyricHighlightAccent
-
-        let pauseTimeline = !engine.playing
-            || scrubPreview != nil
-            || scenePhase != .active
-            || (reduceMotion && (lyricSyncMode != .wordSynced || line.words.isEmpty))
-
-        TimelineView(.animation(paused: pauseTimeline)) { ctx in
-            let liveNow = (scrubPreview ?? engine.currentLiveSeconds(at: ctx.date)) + lyricTimeOffset
-            let progress = reduceMotion ? 1.0 : min(max((liveNow - line.time) / duration, 0.0), 1.0)
-
-            VStack(alignment: centered ? .center : .leading, spacing: 8) {
-                if lyricSyncMode == .wordSynced && !line.words.isEmpty {
-                    wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: accent)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .shadow(color: accent.opacity(0.32), radius: 8, y: 1)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.bold))
-                        .foregroundStyle(stageInk.opacity(0.32))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .overlay {
-                            Text(line.text)
-                                .font(font.weight(.bold))
-                                .foregroundStyle(
-                                    LinearGradient(
-                                        colors: [stageInk, accent, stageInk],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                                .fixedSize(horizontal: false, vertical: true)
-                                .shadow(color: accent.opacity(0.30), radius: 8, y: 1)
-                                .mask {
-                                    GeometryReader { g in
-                                        let w = g.size.width
-                                        if progress >= 0.99 {
-                                            Color.black
-                                                .frame(width: w, height: g.size.height)
-                                        } else {
-                                            let edge = min(max(progress, 0.02), 0.99)
-                                            LinearGradient(
-                                                stops: [
-                                                    .init(color: .black, location: 0),
-                                                    .init(color: .black, location: max(0, edge - 0.03)),
-                                                    .init(color: .clear, location: min(1.0, edge + 0.05))
-                                                ],
-                                                startPoint: .leading,
-                                                endPoint: .trailing
-                                            )
-                                            .frame(width: w, height: g.size.height)
-                                        }
-                                    }
-                                }
-                        }
-                }
-
-                if showGlowBar && lyricsAreSynced {
-                    GeometryReader { g in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(stageInk.opacity(0.16))
-                            Capsule()
-                                .fill(
-                                    LinearGradient(
-                                        colors: [accent.opacity(0.72), stageInk],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                                .frame(width: max(6, g.size.width * CGFloat(progress)))
-                                .shadow(color: accent.opacity(0.50), radius: 4, y: 0)
-                        }
-                    }
-                    .frame(width: 120, height: 3)
-                }
+        let liveNow = (scrubPreview ?? engine.seconds) + lyricTimeOffset
+        VStack(alignment: centered ? .center : .leading, spacing: 8) {
+            if lyricSyncMode == .wordSynced && !line.words.isEmpty {
+                wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(line.text)
+                    .font(font.weight(.bold))
+                    .foregroundStyle(stageInk)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .multilineTextAlignment(centered ? .center : .leading)
+            if showGlowBar && lyricsAreSynced {
+                Capsule()
+                    .fill(accent.opacity(0.75))
+                    .frame(width: 96, height: 3)
+            }
         }
+        .multilineTextAlignment(centered ? .center : .leading)
     }
 
     private func wordSyncedText(words: [LyricWord], now: Double, font: Font, highlightColor: Color? = nil) -> Text {
@@ -3933,11 +3571,9 @@ struct AudioPlayerView: View {
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                         .font(.system(size: 26, weight: .bold))
                         .offset(x: engine.playing ? 0 : 2)
-                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace.downUp))
                         .foregroundStyle(stageInk)
                         .frame(width: 68, height: 68)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .background(stageInk.opacity(0.18), in: Circle())
+                        .background(stageInk.opacity(0.20), in: Circle())
                         .overlay(
                             Circle()
                                 .strokeBorder(
@@ -3949,9 +3585,6 @@ struct AudioPlayerView: View {
                                     lineWidth: 1.0
                                 )
                         )
-                        .shadow(color: Color.black.opacity(0.24), radius: 14, y: 6)
-                        .scaleEffect(engine.playing ? 1.0 : 0.96)
-                        .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.72), value: engine.playing)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
@@ -4349,16 +3982,13 @@ struct AudioPlayerView: View {
                         let selected = playerTemplate == tpl
                         Button {
                             HapticTap.selection()
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : .spring(response: 0.36, dampingFraction: 0.78)) {
-                                playerTemplate = tpl
-                            }
+                            playerTemplate = tpl
                             app.audioPlayerTemplate = tpl
                             app.persistSoon()
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: tpl.symbol)
                                     .font(.body.weight(.semibold))
-                                    .symbolEffect(.bounce, value: reduceMotion ? false : selected)
                                     .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
                                     .frame(width: 22)
                                 Text(tpl.shortName)
@@ -5506,8 +5136,6 @@ struct AudioPlayerView: View {
                             .scaleEffect(previewScale)
                             .frame(width: canvas.width * previewScale, height: canvas.height * previewScale)
                             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
-                            .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.82), value: shareAspect)
 
                         Text("\(shareAspect.title) · \(shareAspect.subtitle)")
                             .font(.caption2.monospacedDigit())
@@ -8332,10 +7960,13 @@ final class AudioPlaybackEngine {
         syncDSPParameters()
 
         var baseOptions: [String: Any] = [
-            AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
+            AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
         ]
         if let mime = AudioFormatSupport.mimeType(forBadge: badge, url: url) {
             baseOptions[AVURLAssetOverrideMIMETypeKey] = mime
+        }
+        if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
+            baseOptions[AVURLAssetHTTPCookiesKey] = cookies
         }
         let options = CloudHTTPAuthRegistry.shared.avAssetOptions(for: url, base: baseOptions)
         let asset = AVURLAsset(url: url, options: options)
@@ -8448,6 +8079,7 @@ final class AudioPlaybackEngine {
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
         player?.pause()
+        player?.replaceCurrentItem(with: nil)
         player = nil
         activeURLAsset = nil
     }
@@ -8463,7 +8095,25 @@ final class AudioPlaybackEngine {
         }
         #if canImport(VLCKitSPM)
         log("FAILOVER", "Falling back to VLCKit decoder")
-        startVLC(url: originalStreamURL ?? failedURL, seek: lastSeek, bands: lastBands, bass: lastBass)
+        let targetURL = originalStreamURL ?? failedURL
+        let seekSec = lastSeek
+        let bandsCopy = lastBands
+        let bassCopy = lastBass
+        Task { @MainActor [weak self] in
+            guard let self, self.streamGeneration == generation else { return }
+            var finalURL = targetURL
+            if DrivePublicResolver.isGoogleDriveDownloadURL(finalURL) {
+                let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: finalURL)
+                guard self.streamGeneration == generation else { return }
+                finalURL = resolved.url
+            }
+            let hdrs = CloudHTTPAuthRegistry.shared.headers(for: finalURL)
+            if LocalMediaHeaderProxy.needsRelay(for: finalURL, headers: hdrs) {
+                finalURL = await LocalMediaHeaderProxy.shared.relayedURL(for: finalURL)
+                guard self.streamGeneration == generation else { return }
+            }
+            self.startVLC(url: finalURL, seek: seekSec, bands: bandsCopy, bass: bassCopy)
+        }
         #else
         isBuffering = false
         preparingLocalDSP = false
@@ -8473,24 +8123,27 @@ final class AudioPlaybackEngine {
 
     #if canImport(VLCKitSPM)
     private func startVLC(url: URL, seek: Double, bands: [Float], bass: Float) {
+        vlcPlayer?.stop()
+        vlcPlayer?.media = nil
         let vp = VLCMediaPlayer()
         let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: url)
         let media = VLCMedia(url: vlcResolved.url)
         for opt in vlcResolved.options { media?.addOption(opt) }
+        media?.addOption(":network-caching=1800")
         vp.media = media
         applyVLCEQ(to: vp, bands: bands, bass: bass)
-        vp.play()
-        vp.rate = effectiveVarispeedRate
-        if seek > 0 {
-            vp.time = VLCTime(int: Int32(seek * 1000))
-        }
         self.vlcPlayer = vp
         self.usingVLC = true
         self.usingEngine = false
         self.streamingTapActive = false
-        self.isBuffering = false
+        self.isBuffering = true
         self.preparingLocalDSP = false
         self.playing = true
+        if seek > 0 {
+            self.pendingSeekTarget = seek
+            self.pendingSeekDeadline = Date().addingTimeInterval(6.0)
+        }
+        vp.play()
         applyVolume(force: true)
         log("VLC", "Started VLCKit playback rate=\(effectiveVarispeedRate)x")
     }
@@ -8703,6 +8356,25 @@ final class AudioPlaybackEngine {
 
         #if canImport(VLCKitSPM)
         if usingVLC, let vp = vlcPlayer {
+            let st = vp.state
+            if st == .error {
+                isBuffering = false
+                playing = false
+                log("VLC_ERR", "VLCKit entered error state")
+                return
+            }
+            if st == .playing {
+                if isBuffering { isBuffering = false }
+                if abs(vp.rate - effectiveVarispeedRate) > 0.02 {
+                    vp.rate = effectiveVarispeedRate
+                }
+                if let target = activePendingSeek, target > 0.5, vp.isSeekable {
+                    let curSec = Double(vp.time.intValue) / 1000.0
+                    if curSec < 0 || abs(curSec - target) > 0.8 {
+                        vp.time = VLCTime(int: Int32(target * 1000))
+                    }
+                }
+            }
             let ms = Double(vp.time.intValue)
             if let lenMs = vp.media?.length.intValue, lenMs > 0 {
                 let nextDur = Double(lenMs) / 1000.0
@@ -8721,8 +8393,11 @@ final class AudioPlaybackEngine {
                 let sec = ms / 1000.0
                 setPlaybackTime(raw: sec, effective: sec)
             }
-            if vp.state == .stopped && playing && seconds > 1 {
-                shouldAdvance = true
+            if (st == .stopped || st == .stopping) && playing {
+                isBuffering = false
+                if seconds > 1 {
+                    shouldAdvance = true
+                }
                 playing = false
             }
             applyVolume()
