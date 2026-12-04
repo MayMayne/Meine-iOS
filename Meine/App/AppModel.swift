@@ -3271,139 +3271,161 @@ final class AppModel {
         }
         browseStates[key] = state
 
-        activeBrowseTasks[key] = Task { [weak self] in
-            var paintedCache = false
-            if reset {
-                if let cached = await BrowsePageCache.shared.get(sourceID: key, sort: chosenSort, genreSlug: chosenGenre?.slug),
-                   !cached.page.items.isEmpty {
-                    let cachedItems = cached.page.items
-                    let cachedWorks = cached.page.works.isEmpty
-                        ? await Task.detached(priority: .userInitiated) {
-                            CatalogWorkGrouper.group(items: cachedItems, sourceID: sourceID)
-                        }.value
-                        : cached.page.works
-                    guard !Task.isCancelled else { return }
-                    await MainActor.run { [weak self] in
-                        guard let self else { return }
-                        var st = self.browseStates[key] ?? SourceBrowseState()
-                        st.items = cachedItems
-                        st.works = cachedWorks
-                        st.currentPage = 1
-                        st.hasNextPage = cached.page.hasNextPage
-                        st.isLoading = false
-                        st.errorMessage = nil
-                        for item in cachedItems {
-                            self.registerTransientSearchItem(sourceID: sourceID, item: item)
-                        }
-                        self.browseStates[key] = st
-                    }
-                    paintedCache = true
-                    if !cached.isStale {
-                        await MainActor.run { [weak self] in
-                            self?.activeBrowseTasks.removeValue(forKey: key)
-                        }
-                        return
-                    }
-                } else {
-                    await MainActor.run { [weak self] in
-                        guard let self else { return }
-                        var st = self.browseStates[key] ?? SourceBrowseState()
-                        st.items = []
-                        st.works = []
-                        st.currentPage = 1
-                        st.hasNextPage = false
-                        st.isLoading = true
-                        self.browseStates[key] = st
-                    }
-                }
-            }
-
-            let showPartial = !paintedCache
-            let result = await UpstreamRunner.fetchCatalogPage(
-                source: src,
-                sort: chosenSort,
-                page: targetPage,
-                genre: chosenGenre,
-                onPartialBatch: showPartial ? { [weak self] partialItems, _ in
-                    guard !partialItems.isEmpty else { return }
-                    let mergedPartial: ([CatalogItem], [CatalogWork]) = await Task.detached(priority: .userInitiated) {
-                        var merged = existingItems
-                        if reset {
-                            merged = partialItems
-                        } else {
-                            var seen = Set(merged.map(\.id))
-                            for item in partialItems where seen.insert(item.id).inserted {
-                                merged.append(item)
-                            }
-                        }
-                        return (merged, CatalogWorkGrouper.group(items: merged, sourceID: sourceID))
-                    }.value
-                    guard !Task.isCancelled else { return }
-                    await MainActor.run { [weak self] in
-                        guard let self else { return }
-                        var st = self.browseStates[key] ?? SourceBrowseState()
-                        st.items = mergedPartial.0
-                        st.works = mergedPartial.1
-                        for item in partialItems {
-                            self.registerTransientSearchItem(sourceID: sourceID, item: item)
-                        }
-                        self.browseStates[key] = st
-                    }
-                } : nil
+        activeBrowseTasks[key] = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.performBrowseTabLoad(
+                sourceID: sourceID,
+                key: key,
+                src: src,
+                chosenSort: chosenSort,
+                chosenGenre: chosenGenre,
+                targetPage: targetPage,
+                existingItems: existingItems,
+                reset: reset
             )
-            guard !Task.isCancelled else { return }
+        }
+    }
 
-            // Compute deduplicated items + grouped CatalogWorks strictly off-MainActor!
-            let groupedPayload: (mergedItems: [CatalogItem], works: [CatalogWork]) = await Task.detached(priority: .userInitiated) {
-                var merged = existingItems
-                if reset {
-                    merged = result.items
+    private func performBrowseTabLoad(
+        sourceID: SourceID,
+        key: String,
+        src: SourceManifest,
+        chosenSort: SourceBrowseSort,
+        chosenGenre: SourceGenre?,
+        targetPage: Int,
+        existingItems: [CatalogItem],
+        reset: Bool
+    ) async {
+        var paintedCache = false
+        if reset {
+            if let cached = await BrowsePageCache.shared.get(sourceID: key, sort: chosenSort, genreSlug: chosenGenre?.slug),
+               !cached.page.items.isEmpty {
+                let cachedItems = cached.page.items
+                let cachedWorks: [CatalogWork]
+                if cached.page.works.isEmpty {
+                    cachedWorks = await Task.detached(priority: .userInitiated) {
+                        CatalogWorkGrouper.group(items: cachedItems, sourceID: sourceID)
+                    }.value
                 } else {
-                    var seen = Set(merged.map(\.id))
-                    for item in result.items where seen.insert(item.id).inserted {
-                        merged.append(item)
-                    }
+                    cachedWorks = cached.page.works
                 }
-                let works = CatalogWorkGrouper.group(items: merged, sourceID: sourceID)
-                return (merged, works)
-            }.value
-            guard !Task.isCancelled else { return }
-
-            if reset && !result.items.isEmpty {
-                await BrowsePageCache.shared.set(
-                    sourceID: key,
-                    sort: chosenSort,
-                    genreSlug: chosenGenre?.slug,
-                    items: groupedPayload.mergedItems,
-                    works: groupedPayload.works,
-                    hasNextPage: result.hasNextPage
-                )
-            }
-
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                var st = self.browseStates[key] ?? SourceBrowseState()
+                guard !Task.isCancelled else { return }
+                var st = browseStates[key] ?? SourceBrowseState()
+                st.items = cachedItems
+                st.works = cachedWorks
+                st.currentPage = 1
+                st.hasNextPage = cached.page.hasNextPage
                 st.isLoading = false
-                if let err = result.error, result.items.isEmpty {
-                    if !paintedCache {
-                        st.errorMessage = err
-                    }
-                } else if !result.items.isEmpty || !paintedCache {
-                    st.items = groupedPayload.mergedItems
-                    st.works = groupedPayload.works
-                    for item in result.items {
-                        self.registerTransientSearchItem(sourceID: sourceID, item: item)
-                    }
-                    st.currentPage = targetPage
-                    st.hasNextPage = result.hasNextPage
-                    st.errorMessage = nil
-                    let covers = result.items.compactMap(\.coverURL).prefix(12)
-                    CoverImagePipeline.prefetch(urls: Array(covers), maxPixelSize: 360)
+                st.errorMessage = nil
+                for item in cachedItems {
+                    registerTransientSearchItem(sourceID: sourceID, item: item)
                 }
-                self.browseStates[key] = st
-                self.activeBrowseTasks.removeValue(forKey: key)
+                browseStates[key] = st
+                paintedCache = true
+                if !cached.isStale {
+                    activeBrowseTasks.removeValue(forKey: key)
+                    return
+                }
+            } else {
+                var st = browseStates[key] ?? SourceBrowseState()
+                st.items = []
+                st.works = []
+                st.currentPage = 1
+                st.hasNextPage = false
+                st.isLoading = true
+                browseStates[key] = st
             }
         }
+
+        let partialCallback: (@Sendable ([CatalogItem], Bool) async -> Void)?
+        if !paintedCache {
+            partialCallback = { [weak self] partialItems, _ in
+                guard !partialItems.isEmpty else { return }
+                let mergedPartial: ([CatalogItem], [CatalogWork]) = await Task.detached(priority: .userInitiated) {
+                    var merged = existingItems
+                    if reset {
+                        merged = partialItems
+                    } else {
+                        var seen = Set(merged.map(\.id))
+                        for item in partialItems where seen.insert(item.id).inserted {
+                            merged.append(item)
+                        }
+                    }
+                    let works = CatalogWorkGrouper.group(items: merged, sourceID: sourceID)
+                    return (merged, works)
+                }.value
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    var st = self.browseStates[key] ?? SourceBrowseState()
+                    st.items = mergedPartial.0
+                    st.works = mergedPartial.1
+                    for item in partialItems {
+                        self.registerTransientSearchItem(sourceID: sourceID, item: item)
+                    }
+                    self.browseStates[key] = st
+                }
+            }
+        } else {
+            partialCallback = nil
+        }
+
+        let result = await UpstreamRunner.fetchCatalogPage(
+            source: src,
+            sort: chosenSort,
+            page: targetPage,
+            genre: chosenGenre,
+            onPartialBatch: partialCallback
+        )
+        guard !Task.isCancelled else { return }
+
+        // Compute deduplicated items + grouped CatalogWorks strictly off-MainActor!
+        let groupedPayload: (mergedItems: [CatalogItem], works: [CatalogWork]) = await Task.detached(priority: .userInitiated) {
+            var merged = existingItems
+            if reset {
+                merged = result.items
+            } else {
+                var seen = Set(merged.map(\.id))
+                for item in result.items where seen.insert(item.id).inserted {
+                    merged.append(item)
+                }
+            }
+            let works = CatalogWorkGrouper.group(items: merged, sourceID: sourceID)
+            return (merged, works)
+        }.value
+        guard !Task.isCancelled else { return }
+
+        if reset && !result.items.isEmpty {
+            await BrowsePageCache.shared.set(
+                sourceID: key,
+                sort: chosenSort,
+                genreSlug: chosenGenre?.slug,
+                items: groupedPayload.mergedItems,
+                works: groupedPayload.works,
+                hasNextPage: result.hasNextPage
+            )
+        }
+
+        var st = browseStates[key] ?? SourceBrowseState()
+        st.isLoading = false
+        if let err = result.error, result.items.isEmpty {
+            if !paintedCache {
+                st.errorMessage = err
+            }
+        } else if !result.items.isEmpty || !paintedCache {
+            st.items = groupedPayload.mergedItems
+            st.works = groupedPayload.works
+            for item in result.items {
+                registerTransientSearchItem(sourceID: sourceID, item: item)
+            }
+            st.currentPage = targetPage
+            st.hasNextPage = result.hasNextPage
+            st.errorMessage = nil
+            let covers = result.items.compactMap(\.coverURL).prefix(12)
+            CoverImagePipeline.prefetch(urls: Array(covers), maxPixelSize: 360)
+        }
+        browseStates[key] = st
+        activeBrowseTasks.removeValue(forKey: key)
     }
 
     func loadNextBrowsePage(sourceID: SourceID) {
