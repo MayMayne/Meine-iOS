@@ -5074,4 +5074,346 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(wB?.id, sampleWork.id)
         XCTAssertEqual(fetchCount, 1, "Concurrent resolveOrJoin calls for the same key must coalesce into 1 upstream fetch")
     }
+
+    // MARK: - Meine v5.7 Verification Suite
+
+    func testUpstreamDescriptorFieldsAndReplacingPrimaryURL() throws {
+        let up1 = UpstreamDescriptor(
+            id: "site-sfw",
+            kind: .rest,
+            config: .object(["url": .string("https://old-domain.example/api"), "baseURL": .string("https://old-domain.example")]),
+            name: "Phim Chính",
+            category: "Phim lẻ",
+            isNSFW: false,
+            enabled: true
+        )
+        let up2 = UpstreamDescriptor(
+            id: "site-nsfw",
+            kind: .vbookJS,
+            config: .object(["url": .string("https://adult.example/plugin.zip")]),
+            name: "18+ Vault",
+            category: "18+ (NSFW)",
+            isNSFW: true,
+            enabled: true
+        )
+        let upDisabled = UpstreamDescriptor(
+            id: "site-off",
+            kind: .rest,
+            config: .object(["url": .string("https://dead.example/api")]),
+            name: "Tắt",
+            category: "Phim bộ",
+            isNSFW: false,
+            enabled: false
+        )
+
+        let swapped = up1.replacingPrimaryURL("https://new-domain.example/api")
+        XCTAssertEqual(swapped.config["url"]?.string, "https://new-domain.example/api")
+        XCTAssertEqual(swapped.name, "Phim Chính")
+        XCTAssertEqual(swapped.category, "Phim lẻ")
+
+        let data = try JSONEncoder().encode(up2)
+        let decoded = try JSONDecoder().decode(UpstreamDescriptor.self, from: data)
+        XCTAssertEqual(decoded.name, "18+ Vault")
+        XCTAssertEqual(decoded.category, "18+ (NSFW)")
+        XCTAssertTrue(decoded.isNSFW)
+        XCTAssertTrue(decoded.enabled)
+
+        let manifest = SourceManifest(
+            id: SourceID(rawValue: "test.multisite"),
+            name: "Multi Source",
+            version: "1.0",
+            updateURL: nil,
+            passwordProtected: false,
+            upstreams: [up1, up2, upDisabled],
+            mirrors: [],
+            home: nil,
+            catalog: []
+        )
+        XCTAssertEqual(manifest.activeUpstreams(includeNSFW: false).map(\.id), ["site-sfw"])
+        XCTAssertEqual(manifest.activeUpstreams(includeNSFW: true).map(\.id), ["site-sfw", "site-nsfw"])
+        XCTAssertTrue(manifest.hasNSFWUpstreams)
+    }
+
+    func testNuvioPluginRepoParserAndStremioAdultFlag() throws {
+        let nuvioJSON = """
+        {
+          "name": "Nuvio Community",
+          "version": "2.1",
+          "scrapers": [
+            {
+              "id": "super-movies",
+              "name": "SuperStream",
+              "url": "scrapers/super.js",
+              "supportedTypes": ["movie", "series"],
+              "enabled": true
+            },
+            {
+              "id": "jav-hub",
+              "name": "Adult Scraper",
+              "url": "https://cdn.example.com/adult.js",
+              "nsfw": true,
+              "enabled": true
+            }
+          ]
+        }
+        """
+        let repoURL = URL(string: "https://plugins.example.com/repo/manifest.json")!
+        let parsedRepo = try XCTUnwrap(NuvioPluginRepoParser.parseManifestIfNuvioRepo(
+            data: Data(nuvioJSON.utf8),
+            manifestURL: repoURL
+        ))
+        XCTAssertEqual(parsedRepo.name, "Nuvio Community")
+        XCTAssertEqual(parsedRepo.upstreams.count, 2)
+        XCTAssertEqual(parsedRepo.upstreams[0].config["url"]?.string, "https://plugins.example.com/repo/scrapers/super.js")
+        XCTAssertFalse(parsedRepo.upstreams[0].isNSFW)
+        XCTAssertTrue(parsedRepo.upstreams[1].isNSFW)
+        XCTAssertEqual(parsedRepo.upstreams[1].category, "18+ (NSFW)")
+
+        let stremioAdultJSON = """
+        {
+          "id": "org.example.adult",
+          "name": "Stremio Adult Addon",
+          "version": "1.0.0",
+          "resources": ["catalog", "stream"],
+          "types": ["movie"],
+          "catalogs": [{"type": "movie", "id": "top"}],
+          "behaviorHints": {"adult": true}
+        }
+        """
+        let stremioManifest = try XCTUnwrap(StremioAddonEngine.parseManifestIfStremio(
+            data: Data(stremioAdultJSON.utf8),
+            manifestURL: URL(string: "https://addon.example.com/manifest.json")!
+        ))
+        XCTAssertEqual(stremioManifest.upstreams.first?.isNSFW, true)
+    }
+
+    @MainActor
+    func testCustomSourceMergeGroupPersistenceAndActivation() throws {
+        let group = CustomSourceMergeGroup(id: "grp-test-1", name: "Phim 4K", sourceIDs: ["src.a", "src.b"])
+        let encoded = try JSONEncoder().encode(group)
+        let decoded = try JSONDecoder().decode(CustomSourceMergeGroup.self, from: encoded)
+        XCTAssertEqual(decoded, group)
+
+        let app = AppModel()
+        let beforeGroups = app.customMergeGroups
+        let testGroupName = "Test Merge Group \(UUID().uuidString.prefix(6))"
+        app.saveCustomMergeGroup(name: testGroupName, sourceIDs: ["src.x", "src.y"])
+        let created = try XCTUnwrap(app.customMergeGroups.first(where: { $0.name == testGroupName }))
+        XCTAssertEqual(Set(created.sourceIDs), Set(["src.x", "src.y"]))
+        XCTAssertEqual(app.activeMergeGroupID, created.id)
+
+        app.clearMergedSources()
+        XCTAssertNil(app.activeMergeGroupID)
+
+        app.activateMergeGroup(created)
+        XCTAssertEqual(app.activeMergeGroupID, created.id)
+        XCTAssertEqual(app.mergedSourceIDs, Set(["src.x", "src.y"]))
+
+        app.deleteCustomMergeGroup(id: created.id)
+        XCTAssertFalse(app.customMergeGroups.contains(where: { $0.id == created.id }))
+        app.customMergeGroups = beforeGroups
+        app.clearMergedSources()
+    }
+
+    func testTorrServerSyntheticURLAndMagnetBuilder() throws {
+        let hash = "ABCDEF1234567890ABCDEF1234567890ABCDEF12"
+        let magnet = TorrServerEngine.magnetURI(
+            infoHash: hash,
+            title: "Big Buck Bunny",
+            trackers: ["tracker:udp://tracker.opentrackr.org:1337/announce", "wss://tracker.webtorrent.dev"]
+        )
+        XCTAssertTrue(magnet.hasPrefix("magnet:?xt=urn:btih:abcdef1234567890"))
+        XCTAssertTrue(magnet.contains("dn=Big%20Buck%20Bunny"))
+        XCTAssertTrue(magnet.contains("tr=udp://tracker.opentrackr.org:1337/announce"))
+
+        let synthetic = TorrServerEngine.buildSyntheticEpisodeURL(
+            infoHash: hash,
+            fileIdx: 2,
+            title: "Tập 2 · 4K HDR",
+            trackers: ["udp://tracker.opentrackr.org:1337/announce"]
+        )
+        XCTAssertTrue(synthetic.hasPrefix(TorrServerEngine.syntheticSchemePrefix))
+
+        let parsed = try XCTUnwrap(TorrServerEngine.parseSyntheticEpisodeURL(synthetic))
+        XCTAssertEqual(parsed.infoHash, hash.lowercased())
+        XCTAssertEqual(parsed.fileIdx, 2)
+        XCTAssertEqual(parsed.title, "Tập 2 · 4K HDR")
+        XCTAssertEqual(parsed.trackers, ["udp://tracker.opentrackr.org:1337/announce"])
+
+        let legacyCfgJSON = #"{"baseURL":"http://192.168.1.20:8090/","username":"admin","autoPreload":false}"#
+        let decodedCfg = try JSONDecoder().decode(TorrServerConfig.self, from: Data(legacyCfgJSON.utf8))
+        XCTAssertEqual(decodedCfg.normalizedBaseURL, "http://192.168.1.20:8090")
+        XCTAssertFalse(decodedCfg.autoPreload)
+        XCTAssertTrue(decodedCfg.preferVLC)
+    }
+
+    func testSubtitleTTSDriverMarkupAndAdaptiveRate() {
+        let dirty = #"{\an8\pos(320,400)}<i>Xin   chào</i>\N<b>thế giới</b>   mới"#
+        let clean = SubtitleTTSDriver.stripSubtitleMarkup(dirty)
+        XCTAssertEqual(clean, "Xin chào thế giới mới")
+
+        let shortRate = SubtitleTTSDriver.adaptiveRate(baseRate: 1.0, text: "Chào", durationSeconds: 4.0)
+        XCTAssertEqual(shortRate, 1.0, accuracy: 0.001)
+
+        let longText = String(repeating: "Một câu thoại rất dài cần đọc nhanh hơn ", count: 3)
+        let catchUp = SubtitleTTSDriver.adaptiveRate(baseRate: 1.0, text: longText, durationSeconds: 1.5)
+        XCTAssertGreaterThan(catchUp, 1.2)
+        XCTAssertLessThanOrEqual(catchUp, 2.0)
+    }
+
+    func testOriginalFontStyleAnalyzerAndVisualFontMatcher() {
+        let w = 80
+        let h = 40
+        var pixels = [UInt8](repeating: 250, count: w * h * 4)
+        // Draw thick diagonal/slanted dark strokes (heavy italic-like ink block shifted top-right vs bottom-left)
+        for y in 6..<34 {
+            let shift = (34 - y) / 3
+            for dx in 0..<18 {
+                let x = min(w - 2, max(1, 20 + shift + dx))
+                let off = (y * w + x) * 4
+                pixels[off] = 16; pixels[off + 1] = 16; pixels[off + 2] = 20; pixels[off + 3] = 255
+            }
+        }
+        let buf = MangaPageAnalysisBuffer(width: w, height: h, rgba: pixels)
+        let profile = OriginalFontStyleAnalyzer.analyze(
+            in: buf,
+            rect: CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90),
+            bgR: 0.98,
+            bgG: 0.98,
+            bgB: 0.98,
+            fgDark: true,
+            shape: .spiky,
+            relativeScale: 1.45
+        )
+        XCTAssertEqual(profile.strokeStyle, .brush)
+        XCTAssertEqual(profile.weight, .heavy)
+        XCTAssertTrue(profile.isItalic)
+        XCTAssertTrue(profile.isAllCaps)
+        XCTAssertNotNil(profile.inkColorHex)
+
+        let mockDialogue = CustomFontRecord(
+            displayName: "Regular Dialogue Hand",
+            postScriptName: "MockDialogue",
+            fileName: "MockDialogue_Hand.ttf",
+            vietnameseCoverage: 1.0,
+            supportsVietnamese: true,
+            isBundled: false,
+            suggestedRole: .dialogue,
+            isAllCapsOnly: false
+        )
+        let mockShout = CustomFontRecord(
+            displayName: "Heavy Brush Shout Italic",
+            postScriptName: "MockShoutHeavy",
+            fileName: "MockShout_Heavy_Brush_Italic.ttf",
+            vietnameseCoverage: 1.0,
+            supportsVietnamese: true,
+            isBundled: false,
+            suggestedRole: .shout,
+            isAllCapsOnly: true
+        )
+        let matched = CustomFontManager.matchBestFont(
+            for: profile,
+            role: .shout,
+            customFonts: [mockDialogue, mockShout]
+        )
+        XCTAssertEqual(matched?.postScriptName, "MockShoutHeavy")
+    }
+
+    func testMangaBubbleTypesetterZeroOverflowInNarrowBubble() {
+        let narrowBox = CGSize(width: 68, height: 110)
+        let longText = "Không thể tin được chuyện này lại xảy ra ngay trước mắt chúng ta lúc này!"
+        let res = MangaBubbleTypesetter.fit(
+            bubbleID: "test-overflow-narrow",
+            text: longText,
+            boxSize: narrowBox,
+            shape: .oval,
+            postScriptName: nil,
+            role: .dialogue,
+            emphasis: .normal,
+            fontScale: 1.30,
+            isAllCapsFont: false,
+            supportsUppercaseVN: true
+        )
+        XCTAssertGreaterThanOrEqual(res.fontSize, 5.5)
+
+        let innerW = max(16, narrowBox.width * (1.0 - 0.11 * 2))
+        let innerH = max(12, narrowBox.height * (1.0 - 0.08 * 2))
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        para.lineBreakMode = .byWordWrapping
+        para.lineHeightMultiple = 1.08
+        para.lineSpacing = 1.2
+        let uiFont = CustomFontManager.comicUIFont(postScriptName: nil, size: res.fontSize, emphasis: .normal, role: .dialogue)
+        let measured = (res.displayText as NSString).boundingRect(
+            with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: uiFont, .paragraphStyle: para],
+            context: nil
+        )
+        XCTAssertLessThanOrEqual(ceil(measured.width), innerW + 1.5)
+        XCTAssertLessThanOrEqual(ceil(measured.height), innerH + 0.5)
+    }
+
+    func testMangaPhraseMemoryCacheRoundTrip() async {
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phrase-cache-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+
+        let cache = MangaPhraseMemoryCache(storageURL: tmpFile)
+        await cache.store(
+            text: "  Doki   DOKI! \n",
+            targetLang: "vi",
+            entry: MangaPhraseMemoryCache.PhraseEntry(
+                translated: "THÌNH THỊCH!",
+                role: .sfx,
+                emphasis: .boldUppercase,
+                alignment: .center,
+                outline: .comicStroke
+            )
+        )
+        let hit = await cache.lookup(text: "doki doki!", targetLang: "vi")
+        XCTAssertEqual(hit?.translated, "THÌNH THỊCH!")
+        XCTAssertEqual(hit?.role, .sfx)
+
+        await cache.clear()
+        let afterClear = await cache.lookup(text: "doki doki!", targetLang: "vi")
+        XCTAssertNil(afterClear)
+    }
+
+    func testZeroRegexM3UParserHandles10000ChannelsFast() {
+        var lines: [String] = ["#EXTM3U url-tvg=\"https://epg.example.com/guide.xml\""]
+        lines.reserveCapacity(20_005)
+        for i in 1...10_000 {
+            lines.append("#EXTINF:-1 tvg-id=\"ch\(i).vn\" tvg-chno=\"\(i)\" tvg-logo=\"https://img.example.com/\(i).png\" group-title=\"Kênh Quốc Gia, HD\",Kênh TV Số \(i)")
+            lines.append("https://stream.example.com/live/channel_\(i).m3u8")
+        }
+        let bigPlaylist = lines.joined(separator: "\n")
+
+        let start = Date()
+        let parsed = IPTVExtendedParser.parseExtendedM3U(bigPlaylist, upstreamID: "bench", maxItems: 25_000)
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertEqual(parsed.items.count, 10_000)
+        XCTAssertEqual(parsed.epgURL, "https://epg.example.com/guide.xml")
+        XCTAssertEqual(parsed.items.first?.title, "Kênh TV Số 1")
+        XCTAssertEqual(parsed.items.first?.genres, ["Kênh Quốc Gia, HD"])
+        XCTAssertTrue(parsed.items.first?.tags.contains("epg:ch1.vn") == true)
+        XCTAssertTrue(parsed.items.first?.tags.contains("ch:1") == true)
+        XCTAssertLessThan(elapsed, 5.0)
+    }
+
+    func testLazyZIPArchiveEngineURLRoundTrip() throws {
+        let archivePath = "/var/mobile/Documents/Kho Phim 7GB (4K).zip"
+        let entryName = "Anime/Tập 01 - Mở đầu [4K].mkv"
+        let built = LazyZIPArchiveEngine.buildURL(archivePath: archivePath, entryName: entryName)
+        XCTAssertTrue(built.hasPrefix("meine-zip://"))
+        XCTAssertTrue(LazyZIPArchiveEngine.isLazyZIPURL(built))
+
+        let parsed = try XCTUnwrap(LazyZIPArchiveEngine.parseURL(built))
+        XCTAssertEqual(parsed.archiveURL.path, archivePath)
+        XCTAssertEqual(parsed.entryName, entryName)
+
+        let traversal = LazyZIPArchiveEngine.buildURL(archivePath: archivePath, entryName: "../../etc/passwd")
+        XCTAssertNil(LazyZIPArchiveEngine.parseURL(traversal))
+    }
 }

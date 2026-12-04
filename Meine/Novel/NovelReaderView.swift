@@ -1218,15 +1218,17 @@ struct NovelReaderView: View {
                         Spacer()
                         Picker("Giọng iOS", selection: Binding(
                             get: {
-                                cachedSystemVoices.contains(where: { $0.identifier == app.novelSystemVoiceID }) ? app.novelSystemVoiceID : ""
+                                let cur = app.offlineTTSVoiceID.isEmpty ? app.novelSystemVoiceID : app.offlineTTSVoiceID
+                                return cachedSystemVoices.contains(where: { $0.identifier == cur }) ? cur : ""
                             },
                             set: { next in
+                                app.offlineTTSVoiceID = next
                                 app.novelSystemVoiceID = next
                                 app.persistSoon()
                                 if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
                             }
                         )) {
-                            Text("Tự động").tag("")
+                            Text("Tự động (Tiếng Việt)").tag("")
                             ForEach(cachedSystemVoices, id: \.identifier) { voice in
                                 Text(Self.systemVoiceDisplayLabel(voice)).tag(voice.identifier)
                             }
@@ -1740,6 +1742,35 @@ struct NovelReaderView: View {
                 applyRestoredChapters(single, overrideStartChapterIndex: 0)
                 return
             }
+            if LazyZIPArchiveEngine.isLazyZIPURL(item.streamURL), let rawZip = item.streamURL {
+                didRestore = true
+                loadingRemoteNovel = true
+                Task {
+                    if let localURL = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: rawZip) {
+                        let parsed = await Task.detached(priority: .userInitiated) { () -> ([TextChapter], [ZIPEntry]?, String?) in
+                            let ext = localURL.pathExtension.lowercased()
+                            if ext == "epub" {
+                                let entries = try? ZIPStreamArchive.indexEntries(at: localURL)
+                                let chaps = (try? EPUBTOCParser.lazyIndexChapters(at: localURL)) ?? []
+                                return (chaps, entries, localURL.path)
+                            } else {
+                                let chaps = DocumentTextExtractor.extractChapters(from: localURL)
+                                return (chaps, nil, nil)
+                            }
+                        }.value
+                        if let pPath = parsed.2 {
+                            remoteCachedEPUBPath = pPath
+                            epubEntries = parsed.1
+                        }
+                        loadingRemoteNovel = false
+                        applyRestoredChapters(parsed.0)
+                    } else {
+                        loadingRemoteNovel = false
+                        applyRestoredChapters([])
+                    }
+                }
+                return
+            }
             if let remoteStr = (item.streamURL ?? item.detailURL),
                let remoteURL = MediaLocator.url(for: remoteStr),
                !remoteURL.isFileURL {
@@ -2241,7 +2272,7 @@ struct NovelReaderView: View {
             dialogueModulation: ttsDialogueModulation,
             useGateway: ttsUseGateway,
             gatewayConfig: app.activeTTSGatewayConfig(),
-            systemVoiceID: app.novelSystemVoiceID,
+            systemVoiceID: app.offlineTTSVoiceID.isEmpty ? app.novelSystemVoiceID : app.offlineTTSVoiceID,
             duckBackground: ttsMixMusic,
             keepAmbientMixed: keepAmbient,
             phoneticRules: app.phoneticRules,

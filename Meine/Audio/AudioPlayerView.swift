@@ -4724,6 +4724,27 @@ struct AudioPlayerView: View {
                     }
                 }
 
+                if !app.textCapableAIProviders.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(app.textCapableAIProviders) { prov in
+                                let on = app.activeAIProviderInstance?.id == prov.id
+                                MeineChoiceChip(
+                                    title: prov.label,
+                                    systemImage: prov.vendor.symbol,
+                                    isSelected: on
+                                ) {
+                                    app.selectActiveAIProvider(prov.id)
+                                    app.syncActiveAIProviderToGateway()
+                                    if !aiTranslatedLines.isEmpty {
+                                        translateCurrentLyricsWithAI(force: true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(LyricTranslationLanguage.allCases) { lang in
@@ -6680,6 +6701,10 @@ struct AudioPlayerView: View {
             var playableItem = track
             if let cachedLocal {
                 playableItem.streamURL = cachedLocal.absoluteString
+            } else if LazyZIPArchiveEngine.isLazyZIPURL(playableItem.streamURL),
+                      let rawZip = playableItem.streamURL,
+                      let resolvedZipFile = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: rawZip) {
+                playableItem.streamURL = resolvedZipFile.absoluteString
             } else if (playableItem.streamURL?.isEmpty ?? true),
                       let detail = playableItem.detailURL,
                       detail.hasPrefix("vbook://chap|"),

@@ -470,6 +470,7 @@ struct SourceImportSheet: View {
         case m3u = "IPTV M3U"
         case xtream = "Xtream API"
         case directLinks = "Link Phát"
+        case torrServer = "TorrServer"
         var id: String { rawValue }
     }
 
@@ -482,6 +483,7 @@ struct SourceImportSheet: View {
         case shareGuide(URL)
         case keiyoushiBrowser(MihonRepoIndex)
         case vbookBrowser(VBookRepoIndex)
+        case installPicker(SourceManifest)
 
         var id: String {
             switch self {
@@ -493,6 +495,7 @@ struct SourceImportSheet: View {
             case .shareGuide: return "shareGuide"
             case .keiyoushiBrowser(let repo): return "keiyoushi:\(repo.repoURL)"
             case .vbookBrowser(let repo): return "vbook:\(repo.repoURL)"
+            case .installPicker(let m): return "installPicker:\(m.id.rawValue)"
             }
         }
     }
@@ -504,6 +507,7 @@ struct SourceImportSheet: View {
     @State private var activePicker: ActivePicker?
     @State private var pendingKeiyoushiRepo: MihonRepoIndex?
     @State private var pendingVBookRepo: VBookRepoIndex?
+    @State private var pendingInstallManifest: SourceManifest?
     @State private var showRawMarkdown = false
 
     // Tab 1: API & Universal Import (Dynamic REST/GraphQL + JSON/YAML/QR)
@@ -563,7 +567,7 @@ struct SourceImportSheet: View {
     @State private var vbookLoading: Bool = false
     @State private var mihonRepoURL: String = ""
 
-    // Tab 3: IPTV M3U/M3U8, Xtream Codes API & Direct Player Links / Podcast RSS
+    // Tab 3: IPTV M3U/M3U8, Xtream Codes API & Direct Player Links / TorrServer
     @State private var iptvName: String = ""
     @State private var iptvURL: String = ""
     @State private var iptvRawM3U: String = ""
@@ -589,6 +593,15 @@ struct SourceImportSheet: View {
     @State private var directLinksText: String = ""
     @State private var directUserAgent: String = ""
     @State private var directReferer: String = ""
+
+    @State private var torrName: String = ""
+    @State private var torrServerURL: String = ""
+    @State private var torrUsername: String = ""
+    @State private var torrPassword: String = ""
+    @State private var torrMagnetInput: String = ""
+    @State private var torrTesting: Bool = false
+    @State private var torrStatusMessage: String? = nil
+    @State private var torrTestOK: Bool = false
 
     // Tab 4: Cloud Drives, NAS & Local Folder / ZIP / Managed Meine Folders
     @State private var selectedTemplate: LocalSourceTemplate = .musicLossless
@@ -706,6 +719,9 @@ struct SourceImportSheet: View {
                 } else if let vRepo = pendingVBookRepo {
                     pendingVBookRepo = nil
                     activePicker = .vbookBrowser(vRepo)
+                } else if let pending = pendingInstallManifest {
+                    pendingInstallManifest = nil
+                    activePicker = .installPicker(pending)
                 }
             }) { picker in
                 switch picker {
@@ -713,8 +729,7 @@ struct SourceImportSheet: View {
                     QRScannerSheet { code in
                         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
                         if let manifest = try? SourceImporter.importQRPayload(trimmed) {
-                            app.importManifest(manifest)
-                            dismiss()
+                            presentOrImport(manifest)
                         } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.lowercased().hasPrefix("webdav") {
                             urlText = trimmed
                             Task { await loadURL() }
@@ -766,6 +781,12 @@ struct SourceImportSheet: View {
                             dismiss()
                         }
                     }
+                case .installPicker(let manifest):
+                    SourceInstallPickerSheet(manifest: manifest) { filteredManifest in
+                        app.importManifest(filteredManifest)
+                        activePicker = nil
+                        dismiss()
+                    }
                 }
             }
         }
@@ -780,6 +801,9 @@ struct SourceImportSheet: View {
         .onAppear {
             app.isSourceImportSheetPresented = true
             managedFolders = LocalFolderManager.existingManagedFolders()
+            if torrServerURL.isEmpty { torrServerURL = app.torrServerConfig.baseURL }
+            if torrUsername.isEmpty { torrUsername = app.torrServerConfig.username }
+            if torrPassword.isEmpty { torrPassword = app.loadTorrServerPassword() }
         }
         .onDisappear { app.isSourceImportSheetPresented = false }
     }
@@ -2439,12 +2463,116 @@ struct SourceImportSheet: View {
                         xtreamCodesCard
                     case .directLinks:
                         directPlayerLinksCard
+                    case .torrServer:
+                        torrServerSetupCard
                     }
                 }
                 .padding(16)
             }
             .scrollDismissesKeyboard(.interactively)
         }
+    }
+
+    private var torrServerSetupCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "externaldrive.connected.to.line.below")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+                Text("TorrServer MatriX (P2P & Stremio Torrent)")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text("Kết nối máy chủ TorrServer nội bộ/VPS để phát trực tiếp phim torrent từ Stremio Addon (infoHash) hoặc thêm link magnet vào thư viện.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextField("Tên nguồn (tuỳ chọn, VD: TorrServer Nhà)", text: $torrName)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+
+            TextField("Địa chỉ TorrServer (VD: http://192.168.1.10:8090)", text: $torrServerURL)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            HStack(spacing: 8) {
+                TextField("Username (tuỳ chọn)", text: $torrUsername)
+                    .padding(10)
+                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+                SecureField("Password (tuỳ chọn)", text: $torrPassword)
+                    .padding(10)
+                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                    .font(.caption)
+            }
+
+            if let msg = torrStatusMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: torrTestOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(torrTestOK ? app.theme.successColor : app.theme.warningColor)
+                    Text(msg)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(10)
+                .background(
+                    (torrTestOK ? app.theme.successColor : app.theme.warningColor).opacity(0.12),
+                    in: app.theme.controlShape()
+                )
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await testTorrServerConnection() }
+                } label: {
+                    if torrTesting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Kiểm tra", systemImage: "bolt.horizontal.circle")
+                    }
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                .disabled(torrTesting || torrServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button {
+                    saveTorrServerGlobalAndSource()
+                } label: {
+                    Label("Lưu & Thêm nguồn", systemImage: "externaldrive.connected.to.line.below")
+                }
+                .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                .disabled(torrServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            Divider().padding(.vertical, 2)
+
+            Text("Thêm nhanh Magnet Link vào TorrServer:")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                TextField("magnet:?xt=urn:btih:...", text: $torrMagnetInput)
+                    .padding(10)
+                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption.monospaced())
+                Button {
+                    Task { await pushMagnetToTorrServer() }
+                } label: {
+                    Label("Nạp Magnet", systemImage: "plus.circle.fill")
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                .disabled(torrTesting || torrMagnetInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || torrServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
     }
 
     private var iptvM3UCard: some View {
@@ -3116,7 +3244,8 @@ struct SourceImportSheet: View {
                 return
             }
             let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-            let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: "iptv-m3u", origin: url, defaultHeaders: headers)
+            let previewUpID = "iptv-m3u-\(String(StableHash.sha256Hex(of: url.absoluteString).prefix(10)))"
+            let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: previewUpID, origin: url, defaultHeaders: headers)
             iptvPreviewItems = parsed.items
             if iptvEPGURL.isEmpty, let epg = parsed.epgURL { iptvEPGURL = epg }
             iptvTestSummary = parsed.items.isEmpty
@@ -3138,12 +3267,13 @@ struct SourceImportSheet: View {
         let epg = iptvEPGURL.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if !rawPaste.isEmpty {
-            let parsed = IPTVExtendedParser.parseExtendedM3U(rawPaste, upstreamID: "iptv-m3u", defaultHeaders: headers)
+            let slug = String(StableHash.sha256Hex(of: rawPaste).prefix(10))
+            let pasteUpID = "iptv-m3u-\(slug)"
+            let parsed = IPTVExtendedParser.parseExtendedM3U(rawPaste, upstreamID: pasteUpID, defaultHeaders: headers)
             guard !parsed.items.isEmpty else {
                 inlineError = "Không tìm thấy kênh hợp lệ trong nội dung M3U."
                 return
             }
-            let slug = String(StableHash.sha256Hex(of: rawPaste).prefix(10))
             var cfg: [String: JSONValue] = ["m3uText": .string(rawPaste)]
             if !epg.isEmpty { cfg["epgURL"] = .string(epg) }
             else if let autoEPG = parsed.epgURL { cfg["epgURL"] = .string(autoEPG) }
@@ -3163,7 +3293,7 @@ struct SourceImportSheet: View {
                     defaultLayout: "grid2",
                     cornerRadius: 18
                 ),
-                upstreams: [UpstreamDescriptor(id: "iptv-m3u", kind: .iptvM3U, config: .object(cfg))],
+                upstreams: [UpstreamDescriptor(id: pasteUpID, kind: .iptvM3U, config: .object(cfg))],
                 catalog: parsed.items
             )
             app.importManifest(manifest)
@@ -3175,6 +3305,8 @@ struct SourceImportSheet: View {
             inlineError = "URL danh sách IPTV không hợp lệ."
             return
         }
+        let slug = String(StableHash.sha256Hex(of: url.absoluteString).prefix(10))
+        let urlUpID = "iptv-m3u-\(slug)"
         var preloaded = iptvPreviewItems
         var resolvedEPG = epg
         if preloaded.isEmpty {
@@ -3183,12 +3315,11 @@ struct SourceImportSheet: View {
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
             if let (data, _) = try? await MeineNetwork.apiSession.data(for: req) {
                 let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-                let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: "iptv-m3u", origin: url, defaultHeaders: headers)
+                let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: urlUpID, origin: url, defaultHeaders: headers)
                 preloaded = parsed.items
                 if resolvedEPG.isEmpty, let autoEPG = parsed.epgURL { resolvedEPG = autoEPG }
             }
         }
-        let slug = String(StableHash.sha256Hex(of: url.absoluteString).prefix(10))
         var cfg: [String: JSONValue] = ["url": .string(url.absoluteString)]
         if !resolvedEPG.isEmpty { cfg["epgURL"] = .string(resolvedEPG) }
         if !headers.isEmpty { cfg["headers"] = .object(headers.mapValues { .string($0) }) }
@@ -3207,7 +3338,7 @@ struct SourceImportSheet: View {
                 defaultLayout: "grid2",
                 cornerRadius: 18
             ),
-            upstreams: [UpstreamDescriptor(id: "iptv-m3u", kind: .iptvM3U, config: .object(cfg))],
+            upstreams: [UpstreamDescriptor(id: urlUpID, kind: .iptvM3U, config: .object(cfg))],
             catalog: preloaded
         )
         app.importManifest(manifest)
@@ -3382,29 +3513,33 @@ struct SourceImportSheet: View {
                 if let repo = MihonRepoParser.parse(data: data, repoURL: url.absoluteString), !repo.extensions.isEmpty {
                     return .mihonRepo(repo)
                 }
-                // 3) Native Meine JSON/YAML manifest
+                // 3) NuvioMobile plugin repository (`manifest.json` with `scrapers: [...]`)
+                if let nuvioManifest = NuvioPluginRepoParser.parseManifestIfNuvioRepo(data: data, manifestURL: url) {
+                    return .manifest(nuvioManifest)
+                }
+                // 4) Native Meine JSON/YAML manifest
                 if var manifest = try? SourceImporter.decode(data: data) {
                     if manifest.updateURL == nil { manifest.updateURL = url }
                     manifest.etag = etag
                     return .manifest(manifest)
                 }
-                // 4) Stremio Addon manifest.json
+                // 5) Stremio Addon manifest.json
                 if let stremioManifest = StremioAddonEngine.parseManifestIfStremio(data: data, manifestURL: url) {
                     return .manifest(stremioManifest)
                 }
-                // 5) OPDS 1.2 Atom XML / OPDS 2.0 JSON ebook catalog
+                // 6) OPDS 1.2 Atom XML / OPDS 2.0 JSON ebook catalog
                 if let opdsManifest = OPDSEngine.parseManifestIfOPDS(data: data, feedURL: url) {
                     return .manifest(opdsManifest)
                 }
-                // 6) IPTV M3U/M3U8 playlist (Extended M3U parser)
+                // 7) IPTV M3U/M3U8 playlist (Extended M3U parser)
                 if let m3uManifest = IPTVM3UEngine.parseManifestIfM3U(data: data, playlistURL: url) {
                     return .manifest(m3uManifest)
                 }
-                // 7) Podcast / Audio RSS 2.0 feed
+                // 8) Podcast / Audio RSS 2.0 feed
                 if let rssManifest = PodcastRSSEngine.parseManifestIfPodcastRSS(data: data, feedURL: url) {
                     return .manifest(rssManifest)
                 }
-                // 8) HTML Website page -> offer automatic Web Scraper inspection
+                // 9) HTML Website page -> offer automatic Web Scraper inspection
                 if contentType.contains("text/html") || contentType.contains("application/xhtml") {
                     return .htmlWebsite
                 }
@@ -3423,8 +3558,7 @@ struct SourceImportSheet: View {
                 activePicker = .keiyoushiBrowser(repo)
                 return
             case .manifest(let manifest):
-                app.importManifest(manifest)
-                dismiss()
+                presentOrImport(manifest)
                 return
             case .htmlWebsite:
                 // Prefer Cloud/Autoindex probe first (e.g. Alist / Nginx HTTP Index)
@@ -3550,6 +3684,68 @@ struct SourceImportSheet: View {
         dismiss()
     }
 
+    private func presentOrImport(_ manifest: SourceManifest) {
+        if manifest.upstreams.count > 1 {
+            if activePicker != nil {
+                pendingInstallManifest = manifest
+                activePicker = nil
+            } else {
+                activePicker = .installPicker(manifest)
+            }
+        } else {
+            app.importManifest(manifest)
+            dismiss()
+        }
+    }
+
+    private func testTorrServerConnection() async {
+        torrTesting = true
+        torrStatusMessage = nil
+        defer { torrTesting = false }
+        let cfg = TorrServerConfig(baseURL: torrServerURL, username: torrUsername, autoPreload: true)
+        do {
+            let ver = try await TorrServerEngine.ping(config: cfg, password: torrPassword)
+            torrTestOK = true
+            torrStatusMessage = "Kết nối thành công: \(ver)"
+        } catch {
+            torrTestOK = false
+            torrStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func saveTorrServerGlobalAndSource() {
+        let cfg = TorrServerConfig(baseURL: torrServerURL, username: torrUsername, autoPreload: true)
+        guard cfg.isConfigured else {
+            inlineError = "Địa chỉ TorrServer chưa hợp lệ (ví dụ http://192.168.1.10:8090)."
+            return
+        }
+        app.torrServerConfig = cfg
+        app.saveTorrServerPassword(torrPassword)
+        let manifest = TorrServerEngine.makeManifest(name: torrName, baseURL: cfg.normalizedBaseURL, username: cfg.username)
+        app.importManifest(manifest)
+        dismiss()
+    }
+
+    private func pushMagnetToTorrServer() async {
+        let link = torrMagnetInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !link.isEmpty else { return }
+        torrTesting = true
+        torrStatusMessage = nil
+        defer { torrTesting = false }
+        let cfg = TorrServerConfig(baseURL: torrServerURL, username: torrUsername, autoPreload: true)
+        do {
+            let added = try await TorrServerEngine.addTorrent(link: link, saveToDB: true, config: cfg, password: torrPassword)
+            app.torrServerConfig = cfg
+            app.saveTorrServerPassword(torrPassword)
+            torrTestOK = true
+            torrMagnetInput = ""
+            torrStatusMessage = "Đã thêm torrent «\(added.title)» (\(added.fileStats.count) tệp)."
+        } catch {
+            torrTestOK = false
+            torrStatusMessage = error.localizedDescription
+        }
+    }
+
     private func importJSON() {
         guard !busy else { return }
         inlineError = nil
@@ -3565,8 +3761,7 @@ struct SourceImportSheet: View {
                 let manifest = try await Task.detached(priority: .userInitiated) {
                     try SourceImporter.decode(payload)
                 }.value
-                app.importManifest(manifest)
-                dismiss()
+                presentOrImport(manifest)
             } catch {
                 inlineError = error.localizedDescription
             }
@@ -3601,15 +3796,20 @@ struct SourceImportSheet: View {
                 if let repo = MihonRepoParser.parse(data: data, repoURL: url.lastPathComponent), !repo.extensions.isEmpty {
                     return .repo(repo)
                 }
+                if let nuvio = NuvioPluginRepoParser.parseManifestIfNuvioRepo(data: data) {
+                    return .manifest(nuvio)
+                }
                 if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
                    text.contains("#EXTM3U") && text.contains("#EXTINF") {
-                    let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: "m3u-file", origin: nil)
+                    let fileSlug = String(StableHash.sha256Hex(of: data).prefix(10))
+                    let fileUpID = "m3u-file-\(fileSlug)"
+                    let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: fileUpID, origin: nil)
                     if !parsed.items.isEmpty {
                         let name = url.deletingPathExtension().lastPathComponent
                         var cfg: [String: JSONValue] = [:]
                         if let epg = parsed.epgURL { cfg["epgURL"] = .string(epg) }
                         return .manifest(SourceManifest(
-                            id: SourceID(rawValue: "iptv.file.\(StableHash.sha256Hex(of: data).prefix(10))"),
+                            id: SourceID(rawValue: "iptv.file.\(fileSlug)"),
                             name: name.isEmpty ? "IPTV Playlist" : name,
                             version: "1.0",
                             design: SourceDesignTheme(
@@ -3621,7 +3821,7 @@ struct SourceImportSheet: View {
                                 cardStyle: "glass",
                                 defaultLayout: "grid2"
                             ),
-                            upstreams: cfg.isEmpty ? [] : [UpstreamDescriptor(id: "m3u-file", kind: .iptvM3U, config: .object(cfg))],
+                            upstreams: cfg.isEmpty ? [] : [UpstreamDescriptor(id: fileUpID, kind: .iptvM3U, config: .object(cfg))],
                             catalog: parsed.items
                         ))
                     }
@@ -3636,8 +3836,7 @@ struct SourceImportSheet: View {
 
             switch outcome {
             case .manifest(let manifest):
-                app.importManifest(manifest)
-                dismiss()
+                presentOrImport(manifest)
             case .repo(let repo):
                 if activePicker != nil {
                     pendingKeiyoushiRepo = repo
@@ -3704,6 +3903,8 @@ struct KeiyoushiRepoBrowserSheet: View {
     @State private var includeNSFW = false
     @State private var compatibleOnly = true
     @State private var importedKeys: Set<String> = []
+    @State private var selectedKeys: Set<String> = []
+    @State private var combineIntoSingleSource = true
 
     private struct FlattenedEntry: Identifiable {
         let id: String
@@ -3761,8 +3962,54 @@ struct KeiyoushiRepoBrowserSheet: View {
         }
     }
 
+    private func batchInstallSelected(from visibleRows: [FlattenedEntry]) {
+        let picked = visibleRows.filter { selectedKeys.contains($0.id) }
+        guard !picked.isEmpty else { return }
+        HapticTap.success()
+        for row in picked { importedKeys.insert(row.id) }
+
+        if combineIntoSingleSource && picked.count > 1 {
+            var upstreams: [UpstreamDescriptor] = []
+            for row in picked {
+                let single = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
+                if var up = single.upstreams.first {
+                    up.id = "mihon-\(row.src.id)-\(row.src.lang)"
+                    up.name = row.src.name
+                    up.category = row.ext.isNSFW ? "18+ (NSFW)" : row.tier.badgeLabel
+                    up.isNSFW = row.ext.isNSFW
+                    up.enabled = true
+                    upstreams.append(up)
+                }
+            }
+            let slug = String(StableHash.sha256Hex(of: "\(repo.repoURL)-\(picked.map(\.id).joined())").prefix(10))
+            let combined = SourceManifest(
+                id: SourceID(rawValue: "mihon.bundle.\(slug)"),
+                name: "\(repo.name) (\(picked.count) trang)",
+                version: "1.0",
+                design: SourceDesignTheme(
+                    eyebrow: "TRUYỆN TRANH ĐA TRANG",
+                    tagline: "\(picked.count) nguồn đã chọn",
+                    iconSymbol: "books.vertical.fill",
+                    accentHex: "#E11D48",
+                    fontStyle: "modernSans",
+                    cardStyle: "glass",
+                    defaultLayout: "auto"
+                ),
+                upstreams: upstreams
+            )
+            onImportManifest(combined, true)
+        } else {
+            for (idx, row) in picked.enumerated() {
+                let m = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
+                onImportManifest(m, idx == picked.count - 1)
+            }
+        }
+        dismiss()
+    }
+
     var body: some View {
-        let rows = filteredEntries
+        let rows = Array(filteredEntries.prefix(250))
+        let allVisibleSelected = !rows.isEmpty && rows.allSatisfy { selectedKeys.contains($0.id) }
         NavigationStack {
             List {
                 // Filter bar
@@ -3798,6 +4045,38 @@ struct KeiyoushiRepoBrowserSheet: View {
                     Toggle("Hiện nguồn 18+ (NSFW)", isOn: $includeNSFW)
                         .font(.subheadline)
                         .tint(app.theme.filledAccentColor)
+
+                    if !rows.isEmpty {
+                        Toggle("Gộp các trang đã chọn vào 1 nguồn chung", isOn: $combineIntoSingleSource)
+                            .font(.subheadline)
+                            .tint(app.theme.filledAccentColor)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                HapticTap.selection()
+                                if allVisibleSelected {
+                                    for r in rows { selectedKeys.remove(r.id) }
+                                } else {
+                                    for r in rows { selectedKeys.insert(r.id) }
+                                }
+                            } label: {
+                                Label(allVisibleSelected ? "Bỏ chọn tất cả" : "Chọn tất cả (\(rows.count))", systemImage: allVisibleSelected ? "checklist.unchecked" : "checklist.checked")
+                            }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+
+                            Spacer()
+
+                            let visibleSelectedCount = rows.filter { selectedKeys.contains($0.id) }.count
+                            if visibleSelectedCount > 0 {
+                                Button {
+                                    batchInstallSelected(from: rows)
+                                } label: {
+                                    Text("Cài đã chọn (\(visibleSelectedCount))")
+                                }
+                                .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
+                            }
+                        }
+                    }
                 } header: {
                     Text("Đã giải mã \(repo.extensions.count) tiện ích")
                 } footer: {
@@ -3811,10 +4090,25 @@ struct KeiyoushiRepoBrowserSheet: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(rows.prefix(250)) { row in
+                        ForEach(rows) { row in
                             let alreadyAdded = importedKeys.contains(row.id)
+                            let isSelected = selectedKeys.contains(row.id)
                             let badgeTint = tierColor(row.tier)
-                            HStack(spacing: 12) {
+                            HStack(spacing: 10) {
+                                Button {
+                                    HapticTap.selection()
+                                    if isSelected {
+                                        selectedKeys.remove(row.id)
+                                    } else {
+                                        selectedKeys.insert(row.id)
+                                    }
+                                } label: {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(isSelected ? app.theme.filledAccentColor : .secondary)
+                                }
+                                .buttonStyle(.plain)
+
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
                                         Text(row.src.name)
@@ -3827,6 +4121,14 @@ struct KeiyoushiRepoBrowserSheet: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(app.theme.chipUnselectedFill, in: Capsule())
+                                        if row.ext.isNSFW {
+                                            Text("18+")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.red)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.red.opacity(0.14), in: Capsule())
+                                        }
                                     }
                                     HStack(spacing: 6) {
                                         Text(row.tier.badgeLabel)
@@ -3875,6 +4177,7 @@ struct KeiyoushiRepoBrowserSheet: View {
                 if !repo.allLanguages.contains("vi") {
                     selectedLang = "all"
                 }
+                includeNSFW = app.showNSFWContent
             }
         }
     }
@@ -3913,6 +4216,8 @@ struct VBookRepoBrowserSheet: View {
     @State private var selectedCategory: CategoryFilter = .all
     @State private var includeNSFW = false
     @State private var importedIDs: Set<String> = []
+    @State private var selectedIDs: Set<String> = []
+    @State private var combineIntoSingleSource = true
 
     private var filteredEntries: [VBookRepoEntry] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -3950,8 +4255,54 @@ struct VBookRepoBrowserSheet: View {
         }
     }
 
+    private func batchInstallSelected(from visibleRows: [VBookRepoEntry]) {
+        let picked = visibleRows.filter { selectedIDs.contains($0.id) }
+        guard !picked.isEmpty else { return }
+        HapticTap.success()
+        for entry in picked { importedIDs.insert(entry.id) }
+
+        if combineIntoSingleSource && picked.count > 1 {
+            var upstreams: [UpstreamDescriptor] = []
+            for entry in picked {
+                let single = VBookRepoParser.makeManifest(from: entry, repoURL: repo.repoURL)
+                if var up = single.upstreams.first {
+                    up.id = "vbook-\(entry.id)"
+                    up.name = entry.name
+                    up.category = entry.isNSFW ? "18+ (NSFW)" : kindLabel(entry.mediaKind)
+                    up.isNSFW = entry.isNSFW
+                    up.enabled = true
+                    upstreams.append(up)
+                }
+            }
+            let slug = String(StableHash.sha256Hex(of: "\(repo.repoURL)-\(picked.map(\.id).joined())").prefix(10))
+            let combined = SourceManifest(
+                id: SourceID(rawValue: "vbook.bundle.\(slug)"),
+                name: (repo.author.isEmpty ? "Kho vBook" : repo.author) + " (\(picked.count) trang)",
+                version: "1.0",
+                design: SourceDesignTheme(
+                    eyebrow: "VBOOK ĐA NGUỒN",
+                    tagline: "\(picked.count) tiện ích đã chọn",
+                    iconSymbol: "puzzlepiece.extension.fill",
+                    accentHex: "#D97706",
+                    fontStyle: "editorialSerif",
+                    cardStyle: "glass",
+                    defaultLayout: "auto"
+                ),
+                upstreams: upstreams
+            )
+            onImportManifest(combined, true)
+        } else {
+            for (idx, entry) in picked.enumerated() {
+                let m = VBookRepoParser.makeManifest(from: entry, repoURL: repo.repoURL)
+                onImportManifest(m, idx == picked.count - 1)
+            }
+        }
+        dismiss()
+    }
+
     var body: some View {
-        let rows = filteredEntries
+        let rows = Array(filteredEntries.prefix(300))
+        let allVisibleSelected = !rows.isEmpty && rows.allSatisfy { selectedIDs.contains($0.id) }
         NavigationStack {
             List {
                 Section {
@@ -3982,10 +4333,42 @@ struct VBookRepoBrowserSheet: View {
                     Toggle("Hiện tiện ích 18+ (NSFW)", isOn: $includeNSFW)
                         .font(.subheadline)
                         .tint(app.theme.filledAccentColor)
+
+                    if !rows.isEmpty {
+                        Toggle("Gộp các trang đã chọn vào 1 nguồn chung", isOn: $combineIntoSingleSource)
+                            .font(.subheadline)
+                            .tint(app.theme.filledAccentColor)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                HapticTap.selection()
+                                if allVisibleSelected {
+                                    for e in rows { selectedIDs.remove(e.id) }
+                                } else {
+                                    for e in rows { selectedIDs.insert(e.id) }
+                                }
+                            } label: {
+                                Label(allVisibleSelected ? "Bỏ chọn tất cả" : "Chọn tất cả (\(rows.count))", systemImage: allVisibleSelected ? "checklist.unchecked" : "checklist.checked")
+                            }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+
+                            Spacer()
+
+                            let visibleSelectedCount = rows.filter { selectedIDs.contains($0.id) }.count
+                            if visibleSelectedCount > 0 {
+                                Button {
+                                    batchInstallSelected(from: rows)
+                                } label: {
+                                    Text("Cài đã chọn (\(visibleSelectedCount))")
+                                }
+                                .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
+                            }
+                        }
+                    }
                 } header: {
                     Text("vBook JavaScriptCore · \(repo.entries.count) tiện ích")
                 } footer: {
-                    Text("Các tiện ích vBook (.zip) chạy trực tiếp trên JavaScriptCore gốc của iOS (hỗ trợ home, detail, toc, chap, search, genre). Chạm Thêm để cài riêng từng nguồn.")
+                    Text("Các tiện ích vBook (.zip) chạy trực tiếp trên JavaScriptCore gốc của iOS. Chọn nhiều trang để gộp vào 1 nguồn hoặc chạm Thêm để cài riêng.")
                 }
 
                 Section("Danh sách tiện ích (\(rows.count))") {
@@ -3994,14 +4377,29 @@ struct VBookRepoBrowserSheet: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(rows.prefix(300)) { entry in
+                        ForEach(rows) { entry in
                             let alreadyAdded = importedIDs.contains(entry.id)
+                            let isSelected = selectedIDs.contains(entry.id)
                             let tint = badgeColor(for: entry.mediaKind)
-                            HStack(spacing: 12) {
+                            HStack(spacing: 10) {
+                                Button {
+                                    HapticTap.selection()
+                                    if isSelected {
+                                        selectedIDs.remove(entry.id)
+                                    } else {
+                                        selectedIDs.insert(entry.id)
+                                    }
+                                } label: {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(isSelected ? app.theme.filledAccentColor : .secondary)
+                                }
+                                .buttonStyle(.plain)
+
                                 Image(systemName: entry.mediaKind.symbol)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.white)
-                                    .frame(width: 36, height: 36)
+                                    .frame(width: 34, height: 34)
                                     .background(tint, in: app.theme.controlShape())
 
                                 VStack(alignment: .leading, spacing: 3) {
@@ -4013,6 +4411,14 @@ struct VBookRepoBrowserSheet: View {
                                         Text("v\(entry.version)")
                                             .font(.caption2.monospacedDigit().weight(.semibold))
                                             .foregroundStyle(.secondary)
+                                        if entry.isNSFW {
+                                            Text("18+")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.red)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.red.opacity(0.14), in: Capsule())
+                                        }
                                     }
                                     HStack(spacing: 6) {
                                         Text(kindLabel(entry.mediaKind))
@@ -4064,6 +4470,188 @@ struct VBookRepoBrowserSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Xong") { dismiss() }
                 }
+            }
+            .onAppear {
+                includeNSFW = app.showNSFWContent
+            }
+        }
+    }
+}
+
+// MARK: - Pre-Install Multi-Upstream Picker (`SourceInstallPickerSheet`)
+
+struct SourceInstallPickerSheet: View {
+    let manifest: SourceManifest
+    var onConfirm: (SourceManifest) -> Void
+
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedUpstreamIDs: Set<String> = []
+    @State private var showNSFW = false
+    @State private var initialized = false
+
+    private var visibleUpstreams: [UpstreamDescriptor] {
+        manifest.upstreams.filter { showNSFW || !$0.isNSFW }
+    }
+
+    private var groupedCategories: [(category: String, items: [UpstreamDescriptor])] {
+        var order: [String] = []
+        var buckets: [String: [UpstreamDescriptor]] = [:]
+        for up in visibleUpstreams {
+            let cat = up.resolvedCategory
+            if buckets[cat] == nil { order.append(cat) }
+            buckets[cat, default: []].append(up)
+        }
+        return order.map { ($0, buckets[$0] ?? []) }
+    }
+
+    var body: some View {
+        let visible = visibleUpstreams
+        let selectedVisibleCount = visible.filter { selectedUpstreamIDs.contains($0.id) }.count
+        let allSelected = !visible.isEmpty && selectedVisibleCount == visible.count
+
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: manifest.design?.iconSymbol ?? "square.stack.3d.up.fill")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 42, height: 42)
+                            .background(Color(hex: manifest.design?.accentHex ?? "#177A94"), in: app.theme.controlShape())
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(manifest.name)
+                                .font(.headline)
+                            Text("Chọn các trang web / API muốn cài (\(visible.count) khả dụng)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    if manifest.hasNSFWUpstreams {
+                        Toggle("Hiện mục 18+ (NSFW)", isOn: $showNSFW)
+                            .tint(app.theme.filledAccentColor)
+                            .onChange(of: showNSFW) { _, nowShowing in
+                                if !nowShowing {
+                                    let nsfwIDs = Set(manifest.upstreams.filter(\.isNSFW).map(\.id))
+                                    selectedUpstreamIDs.subtract(nsfwIDs)
+                                }
+                            }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            HapticTap.selection()
+                            if allSelected {
+                                selectedUpstreamIDs.subtract(visible.map(\.id))
+                            } else {
+                                selectedUpstreamIDs.formUnion(visible.map(\.id))
+                            }
+                        } label: {
+                            Label(allSelected ? "Bỏ chọn tất cả" : "Chọn tất cả (\(visible.count))", systemImage: allSelected ? "checklist.unchecked" : "checklist.checked")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+
+                        Spacer()
+
+                        Text("\(selectedVisibleCount) đã chọn")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                ForEach(groupedCategories, id: \.category) { group in
+                    Section(group.category) {
+                        ForEach(group.items, id: \.id) { up in
+                            let isOn = selectedUpstreamIDs.contains(up.id)
+                            Button {
+                                HapticTap.selection()
+                                if isOn {
+                                    selectedUpstreamIDs.remove(up.id)
+                                } else {
+                                    selectedUpstreamIDs.insert(up.id)
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(isOn ? app.theme.filledAccentColor : .secondary)
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(up.displayTitle)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text(up.kind.methodGroup.shortTitle)
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(app.theme.filledAccentColor.opacity(0.12), in: Capsule())
+                                            if up.isNSFW {
+                                                Text("18+")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(.red)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.red.opacity(0.14), in: Capsule())
+                                            }
+                                        }
+                                        if let urlStr = up.primaryEndpointURL {
+                                            Text(URL(string: urlStr.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host ?? urlStr)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    HapticTap.success()
+                    var filtered = manifest
+                    filtered.upstreams = visible.compactMap { up -> UpstreamDescriptor? in
+                        guard selectedUpstreamIDs.contains(up.id) else { return nil }
+                        var copy = up
+                        copy.enabled = true
+                        return copy
+                    }
+                    onConfirm(filtered)
+                    dismiss()
+                } label: {
+                    Label("Cài đặt (\(selectedVisibleCount) mục)", systemImage: "arrow.down.circle.fill")
+                }
+                .buttonStyle(MeineButtonStyle(.primary))
+                .disabled(selectedVisibleCount == 0)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial)
+            }
+            .navigationTitle("Chọn nội dung cài đặt")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Huỷ") { dismiss() }
+                }
+            }
+            .onAppear {
+                guard !initialized else { return }
+                initialized = true
+                showNSFW = app.showNSFWContent
+                let initial = manifest.upstreams.filter { $0.enabled && (showNSFW || !$0.isNSFW) }.map(\.id)
+                selectedUpstreamIDs = Set(initial)
             }
         }
     }

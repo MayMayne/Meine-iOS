@@ -1283,6 +1283,7 @@ struct SourceRuntimeRecord: Codable, Equatable, Sendable {
     var sourceID: String
     var updatePolicy: SourceAutoUpdateInterval = .onLaunch
     var isPaused: Bool = false
+    var showNSFWOverride: Bool? = nil
     var preferredLanguage: String? = nil
     var userAgentOverride: String? = nil
     var repoURL: String? = nil
@@ -1293,6 +1294,73 @@ struct SourceRuntimeRecord: Codable, Equatable, Sendable {
     var lastHTTPStatus: Int? = nil
     var lastError: String? = nil
     var consecutiveFailures: Int = 0
+
+    init(
+        sourceID: String,
+        updatePolicy: SourceAutoUpdateInterval = .onLaunch,
+        isPaused: Bool = false,
+        showNSFWOverride: Bool? = nil,
+        preferredLanguage: String? = nil,
+        userAgentOverride: String? = nil,
+        repoURL: String? = nil,
+        externalSourceID: String? = nil,
+        health: SourceHealthStatus = .unknown,
+        lastCheckedAt: Date? = nil,
+        lastUpdatedAt: Date? = nil,
+        lastHTTPStatus: Int? = nil,
+        lastError: String? = nil,
+        consecutiveFailures: Int = 0
+    ) {
+        self.sourceID = sourceID
+        self.updatePolicy = updatePolicy
+        self.isPaused = isPaused
+        self.showNSFWOverride = showNSFWOverride
+        self.preferredLanguage = preferredLanguage
+        self.userAgentOverride = userAgentOverride
+        self.repoURL = repoURL
+        self.externalSourceID = externalSourceID
+        self.health = health
+        self.lastCheckedAt = lastCheckedAt
+        self.lastUpdatedAt = lastUpdatedAt
+        self.lastHTTPStatus = lastHTTPStatus
+        self.lastError = lastError
+        self.consecutiveFailures = consecutiveFailures
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sourceID, updatePolicy, isPaused, showNSFWOverride, preferredLanguage, userAgentOverride
+        case repoURL, externalSourceID, health, lastCheckedAt, lastUpdatedAt, lastHTTPStatus, lastError, consecutiveFailures
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sourceID = try c.decode(String.self, forKey: .sourceID)
+        updatePolicy = try c.decodeIfPresent(SourceAutoUpdateInterval.self, forKey: .updatePolicy) ?? .onLaunch
+        isPaused = try c.decodeIfPresent(Bool.self, forKey: .isPaused) ?? false
+        showNSFWOverride = try c.decodeIfPresent(Bool.self, forKey: .showNSFWOverride)
+        preferredLanguage = try c.decodeIfPresent(String.self, forKey: .preferredLanguage)
+        userAgentOverride = try c.decodeIfPresent(String.self, forKey: .userAgentOverride)
+        repoURL = try c.decodeIfPresent(String.self, forKey: .repoURL)
+        externalSourceID = try c.decodeIfPresent(String.self, forKey: .externalSourceID)
+        health = try c.decodeIfPresent(SourceHealthStatus.self, forKey: .health) ?? .unknown
+        lastCheckedAt = try c.decodeIfPresent(Date.self, forKey: .lastCheckedAt)
+        lastUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .lastUpdatedAt)
+        lastHTTPStatus = try c.decodeIfPresent(Int.self, forKey: .lastHTTPStatus)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        consecutiveFailures = try c.decodeIfPresent(Int.self, forKey: .consecutiveFailures) ?? 0
+    }
+}
+
+struct CustomSourceMergeGroup: Identifiable, Codable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var sourceIDs: [String]
+
+    init(id: String = UUID().uuidString, name: String, sourceIDs: [String]) {
+        self.id = id
+        self.name = name
+        self.sourceIDs = sourceIDs
+    }
 }
 
 enum VaultCollectionKind: String, Codable, Sendable, Hashable, CaseIterable, Identifiable {
@@ -1407,6 +1475,11 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
     var subtitleFontSize: Double = 18.0
     var subtitleBoxOpacity: Double = 0.56
     var subtitleDisplayModeRaw: String = "bilingual"
+    var subtitleDubbingEnabled: Bool = false
+    var subtitleDubbingUseAI: Bool = false
+    var subtitleDubbingRate: Float = 1.05
+    var subtitleDubbingDuckingVolume: Float = 0.25
+    var subtitleDubbingVoiceID: String = ""
 
     init(
         engineMode: CinemaEngineMode = .auto,
@@ -1417,7 +1490,12 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         iptvPreferVLCForLive: Bool = false,
         subtitleFontSize: Double = 18.0,
         subtitleBoxOpacity: Double = 0.56,
-        subtitleDisplayModeRaw: String = "bilingual"
+        subtitleDisplayModeRaw: String = "bilingual",
+        subtitleDubbingEnabled: Bool = false,
+        subtitleDubbingUseAI: Bool = false,
+        subtitleDubbingRate: Float = 1.05,
+        subtitleDubbingDuckingVolume: Float = 0.25,
+        subtitleDubbingVoiceID: String = ""
     ) {
         self.engineMode = engineMode
         self.aspectMode = aspectMode
@@ -1428,12 +1506,19 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         self.subtitleFontSize = min(max(subtitleFontSize, 12.0), 34.0)
         self.subtitleBoxOpacity = min(max(subtitleBoxOpacity, 0.0), 0.95)
         self.subtitleDisplayModeRaw = subtitleDisplayModeRaw
+        self.subtitleDubbingEnabled = subtitleDubbingEnabled
+        self.subtitleDubbingUseAI = subtitleDubbingUseAI
+        self.subtitleDubbingRate = min(max(subtitleDubbingRate, 0.70), 1.80)
+        self.subtitleDubbingDuckingVolume = min(max(subtitleDubbingDuckingVolume, 0.0), 1.0)
+        self.subtitleDubbingVoiceID = subtitleDubbingVoiceID
     }
 
     enum CodingKeys: String, CodingKey {
         case engineMode, aspectMode, playbackRate, smartSkipEnabled
         case iptvAutoReconnect, iptvPreferVLCForLive
         case subtitleFontSize, subtitleBoxOpacity, subtitleDisplayModeRaw
+        case subtitleDubbingEnabled, subtitleDubbingUseAI, subtitleDubbingRate
+        case subtitleDubbingDuckingVolume, subtitleDubbingVoiceID
     }
 
     init(from decoder: Decoder) throws {
@@ -1447,6 +1532,11 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         subtitleFontSize = min(max(try c.decodeIfPresent(Double.self, forKey: .subtitleFontSize) ?? 18.0, 12.0), 34.0)
         subtitleBoxOpacity = min(max(try c.decodeIfPresent(Double.self, forKey: .subtitleBoxOpacity) ?? 0.56, 0.0), 0.95)
         subtitleDisplayModeRaw = try c.decodeIfPresent(String.self, forKey: .subtitleDisplayModeRaw) ?? "bilingual"
+        subtitleDubbingEnabled = try c.decodeIfPresent(Bool.self, forKey: .subtitleDubbingEnabled) ?? false
+        subtitleDubbingUseAI = try c.decodeIfPresent(Bool.self, forKey: .subtitleDubbingUseAI) ?? false
+        subtitleDubbingRate = min(max(try c.decodeIfPresent(Float.self, forKey: .subtitleDubbingRate) ?? 1.05, 0.70), 1.80)
+        subtitleDubbingDuckingVolume = min(max(try c.decodeIfPresent(Float.self, forKey: .subtitleDubbingDuckingVolume) ?? 0.25, 0.0), 1.0)
+        subtitleDubbingVoiceID = try c.decodeIfPresent(String.self, forKey: .subtitleDubbingVoiceID) ?? ""
     }
 }
 

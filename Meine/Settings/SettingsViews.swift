@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -12,6 +13,7 @@ enum SettingsRoute: Hashable {
     case cache
     case backup
     case linkedStorage
+    case liveTV
 }
 
 struct SettingsRootView: View {
@@ -89,6 +91,9 @@ struct SettingsRootView: View {
                     BackupRestoreView()
                 case .linkedStorage:
                     LinkedStorageSettingsView()
+                case .liveTV:
+                    LiveTVHubView(isEmbeddedInNavigation: true)
+                        .hidesMeineTabBar()
                 }
             }
         }
@@ -137,6 +142,7 @@ private enum SourceManagerSheet: Identifiable {
     case qr
     case keiyoushiBrowser(MihonRepoIndex)
     case vbookBrowser(VBookRepoIndex)
+    case installPicker(SourceManifest)
 
     var id: String {
         switch self {
@@ -144,6 +150,7 @@ private enum SourceManagerSheet: Identifiable {
         case .qr: return "qr"
         case .keiyoushiBrowser(let repo): return "keiyoushi:\(repo.repoURL)"
         case .vbookBrowser(let repo): return "vbook:\(repo.repoURL)"
+        case .installPicker(let m): return "install:\(m.id.rawValue)"
         }
     }
 }
@@ -155,6 +162,11 @@ struct SourceManagerView: View {
     @State private var scanningDocs = false
     @State private var updatingAll = false
     @State private var updatingSourceIDs: Set<String> = []
+    @State private var expandedSubSites: Set<String> = []
+    @State private var swapSourceID: SourceID? = nil
+    @State private var swapUpstreamID: String? = nil
+    @State private var swapURLDraft: String = ""
+    @State private var showQuickSwapAlert = false
 
     private func healthColor(for rec: SourceRuntimeRecord) -> Color {
         if rec.isPaused { return .secondary }
@@ -167,6 +179,7 @@ struct SourceManagerView: View {
     }
 
     var body: some View {
+        @Bindable var app = app
         List {
             if let progress = zipProgress {
                 Section("Đang giải nén thư mục ZIP") {
@@ -193,11 +206,38 @@ struct SourceManagerView: View {
                 }
             }
 
+            Section("Nội dung & Kết nối") {
+                Toggle(isOn: $app.showNSFWContent) {
+                    Label("Hiện nội dung 18+ (NSFW)", systemImage: "eye.trianglebadge.exclamationmark")
+                }
+                .tint(app.theme.filledAccentColor)
+
+                NavigationLink(value: SettingsRoute.liveTV) {
+                    HStack {
+                        Label("Truyền hình Trực tuyến (Live TV)", systemImage: "tv")
+                        Spacer()
+                        Text(app.allLiveTVChannels.isEmpty ? "Mở Hub" : "\(app.allLiveTVChannels.count) kênh")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                NavigationLink(value: SettingsRoute.playerReader) {
+                    HStack {
+                        Label("TorrServer P2P", systemImage: "externaldrive.connected.to.line.below")
+                        Spacer()
+                        Text(app.torrServerConfig.isConfigured ? (URL(string: app.torrServerConfig.normalizedBaseURL)?.host ?? "Đã kết nối") : "Chưa đặt")
+                            .font(.caption)
+                            .foregroundStyle(app.torrServerConfig.isConfigured ? .green : .secondary)
+                    }
+                }
+            }
+
             Section("Thêm & Cập nhật nhanh") {
                 Button {
                     activeSheet = .creator
                 } label: {
-                    Label("Tạo hoặc nạp nguồn (API · Web · vBook · IPTV · Cloud)", systemImage: "sparkles.rectangle.stack.badge.plus")
+                    Label("Tạo hoặc nạp nguồn (API · Web · vBook · IPTV · TorrServer)", systemImage: "sparkles.rectangle.stack.badge.plus")
                 }
 
                 Button {
@@ -286,7 +326,12 @@ struct SourceManagerView: View {
                     let runtime = app.runtimeRecord(for: source.id)
                     let isUpdating = updatingSourceIDs.contains(source.id.rawValue)
                     let groups = source.methodGroups
+                    let activeSubCount = source.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id)).count
+                    let totalSubCount = source.upstreams.count
                     let methodLabel: String = {
+                        if totalSubCount > 1 {
+                            return "\(activeSubCount)/\(totalSubCount) trang & API"
+                        }
                         if groups.count > 1 {
                             return groups.map(\.shortTitle).joined(separator: " + ")
                         }
@@ -294,79 +339,186 @@ struct SourceManagerView: View {
                     }()
                     let accentHex = source.design?.accentHex ?? "#177A94"
                     let iconSym = source.design?.iconSymbol ?? source.upstreams.first?.kind.symbol ?? "antenna.radiowaves.left.and.right"
+                    let isExpanded = expandedSubSites.contains(source.id.rawValue)
 
-                    NavigationLink(value: SettingsRoute.sourceDetail(source.id)) {
-                        HStack(spacing: 12) {
-                            Image(systemName: iconSym)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 38, height: 38)
-                                .background(Color(hex: accentHex), in: app.theme.controlShape())
-                                .opacity(runtime.isPaused ? 0.45 : 1.0)
+                    VStack(alignment: .leading, spacing: 6) {
+                        NavigationLink(value: SettingsRoute.sourceDetail(source.id)) {
+                            HStack(spacing: 12) {
+                                Image(systemName: iconSym)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 38, height: 38)
+                                    .background(Color(hex: accentHex), in: app.theme.controlShape())
+                                    .opacity(runtime.isPaused ? 0.45 : 1.0)
 
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(source.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(runtime.isPaused ? .secondary : .primary)
-                                        .lineLimit(1)
-                                    if source.passwordProtected {
-                                        Image(systemName: app.unlocked.contains(source.id.rawValue) ? "lock.open.fill" : "lock.fill")
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(source.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(runtime.isPaused ? .secondary : .primary)
+                                            .lineLimit(1)
+                                        if source.hasNSFWUpstreams {
+                                            Text("18+")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.red)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.red.opacity(0.14), in: Capsule())
+                                        }
+                                        if source.passwordProtected {
+                                            Image(systemName: app.unlocked.contains(source.id.rawValue) ? "lock.open.fill" : "lock.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(app.theme.warningColor)
+                                        }
+                                    }
+
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(healthColor(for: runtime))
+                                            .frame(width: 7, height: 7)
+                                        Text(runtime.isPaused ? "Tạm dừng" : "\(source.catalog.count) mục · \(methodLabel)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    if let err = runtime.lastError, !err.isEmpty, !runtime.health.isHealthy {
+                                        Text(err)
                                             .font(.caption2)
-                                            .foregroundStyle(app.theme.warningColor)
+                                            .foregroundStyle(.orange)
+                                            .lineLimit(1)
                                     }
                                 }
 
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(healthColor(for: runtime))
-                                        .frame(width: 7, height: 7)
-                                    Text(runtime.isPaused ? "Tạm dừng" : "\(source.catalog.count) mục · \(methodLabel)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
+                                Spacer(minLength: 4)
 
-                                if let err = runtime.lastError, !err.isEmpty, !runtime.health.isHealthy {
-                                    Text(err)
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                        .lineLimit(1)
+                                Button {
+                                    guard !isUpdating else { return }
+                                    HapticTap.light()
+                                    updatingSourceIDs.insert(source.id.rawValue)
+                                    Task {
+                                        _ = await app.updateSource(source.id)
+                                        updatingSourceIDs.remove(source.id.rawValue)
+                                    }
+                                } label: {
+                                    if isUpdating {
+                                        ProgressView().controlSize(.small)
+                                            .frame(width: 34, height: 34)
+                                    } else {
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                            .frame(width: 34, height: 34)
+                                            .background(app.theme.filledAccentColor.opacity(0.12), in: Circle())
+                                    }
                                 }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("Cập nhật \(source.name)")
                             }
+                            .padding(.vertical, 3)
+                        }
 
-                            Spacer(minLength: 4)
-
+                        if !source.upstreams.isEmpty {
                             Button {
-                                guard !isUpdating else { return }
-                                HapticTap.light()
-                                updatingSourceIDs.insert(source.id.rawValue)
-                                Task {
-                                    _ = await app.updateSource(source.id)
-                                    updatingSourceIDs.remove(source.id.rawValue)
+                                HapticTap.selection()
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    if isExpanded {
+                                        expandedSubSites.remove(source.id.rawValue)
+                                    } else {
+                                        expandedSubSites.insert(source.id.rawValue)
+                                    }
                                 }
                             } label: {
-                                if isUpdating {
-                                    ProgressView().controlSize(.small)
-                                        .frame(width: 34, height: 34)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(app.theme.filledAccentColor)
-                                        .frame(width: 34, height: 34)
-                                        .background(app.theme.filledAccentColor.opacity(0.12), in: Circle())
+                                HStack(spacing: 4) {
+                                    Text(isExpanded ? "Thu gọn trang web & API" : "Quản lý nhanh \(source.upstreams.count) trang web / API")
+                                        .font(.caption2.weight(.semibold))
+                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.caption2)
                                 }
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .padding(.leading, 50)
+                                .padding(.vertical, 2)
                             }
                             .buttonStyle(.borderless)
-                            .accessibilityLabel("Cập nhật \(source.name)")
+
+                            if isExpanded {
+                                VStack(spacing: 6) {
+                                    ForEach(source.upstreams, id: \.id) { up in
+                                        HStack(spacing: 8) {
+                                            Toggle("", isOn: Binding(
+                                                get: { up.enabled },
+                                                set: { val in
+                                                    app.toggleUpstreamEnabled(sourceID: source.id, upstreamID: up.id, enabled: val)
+                                                }
+                                            ))
+                                            .labelsHidden()
+                                            .scaleEffect(0.8)
+                                            .tint(app.theme.filledAccentColor)
+
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                HStack(spacing: 4) {
+                                                    Text(up.displayTitle)
+                                                        .font(.caption.weight(.semibold))
+                                                        .foregroundStyle(up.enabled ? .primary : .secondary)
+                                                        .lineLimit(1)
+                                                    if up.isNSFW {
+                                                        Text("18+")
+                                                            .font(.system(size: 9, weight: .bold))
+                                                            .foregroundStyle(.red)
+                                                            .padding(.horizontal, 4)
+                                                            .background(Color.red.opacity(0.12), in: Capsule())
+                                                    }
+                                                }
+                                                if let u = up.primaryEndpointURL {
+                                                    Text(URL(string: u.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host ?? u)
+                                                        .font(.caption2.monospaced())
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+
+                                            Spacer()
+
+                                            if let currentURL = up.primaryEndpointURL {
+                                                Button {
+                                                    swapSourceID = source.id
+                                                    swapUpstreamID = up.id
+                                                    swapURLDraft = currentURL
+                                                    showQuickSwapAlert = true
+                                                } label: {
+                                                    Text("Đổi link")
+                                                        .font(.caption2.weight(.semibold))
+                                                        .padding(.horizontal, 8)
+                                                        .padding(.vertical, 4)
+                                                        .background(app.theme.chipUnselectedFill, in: Capsule())
+                                                }
+                                                .buttonStyle(.borderless)
+                                            }
+
+                                            Button(role: .destructive) {
+                                                app.removeUpstream(sourceID: source.id, upstreamID: up.id)
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.red)
+                                            }
+                                            .buttonStyle(.borderless)
+                                        }
+                                        .padding(.vertical, 3)
+                                        .padding(.horizontal, 8)
+                                        .background(app.theme.chipUnselectedFill.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                }
+                                .padding(.leading, 44)
+                                .padding(.bottom, 4)
+                            }
                         }
-                        .padding(.vertical, 3)
                     }
                 }
             } header: {
-                Text("Quản lý từng nguồn (\(app.sources.count))")
+                Text("Quản lý tất cả nguồn (\(app.sources.count))")
             } footer: {
-                Text("Chạm vào từng nguồn để xem sức khỏe, cập nhật riêng, chỉnh cấu hình tách biệt theo từng phương pháp (API, Trang Web, IPTV, Cloud), quản lý cookie WebView hoặc chẩn đoán lỗi 5 bước.")
+                Text("Bật/tắt 18+, đổi nhanh tên miền trang web/API khi link cũ hỏng hoặc xoá bớt trang không dùng mà không cần chờ chủ nguồn.")
             }
 
             if !app.localBookmarks.isEmpty {
@@ -411,6 +563,19 @@ struct SourceManagerView: View {
         .background(MetallicCanvasBackground(animated: false))
         .navigationTitle("Nguồn")
         .hidesMeineTabBar()
+        .alert("Đổi link trang web / API", isPresented: $showQuickSwapAlert) {
+            TextField("https://tenmienmoi.com", text: $swapURLDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Lưu link mới") {
+                if let sid = swapSourceID, let uid = swapUpstreamID {
+                    app.updateUpstreamURL(sourceID: sid, upstreamID: uid, newURL: swapURLDraft)
+                }
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: {
+            Text("Chỉ cần dán tên miền hoặc link mới, toàn bộ đường dẫn tìm kiếm và chi tiết sẽ tự động đổi theo.")
+        }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .creator:
@@ -430,6 +595,11 @@ struct SourceManagerView: View {
                     app.importManifest(manifest)
                     if closeAll { activeSheet = nil }
                 }
+            case .installPicker(let manifest):
+                SourceInstallPickerSheet(manifest: manifest) { filteredManifest in
+                    app.importManifest(filteredManifest)
+                    activeSheet = nil
+                }
             }
         }
     }
@@ -440,6 +610,13 @@ struct SourceManagerView: View {
         if let unsupported = CloudDriveDetector.unsupportedHostReason(for: trimmed) {
             app.showError(unsupported)
             return
+        }
+        func routeManifest(_ manifest: SourceManifest) {
+            if manifest.upstreams.count > 1 {
+                activeSheet = .installPicker(manifest)
+            } else {
+                app.importManifest(manifest)
+            }
         }
         if IPTVExtendedParser.isDirectPlayerLinkURL(trimmed) {
             let lower = trimmed.lowercased()
@@ -493,24 +670,28 @@ struct SourceManagerView: View {
                         activeSheet = .keiyoushiBrowser(repo)
                         return
                     }
+                    if let nuvio = NuvioPluginRepoParser.parseManifestIfNuvioRepo(data: data, manifestURL: url) {
+                        routeManifest(nuvio)
+                        return
+                    }
                     if let manifest = try? SourceImporter.decode(data: data) {
-                        app.importManifest(manifest)
+                        routeManifest(manifest)
                         return
                     }
                     if let stremio = StremioAddonEngine.parseManifestIfStremio(data: data, manifestURL: url) {
-                        app.importManifest(stremio)
+                        routeManifest(stremio)
                         return
                     }
                     if let opds = OPDSEngine.parseManifestIfOPDS(data: data, feedURL: url) {
-                        app.importManifest(opds)
+                        routeManifest(opds)
                         return
                     }
                     if let m3u = IPTVM3UEngine.parseManifestIfM3U(data: data, playlistURL: url) {
-                        app.importManifest(m3u)
+                        routeManifest(m3u)
                         return
                     }
                     if let rss = PodcastRSSEngine.parseManifestIfPodcastRSS(data: data, feedURL: url) {
-                        app.importManifest(rss)
+                        routeManifest(rss)
                         return
                     }
                 }
@@ -524,7 +705,7 @@ struct SourceManagerView: View {
             return
         }
         if let manifest = try? SourceImporter.importQRPayload(trimmed) {
-            app.importManifest(manifest)
+            routeManifest(manifest)
         } else if app.importPublicPlaylistPayload(trimmed) {
             app.showHUD("Đã nhập danh sách phát từ mã QR")
         } else {
@@ -550,6 +731,10 @@ private enum SourceDetailModal: Identifiable {
 private struct EditableUpstreamDraft: Identifiable {
     let id: String
     var kind: UpstreamKind
+    var name: String?
+    var category: String?
+    var isNSFW: Bool
+    var enabled: Bool
     var originalConfig: [String: JSONValue]
 
     // Shared / API fields
@@ -575,7 +760,7 @@ private struct EditableUpstreamDraft: Identifiable {
     var sourceURL: String = ""
     var pluginType: String = "novel"
 
-    // IPTV / Xtream / Direct Media fields
+    // IPTV / Xtream / Direct Media / TorrServer fields
     var epgURL: String = ""
     var xtreamUsername: String = ""
     var xtreamPassword: String = ""
@@ -592,11 +777,15 @@ private struct EditableUpstreamDraft: Identifiable {
     init(upstream: UpstreamDescriptor, sourceIDRaw: String, sourceMirrors: [URL], isFirst: Bool) {
         self.id = upstream.id
         self.kind = upstream.kind
+        self.name = upstream.name
+        self.category = upstream.category
+        self.isNSFW = upstream.isNSFW
+        self.enabled = upstream.enabled
         let cfg = upstream.config.object ?? [:]
         self.originalConfig = cfg
 
         let listOrBase = cfg["listURL"]?.string ?? cfg["baseURL"]?.string
-        let urlOrServer = cfg["url"]?.string ?? cfg["serverURL"]?.string
+        let urlOrServer = cfg["torrServerURL"]?.string ?? cfg["url"]?.string ?? cfg["serverURL"]?.string
         self.primaryURL = listOrBase ?? urlOrServer ?? ""
         self.searchURL = cfg["searchURL"]?.string ?? ""
         self.detailURL = cfg["detailURL"]?.string ?? ""
@@ -629,7 +818,7 @@ private struct EditableUpstreamDraft: Identifiable {
         self.sourceURL = cfg["sourceURL"]?.string ?? ""
         self.pluginType = cfg["pluginType"]?.string ?? "novel"
 
-        // IPTV / Xtream / Direct Media
+        // IPTV / Xtream / Direct Media / TorrServer
         self.epgURL = cfg["epgURL"]?.string ?? ""
         let creds = CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDRaw)
         self.xtreamUsername = (cfg["username"]?.string?.isEmpty == false ? cfg["username"]?.string : creds?.username) ?? ""
@@ -702,6 +891,15 @@ private struct EditableUpstreamDraft: Identifiable {
         case .iptvM3U:
             if !pURL.isEmpty { dict["url"] = .string(pURL) }
             setOrRemove(&dict, key: "epgURL", value: epgURL)
+
+        case .torrServer:
+            let cleanTorr = pURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !cleanTorr.isEmpty {
+                dict["torrServerURL"] = .string(cleanTorr)
+                dict["url"] = .string(cleanTorr)
+            }
+            setOrRemove(&dict, key: "username", value: xtreamUsername)
+            setOrRemove(&dict, key: "password", value: xtreamPassword)
 
         case .xtreamCodes:
             let cleanServer = pURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -790,7 +988,15 @@ private struct EditableUpstreamDraft: Identifiable {
             }
         }
 
-        return UpstreamDescriptor(id: id, kind: kind, config: .object(dict))
+        return UpstreamDescriptor(
+            id: id,
+            kind: kind,
+            config: .object(dict),
+            name: name,
+            category: category,
+            isNSFW: isNSFW,
+            enabled: enabled
+        )
     }
 
     private func setOrRemove(_ dict: inout [String: JSONValue], key: String, value: String) {
@@ -827,11 +1033,15 @@ struct SourceDetailManagementView: View {
     @State private var cookieCount = 0
     @State private var cookieDomains: [String] = []
 
-    // Password dialog
+    // Password dialog & 1-tap link swap dialog
     @State private var showPasswordAlert = false
     @State private var passwordModeUnlock = false
     @State private var passwordDraft = ""
     @State private var confirmDelete = false
+    @State private var showAdvancedDeveloper = false
+    @State private var swapUpstreamID: String? = nil
+    @State private var swapURLDraft: String = ""
+    @State private var showLinkSwapAlert = false
 
     private var source: SourceManifest? {
         app.sources.first(where: { $0.id == sourceID })
@@ -859,6 +1069,17 @@ struct SourceDetailManagementView: View {
             if seen.insert(g).inserted { out.append(g) }
         }
         return out
+    }
+
+    private func categorizedUpstreams(for source: SourceManifest) -> [(category: String, items: [UpstreamDescriptor])] {
+        var order: [String] = []
+        var map: [String: [UpstreamDescriptor]] = [:]
+        for up in source.upstreams {
+            let cat = up.resolvedCategory
+            if map[cat] == nil { order.append(cat) }
+            map[cat, default: []].append(up)
+        }
+        return order.map { ($0, map[$0] ?? []) }
     }
 
     var body: some View {
@@ -900,6 +1121,22 @@ struct SourceDetailManagementView: View {
                 rawJSONEditorSheet
             }
         }
+        .alert("Đổi link trang web / API", isPresented: $showLinkSwapAlert) {
+            TextField("https://tenmienmoi.com", text: $swapURLDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Lưu & Cập nhật") {
+                if let uid = swapUpstreamID {
+                    app.updateUpstreamURL(sourceID: sourceID, upstreamID: uid, newURL: swapURLDraft)
+                    if let updated = source {
+                        loadFields(from: updated)
+                    }
+                }
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: {
+            Text("Dán tên miền hoặc URL mới để thay thế link cũ mà không cần đợi chủ nguồn.")
+        }
         .alert(passwordModeUnlock ? "Mở khóa nguồn" : "Đặt mật khẩu nguồn", isPresented: $showPasswordAlert) {
             SecureField("Nhập mật khẩu", text: $passwordDraft)
             Button(passwordModeUnlock ? "Mở khóa" : "Lưu mật khẩu") {
@@ -931,9 +1168,12 @@ struct SourceDetailManagementView: View {
         let isUnlocked = app.unlocked.contains(source.id.rawValue)
         let webTarget = UpstreamRunner.webURL(forSource: source)
         let groups = presentMethodGroups
+        let categorized = categorizedUpstreams(for: source)
+        let showNSFW = app.effectiveShowNSFW(for: source.id)
+        let activeCount = source.activeUpstreams(includeNSFW: showNSFW).count
 
         List {
-            // 1) Health & Summary Header + Method Badges
+            // 1) Clean Summary Header
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 14) {
@@ -952,6 +1192,11 @@ struct SourceDetailManagementView: View {
                                 Text(runtime.isPaused ? "Đang tạm dừng" : runtime.health.label)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(healthColor)
+                                if !source.upstreams.isEmpty {
+                                    Text("· \(activeCount)/\(source.upstreams.count) đang bật")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             HStack(spacing: 8) {
                                 Text("\(source.catalog.count) mục")
@@ -967,39 +1212,23 @@ struct SourceDetailManagementView: View {
                         }
                     }
 
-                    if !groups.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(groups) { g in
-                                    let count = upstreamDrafts.filter { $0.kind.methodGroup == g }.count
-                                    Label(count > 1 ? "\(g.shortTitle) (\(count))" : g.shortTitle, systemImage: g.symbol)
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(app.theme.filledAccentColor)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(app.theme.filledAccentColor.opacity(0.12), in: Capsule())
-                                }
-                            }
+                    if let err = runtime.lastError, !err.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
+                        .padding(.vertical, 2)
                     }
                 }
                 .padding(.vertical, 4)
-
-                if let err = runtime.lastError, !err.isEmpty {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.vertical, 2)
-                }
             }
 
-            // 2) Individual Update, Schedule & Cache Controls
-            Section("Cập nhật & Vận hành") {
+            // 2) Simple Quick Controls
+            Section("Điều khiển nhanh") {
                 Button {
                     guard !updating else { return }
                     HapticTap.medium()
@@ -1010,7 +1239,7 @@ struct SourceDetailManagementView: View {
                     }
                 } label: {
                     HStack {
-                        Label(updating ? "Đang cập nhật nguồn…" : "Cập nhật nguồn này ngay", systemImage: "arrow.clockwise.circle.fill")
+                        Label(updating ? "Đang cập nhật nguồn…" : "Cập nhật nguồn ngay", systemImage: "arrow.clockwise.circle.fill")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         if updating { ProgressView().controlSize(.small) }
@@ -1018,18 +1247,17 @@ struct SourceDetailManagementView: View {
                 }
                 .disabled(updating)
 
-                Picker(
-                    "Lịch tự cập nhật",
-                    selection: Binding(
-                        get: { runtime.updatePolicy },
-                        set: { newVal in
-                            app.setSourceAutoUpdateInterval(source.id, interval: newVal)
-                        }
+                if source.hasNSFWUpstreams || runtime.showNSFWOverride != nil {
+                    Toggle(
+                        "Hiện mục 18+ (NSFW)",
+                        isOn: Binding(
+                            get: { showNSFW },
+                            set: { newVal in
+                                app.setSourceShowNSFW(source.id, show: newVal)
+                            }
+                        )
                     )
-                ) {
-                    ForEach(SourceAutoUpdateInterval.allCases) { interval in
-                        Text(interval.label).tag(interval)
-                    }
+                    .tint(app.theme.filledAccentColor)
                 }
 
                 Toggle(
@@ -1047,150 +1275,220 @@ struct SourceDetailManagementView: View {
                     HapticTap.light()
                     app.clearCacheForSource(source.id)
                 } label: {
-                    Label("Xóa bộ nhớ đệm chi tiết & ảnh chương", systemImage: "sparkles.rectangle.stack")
+                    Label("Xóa bộ nhớ đệm chi tiết & ảnh", systemImage: "sparkles.rectangle.stack")
                 }
             }
 
-            // 3) 5-Stage Live Diagnostic Runner
-            Section {
-                Button {
-                    guard !diagnosing else { return }
-                    HapticTap.light()
-                    diagnosing = true
-                    Task {
-                        diagnosticReport = await SourceDiagnosticRunner.diagnose(source: source)
-                        diagnosing = false
-                    }
-                } label: {
-                    HStack {
-                        Label(diagnosing ? "Đang chạy chẩn đoán 5 bước…" : "Chẩn đoán kết nối & ánh xạ (5 bước)", systemImage: "stethoscope")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        if diagnosing { ProgressView().controlSize(.small) }
-                    }
-                }
-                .disabled(diagnosing)
+            // 3) Clean Sub-Sources by Author Category (Toggle / Swap Domain / Delete Broken)
+            ForEach(categorized, id: \.category) { catGroup in
+                Section(catGroup.category) {
+                    ForEach(catGroup.items, id: \.id) { up in
+                        let hiddenNSFW = up.isNSFW && !showNSFW
+                        HStack(spacing: 10) {
+                            Toggle("", isOn: Binding(
+                                get: { up.enabled },
+                                set: { newVal in
+                                    app.toggleUpstreamEnabled(sourceID: source.id, upstreamID: up.id, enabled: newVal)
+                                    if let updated = self.source { loadFields(from: updated) }
+                                }
+                            ))
+                            .labelsHidden()
+                            .tint(app.theme.filledAccentColor)
 
-                if let report = diagnosticReport {
-                    ForEach(report.stages) { stage in
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: stage.passed ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                .foregroundStyle(stage.passed ? .green : .red)
-                                .padding(.top, 2)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack {
-                                    Text("\(stage.id). \(stage.title)")
-                                        .font(.caption.weight(.semibold))
-                                    Spacer()
-                                    if stage.latencyMs > 0 {
-                                        Text("\(stage.latencyMs) ms")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(up.displayTitle)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(up.enabled && !hiddenNSFW ? .primary : .secondary)
+                                        .lineLimit(1)
+
+                                    Text(up.kind.methodGroup.shortTitle)
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(app.theme.filledAccentColor.opacity(0.12), in: Capsule())
+
+                                    if up.isNSFW {
+                                        Text(hiddenNSFW ? "18+ (Đang ẩn)" : "18+")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.red)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(Color.red.opacity(0.12), in: Capsule())
                                     }
                                 }
-                                Text(stage.detail)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+
+                                if let urlStr = up.primaryEndpointURL {
+                                    Text(urlStr)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+
+                            Spacer(minLength: 4)
+
+                            if let currentURL = up.primaryEndpointURL {
+                                Button {
+                                    HapticTap.light()
+                                    swapUpstreamID = up.id
+                                    swapURLDraft = currentURL
+                                    showLinkSwapAlert = true
+                                } label: {
+                                    Text("Đổi link")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(app.theme.filledAccentColor.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.borderless)
+                            }
+
+                            Button(role: .destructive) {
+                                HapticTap.light()
+                                app.removeUpstream(sourceID: source.id, upstreamID: up.id)
+                                if let updated = self.source { loadFields(from: updated) }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Xoá \(up.displayTitle)")
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+
+            // 4) Collapsed Advanced / Developer Controls (selectors, paths, JSON, diagnostics, WebView)
+            Section {
+                DisclosureGroup("Cài đặt nâng cao (Chủ nguồn)", isExpanded: $showAdvancedDeveloper) {
+                    TextField("Tên hiển thị nguồn", text: $nameDraft)
+                    TextField("Update URL (.json / manifest)", text: $updateURLDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+
+                    Picker(
+                        "Lịch tự cập nhật",
+                        selection: Binding(
+                            get: { runtime.updatePolicy },
+                            set: { newVal in
+                                app.setSourceAutoUpdateInterval(source.id, interval: newVal)
+                            }
+                        )
+                    ) {
+                        ForEach(SourceAutoUpdateInterval.allCases) { interval in
+                            Text(interval.label).tag(interval)
+                        }
+                    }
+
+                    ForEach(groups) { group in
+                        let draftIDs = upstreamDrafts.filter { $0.kind.methodGroup == group }.map(\.id)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(group.title, systemImage: group.symbol)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 6)
+                            ForEach(draftIDs, id: \.self) { draftID in
+                                if let binding = safeDraftBinding(id: draftID) {
+                                    upstreamEditorCard(draft: binding, source: source)
+                                }
                             }
                         }
-                        .padding(.vertical, 2)
                     }
 
-                    if let hint = report.recommendedHint {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "lightbulb.fill")
-                                .foregroundStyle(.yellow)
-                            Text(hint)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
+                    Menu {
+                        Button { addUpstream(kind: .rest) } label: {
+                            Label("Thêm phương pháp API (REST/JSON)", systemImage: "bolt.horizontal.circle")
                         }
-                        .padding(.vertical, 4)
+                        Button { addUpstream(kind: .scraper) } label: {
+                            Label("Thêm phương pháp Trang Web (CSS Selector)", systemImage: "globe")
+                        }
+                        Button { addUpstream(kind: .vbookJS) } label: {
+                            Label("Thêm tiện ích vBook (.zip)", systemImage: "puzzlepiece.extension")
+                        }
+                        Button { addUpstream(kind: .iptvM3U) } label: {
+                            Label("Thêm danh sách IPTV M3U/M3U8", systemImage: "tv.and.mediabox")
+                        }
+                        Button { addUpstream(kind: .xtreamCodes) } label: {
+                            Label("Thêm tài khoản Xtream Codes", systemImage: "antenna.radiowaves.left.and.right")
+                        }
+                        Button { addUpstream(kind: .torrServer) } label: {
+                            Label("Thêm máy chủ TorrServer", systemImage: "externaldrive.connected.to.line.below")
+                        }
+                        Button { addUpstream(kind: .directMedia) } label: {
+                            Label("Thêm Link Phát trực tiếp", systemImage: "play.circle")
+                        }
+                    } label: {
+                        Label("Thêm trang web / API khác vào nguồn này", systemImage: "plus.circle")
                     }
-                }
-            } header: {
-                Text("Kiểm tra & Gỡ lỗi nguồn")
-            }
 
-            // 4) General Source Identity
-            Section("Thông tin chung") {
-                TextField("Tên hiển thị nguồn", text: $nameDraft)
-                TextField("Update URL (.json / manifest)", text: $updateURLDraft)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(.caption, design: .monospaced))
-            }
+                    Button {
+                        saveEditableFields(for: source)
+                    } label: {
+                        Label("Lưu cấu hình nâng cao & Cập nhật lại", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
 
-            // 5) Method-Divided Upstream Sections (API / Trang Web & vBook / IPTV & Link / Cloud & Tệp)
-            ForEach(groups) { group in
-                let draftIDs = upstreamDrafts.filter { $0.kind.methodGroup == group }.map(\.id)
-                Section {
-                    ForEach(draftIDs, id: \.self) { draftID in
-                        if let binding = safeDraftBinding(id: draftID) {
-                            upstreamEditorCard(draft: binding, source: source)
+                    Button {
+                        prepareRawJSON(for: source)
+                        activeModal = .jsonEditor
+                    } label: {
+                        Label("Chỉnh sửa Manifest JSON nâng cao", systemImage: "curlybraces")
+                    }
+
+                    Button {
+                        guard !diagnosing else { return }
+                        HapticTap.light()
+                        diagnosing = true
+                        Task {
+                            diagnosticReport = await SourceDiagnosticRunner.diagnose(source: source)
+                            diagnosing = false
+                        }
+                    } label: {
+                        HStack {
+                            Label(diagnosing ? "Đang chạy chẩn đoán 5 bước…" : "Chẩn đoán kết nối & ánh xạ (5 bước)", systemImage: "stethoscope")
+                            Spacer()
+                            if diagnosing { ProgressView().controlSize(.small) }
                         }
                     }
-                } header: {
-                    Label(group.title, systemImage: group.symbol)
-                } footer: {
-                    Text(methodFooterNote(for: group))
+                    .disabled(diagnosing)
+
+                    if let report = diagnosticReport {
+                        ForEach(report.stages) { stage in
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: stage.passed ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                    .foregroundStyle(stage.passed ? .green : .red)
+                                    .padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack {
+                                        Text("\(stage.id). \(stage.title)")
+                                            .font(.caption.weight(.semibold))
+                                        Spacer()
+                                        if stage.latencyMs > 0 {
+                                            Text("\(stage.latencyMs) ms")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Text(stage.detail)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
                 }
             }
 
-            // 6) Add Another Method Upstream + Save / JSON Actions
-            Section("Mở rộng & Lưu cấu hình") {
-                Menu {
-                    Button {
-                        addUpstream(kind: .rest)
-                    } label: {
-                        Label("Thêm phương pháp API (REST/JSON)", systemImage: "bolt.horizontal.circle")
-                    }
-                    Button {
-                        addUpstream(kind: .scraper)
-                    } label: {
-                        Label("Thêm phương pháp Trang Web (CSS Selector)", systemImage: "globe")
-                    }
-                    Button {
-                        addUpstream(kind: .vbookJS)
-                    } label: {
-                        Label("Thêm tiện ích vBook (.zip)", systemImage: "puzzlepiece.extension")
-                    }
-                    Button {
-                        addUpstream(kind: .iptvM3U)
-                    } label: {
-                        Label("Thêm danh sách IPTV M3U/M3U8", systemImage: "tv.and.mediabox")
-                    }
-                    Button {
-                        addUpstream(kind: .xtreamCodes)
-                    } label: {
-                        Label("Thêm tài khoản Xtream Codes", systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                    Button {
-                        addUpstream(kind: .directMedia)
-                    } label: {
-                        Label("Thêm Link Phát trực tiếp", systemImage: "play.circle")
-                    }
-                } label: {
-                    Label("Thêm phương pháp khác vào nguồn này", systemImage: "plus.circle")
-                }
-
-                Button {
-                    saveEditableFields(for: source)
-                } label: {
-                    Label("Lưu toàn bộ cấu hình & Cập nhật lại", systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                }
-
-                Button {
-                    prepareRawJSON(for: source)
-                    activeModal = .jsonEditor
-                } label: {
-                    Label("Chỉnh sửa Manifest JSON nâng cao", systemImage: "curlybraces")
-                }
-            }
-
-            // 7) WebView Auth & Cookie Session Controls
+            // 5) WebView Auth & Cookie Session Controls
             if let webTarget {
                 Section("Phiên đăng nhập & Cookie WebView") {
                     HStack {
@@ -1223,7 +1521,7 @@ struct SourceDetailManagementView: View {
                 }
             }
 
-            // 8) Security, Export & Delete
+            // 6) Security, Export & Delete
             Section("Bảo mật & Chia sẻ") {
                 if source.passwordProtected {
                     if isUnlocked {
@@ -1269,7 +1567,7 @@ struct SourceDetailManagementView: View {
                 Button(role: .destructive) {
                     confirmDelete = true
                 } label: {
-                    Label("Xóa nguồn này", systemImage: "trash")
+                    Label("Xóa hoàn toàn nguồn này", systemImage: "trash")
                 }
             }
         }
@@ -1355,6 +1653,15 @@ struct SourceDetailManagementView: View {
                 monoField("Playlist URL (.m3u / .m3u8)", text: binding.primaryURL)
                 monoField("Lịch phát sóng EPG XMLTV (.xml / .xml.gz)", text: binding.epgURL)
                 mirrorsAndHeadersFields(draft: binding)
+
+            case .torrServer:
+                monoField("Địa chỉ TorrServer (VD: http://192.168.1.10:8090)", text: binding.primaryURL)
+                TextField("Username (tuỳ chọn)", text: binding.xtreamUsername)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+                SecureField("Password (tuỳ chọn)", text: binding.xtreamPassword)
+                    .font(.caption)
 
             case .xtreamCodes:
                 monoField("Server URL (VD: http://tv.domain:8080)", text: binding.primaryURL)
@@ -1575,6 +1882,13 @@ struct PlayerReaderSettingsView: View {
     @State private var showFontStudio = false
     @State private var confirmReset = false
 
+    @State private var torrURLDraft = ""
+    @State private var torrUserDraft = ""
+    @State private var torrPassDraft = ""
+    @State private var torrTesting = false
+    @State private var torrTestStatus: String? = nil
+    @State private var didLoadTorr = false
+
     enum SettingsSection: String, CaseIterable, Identifiable {
         case all = "Tất cả"
         case cinema = "Phim"
@@ -1682,6 +1996,98 @@ struct PlayerReaderSettingsView: View {
                     Label("Trình phát Phim & IPTV", systemImage: "film.stack")
                 } footer: {
                     Text("Tự động áp dụng mỗi khi mở phim hoặc chuyển kênh IPTV trực tiếp.")
+                }
+
+                Section {
+                    Toggle("Bật thuyết minh phụ đề mặc định", isOn: $app.cinemaDefaults.subtitleDubbingEnabled)
+                        .tint(app.theme.filledAccentColor)
+
+                    Picker("Nguồn giọng thuyết minh", selection: $app.cinemaDefaults.subtitleDubbingUseAI) {
+                        Text("Offline (iOS)").tag(false)
+                        Text("Giọng AI").tag(true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Tốc độ thuyết minh")
+                            Spacer()
+                            Text(String(format: "%.2fx", app.cinemaDefaults.subtitleDubbingRate))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.cinemaDefaults.subtitleDubbingRate, in: 0.7...1.8, step: 0.05)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Giảm nền phim khi đọc (Ducking)")
+                            Spacer()
+                            Text("\(Int(app.cinemaDefaults.subtitleDubbingDuckingVolume * 100))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.cinemaDefaults.subtitleDubbingDuckingVolume, in: 0.05...0.85, step: 0.05)
+                            .tint(app.theme.filledAccentColor)
+                    }
+                } header: {
+                    Label("Thuyết minh Phụ đề (TTS)", systemImage: "waveform.and.mic")
+                }
+
+                Section {
+                    TextField("http://192.168.1.10:8090", text: $torrURLDraft)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.subheadline, design: .monospaced))
+
+                    TextField("Tên đăng nhập (tuỳ chọn)", text: $torrUserDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    SecureField("Mật khẩu (tuỳ chọn)", text: $torrPassDraft)
+
+                    Toggle("Tự nạp trước buffer P2P", isOn: $app.torrServerConfig.autoPreload)
+                        .tint(app.theme.filledAccentColor)
+
+                    Toggle("Tự mở luồng torrent qua VLC", isOn: $app.torrServerConfig.preferVLC)
+                        .tint(app.theme.filledAccentColor)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            testTorrServerConnection()
+                        } label: {
+                            if torrTesting {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Đang kiểm tra…")
+                                }
+                            } else {
+                                Label("Kiểm tra kết nối", systemImage: "antenna.radiowaves.left.and.right")
+                            }
+                        }
+                        .disabled(torrTesting || torrURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        Spacer()
+
+                        Button {
+                            saveTorrServerSettings()
+                        } label: {
+                            Label("Lưu cấu hình", systemImage: "checkmark.circle.fill")
+                                .fontWeight(.semibold)
+                        }
+                        .tint(app.theme.filledAccentColor)
+                    }
+
+                    if let torrTestStatus, !torrTestStatus.isEmpty {
+                        Text(torrTestStatus)
+                            .font(.caption)
+                            .foregroundStyle(torrTestStatus.hasPrefix("Lỗi") ? .red : .green)
+                    }
+                } header: {
+                    Label("TorrServer P2P", systemImage: "externaldrive.connected.to.line.below")
+                } footer: {
+                    Text("Dùng chung cho các nguồn torrent / magnet và Stremio / Nuvio P2P. Mật khẩu được mã hoá trong Keychain iOS.")
                 }
 
                 Section {
@@ -2029,6 +2435,55 @@ struct PlayerReaderSettingsView: View {
                 }
             }
 
+            // 4.5) AI Dịch & Giọng đọc (TTS) Defaults
+            if selectedSection == .all {
+                Section {
+                    if app.textCapableAIProviders.isEmpty {
+                        NavigationLink(value: SettingsRoute.ai) {
+                            Label("Chưa có AI dịch — chạm để thêm AI Provider", systemImage: "sparkles")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Picker("AI dịch văn bản mặc định", selection: Binding(
+                            get: { app.activeAIProviderInstance?.id ?? app.textCapableAIProviders.first?.id ?? "" },
+                            set: { app.selectActiveAIProvider($0) }
+                        )) {
+                            ForEach(app.textCapableAIProviders) { prov in
+                                Text("\(prov.label) · \(prov.effectiveChatModel)").tag(prov.id)
+                            }
+                        }
+                    }
+
+                    if app.ttsCapableAIProviders.isEmpty {
+                        NavigationLink(value: SettingsRoute.ai) {
+                            Label("Chưa có AI TTS — chạm để thêm model giọng đọc", systemImage: "waveform")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Picker("AI giọng đọc (TTS) mặc định", selection: Binding(
+                            get: { app.activeTTSProviderInstance?.id ?? app.ttsCapableAIProviders.first?.id ?? "" },
+                            set: { app.selectActiveTTSProvider($0) }
+                        )) {
+                            ForEach(app.ttsCapableAIProviders) { prov in
+                                Text("\(prov.label) · \(prov.effectiveSpeechModel)").tag(prov.id)
+                            }
+                        }
+                    }
+
+                    let offlineVoices = AppModel.availableOfflineVoices()
+                    Picker("Giọng Offline (iOS)", selection: $app.offlineTTSVoiceID) {
+                        Text("Tự động (Tiếng Việt)").tag("")
+                        ForEach(offlineVoices, id: \.identifier) { voice in
+                            Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
+                        }
+                    }
+                } header: {
+                    Label("AI Dịch & Giọng đọc (TTS)", systemImage: "sparkles.rectangle.stack")
+                } footer: {
+                    Text("Chọn nhanh AI dịch văn bản / phụ đề / lời nhạc và giọng đọc AI hoặc Offline mặc định cho toàn ứng dụng.")
+                }
+            }
+
             // 5) Explicit Save & Reset Controls
             Section {
                 Button {
@@ -2054,6 +2509,13 @@ struct PlayerReaderSettingsView: View {
         .navigationTitle("Trình phát & Trình đọc")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
+        .onAppear {
+            guard !didLoadTorr else { return }
+            didLoadTorr = true
+            torrURLDraft = app.torrServerConfig.baseURL
+            torrUserDraft = app.torrServerConfig.username
+            torrPassDraft = TorrServerEngine.loadSavedPassword() ?? ""
+        }
         .onChange(of: persistSnapshot) { _, _ in
             app.persistSoon()
         }
@@ -2082,11 +2544,43 @@ struct PlayerReaderSettingsView: View {
                 app.audioLyricFontScale = 1.0
                 app.lyricTranslationLanguage = .vi
                 app.novelAmbientSound = .off
+                app.offlineTTSVoiceID = ""
                 app.persistSoon(immediate: true)
                 app.showHUD("Đã khôi phục mặc định trình phát & trình đọc")
             }
             Button("Hủy", role: .cancel) {}
         }
+    }
+
+    private func testTorrServerConnection() {
+        let cfg = TorrServerConfig(
+            baseURL: torrURLDraft,
+            username: torrUserDraft,
+            autoPreload: app.torrServerConfig.autoPreload,
+            preferVLC: app.torrServerConfig.preferVLC
+        )
+        let pass = torrPassDraft
+        torrTesting = true
+        torrTestStatus = nil
+        Task {
+            do {
+                let ver = try await TorrServerEngine.ping(config: cfg, password: pass)
+                torrTestStatus = "Kết nối thành công · \(ver)"
+            } catch {
+                torrTestStatus = "Lỗi: \(error.localizedDescription)"
+            }
+            torrTesting = false
+        }
+    }
+
+    private func saveTorrServerSettings() {
+        app.torrServerConfig.baseURL = torrURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        app.torrServerConfig.username = torrUserDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        TorrServerEngine.savePassword(torrPassDraft)
+        app.persistSoon(immediate: true)
+        HapticTap.success()
+        torrTestStatus = app.torrServerConfig.isConfigured ? "Đã lưu cấu hình TorrServer" : "Đã xoá máy chủ TorrServer"
+        app.showHUD(app.torrServerConfig.isConfigured ? "Đã lưu TorrServer" : "Đã xoá TorrServer")
     }
 
     private struct PersistSnapshot: Equatable {
@@ -2110,6 +2604,8 @@ struct PlayerReaderSettingsView: View {
         var lyricScale: Double
         var lyricLang: LyricTranslationLanguage
         var novelAmbient: NovelAmbientSound
+        var torrServer: TorrServerConfig
+        var offlineVoiceID: String
     }
 
     private var persistSnapshot: PersistSnapshot {
@@ -2133,7 +2629,9 @@ struct PlayerReaderSettingsView: View {
             lyricStyle: app.audioLyricDisplayStyle,
             lyricScale: app.audioLyricFontScale,
             lyricLang: app.lyricTranslationLanguage,
-            novelAmbient: app.novelAmbientSound
+            novelAmbient: app.novelAmbientSound,
+            torrServer: app.torrServerConfig,
+            offlineVoiceID: app.offlineTTSVoiceID
         )
     }
 }

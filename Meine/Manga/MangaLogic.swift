@@ -594,7 +594,11 @@ actor MangaRingBufferCache {
             if let rawURL, pdfFileURL == nil, archURL == nil {
                 let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
                 let unscrambledKey = cleanURLString + "#unscrambled"
-                if let url = MediaLocator.url(for: cleanURLString) {
+                if LazyZIPArchiveEngine.isLazyZIPURL(cleanURLString),
+                   let localZipEntryURL = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: cleanURLString) {
+                    fetchedBytes = try? Data(contentsOf: localZipEntryURL, options: .mappedIfSafe)
+                    effectiveDRM = drmToken
+                } else if let url = MediaLocator.url(for: cleanURLString) {
                     if url.isFileURL {
                         _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 10)
                         fetchedBytes = try? Data(contentsOf: url, options: .mappedIfSafe)

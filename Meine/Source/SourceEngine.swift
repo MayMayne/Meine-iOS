@@ -394,6 +394,7 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
             hasher.combine(up.config["baseURL"]?.string)
             hasher.combine(up.config["listURL"]?.string)
             hasher.combine(up.config["serverURL"]?.string)
+            hasher.combine(up.config["torrServerURL"]?.string)
             hasher.combine(up.config["authKeychainID"]?.string)
             if let hdrObj = up.config["headers"]?.object {
                 for k in hdrObj.keys.sorted() {
@@ -419,7 +420,7 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         let urlKeys = [
             "url", "baseURL", "baseUrl", "listURL", "listUrl", "list_url", "catalogURL",
             "searchURL", "searchUrl", "detailURL", "detailUrl", "popularURL", "latestURL",
-            "genreURL", "genresURL", "coverBaseURL", "streamBaseURL", "webURL", "serverURL", "sourceURL"
+            "genreURL", "genresURL", "coverBaseURL", "streamBaseURL", "webURL", "serverURL", "torrServerURL", "sourceURL"
         ]
         for up in source.upstreams where up.kind != .local {
             let creds = Self.resolveCredentials(from: up.config, fallbackKey: srcID)
@@ -564,7 +565,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
     case yandexDisk, mediaFire
     case mangadex, otruyen, cuutruyen, wpManga, stremioAddon
     case opds, iptvM3U, podcastRSS, suwayomi
-    case vbookJS, xtreamCodes, directMedia
+    case vbookJS, xtreamCodes, directMedia, torrServer
     case local
 
     init(from decoder: Decoder) throws {
@@ -615,7 +616,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
             self = .cuutruyen
         case "wpmanga", "wp_manga", "wp-manga", "madara", "mangascraper", "keiyoushi", "mihon":
             self = .wpManga
-        case "vbook", "vbookjs", "vbook_js", "vbook-js", "vbookplugin":
+        case "vbook", "vbookjs", "vbook_js", "vbook-js", "vbookplugin", "nuvio", "nuviPlugin", "nuvio_plugin", "nuvioplugin":
             self = .vbookJS
         case "stremio", "stremioaddon", "stremio_addon", "stremio-addon":
             self = .stremioAddon
@@ -627,6 +628,8 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
             self = .xtreamCodes
         case "direct", "directmedia", "direct_media", "direct-media", "stream", "playerlink":
             self = .directMedia
+        case "torrserver", "torr_server", "torr-server", "torr", "torrent":
+            self = .torrServer
         case "podcast", "podcastrss", "podcast_rss", "rss", "atom", "audiofeed":
             self = .podcastRSS
         case "suwayomi", "tachidesk", "tachimangaserver":
@@ -644,7 +647,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
             return .api
         case .scraper, .wpManga, .vbookJS:
             return .web
-        case .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS:
+        case .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS, .torrServer:
             return .streamIPTV
         case .googleDrivePublic, .oneDrive, .dropbox, .webdav,
              .nextcloudPublic, .alist, .s3Public, .httpIndex,
@@ -661,7 +664,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
             return true
         case .scraper, .rest, .graphql, .local,
              .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .stremioAddon,
-             .opds, .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS, .suwayomi:
+             .opds, .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS, .suwayomi, .torrServer:
             return false
         }
     }
@@ -694,12 +697,13 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .otruyen: return "OTruyen API"
         case .cuutruyen: return "Cứu Truyện API"
         case .wpManga: return "Manga Web"
-        case .vbookJS: return "Tiện ích vBook (JS)"
+        case .vbookJS: return "Tiện ích vBook / Plugin"
         case .stremioAddon: return "Stremio Addon"
         case .opds: return "OPDS Sách / Truyện chữ"
         case .iptvM3U: return "IPTV / M3U Playlist"
         case .xtreamCodes: return "IPTV Xtream Codes"
         case .directMedia: return "Link Trình phát trực tiếp"
+        case .torrServer: return "TorrServer P2P"
         case .podcastRSS: return "Podcast / RSS Nhạc"
         case .suwayomi: return "Suwayomi Server"
         case .rest: return "REST API"
@@ -731,6 +735,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .iptvM3U: return "tv.fill"
         case .xtreamCodes: return "tv.and.mediabox"
         case .directMedia: return "play.tv.fill"
+        case .torrServer: return "externaldrive.connected.to.line.below"
         case .podcastRSS: return "waveform.badge.mic"
         case .suwayomi: return "server.rack"
         case .rest, .graphql: return "bolt.horizontal.circle"
@@ -752,15 +757,31 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
     var id: String
     var kind: UpstreamKind
     var config: JSONValue
+    var name: String? = nil
+    var category: String? = nil
+    var isNSFW: Bool = false
+    var enabled: Bool = true
 
-    init(id: String, kind: UpstreamKind, config: JSONValue) {
+    init(
+        id: String,
+        kind: UpstreamKind,
+        config: JSONValue,
+        name: String? = nil,
+        category: String? = nil,
+        isNSFW: Bool = false,
+        enabled: Bool = true
+    ) {
         self.id = id
         self.kind = kind
         self.config = config
+        self.name = name
+        self.category = category
+        self.isNSFW = isNSFW
+        self.enabled = enabled
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, type, config
+        case id, kind, type, config, name, title, category, group, isNSFW, nsfw, adult, enabled
     }
 
     init(from decoder: Decoder) throws {
@@ -777,6 +798,15 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
         let decodedID = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines)
         id = (decodedID?.isEmpty == false) ? decodedID! : "upstream-\(decodedKind.rawValue)"
 
+        let topName = (try? c.decodeIfPresent(String.self, forKey: .name))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .title))
+        let topCategory = (try? c.decodeIfPresent(String.self, forKey: .category))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .group))
+        let topNSFW = (try? c.decodeIfPresent(Bool.self, forKey: .isNSFW))
+            ?? (try? c.decodeIfPresent(Bool.self, forKey: .nsfw))
+            ?? (try? c.decodeIfPresent(Bool.self, forKey: .adult))
+        let topEnabled = try? c.decodeIfPresent(Bool.self, forKey: .enabled)
+
         if let explicitConfig = try? c.decodeIfPresent(JSONValue.self, forKey: .config), explicitConfig != .null {
             config = explicitConfig
         } else if let whole = try? JSONValue(from: decoder), case .object(var dict) = whole {
@@ -784,10 +814,27 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
             dict.removeValue(forKey: "id")
             dict.removeValue(forKey: "kind")
             dict.removeValue(forKey: "type")
+            dict.removeValue(forKey: "name")
+            dict.removeValue(forKey: "category")
+            dict.removeValue(forKey: "group")
+            dict.removeValue(forKey: "isNSFW")
+            dict.removeValue(forKey: "nsfw")
+            dict.removeValue(forKey: "adult")
+            dict.removeValue(forKey: "enabled")
             config = .object(dict)
         } else {
             config = .object([:])
         }
+
+        let cleanName = (topName ?? config["name"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        name = (cleanName?.isEmpty == false) ? cleanName : nil
+
+        let cleanCat = (topCategory ?? config["category"]?.string ?? config["group"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        category = (cleanCat?.isEmpty == false) ? cleanCat : nil
+
+        let cfgNSFW = config["isNSFW"]?.bool ?? config["nsfw"]?.bool ?? config["adult"]?.bool
+        isNSFW = topNSFW ?? cfgNSFW ?? false
+        enabled = topEnabled ?? config["enabled"]?.bool ?? true
     }
 
     func encode(to encoder: Encoder) throws {
@@ -795,6 +842,103 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
         try c.encode(id, forKey: .id)
         try c.encode(kind, forKey: .kind)
         try c.encode(config, forKey: .config)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(category, forKey: .category)
+        if isNSFW { try c.encode(true, forKey: .isNSFW) }
+        if !enabled { try c.encode(false, forKey: .enabled) }
+    }
+
+    var displayTitle: String {
+        if let n = name?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+            return n
+        }
+        if let rawURL = primaryEndpointURL,
+           let host = URL(string: rawURL.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host,
+           !host.isEmpty {
+            return host
+        }
+        return kind.displayName
+    }
+
+    var resolvedCategory: String {
+        if let c = category?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            return c
+        }
+        return isNSFW ? "18+ (NSFW)" : kind.methodGroup.shortTitle
+    }
+
+    var primaryEndpointURL: String? {
+        let keys = ["url", "listURL", "popularURL", "latestURL", "baseURL", "serverURL", "torrServerURL", "sourceURL", "pluginZipURL", "detailURL", "searchURL", "chaptersURL"]
+        for k in keys {
+            if let v = config[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                return v
+            }
+        }
+        return nil
+    }
+
+    /// Swaps the domain or primary endpoint URL cleanly across sibling endpoints sharing the same old host,
+    /// so users can update a broken domain in 1 tap without waiting for the source author.
+    func replacingPrimaryURL(_ rawNewURL: String) -> UpstreamDescriptor {
+        let trimmed = rawNewURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var dict = config.object else { return self }
+
+        let primaryKeys = ["url", "listURL", "popularURL", "latestURL", "baseURL", "serverURL", "torrServerURL", "sourceURL", "pluginZipURL"]
+        let allEndpointKeys = primaryKeys + ["searchURL", "detailURL", "chaptersURL", "genresURL", "webURL", "coverBaseURL", "streamBaseURL"]
+
+        let oldPrimaryStr = primaryEndpointURL ?? ""
+        let oldHost = URL(string: oldPrimaryStr.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host?.lowercased()
+
+        // Normalize bare domain input (e.g. "newdomain.com" -> "https://newdomain.com")
+        let normalizedInput: String = {
+            if trimmed.contains("://") { return trimmed }
+            let oldScheme = URL(string: oldPrimaryStr)?.scheme ?? "https"
+            return "\(oldScheme)://\(trimmed)"
+        }()
+
+        let newURL = URL(string: normalizedInput)
+        let newHost = newURL?.host
+        let newScheme = newURL?.scheme
+        let isPureOriginOnly: Bool = {
+            guard let newURL else { return !normalizedInput.contains("/") }
+            return newURL.path.isEmpty || newURL.path == "/"
+        }()
+
+        var copy = self
+        if let newHost, !newHost.isEmpty, let oldHost, !oldHost.isEmpty {
+            // Update every endpoint field whose host matched the old domain!
+            for k in allEndpointKeys {
+                guard let existing = dict[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty else { continue }
+                let existingCleaned = existing.replacingOccurrences(of: "{" , with: "__OPEN__").replacingOccurrences(of: "}", with: "__CLOSE__")
+                if var comps = URLComponents(string: existingCleaned), comps.host?.lowercased() == oldHost {
+                    comps.host = newHost
+                    if let newScheme, !isPureOriginOnly || comps.scheme == nil {
+                        comps.scheme = newScheme
+                    } else if let newScheme, normalizedInput.contains("://") {
+                        comps.scheme = newScheme
+                    }
+                    if !isPureOriginOnly, primaryKeys.contains(k), existing == oldPrimaryStr {
+                        dict[k] = .string(normalizedInput)
+                    } else if let rebuilt = comps.string {
+                        dict[k] = .string(rebuilt.replacingOccurrences(of: "__OPEN__", with: "{").replacingOccurrences(of: "__CLOSE__", with: "}"))
+                    }
+                }
+            }
+        } else {
+            for k in primaryKeys {
+                if dict[k] != nil {
+                    dict[k] = .string(normalizedInput)
+                    break
+                }
+            }
+            if dict.keys.allSatisfy({ !primaryKeys.contains($0) }) {
+                dict["url"] = .string(normalizedInput)
+            }
+        }
+
+        if let nameKey = copy.name, !nameKey.isEmpty { copy.name = nameKey }
+        copy.config = .object(dict)
+        return copy
     }
 }
 
@@ -842,9 +986,17 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         self.catalog = catalog
     }
 
-    /// True if at least one upstream supports live remote search (REST/scraper `searchURL`, native Manga APIs, vBook JS, or Stremio Addon).
-    var hasLiveAPISearch: Bool {
-        upstreams.contains { up in
+    /// Returns only enabled upstreams honoring NSFW preference.
+    func activeUpstreams(includeNSFW: Bool) -> [UpstreamDescriptor] {
+        upstreams.filter { $0.enabled && (includeNSFW || !$0.isNSFW) }
+    }
+
+    var hasNSFWUpstreams: Bool {
+        upstreams.contains(where: \.isNSFW)
+    }
+
+    func hasLiveAPISearch(includeNSFW: Bool = false) -> Bool {
+        activeUpstreams(includeNSFW: includeNSFW).contains { up in
             switch up.kind {
             case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .stremioAddon, .suwayomi:
                 return true
@@ -857,6 +1009,11 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
+    /// True if at least one upstream supports live remote search (REST/scraper `searchURL`, native Manga APIs, vBook JS, or Stremio Addon).
+    var hasLiveAPISearch: Bool {
+        hasLiveAPISearch(includeNSFW: true)
+    }
+
     /// Distinct method groups present in this source (used to divide settings cleanly by method!).
     var methodGroups: [UpstreamMethodGroup] {
         var seen: [UpstreamMethodGroup] = []
@@ -867,7 +1024,7 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
         return seen
     }
 
-    /// True if this manifest fetches its catalog dynamically from any remote API, scraper, vBook JS, IPTV, or Cloud Drive upstream.
+    /// True if this manifest fetches its catalog dynamically from any remote API, scraper, vBook JS, IPTV, TorrServer, or Cloud Drive upstream.
     var hasDynamicUpstream: Bool {
         upstreams.contains { $0.kind != .local && $0.kind != .directMedia }
     }
@@ -1797,8 +1954,14 @@ enum SourceImporter {
             }
             return manifest
         } catch let err as SourceImportDiagnosticError {
+            if let nuvio = NuvioPluginRepoParser.parseManifestIfNuvioRepo(data: data) {
+                return nuvio
+            }
             throw err
         } catch {
+            if let nuvio = NuvioPluginRepoParser.parseManifestIfNuvioRepo(data: data) {
+                return nuvio
+            }
             throw SourceImportDiagnosticError(reason: describeDecodingError(error))
         }
     }
@@ -6467,13 +6630,15 @@ enum UpstreamRunner {
 
     static func hydrate(
         _ source: SourceManifest,
+        includeNSFW: Bool = false,
         onPartialUpdate: (@Sendable (SourceManifest) async -> Void)? = nil
     ) async -> SourceManifest {
-        await hydrateWithDiagnostics(source, onPartialUpdate: onPartialUpdate).manifest
+        await hydrateWithDiagnostics(source, includeNSFW: includeNSFW, onPartialUpdate: onPartialUpdate).manifest
     }
 
     static func hydrateWithDiagnostics(
         _ source: SourceManifest,
+        includeNSFW: Bool = false,
         onPartialUpdate: (@Sendable (SourceManifest) async -> Void)? = nil
     ) async -> (manifest: SourceManifest, errorMessage: String?) {
         CloudHTTPAuthRegistry.shared.registerFromManifest(source)
@@ -6498,198 +6663,226 @@ enum UpstreamRunner {
         var updated = source
         let sourceIDKey = source.id.rawValue
         let merger = ProgressiveMerger(source)
+        let activeList = source.activeUpstreams(includeNSFW: includeNSFW)
+        if activeList.isEmpty {
+            return (updated, source.upstreams.isEmpty ? nil : "Tất cả trang/API trong nguồn đang tắt hoặc đang ẩn nội dung 18+.")
+        }
 
-        let results: [UpstreamResult] = await withTaskGroup(of: UpstreamResult.self) { group in
-            for (idx, upstream) in source.upstreams.enumerated() {
-                group.addTask {
-                    if upstream.kind.isCloudStorage {
-                        let rawKey = (upstream.config["url"]?.string ?? upstream.config["baseURL"]?.string ?? upstream.config["folderID"]?.string ?? "")
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        let anticipatedPrefix: String? = {
-                            if upstream.kind == .googleDrivePublic,
-                               let fid = DrivePublicResolver.folderID(from: rawKey) ?? (!rawKey.contains("://") && rawKey.count > 10 ? rawKey : nil) {
-                                return CloudDriveResolver.seriesPrefix(kind: .googleDrivePublic, canonicalKey: fid)
-                            }
-                            return rawKey.isEmpty ? nil : CloudDriveResolver.seriesPrefix(kind: upstream.kind, canonicalKey: rawKey)
-                        }()
-                        let resolved = await CloudDriveResolver.fetchItemsWithDiagnostics(
-                            kind: upstream.kind,
-                            config: upstream.config,
-                            sourceIDKey: sourceIDKey,
-                            onBatch: { batchItems in
-                                guard let onPartialUpdate, !batchItems.isEmpty else { return }
-                                let snap = await merger.merge(prefix: anticipatedPrefix, upstreamID: nil, items: batchItems)
-                                await onPartialUpdate(snap)
-                            }
-                        )
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: resolved.seriesPrefix, items: resolved.items, errorMessage: resolved.errorMessage)
+        @Sendable
+        func runUpstream(idx: Int, upstream: UpstreamDescriptor) async -> UpstreamResult {
+            if upstream.kind.isCloudStorage {
+                let rawKey = (upstream.config["url"]?.string ?? upstream.config["baseURL"]?.string ?? upstream.config["folderID"]?.string ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let anticipatedPrefix: String? = {
+                    if upstream.kind == .googleDrivePublic,
+                       let fid = DrivePublicResolver.folderID(from: rawKey) ?? (!rawKey.contains("://") && rawKey.count > 10 ? rawKey : nil) {
+                        return CloudDriveResolver.seriesPrefix(kind: .googleDrivePublic, canonicalKey: fid)
                     }
+                    return rawKey.isEmpty ? nil : CloudDriveResolver.seriesPrefix(kind: upstream.kind, canonicalKey: rawKey)
+                }()
+                let resolved = await CloudDriveResolver.fetchItemsWithDiagnostics(
+                    kind: upstream.kind,
+                    config: upstream.config,
+                    sourceIDKey: sourceIDKey,
+                    onBatch: { batchItems in
+                        guard let onPartialUpdate, !batchItems.isEmpty else { return }
+                        let snap = await merger.merge(prefix: anticipatedPrefix, upstreamID: nil, items: batchItems)
+                        await onPartialUpdate(snap)
+                    }
+                )
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: resolved.seriesPrefix, items: resolved.items, errorMessage: resolved.errorMessage)
+            }
 
-                    switch upstream.kind {
-                    case .mangadex, .otruyen, .cuutruyen, .wpManga:
-                        let res = await LiveMangaSourceEngine.fetchCatalog(kind: upstream.kind, upstreamID: upstream.id, config: upstream.config)
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+            switch upstream.kind {
+            case .mangadex, .otruyen, .cuutruyen, .wpManga:
+                let res = await LiveMangaSourceEngine.fetchCatalog(kind: upstream.kind, upstreamID: upstream.id, config: upstream.config)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
-                    case .vbookJS:
-                        let res = await VBookUpstreamEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1, genre: nil)
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+            case .vbookJS:
+                let res = await VBookUpstreamEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1, genre: nil)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
-                    case .stremioAddon:
-                        let res = await StremioAddonEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config)
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+            case .stremioAddon:
+                let res = await StremioAddonEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
-                    case .opds:
-                        let res = await OPDSEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config)
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+            case .opds:
+                let res = await OPDSEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
-                    case .iptvM3U:
-                        let res = await IPTVM3UEngine.fetchPlaylist(upstreamID: upstream.id, config: upstream.config)
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+            case .iptvM3U:
+                let res = await IPTVM3UEngine.fetchPlaylist(upstreamID: upstream.id, config: upstream.config)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
-                    case .xtreamCodes:
-                        let res = await XtreamCodesEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config, sourceIDKey: sourceIDKey)
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+            case .xtreamCodes:
+                let res = await XtreamCodesEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config, sourceIDKey: sourceIDKey)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
-                    case .directMedia:
-                        let linksText: String = {
-                            if let s = upstream.config["links"]?.string, !s.isEmpty { return s }
-                            if let arr = upstream.config["links"]?.array {
-                                let lines = arr.compactMap { entry -> String? in
-                                    if let s = entry.string { return s }
-                                    if let obj = entry.object, let u = obj["url"]?.string {
-                                        let t = obj["title"]?.string ?? ""
-                                        return t.isEmpty ? u : "\(t) | \(u)"
-                                    }
-                                    return nil
-                                }
-                                if !lines.isEmpty { return lines.joined(separator: "\n") }
+            case .torrServer:
+                let res = await TorrServerEngine.hydrateCatalog(upstreamID: upstream.id, configJSON: upstream.config, sourceIDKey: sourceIDKey)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+
+            case .directMedia:
+                let linksText: String = {
+                    if let s = upstream.config["links"]?.string, !s.isEmpty { return s }
+                    if let arr = upstream.config["links"]?.array {
+                        let lines = arr.compactMap { entry -> String? in
+                            if let s = entry.string { return s }
+                            if let obj = entry.object, let u = obj["url"]?.string {
+                                let t = obj["title"]?.string ?? ""
+                                return t.isEmpty ? u : "\(t) | \(u)"
                             }
-                            if let raw = upstream.config["rawLinks"]?.string, !raw.isEmpty { return raw }
-                            return upstream.config["url"]?.string ?? ""
-                        }()
-                        let kind = (upstream.config["defaultKind"]?.string ?? upstream.config["kind"]?.string)
-                            .flatMap(MediaKind.parseFlexible) ?? .cinema
-                        var hdrs: [String: String] = [:]
-                        if let obj = upstream.config["headers"]?.object {
-                            for (k, v) in obj { if let s = v.stringified { hdrs[k] = s } }
+                            return nil
                         }
-                        let items = IPTVExtendedParser.parseDirectPlayerLinks(linksText, upstreamID: upstream.id, defaultKind: kind, headers: hdrs)
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: items, errorMessage: items.isEmpty ? "Chưa có link phát hợp lệ." : nil)
+                        if !lines.isEmpty { return lines.joined(separator: "\n") }
+                    }
+                    if let raw = upstream.config["rawLinks"]?.string, !raw.isEmpty { return raw }
+                    return upstream.config["url"]?.string ?? ""
+                }()
+                let kind = (upstream.config["defaultKind"]?.string ?? upstream.config["kind"]?.string)
+                    .flatMap(MediaKind.parseFlexible) ?? .cinema
+                var hdrs: [String: String] = [:]
+                if let obj = upstream.config["headers"]?.object {
+                    for (k, v) in obj { if let s = v.stringified { hdrs[k] = s } }
+                }
+                let items = IPTVExtendedParser.parseDirectPlayerLinks(linksText, upstreamID: upstream.id, defaultKind: kind, headers: hdrs)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: items, errorMessage: items.isEmpty ? "Chưa có link phát hợp lệ." : nil)
 
-                    case .podcastRSS:
-                        let res = await PodcastRSSEngine.fetchFeed(upstreamID: upstream.id, config: upstream.config)
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+            case .podcastRSS:
+                let res = await PodcastRSSEngine.fetchFeed(upstreamID: upstream.id, config: upstream.config)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
-                    case .suwayomi:
-                        let res = await SuwayomiEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1)
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+            case .suwayomi:
+                let res = await SuwayomiEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
-                    case .scraper:
-                        guard let urlString = upstream.config["url"]?.string ?? upstream.config["listURL"]?.string,
-                              let url = DynamicAPIMapper.expandURLTemplate(urlString, page: 1) else {
-                            return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Thiếu URL cho nguồn Trang Web.")
-                        }
-                        var req = URLRequest(url: url)
-                        req.timeoutInterval = 12
-                        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-                        if let hdrObj = upstream.config["headers"]?.object {
-                            for (k, v) in hdrObj {
-                                if let s = v.stringified { req.setValue(s, forHTTPHeaderField: k) }
-                            }
-                        }
-                        CloudHTTPAuthRegistry.shared.apply(to: &req)
-                        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
-                            return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Không thể tải trang web nguồn.")
-                        }
-                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
-                        guard (200..<300).contains(code) else {
-                            let hint = (code == 403 || code == 503) ? " (Cloudflare/chặn bot — hãy mở WebView xác thực)." : "."
-                            return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Trang web phản hồi HTTP \(code)\(hint)")
-                        }
-                        guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-                            return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Không giải mã được HTML trang nguồn.")
-                        }
-                        let kind = (upstream.config["kind"]?.string ?? upstream.config["defaultKind"]?.string)
-                            .flatMap(MediaKind.parseFlexible) ?? .cinema
-
-                        // Primary: CSS Selector / Auto-Card HTML DOM scraper; Legacy fallback: explicit Regex itemPattern
-                        let explicitRegex = (upstream.config["itemPattern"]?.string ?? upstream.config["pattern"]?.string)?
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        let hasCSSSelector = !(upstream.config["itemSelector"]?.string ?? upstream.config["cssItem"]?.string ?? "")
-                            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-                        var scraped: [CatalogItem] = []
-                        if !hasCSSSelector, let pattern = explicitRegex, !pattern.isEmpty {
-                            let hrefGroup = upstream.config["hrefGroup"]?.int ?? 1
-                            let titleGroup = upstream.config["titleGroup"]?.int ?? 2
-                            let coverGroup = upstream.config["coverGroup"]?.int
-                            let synopsisGroup = upstream.config["synopsisGroup"]?.int
-                            let rule = ScrapeRule(itemPattern: pattern, titleGroup: titleGroup, hrefGroup: hrefGroup, coverGroup: coverGroup, synopsisGroup: synopsisGroup)
-                            let detailMode = upstream.config["detailURLMode"]?.bool ?? false
-                            scraped = ScraperUpstream.extractDetailed(html: html, rule: rule).enumerated().map { rIdx, row in
-                                let resolvedHref = DynamicAPIMapper.resolveAssetURL(row.href, baseURL: nil, fallbackOrigin: url) ?? row.href
-                                let resolvedCover = DynamicAPIMapper.resolveAssetURL(row.cover, baseURL: nil, fallbackOrigin: url)
-                                let hash = String(StableHash.sha256Hex(of: resolvedHref).prefix(10))
-                                return CatalogItem(
-                                    id: "\(upstream.id)-\(hash)-\(rIdx)",
-                                    title: row.title,
-                                    subtitle: url.host ?? "Web Upstream",
-                                    kind: kind,
-                                    symbol: kind.symbol,
-                                    streamURL: detailMode ? nil : resolvedHref,
-                                    coverURL: resolvedCover,
-                                    synopsis: row.synopsis,
-                                    detailURL: detailMode ? resolvedHref : nil
-                                )
-                            }
-                        } else {
-                            scraped = CSSWebScraperEngine.extractItems(html: html, originURL: url, upstreamID: upstream.id, config: upstream.config, defaultKind: kind)
-                        }
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: scraped, errorMessage: scraped.isEmpty ? "Không trích xuất được mục nào từ trang web." : nil)
-
-                    case .rest, .graphql:
-                        let cfg = DynamicAPIConfig.parse(from: upstream.config)
-                        guard let listTpl = cfg.listURL ?? cfg.popularURL ?? cfg.latestURL, !listTpl.isEmpty,
-                              let url = DynamicAPIMapper.expandURLTemplate(listTpl, page: 1) else {
-                            return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: nil)
-                        }
-                        let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, page: 1)
-                        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
-                            return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Lỗi kết nối máy chủ API.")
-                        }
-                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
-                        guard (200..<300).contains(code) else {
-                            return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "API phản hồi HTTP \(code).")
-                        }
-                        if cfg.mapping.isEmpty && cfg.itemsPath.isEmpty,
-                           let direct = try? JSONDecoder().decode([CatalogItem].self, from: data),
-                           !direct.isEmpty {
-                            return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: direct, errorMessage: nil)
-                        } else if let json = JSONValue.decodeFast(from: data) {
-                            let mapped = DynamicAPIMapper.mapResponse(
-                                json,
-                                config: cfg,
-                                isSearch: false,
-                                sourceIDPrefix: upstream.id,
-                                originURL: url
-                            )
-                            return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: mapped, errorMessage: mapped.isEmpty ? "API trả về 0 mục khớp cấu trúc." : nil)
-                        }
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Phản hồi API không phải JSON hợp lệ.")
-
-                    default:
-                        return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: nil)
+            case .scraper:
+                guard let urlString = upstream.config["url"]?.string ?? upstream.config["listURL"]?.string,
+                      let url = DynamicAPIMapper.expandURLTemplate(urlString, page: 1) else {
+                    return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Thiếu URL cho nguồn Trang Web.")
+                }
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 8
+                req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+                if let hdrObj = upstream.config["headers"]?.object {
+                    for (k, v) in hdrObj {
+                        if let s = v.stringified { req.setValue(s, forHTTPHeaderField: k) }
                     }
                 }
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
+                    return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Không thể tải trang web nguồn.")
+                }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                guard (200..<300).contains(code) else {
+                    let hint = (code == 403 || code == 503) ? " (Cloudflare/chặn bot — hãy mở WebView xác thực)." : "."
+                    return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Trang web phản hồi HTTP \(code)\(hint)")
+                }
+                guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                    return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Không giải mã được HTML trang nguồn.")
+                }
+                let kind = (upstream.config["kind"]?.string ?? upstream.config["defaultKind"]?.string)
+                    .flatMap(MediaKind.parseFlexible) ?? .cinema
+
+                let explicitRegex = (upstream.config["itemPattern"]?.string ?? upstream.config["pattern"]?.string)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasCSSSelector = !(upstream.config["itemSelector"]?.string ?? upstream.config["cssItem"]?.string ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+                var scraped: [CatalogItem] = []
+                if !hasCSSSelector, let pattern = explicitRegex, !pattern.isEmpty {
+                    let hrefGroup = upstream.config["hrefGroup"]?.int ?? 1
+                    let titleGroup = upstream.config["titleGroup"]?.int ?? 2
+                    let coverGroup = upstream.config["coverGroup"]?.int
+                    let synopsisGroup = upstream.config["synopsisGroup"]?.int
+                    let rule = ScrapeRule(itemPattern: pattern, titleGroup: titleGroup, hrefGroup: hrefGroup, coverGroup: coverGroup, synopsisGroup: synopsisGroup)
+                    let detailMode = upstream.config["detailURLMode"]?.bool ?? false
+                    scraped = ScraperUpstream.extractDetailed(html: html, rule: rule).enumerated().map { rIdx, row in
+                        let resolvedHref = DynamicAPIMapper.resolveAssetURL(row.href, baseURL: nil, fallbackOrigin: url) ?? row.href
+                        let resolvedCover = DynamicAPIMapper.resolveAssetURL(row.cover, baseURL: nil, fallbackOrigin: url)
+                        let hash = String(StableHash.sha256Hex(of: resolvedHref).prefix(10))
+                        return CatalogItem(
+                            id: "\(upstream.id)-\(hash)-\(rIdx)",
+                            title: row.title,
+                            subtitle: url.host ?? "Web Upstream",
+                            kind: kind,
+                            symbol: kind.symbol,
+                            streamURL: detailMode ? nil : resolvedHref,
+                            coverURL: resolvedCover,
+                            synopsis: row.synopsis,
+                            detailURL: detailMode ? resolvedHref : nil
+                        )
+                    }
+                } else {
+                    scraped = CSSWebScraperEngine.extractItems(html: html, originURL: url, upstreamID: upstream.id, config: upstream.config, defaultKind: kind)
+                }
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: scraped, errorMessage: scraped.isEmpty ? "Không trích xuất được mục nào từ trang web." : nil)
+
+            case .rest, .graphql:
+                let cfg = DynamicAPIConfig.parse(from: upstream.config)
+                guard let listTpl = cfg.listURL ?? cfg.popularURL ?? cfg.latestURL, !listTpl.isEmpty,
+                      let url = DynamicAPIMapper.expandURLTemplate(listTpl, page: 1) else {
+                    return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: nil)
+                }
+                var req = DynamicAPIMapper.buildRequest(url: url, config: cfg, page: 1)
+                req.timeoutInterval = min(req.timeoutInterval, 8)
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
+                    return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Lỗi kết nối máy chủ API.")
+                }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                guard (200..<300).contains(code) else {
+                    return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "API phản hồi HTTP \(code).")
+                }
+                if cfg.mapping.isEmpty && cfg.itemsPath.isEmpty,
+                   let direct = try? JSONDecoder().decode([CatalogItem].self, from: data),
+                   !direct.isEmpty {
+                    return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: direct, errorMessage: nil)
+                } else if let json = JSONValue.decodeFast(from: data) {
+                    let mapped = DynamicAPIMapper.mapResponse(
+                        json,
+                        config: cfg,
+                        isSearch: false,
+                        sourceIDPrefix: upstream.id,
+                        originURL: url
+                    )
+                    return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: mapped, errorMessage: mapped.isEmpty ? "API trả về 0 mục khớp cấu trúc." : nil)
+                }
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: "Phản hồi API không phải JSON hợp lệ.")
+
+            default:
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: [], errorMessage: nil)
             }
+        }
+
+        // Bounded concurrency (max 6 upstreams at once) + stream fastest site results immediately!
+        let maxConcurrent = 6
+        let results: [UpstreamResult] = await withTaskGroup(of: UpstreamResult.self) { group in
+            var nextIdx = 0
+            func enqueueNext() {
+                guard nextIdx < activeList.count else { return }
+                let idx = nextIdx
+                let upstream = activeList[idx]
+                nextIdx += 1
+                group.addTask {
+                    await runUpstream(idx: idx, upstream: upstream)
+                }
+            }
+
+            let initialCount = min(maxConcurrent, activeList.count)
+            for _ in 0..<initialCount {
+                enqueueNext()
+            }
+
             var collected: [UpstreamResult] = []
+            collected.reserveCapacity(activeList.count)
             for await res in group {
                 collected.append(res)
-                if source.upstreams.count > 1, !res.items.isEmpty, let onPartialUpdate {
+                if activeList.count > 1, !res.items.isEmpty, let onPartialUpdate {
                     let snap = await merger.merge(prefix: res.seriesPrefix, upstreamID: res.seriesPrefix == nil ? res.upstreamID : nil, items: res.items)
                     await onPartialUpdate(snap)
                 }
+                enqueueNext()
             }
             return collected.sorted { $0.index < $1.index }
         }
@@ -6710,8 +6903,8 @@ enum UpstreamRunner {
         return (updated, updated.catalog.isEmpty ? firstError : nil)
     }
 
-    /// Executes live API / web / vBook search concurrently across all configured upstreams.
-    static func search(source: SourceManifest, query: String, page: Int = 1) async -> (items: [CatalogItem], error: String?) {
+    /// Executes live API / web / vBook search concurrently across enabled active upstreams.
+    static func search(source: SourceManifest, query: String, page: Int = 1, includeNSFW: Bool = false) async -> (items: [CatalogItem], error: String?) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], nil) }
         CloudHTTPAuthRegistry.shared.registerFromManifest(source)
@@ -6722,8 +6915,9 @@ enum UpstreamRunner {
             let error: String?
         }
 
+        let activeList = source.activeUpstreams(includeNSFW: includeNSFW)
         let batches: [SearchBatch] = await withTaskGroup(of: SearchBatch.self) { group in
-            for (idx, upstream) in source.upstreams.enumerated() {
+            for (idx, upstream) in activeList.enumerated() {
                 group.addTask {
                     switch upstream.kind {
                     case .mangadex, .otruyen, .cuutruyen, .wpManga:
@@ -6788,7 +6982,7 @@ enum UpstreamRunner {
                             return SearchBatch(index: idx, items: [], error: nil)
                         }
                         var req = URLRequest(url: url)
-                        req.timeoutInterval = 12
+                        req.timeoutInterval = 8
                         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
                         if let hdrObj = upstream.config["headers"]?.object {
                             for (k, v) in hdrObj {
@@ -7142,11 +7336,13 @@ enum UpstreamRunner {
     // MARK: - Tachimanga / Komikku / vBook Per-Source Paginated Browse, Genres & In-App WebView URLs
 
     /// Returns true if the source has a network upstream that supports Popular/Latest/Genre pagination.
-    static func supportsBrowseTabs(for source: SourceManifest) -> Bool {
-        source.upstreams.contains { up in
+    static func supportsBrowseTabs(for source: SourceManifest, includeNSFW: Bool = false) -> Bool {
+        source.activeUpstreams(includeNSFW: includeNSFW).contains { up in
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .stremioAddon, .rest, .graphql, .suwayomi, .opds:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql, .suwayomi, .opds:
                 return true
+            case .vbookJS:
+                return up.config["nuvioScript"]?.bool != true
             case .scraper:
                 let urlStr = up.config["url"]?.string ?? up.config["listURL"]?.string ?? ""
                 return urlStr.contains("{page}") || up.config["latestURL"]?.string != nil
@@ -7156,19 +7352,20 @@ enum UpstreamRunner {
         }
     }
 
-    /// Fetches a single paginated slice for Popular / Latest (or an optional Genre) across ALL browseable upstreams concurrently.
+    /// Fetches a single paginated slice for Popular / Latest (or an optional Genre) across ALL active browseable upstreams concurrently.
     /// Emits fast upstream results immediately via `onPartialBatch` so slow mirrors never block fast APIs!
     static func fetchCatalogPage(
         source: SourceManifest,
         sort: SourceBrowseSort,
         page: Int,
         genre: SourceGenre? = nil,
+        includeNSFW: Bool = false,
         onPartialBatch: (@Sendable ([CatalogItem], Bool) async -> Void)? = nil
     ) async -> CatalogPageResult {
         let safePage = max(1, page)
         CloudHTTPAuthRegistry.shared.registerFromManifest(source)
 
-        let browseable = source.upstreams.filter { up in
+        let browseable = source.activeUpstreams(includeNSFW: includeNSFW).filter { up in
             switch up.kind {
             case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .scraper:
                 return true
@@ -7385,14 +7582,15 @@ enum UpstreamRunner {
     }
 
     /// Fetches available genres for a source concurrently with 12h cache (combining live upstream genre lists with locally cached catalog genres).
-    static func fetchGenres(for source: SourceManifest, forceRefresh: Bool = false) async -> [SourceGenre] {
-        let srcKey = source.id.rawValue
+    static func fetchGenres(for source: SourceManifest, includeNSFW: Bool = false, forceRefresh: Bool = false) async -> [SourceGenre] {
+        let srcKey = "\(source.id.rawValue)|nsfw=\(includeNSFW ? 1 : 0)"
         if !forceRefresh, let cached = await SourceGenreCache.shared.get(srcKey) {
             return cached
         }
 
+        let activeList = source.activeUpstreams(includeNSFW: includeNSFW)
         let liveBatches: [[SourceGenre]] = await withTaskGroup(of: [SourceGenre].self) { group in
-            for upstream in source.upstreams {
+            for upstream in activeList {
                 group.addTask {
                     switch upstream.kind {
                     case .mangadex, .otruyen, .cuutruyen, .wpManga:
@@ -7453,20 +7651,20 @@ enum UpstreamRunner {
         return sorted
     }
 
-    static func browseByGenre(source: SourceManifest, genreName: String, page: Int = 1) async -> CatalogPageResult {
+    static func browseByGenre(source: SourceManifest, genreName: String, page: Int = 1, includeNSFW: Bool = false) async -> CatalogPageResult {
         let trimmed = genreName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: nil)
         }
-        let genres = await fetchGenres(for: source)
+        let genres = await fetchGenres(for: source, includeNSFW: includeNSFW)
         let matched = genres.first { GenreSlugHelper.matches($0.name, query: trimmed) || GenreSlugHelper.matches($0.slug, query: trimmed) }
             ?? SourceGenre(id: GenreSlugHelper.slugify(trimmed), name: trimmed, slug: GenreSlugHelper.slugify(trimmed))
-        return await fetchCatalogPage(source: source, sort: .popular, page: page, genre: matched)
+        return await fetchCatalogPage(source: source, sort: .popular, page: page, genre: matched, includeNSFW: includeNSFW)
     }
 
     /// Resolves a real `https://` web URL for opening a source inside the in-app `WKWebView` (for Cloudflare bypass or direct browsing).
     static func webURL(forSource source: SourceManifest) -> URL? {
-        for up in source.upstreams {
+        for up in source.activeUpstreams(includeNSFW: true) {
             switch up.kind {
             case .mangadex:
                 return URL(string: "https://mangadex.org")
@@ -7478,8 +7676,8 @@ enum UpstreamRunner {
                 return URL(string: clean) ?? URL(string: "https://cuutruyen.net")
             case .vbookJS:
                 if let raw = up.config["sourceURL"]?.string ?? up.config["baseURL"]?.string, let u = URL(string: raw) { return u }
-            case .wpManga, .stremioAddon, .suwayomi, .opds, .iptvM3U, .xtreamCodes, .podcastRSS, .directMedia:
-                if let raw = up.config["serverURL"]?.string ?? up.config["baseURL"]?.string ?? up.config["url"]?.string, let u = URL(string: raw) { return u }
+            case .wpManga, .stremioAddon, .suwayomi, .opds, .iptvM3U, .xtreamCodes, .podcastRSS, .directMedia, .torrServer:
+                if let raw = up.config["torrServerURL"]?.string ?? up.config["serverURL"]?.string ?? up.config["baseURL"]?.string ?? up.config["url"]?.string, let u = URL(string: raw) { return u }
             case .rest, .graphql:
                 let cfg = DynamicAPIConfig.parse(from: up.config)
                 if let explicit = cfg.webURL, let u = URL(string: explicit) { return u }
@@ -10062,6 +10260,8 @@ enum StremioAddonEngine {
             entry.string ?? entry["name"]?.string
         }
 
+        let isAdult = json["behaviorHints"]?["adult"]?.bool ?? json["adult"]?.bool ?? json["nsfw"]?.bool ?? false
+
         var cfgDict: [String: JSONValue] = [
             "baseURL": .string(baseStr),
             "catalogType": .string(catType),
@@ -10095,7 +10295,11 @@ enum StremioAddonEngine {
                 UpstreamDescriptor(
                     id: "stremio-main",
                     kind: .stremioAddon,
-                    config: .object(cfgDict)
+                    config: .object(cfgDict),
+                    name: name,
+                    category: isAdult ? "18+ (NSFW)" : "Phim & Series",
+                    isNSFW: isAdult,
+                    enabled: true
                 )
             ],
             mirrors: [],
@@ -10311,8 +10515,7 @@ enum StremioAddonEngine {
             }
         }
 
-        // 2) Resolve direct HTTP/HLS streams & register any `behaviorHints.proxyHeaders.request`
-        var sawTorrentOnly = false
+        // 2) Resolve direct HTTP/HLS streams AND bridge `infoHash` P2P torrent streams directly through TorrServer!
         if let streams = streamJSON?["streams"]?.array {
             let playable: [CatalogItem] = streams.enumerated().compactMap { idx, s in
                 if let direct = s["url"]?.string, !direct.isEmpty {
@@ -10343,16 +10546,40 @@ enum StremioAddonEngine {
                         episode: idx + 1,
                         episodeTotal: streams.count
                     )
-                } else if s["infoHash"]?.string != nil {
-                    sawTorrentOnly = true
+                } else if let hash = s["infoHash"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
+                    let fileIdx = s["fileIdx"]?.int
+                    let trackers = s["sources"]?.array?.compactMap(\.string) ?? []
+                    let fileName = s["behaviorHints"]?["filename"]?.string
+                    let rawLabel = s["title"]?.string ?? s["description"]?.string
+                    let label = rawLabel ?? fileName ?? s["name"]?.string ?? "Torrent \(idx + 1)"
+                    let synthetic = TorrServerEngine.buildSyntheticEpisodeURL(
+                        infoHash: hash,
+                        fileIdx: fileIdx,
+                        title: updated.title,
+                        trackers: trackers
+                    )
+                    return CatalogItem(
+                        id: "\(work.id)-torrent-\(idx)",
+                        title: label,
+                        subtitle: "TorrServer · \(s["name"]?.string ?? "P2P")",
+                        kind: .cinema,
+                        symbol: "externaldrive.connected.to.line.below",
+                        streamURL: synthetic,
+                        coverURL: updated.coverURL,
+                        backdropURL: updated.backdropURL,
+                        synopsis: updated.synopsis,
+                        badge: "P2P",
+                        subtitleURL: firstSubtitle,
+                        seriesID: updated.id,
+                        seriesTitle: updated.title,
+                        episode: idx + 1,
+                        episodeTotal: streams.count
+                    )
                 }
                 return nil
             }
             if !playable.isEmpty {
                 updated.episodes = playable
-            } else if sawTorrentOnly {
-                let note = "Addon Stremio này chỉ cung cấp link Torrent P2P (infoHash) chưa qua HTTP/Debrid. iOS cần addon có luồng HTTP/HLS trực tiếp hoặc dịch vụ Debrid."
-                updated.synopsis = [updated.synopsis, note].compactMap { $0 }.joined(separator: "\n\n")
             }
         }
         return updated
@@ -11136,4 +11363,112 @@ enum MeineStarterSources {
         ]
     }
 }
+
+// MARK: - NuvioMobile Plugin Repository Parser (`manifest.json` -> Categorized Multi-Upstream SourceManifest)
+
+enum NuvioPluginRepoParser {
+    /// Parses a NuvioMobile plugin repository `manifest.json` (containing `scrapers: [...]`) into a unified multi-upstream
+    /// `SourceManifest` with per-scraper `name`, `category`, `isNSFW`, and `enabled` flags ready for selective installation.
+    static func parseManifestIfNuvioRepo(data: Data, manifestURL: URL? = nil) -> SourceManifest? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let scrapers = root["scrapers"] as? [[String: Any]],
+              !scrapers.isEmpty else {
+            return nil
+        }
+
+        let repoName = ((root["name"] as? String) ?? manifestURL?.host ?? "Nuvio Plugin Repo")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let repoVersion = (root["version"] as? String) ?? "1.0"
+        let baseDir = manifestURL?.deletingLastPathComponent()
+
+        var upstreams: [UpstreamDescriptor] = []
+        for (idx, item) in scrapers.enumerated() {
+            let sid = ((item["id"] as? String) ?? "scraper-\(idx)").trimmingCharacters(in: .whitespacesAndNewlines)
+            let sname = ((item["name"] as? String) ?? sid).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawURL = ((item["url"] as? String) ?? (item["filename"] as? String) ?? (item["scriptUrl"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawURL.isEmpty else { continue }
+
+            let resolvedURL: String = {
+                if rawURL.lowercased().hasPrefix("http://") || rawURL.lowercased().hasPrefix("https://") {
+                    return rawURL
+                }
+                if let baseDir, let abs = URL(string: rawURL, relativeTo: baseDir)?.absoluteURL {
+                    return abs.absoluteString
+                }
+                return rawURL
+            }()
+
+            let supportedTypes = (item["supportedTypes"] as? [String]) ?? []
+            let catLabel: String = {
+                if let explicit = (item["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                    return explicit
+                }
+                if supportedTypes.isEmpty { return "Nuvio Plugins" }
+                return supportedTypes.map { t in
+                    switch t.lowercased() {
+                    case "movie": return "Phim lẻ"
+                    case "series", "tv": return "Phim bộ"
+                    case "anime": return "Anime"
+                    default: return t.capitalized
+                    }
+                }.joined(separator: " · ")
+            }()
+
+            let isAdult = (item["adult"] as? Bool) ?? (item["nsfw"] as? Bool) ?? (item["isNSFW"] as? Bool) ?? false
+            let isEnabled = (item["enabled"] as? Bool) ?? true
+
+            let lowerURL = resolvedURL.lowercased()
+            let kind: UpstreamKind = lowerURL.contains("manifest.json") ? .stremioAddon : ((lowerURL.hasSuffix(".zip") || lowerURL.hasSuffix(".js")) ? .vbookJS : .rest)
+            var cfg: [String: JSONValue] = [
+                "url": .string(resolvedURL),
+                "baseURL": .string(resolvedURL),
+                "sourceURL": .string(resolvedURL),
+                "defaultKind": .string("cinema")
+            ]
+            if lowerURL.hasSuffix(".zip") {
+                cfg["pluginZipURL"] = .string(resolvedURL)
+            } else if lowerURL.hasSuffix(".js") {
+                cfg["nuvioScript"] = .bool(true)
+                cfg["scriptURL"] = .string(resolvedURL)
+            }
+
+            upstreams.append(
+                UpstreamDescriptor(
+                    id: "nuvio-\(sid)",
+                    kind: kind,
+                    config: .object(cfg),
+                    name: sname,
+                    category: isAdult ? "18+ (NSFW)" : catLabel,
+                    isNSFW: isAdult,
+                    enabled: isEnabled
+                )
+            )
+        }
+
+        guard !upstreams.isEmpty else { return nil }
+        let slug = String(StableHash.sha256Hex(of: manifestURL?.absoluteString ?? repoName).prefix(10))
+        return SourceManifest(
+            id: SourceID(rawValue: "nuvio.\(slug)"),
+            name: repoName.isEmpty ? "Nuvio Plugins" : repoName,
+            version: repoVersion,
+            updateURL: manifestURL,
+            passwordProtected: false,
+            design: SourceDesignTheme(
+                eyebrow: "NUVIO PLUGIN REPO",
+                tagline: "\(upstreams.count) plugin nguồn phim",
+                iconSymbol: "puzzlepiece.extension.fill",
+                accentHex: "#6366F1",
+                fontStyle: "modernSans",
+                cardStyle: "glass",
+                defaultLayout: "auto"
+            ),
+            upstreams: upstreams,
+            mirrors: [],
+            home: nil,
+            catalog: []
+        )
+    }
+}
+
 

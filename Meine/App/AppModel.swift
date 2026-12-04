@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import MediaPlayer
 import Observation
@@ -143,6 +144,33 @@ final class AppModel {
     var activeAIProviderID: String?
     var activeTTSProviderID: String?
     var includeSecretsInBackup = false
+
+    @ObservationIgnored private var isRestoringPersistence = false
+    var showNSFWContent: Bool = false {
+        didSet {
+            guard !isRestoringPersistence, oldValue != showNSFWContent else { return }
+            invalidateAllCatalogViewsForNSFWChange()
+            persistSoon()
+        }
+    }
+    var customMergeGroups: [CustomSourceMergeGroup] = []
+    var activeMergeGroupID: String? = nil
+    var torrServerConfig = TorrServerConfig() {
+        didSet {
+            guard !isRestoringPersistence, oldValue != torrServerConfig else { return }
+            persistSoon()
+        }
+    }
+    var favoriteLiveChannelIDs: Set<String> = []
+    var offlineTTSVoiceID: String = ""
+
+    func saveTorrServerPassword(_ password: String) {
+        TorrServerEngine.savePassword(password)
+    }
+
+    func loadTorrServerPassword() -> String {
+        TorrServerEngine.loadSavedPassword() ?? ""
+    }
 
     // Isolated per-source workspace vs user-opted Merged Hub with fixed templates
     static let activeHomeSourceDefaultsKey = "meine.activeHomeSourceID"
@@ -1298,7 +1326,8 @@ final class AppModel {
                 lastCloudHydrationAt[sourceKey] = Date()
                 prefetchLeadingCovers(for: cleanManifest)
                 let seededItems = cleanManifest.catalog
-                let hasMore = UpstreamRunner.supportsBrowseTabs(for: cleanManifest)
+                let includeNSFW = effectiveShowNSFW(for: manifestID)
+                let hasMore = UpstreamRunner.supportsBrowseTabs(for: cleanManifest, includeNSFW: includeNSFW)
                 Task(priority: .utility) {
                     let works = CatalogWorkGrouper.group(items: seededItems, sourceID: manifestID)
                     await BrowsePageCache.shared.set(
@@ -1373,7 +1402,8 @@ final class AppModel {
                 }
             }
 
-            let outcome = await UpstreamRunner.hydrateWithDiagnostics(current) { [weak self] partial in
+            let includeNSFW = self.effectiveShowNSFW(for: sourceID)
+            let outcome = await UpstreamRunner.hydrateWithDiagnostics(current, includeNSFW: includeNSFW) { [weak self] partial in
                 guard let strongSelf = self else { return }
                 await MainActor.run {
                     guard !Task.isCancelled,
@@ -1406,7 +1436,7 @@ final class AppModel {
                 self.persistSoon()
                 self.prefetchLeadingCovers(for: updated)
                 let seededItems = updated.catalog
-                let hasMore = UpstreamRunner.supportsBrowseTabs(for: updated)
+                let hasMore = UpstreamRunner.supportsBrowseTabs(for: updated, includeNSFW: includeNSFW)
                 Task(priority: .utility) {
                     let works = CatalogWorkGrouper.group(items: seededItems, sourceID: sourceID)
                     await BrowsePageCache.shared.set(
@@ -1797,18 +1827,59 @@ final class AppModel {
         let suggestedName = trimmedCustom.isEmpty ? (rawBaseName.isEmpty ? "Thư mục ZIP" : rawBaseName) : trimmedCustom
 
         Task {
-            activeBackgroundStatus = "Đang giải nén \(suggestedName)…"
+            activeBackgroundStatus = "Đang nạp \(suggestedName)…"
             defer { activeBackgroundStatus = nil }
 
             enum ZIPImportOutcome: Sendable {
-                case success(destURL: URL, relativeSubpath: String, report: LocalFolderScanner.FolderScanReport, extraction: ZIPExtractionResult)
+                case success(destURL: URL, relativeSubpath: String?, externalBookmark: Data, report: LocalFolderScanner.FolderScanReport?, lazyManifest: SourceManifest?, extraction: ZIPExtractionResult?)
                 case failure(String)
             }
 
             let outcome: ZIPImportOutcome = await Task.detached(priority: .userInitiated) {
                 let accessed = zipURL.startAccessingSecurityScopedResource()
+                defer { if accessed { zipURL.stopAccessingSecurityScopedResource() } }
+
+                let fileSize = (try? zipURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+                if fileSize > LazyZIPArchiveEngine.thresholdBytes {
+                    do {
+                        if deleteSourceZIPAfterExtract,
+                           let allocated = LocalFolderManager.allocateUniqueSourceFolder(suggestedName: suggestedName) {
+                            let destZIP = allocated.url.appendingPathComponent(zipURL.lastPathComponent)
+                            try? FileManager.default.removeItem(at: destZIP)
+                            try FileManager.default.moveItem(at: zipURL, to: destZIP)
+                            let stableID = SourceID(rawValue: "local.lazyzip.\(StableHash.sha256Hex(of: allocated.relativeSubpath.lowercased()).prefix(12))")
+                            let manifest = try LazyZIPArchiveEngine.mountSource(
+                                at: destZIP,
+                                customSourceID: stableID,
+                                displayName: trimmedCustom.isEmpty ? suggestedName : trimmedCustom
+                            )
+                            guard !manifest.catalog.isEmpty else {
+                                try? FileManager.default.removeItem(at: allocated.url)
+                                return .failure("Kho ZIP lớn không chứa phim, nhạc, truyện hoặc sách hỗ trợ.")
+                            }
+                            return .success(destURL: destZIP, relativeSubpath: allocated.relativeSubpath, externalBookmark: Data(), report: nil, lazyManifest: manifest, extraction: nil)
+                        } else {
+                            let extBookmark = (try? zipURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+                                ?? (try? zipURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+                                ?? Data()
+                            if !extBookmark.isEmpty {
+                                LazyZIPArchiveEngine.registerExternalBookmark(extBookmark, forArchivePath: zipURL.path)
+                            }
+                            let manifest = try LazyZIPArchiveEngine.mountSource(
+                                at: zipURL,
+                                displayName: trimmedCustom.isEmpty ? suggestedName : trimmedCustom
+                            )
+                            guard !manifest.catalog.isEmpty else {
+                                return .failure("Kho ZIP lớn không chứa phim, nhạc, truyện hoặc sách hỗ trợ.")
+                            }
+                            return .success(destURL: zipURL, relativeSubpath: nil, externalBookmark: extBookmark, report: nil, lazyManifest: manifest, extraction: nil)
+                        }
+                    } catch {
+                        return .failure("Lỗi đọc mục lục ZIP lớn: \(error.localizedDescription)")
+                    }
+                }
+
                 defer {
-                    if accessed { zipURL.stopAccessingSecurityScopedResource() }
                     if deleteSourceZIPAfterExtract {
                         try? FileManager.default.removeItem(at: zipURL)
                     }
@@ -1832,7 +1903,7 @@ final class AppModel {
                         try? FileManager.default.removeItem(at: allocated.url)
                         return .failure("Tệp ZIP đã giải nén (\(result.extractedFileCount) tệp) nhưng không chứa phim, nhạc, truyện hoặc sách hỗ trợ.")
                     }
-                    return .success(destURL: allocated.url, relativeSubpath: allocated.relativeSubpath, report: report, extraction: result)
+                    return .success(destURL: allocated.url, relativeSubpath: allocated.relativeSubpath, externalBookmark: Data(), report: report, lazyManifest: nil, extraction: result)
                 } catch {
                     try? FileManager.default.removeItem(at: allocated.url)
                     return .failure(error.localizedDescription)
@@ -1843,14 +1914,23 @@ final class AppModel {
             case .failure(let message):
                 showError(message)
                 completion?(false, message)
-            case .success(_, let relativeSubpath, let report, let extraction):
-                var manifest = report.manifest
-                if !trimmedCustom.isEmpty {
-                    manifest.name = trimmedCustom
-                } else if let unwrapped = extraction.unwrappedRootFolder, !unwrapped.isEmpty {
-                    manifest.name = unwrapped
+            case .success(_, let relativeSubpath, let externalBookmark, let report, let lazyManifest, let extraction):
+                var manifest: SourceManifest
+                if let lm = lazyManifest {
+                    manifest = lm
+                } else if let rep = report {
+                    manifest = rep.manifest
+                    if !trimmedCustom.isEmpty {
+                        manifest.name = trimmedCustom
+                    } else if let unwrapped = extraction?.unwrappedRootFolder, !unwrapped.isEmpty {
+                        manifest.name = unwrapped
+                    } else {
+                        manifest.name = suggestedName
+                    }
                 } else {
-                    manifest.name = suggestedName
+                    showError("Không tạo được danh mục nguồn ZIP.")
+                    completion?(false, "Không tạo được danh mục nguồn ZIP.")
+                    return
                 }
                 if let templateDesign {
                     manifest.design = templateDesign
@@ -1863,20 +1943,24 @@ final class AppModel {
                 let record = LocalFolderBookmark(
                     id: UUID().uuidString,
                     name: manifest.name,
-                    bookmarkData: Data(),
+                    bookmarkData: externalBookmark,
                     addedAt: Date(),
                     filterKindRaw: filterKind?.rawValue,
                     sourceIDRaw: manifest.id.rawValue,
                     relativeDocumentsSubpath: relativeSubpath
                 )
                 localBookmarks.removeAll {
-                    $0.sourceIDRaw == manifest.id.rawValue || $0.relativeDocumentsSubpath == relativeSubpath
+                    $0.sourceIDRaw == manifest.id.rawValue || (relativeSubpath != nil && $0.relativeDocumentsSubpath == relativeSubpath)
                 }
                 localBookmarks.append(record)
                 bookmarksDirty = true
 
                 importManifest(manifest)
-                showHUD("Đã nhập \(manifest.catalog.count) mục từ ZIP \(manifest.name)")
+                if lazyManifest != nil {
+                    showHUD("Đã gắn nhanh \(manifest.catalog.count) mục từ ZIP lớn (0s giải nén)")
+                } else {
+                    showHUD("Đã nhập \(manifest.catalog.count) mục từ ZIP \(manifest.name)")
+                }
                 completion?(true, nil)
             }
         }
@@ -1911,6 +1995,10 @@ final class AppModel {
             if stale {
                 fresh = (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
                     ?? (try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+            }
+            let activeBM = fresh ?? bookmark.bookmarkData
+            if !activeBM.isEmpty && url.pathExtension.lowercased() == "zip" {
+                LazyZIPArchiveEngine.registerExternalBookmark(activeBM, forArchivePath: url.path)
             }
             return (url, accessed, report, fresh)
         }.value
@@ -2331,6 +2419,10 @@ final class AppModel {
                                 fresh = (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
                                     ?? (try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
                             }
+                            let activeBM = fresh ?? bookmark.bookmarkData
+                            if !activeBM.isEmpty && url.pathExtension.lowercased() == "zip" {
+                                LazyZIPArchiveEngine.registerExternalBookmark(activeBM, forArchivePath: url.path)
+                            }
                             return BookmarkScanOutcome(bookmark: bookmark, url: url, accessed: accessed, report: report, freshBookmark: fresh)
                         }
                     }
@@ -2506,6 +2598,185 @@ final class AppModel {
         showHUD("Đã xoá bộ nhớ đệm của nguồn")
     }
 
+    // MARK: - v5.7 Multi-Upstream Controls, NSFW Toggle & Custom Selective Merging
+
+    func effectiveShowNSFW(for sourceID: SourceID) -> Bool {
+        if let explicit = sourceRuntimeByID[sourceID.rawValue]?.showNSFWOverride {
+            return explicit
+        }
+        return showNSFWContent
+    }
+
+    func setSourceShowNSFW(_ sourceID: SourceID, show: Bool) {
+        var rec = runtimeRecord(for: sourceID)
+        rec.showNSFWOverride = show
+        sourceRuntimeByID[sourceID.rawValue] = rec
+        browseStates.removeValue(forKey: sourceID.rawValue)
+        invalidateSourceCaches(for: sourceID)
+        persistSoon()
+        Task {
+            await BrowsePageCache.shared.clear(sourceID: sourceID.rawValue)
+            await SourceGenreCache.shared.clear(sourceID: sourceID.rawValue)
+            _ = await updateSource(sourceID, showFeedback: false)
+        }
+    }
+
+    func toggleUpstreamEnabled(sourceID: SourceID, upstreamID: String, enabled: Bool) {
+        guard let sIdx = sources.firstIndex(where: { $0.id == sourceID }),
+              let uIdx = sources[sIdx].upstreams.firstIndex(where: { $0.id == upstreamID }) else { return }
+        sources[sIdx].upstreams[uIdx].enabled = enabled
+        if !enabled {
+            let prefix = "\(upstreamID)-"
+            sources[sIdx].catalog.removeAll { $0.id.hasPrefix(prefix) }
+        }
+        browseStates.removeValue(forKey: sourceID.rawValue)
+        invalidateSourceCaches(for: sourceID)
+        persistSoon()
+        Task {
+            await BrowsePageCache.shared.clear(sourceID: sourceID.rawValue)
+            _ = await updateSource(sourceID, showFeedback: false)
+        }
+    }
+
+    func updateUpstreamURL(sourceID: SourceID, upstreamID: String, newURL: String) {
+        guard let sIdx = sources.firstIndex(where: { $0.id == sourceID }),
+              let uIdx = sources[sIdx].upstreams.firstIndex(where: { $0.id == upstreamID }) else { return }
+        let updatedUp = sources[sIdx].upstreams[uIdx].replacingPrimaryURL(newURL)
+        sources[sIdx].upstreams[uIdx] = updatedUp
+        browseStates.removeValue(forKey: sourceID.rawValue)
+        invalidateSourceCaches(for: sourceID)
+        persistSoon()
+        showHUD("Đã đổi link cho \(updatedUp.displayTitle)")
+        Task {
+            await BrowsePageCache.shared.clear(sourceID: sourceID.rawValue)
+            _ = await updateSource(sourceID, showFeedback: true)
+        }
+    }
+
+    func removeUpstream(sourceID: SourceID, upstreamID: String) {
+        guard let sIdx = sources.firstIndex(where: { $0.id == sourceID }),
+              let uIdx = sources[sIdx].upstreams.firstIndex(where: { $0.id == upstreamID }) else { return }
+        let removedTitle = sources[sIdx].upstreams[uIdx].displayTitle
+        sources[sIdx].upstreams.remove(at: uIdx)
+        let prefix = "\(upstreamID)-"
+        sources[sIdx].catalog.removeAll { $0.id.hasPrefix(prefix) }
+        browseStates.removeValue(forKey: sourceID.rawValue)
+        invalidateSourceCaches(for: sourceID)
+        persistSoon()
+        showHUD("Đã xoá \(removedTitle) khỏi nguồn")
+    }
+
+    private func invalidateAllCatalogViewsForNSFWChange() {
+        for src in sources {
+            if sourceRuntimeByID[src.id.rawValue]?.showNSFWOverride == nil && src.hasNSFWUpstreams {
+                browseStates.removeValue(forKey: src.id.rawValue)
+                invalidateSourceCaches(for: src.id, markDirty: false)
+            }
+        }
+        genresCache.removeAll(keepingCapacity: true)
+    }
+
+    // Selective Merge & Custom Merge Groups
+    func activateMergeGroup(_ group: CustomSourceMergeGroup) {
+        activeMergeGroupID = group.id
+        mergedSourceIDs = Set(group.sourceIDs)
+        isMergedHome = true
+        persistSoon()
+        showHUD("Đã bật nhóm gộp \(group.name)")
+    }
+
+    func saveCustomMergeGroup(name: String, sourceIDs: Set<String>, editingID: String? = nil) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !sourceIDs.isEmpty else { return }
+        let orderedIDs = visibleSources.map(\.id.rawValue).filter { sourceIDs.contains($0) }
+        let finalIDs = orderedIDs.isEmpty ? Array(sourceIDs) : orderedIDs
+        if let editingID, let idx = customMergeGroups.firstIndex(where: { $0.id == editingID }) {
+            customMergeGroups[idx].name = clean
+            customMergeGroups[idx].sourceIDs = finalIDs
+            activeMergeGroupID = editingID
+        } else {
+            let group = CustomSourceMergeGroup(name: clean, sourceIDs: finalIDs)
+            customMergeGroups.append(group)
+            activeMergeGroupID = group.id
+        }
+        mergedSourceIDs = Set(finalIDs)
+        isMergedHome = true
+        persistSoon()
+        showHUD("Đã lưu nhóm gộp \"\(clean)\"")
+    }
+
+    func deleteCustomMergeGroup(id: String) {
+        customMergeGroups.removeAll { $0.id == id }
+        if activeMergeGroupID == id {
+            activeMergeGroupID = nil
+        }
+        persistSoon()
+    }
+
+    func selectAllMergedSources() {
+        activeMergeGroupID = nil
+        mergedSourceIDs = Set(visibleSources.map { $0.id.rawValue })
+        persistSoon()
+    }
+
+    func clearMergedSources() {
+        activeMergeGroupID = nil
+        mergedSourceIDs = []
+        persistSoon()
+    }
+
+    // Live TV Hub Helpers
+    static func isLiveTVItem(_ item: CatalogItem) -> Bool {
+        guard item.kind == .cinema || (item.kind == .music && item.tags.contains("IPTV")) else { return false }
+        let badgeUpper = item.badge?.uppercased() ?? ""
+        if badgeUpper == "LIVE" { return true }
+        if item.symbol == "tv.fill" { return true }
+        if item.tags.contains("IPTV") && badgeUpper != "VOD" && badgeUpper != "SERIES" {
+            return true
+        }
+        return false
+    }
+
+    var allLiveTVChannels: [(source: SourceManifest, item: CatalogItem)] {
+        var out: [(source: SourceManifest, item: CatalogItem)] = []
+        for src in visibleSources {
+            for item in src.catalog where Self.isLiveTVItem(item) {
+                out.append((source: src, item: item))
+            }
+        }
+        return out
+    }
+
+    func isFavoriteLiveChannel(_ itemID: String) -> Bool {
+        favoriteLiveChannelIDs.contains(itemID)
+    }
+
+    func toggleFavoriteLiveChannel(_ itemID: String) {
+        if favoriteLiveChannelIDs.contains(itemID) {
+            favoriteLiveChannelIDs.remove(itemID)
+        } else {
+            favoriteLiveChannelIDs.insert(itemID)
+        }
+        persistSoon()
+    }
+
+    // Offline iOS System Voices (ordered with Vietnamese & enhanced/premium voices first)
+    static func availableOfflineVoices(preferredLanguagePrefix: String = "vi") -> [AVSpeechSynthesisVoice] {
+        let all = AVSpeechSynthesisVoice.speechVoices()
+        return all.sorted { lhs, rhs in
+            let lPref = lhs.language.lowercased().hasPrefix(preferredLanguagePrefix)
+            let rPref = rhs.language.lowercased().hasPrefix(preferredLanguagePrefix)
+            if lPref != rPref { return lPref }
+            if lhs.quality.rawValue != rhs.quality.rawValue {
+                return lhs.quality.rawValue > rhs.quality.rawValue
+            }
+            if lhs.language != rhs.language {
+                return lhs.language < rhs.language
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
     /// Updates a single source cleanly (ETag manifest check + Stremio/repo refresh + clean upstream replacement + local rescan)
     /// and updates its per-source health record without touching unrelated sources.
     @discardableResult
@@ -2552,13 +2823,14 @@ final class AppModel {
             }
         }
 
-        // 3) Rehydrate all dynamic upstreams cleanly (with replacement by upstreamID prefix!)
+        // 3) Rehydrate all dynamic upstreams cleanly honoring per-source / global NSFW preference
         var anyUpstreamError: String? = nil
         if !current.upstreams.isEmpty {
             let snapshot = current
+            let includeNSFW = effectiveShowNSFW(for: sourceID)
             let res = await Task.detached(priority: .userInitiated) { () -> (SourceManifest, String?) in
                 CloudHTTPAuthRegistry.shared.registerFromManifest(snapshot)
-                let outcome = await UpstreamRunner.hydrateWithDiagnostics(snapshot)
+                let outcome = await UpstreamRunner.hydrateWithDiagnostics(snapshot, includeNSFW: includeNSFW)
                 return (outcome.manifest, outcome.errorMessage)
             }.value
             if let idx = sources.firstIndex(where: { $0.id == sourceID }) {
@@ -3177,16 +3449,18 @@ final class AppModel {
         guard !trimmed.isEmpty else { return [] }
         let candidates: [SourceManifest]
         if let sourceID, let src = source(byID: sourceID) {
-            candidates = UpstreamRunner.supportsBrowseTabs(for: src) ? [src] : []
+            candidates = UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: effectiveShowNSFW(for: src.id)) ? [src] : []
         } else {
-            candidates = visibleSources.filter { UpstreamRunner.supportsBrowseTabs(for: $0) }
+            candidates = visibleSources.filter { UpstreamRunner.supportsBrowseTabs(for: $0, includeNSFW: effectiveShowNSFW(for: $0.id)) }
         }
         guard !candidates.isEmpty else { return [] }
 
+        let nsfwByID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, effectiveShowNSFW(for: $0.id)) })
         let fetched: [(SourceID, [CatalogItem])] = await withTaskGroup(of: (SourceID, [CatalogItem]).self) { group in
             for src in candidates.prefix(5) {
+                let incNSFW = nsfwByID[src.id] ?? showNSFWContent
                 group.addTask {
-                    let page = await UpstreamRunner.browseByGenre(source: src, genreName: trimmed, page: 1)
+                    let page = await UpstreamRunner.browseByGenre(source: src, genreName: trimmed, page: 1, includeNSFW: incNSFW)
                     return (src.id, page.items)
                 }
             }
@@ -3217,14 +3491,15 @@ final class AppModel {
 
     func loadGenresIfNeeded(sourceID: SourceID) {
         let key = sourceID.rawValue
+        let incNSFW = effectiveShowNSFW(for: sourceID)
         guard let src = source(byID: sourceID),
-              UpstreamRunner.supportsBrowseTabs(for: src) else { return }
+              UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW) else { return }
         var state = browseStates[key] ?? SourceBrowseState()
         guard state.genres.isEmpty && !state.isLoadingGenres else { return }
         state.isLoadingGenres = true
         browseStates[key] = state
         Task { [weak self] in
-            let fetched = await UpstreamRunner.fetchGenres(for: src)
+            let fetched = await UpstreamRunner.fetchGenres(for: src, includeNSFW: incNSFW)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 var st = self.browseStates[key] ?? SourceBrowseState()
@@ -3249,8 +3524,9 @@ final class AppModel {
         reset: Bool = true
     ) {
         let key = sourceID.rawValue
+        let incNSFW = effectiveShowNSFW(for: sourceID)
         guard let src = source(byID: sourceID),
-              UpstreamRunner.supportsBrowseTabs(for: src) else { return }
+              UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW) else { return }
         activeBrowseTasks[key]?.cancel()
 
         var state = browseStates[key] ?? SourceBrowseState()
@@ -3375,6 +3651,7 @@ final class AppModel {
             sort: chosenSort,
             page: targetPage,
             genre: chosenGenre,
+            includeNSFW: effectiveShowNSFW(for: sourceID),
             onPartialBatch: partialCallback
         )
         guard !Task.isCancelled else { return }
@@ -3510,7 +3787,7 @@ final class AppModel {
         } else {
             pool = visibleSources
         }
-        return pool.filter(\.hasLiveAPISearch)
+        return pool.filter { $0.hasLiveAPISearch(includeNSFW: effectiveShowNSFW(for: $0.id)) }
     }
 
     func liveSearchAPI(
@@ -3523,12 +3800,14 @@ final class AppModel {
         let targets = liveSearchableSources(scopeSourceIDs: scopeSourceIDs)
         guard !targets.isEmpty else { return ([], []) }
 
+        let nsfwByID = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, effectiveShowNSFW(for: $0.id)) })
         var allHits: [(SourceID, CatalogItem)] = []
         var errors: [String] = []
         await withTaskGroup(of: (SourceID, [CatalogItem], String?).self) { group in
             for source in targets {
+                let incNSFW = nsfwByID[source.id] ?? showNSFWContent
                 group.addTask {
-                    let res = await UpstreamRunner.search(source: source, query: trimmed, page: 1)
+                    let res = await UpstreamRunner.search(source: source, query: trimmed, page: 1, includeNSFW: incNSFW)
                     return (source.id, res.items, res.error)
                 }
             }
@@ -3881,11 +4160,22 @@ final class AppModel {
             activeLinkedStorageID = blob.activeLinkedStorageID
             if let dismissed = blob.dismissedDocumentsSubpaths { dismissedDocumentsSubpaths = Set(dismissed) }
             if let mt = blob.mangaTranslationSettings { mangaTranslationSettings = mt }
+            isRestoringPersistence = true
+            defer { isRestoringPersistence = false }
             if let sr = blob.sourceRuntimeByID { sourceRuntimeByID = sr }
             if let cd = blob.cinemaDefaults { cinemaDefaults = cd }
             if let md = blob.mangaReaderDefaults { mangaReaderDefaults = md }
             if let nd = blob.novelReaderDefaults { novelReaderDefaults = nd }
             if let sd = blob.shortsDefaults { shortsDefaults = sd }
+            if let nsfw = blob.showNSFWContent { showNSFWContent = nsfw }
+            if let groups = blob.customMergeGroups { customMergeGroups = groups }
+            activeMergeGroupID = blob.activeMergeGroupID
+            if let ts = blob.torrServerConfig { torrServerConfig = ts }
+            if let favs = blob.favoriteLiveChannelIDs { favoriteLiveChannelIDs = Set(favs) }
+            if let voice = blob.offlineTTSVoiceID { offlineTTSVoiceID = voice }
+            if offlineTTSVoiceID.isEmpty, !novelSystemVoiceID.isEmpty {
+                offlineTTSVoiceID = novelSystemVoiceID
+            }
             audioEngine.apply(bands: audioBands, bass: audioBassBoost)
             audioEngine.applyAudioMode(
                 spatial: audioSpatialMode,
@@ -4228,7 +4518,13 @@ final class AppModel {
             audioReplayGainEnabled: audioReplayGainEnabled,
             audioGaplessEnabled: audioGaplessEnabled,
             audioAmbientLayer: audioAmbientLayer,
-            audioAmbientLevel: audioAmbientLevel
+            audioAmbientLevel: audioAmbientLevel,
+            showNSFWContent: showNSFWContent,
+            customMergeGroups: customMergeGroups,
+            activeMergeGroupID: activeMergeGroupID,
+            torrServerConfig: torrServerConfig,
+            favoriteLiveChannelIDs: Array(favoriteLiveChannelIDs),
+            offlineTTSVoiceID: offlineTTSVoiceID
         )
 
         let dir = supportDir()
@@ -4582,6 +4878,12 @@ struct LibraryBlob: Codable, Sendable {
     var audioGaplessEnabled: Bool?
     var audioAmbientLayer: AmbientBeatLayer?
     var audioAmbientLevel: Float?
+    var showNSFWContent: Bool?
+    var customMergeGroups: [CustomSourceMergeGroup]?
+    var activeMergeGroupID: String?
+    var torrServerConfig: TorrServerConfig?
+    var favoriteLiveChannelIDs: [String]?
+    var offlineTTSVoiceID: String?
 }
 
 @MainActor

@@ -4,6 +4,41 @@ import Foundation
 import SwiftUI
 import UIKit
 
+enum FontStrokeStyle: String, Codable, Hashable, Sendable {
+    case sans
+    case handwritten
+    case brush
+    case serif
+    case pixel
+    case horror
+}
+
+enum FontWeightClass: String, Codable, Hashable, Sendable {
+    case light
+    case regular
+    case bold
+    case heavy
+
+    var rank: Int {
+        switch self {
+        case .light: return 0
+        case .regular: return 1
+        case .bold: return 2
+        case .heavy: return 3
+        }
+    }
+}
+
+struct FontVisualProfile: Codable, Equatable, Hashable, Sendable {
+    var strokeStyle: FontStrokeStyle
+    var weight: FontWeightClass
+    var isItalic: Bool = false
+    var isCondensed: Bool = false
+    var isAllCaps: Bool = false
+    var inkColorHex: String? = nil
+    var hasOutline: Bool = false
+}
+
 /// Manages both bundled Vietnamese comic lettering fonts (`Meine/Fonts/`) and user-imported fonts
 /// (`.ttf`, `.otf`, `.ttc`, `.zip` packs) via modern `CTFontManagerRegisterFontsForURL`,
 /// measuring lowercase + uppercase Vietnamese diacritic coverage and all-caps behavior automatically.
@@ -17,34 +52,137 @@ enum CustomFontManager {
         let displayName: String
         let role: MangaFontRole
         let packTag: String
+        let visualProfile: FontVisualProfile
     }
 
     static let bundledComicSpecs: [BundledComicFontSpec] = [
         // Dialogue (Thoại thường)
-        BundledComicFontSpec(fileName: "ComicDialogue_PulpFiction.ttf", displayName: "Pulp Fiction Comic", role: .dialogue, packTag: "UEE"),
-        BundledComicFontSpec(fileName: "ComicDialogue_MikeKunkel.ttf", displayName: "Mike Kunkel Comic", role: .dialogue, packTag: "UEE"),
-        BundledComicFontSpec(fileName: "ComicDialogue_ArtistsAlley.ttf", displayName: "Artists Alley Comic", role: .dialogue, packTag: "UEE"),
+        BundledComicFontSpec(
+            fileName: "ComicDialogue_PulpFiction.ttf",
+            displayName: "Pulp Fiction Comic",
+            role: .dialogue,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicDialogue_MikeKunkel.ttf",
+            displayName: "Mike Kunkel Comic",
+            role: .dialogue,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicDialogue_ArtistsAlley.ttf",
+            displayName: "Artists Alley Comic",
+            role: .dialogue,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .regular)
+        ),
         // Shout (Hét · Hành động)
-        BundledComicFontSpec(fileName: "ComicShout_CartoonShout.ttf", displayName: "Cartoon Shout", role: .shout, packTag: "UEE"),
-        BundledComicFontSpec(fileName: "ComicShout_Bangers.ttf", displayName: "Bangers Action", role: .shout, packTag: "UEE"),
+        BundledComicFontSpec(
+            fileName: "ComicShout_CartoonShout.ttf",
+            displayName: "Cartoon Shout",
+            role: .shout,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isAllCaps: true)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicShout_Bangers.ttf",
+            displayName: "Bangers Action",
+            role: .shout,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isCondensed: true, isAllCaps: true)
+        ),
         // Thought / Whisper (Suy nghĩ · Thì thầm)
-        BundledComicFontSpec(fileName: "ComicThought_NeetsHand.ttf", displayName: "Neets Hand", role: .thought, packTag: "SJ"),
-        BundledComicFontSpec(fileName: "ComicThought_CasinoHand.ttf", displayName: "Casino Hand", role: .thought, packTag: "SJ"),
+        BundledComicFontSpec(
+            fileName: "ComicThought_NeetsHand.ttf",
+            displayName: "Neets Hand",
+            role: .thought,
+            packTag: "SJ",
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light, isItalic: true)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicThought_CasinoHand.ttf",
+            displayName: "Casino Hand",
+            role: .thought,
+            packTag: "SJ",
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light)
+        ),
         // Narration (Dẫn chuyện · Khung vuông)
-        BundledComicFontSpec(fileName: "ComicNarration_Amsterdam.ttf", displayName: "Amsterdam Editorial", role: .narration, packTag: "UEE"),
-        BundledComicFontSpec(fileName: "ComicNarration_Fleche.ttf", displayName: "Fleche Narrative", role: .narration, packTag: "UEE"),
+        BundledComicFontSpec(
+            fileName: "ComicNarration_Amsterdam.ttf",
+            displayName: "Amsterdam Editorial",
+            role: .narration,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicNarration_Fleche.ttf",
+            displayName: "Fleche Narrative",
+            role: .narration,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular)
+        ),
         // Horror (Kinh dị · Đe doạ)
-        BundledComicFontSpec(fileName: "ComicHorror_EvilDoings.ttf", displayName: "Evil Doings Italic", role: .horror, packTag: "UEE"),
-        BundledComicFontSpec(fileName: "ComicHorror_TwistedSystem.ttf", displayName: "Twisted System", role: .horror, packTag: "UEE"),
+        BundledComicFontSpec(
+            fileName: "ComicHorror_EvilDoings.ttf",
+            displayName: "Evil Doings Italic",
+            role: .horror,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .horror, weight: .heavy, isItalic: true)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicHorror_TwistedSystem.ttf",
+            displayName: "Twisted System",
+            role: .horror,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .horror, weight: .heavy)
+        ),
         // Cute / Chibi (Chibi · Dễ thương)
-        BundledComicFontSpec(fileName: "ComicCute_Bouncy.ttf", displayName: "SJ Bouncy", role: .cute, packTag: "SJ"),
-        BundledComicFontSpec(fileName: "ComicCute_Redpaws.ttf", displayName: "SJ Redpaws", role: .cute, packTag: "SJ"),
+        BundledComicFontSpec(
+            fileName: "ComicCute_Bouncy.ttf",
+            displayName: "SJ Bouncy",
+            role: .cute,
+            packTag: "SJ",
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicCute_Redpaws.ttf",
+            displayName: "SJ Redpaws",
+            role: .cute,
+            packTag: "SJ",
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold)
+        ),
         // System / Game (Hệ thống · Game)
-        BundledComicFontSpec(fileName: "ComicSystem_DisposableDroid.ttf", displayName: "Disposable Droid", role: .system, packTag: "UEE"),
-        BundledComicFontSpec(fileName: "ComicSystem_PressStart2P.ttf", displayName: "Press Start 2P", role: .system, packTag: "UEE"),
+        BundledComicFontSpec(
+            fileName: "ComicSystem_DisposableDroid.ttf",
+            displayName: "Disposable Droid",
+            role: .system,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .pixel, weight: .regular)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicSystem_PressStart2P.ttf",
+            displayName: "Press Start 2P",
+            role: .system,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .pixel, weight: .bold, isAllCaps: true)
+        ),
         // SFX (Hiệu ứng SFX)
-        BundledComicFontSpec(fileName: "ComicSFX_BlamBlam.ttf", displayName: "BlamBlam SFX", role: .sfx, packTag: "UEE"),
-        BundledComicFontSpec(fileName: "ComicSFX_KillCrazy.ttf", displayName: "KillCrazy SFX", role: .sfx, packTag: "UEE")
+        BundledComicFontSpec(
+            fileName: "ComicSFX_BlamBlam.ttf",
+            displayName: "BlamBlam SFX",
+            role: .sfx,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isAllCaps: true, hasOutline: true)
+        ),
+        BundledComicFontSpec(
+            fileName: "ComicSFX_KillCrazy.ttf",
+            displayName: "KillCrazy SFX",
+            role: .sfx,
+            packTag: "UEE",
+            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isAllCaps: true, hasOutline: true)
+        )
     ]
 
     private final class BundledFontCacheBox: @unchecked Sendable {
@@ -53,6 +191,7 @@ enum CustomFontManager {
         var records: [CustomFontRecord] = []
         var defaultByRole: [MangaFontRole: CustomFontRecord] = [:]
         var byPostScriptName: [String: CustomFontRecord] = [:]
+        var visualProfileByPS: [String: FontVisualProfile] = [:]
     }
 
     private static let bundledCache = BundledFontCacheBox()
@@ -80,6 +219,7 @@ enum CustomFontManager {
         var discovered: [CustomFontRecord] = []
         var roleDefaults: [MangaFontRole: CustomFontRecord] = [:]
         var byPS: [String: CustomFontRecord] = [:]
+        var profileByPS: [String: FontVisualProfile] = [:]
 
         let bundle = Bundle.main
         for spec in bundledComicSpecs {
@@ -107,6 +247,7 @@ enum CustomFontManager {
             )
             discovered.append(rec)
             byPS[rec.postScriptName] = rec
+            profileByPS[rec.postScriptName] = spec.visualProfile
             if roleDefaults[spec.role] == nil {
                 roleDefaults[spec.role] = rec
             }
@@ -117,6 +258,7 @@ enum CustomFontManager {
         bundledCache.records = discovered
         bundledCache.defaultByRole = roleDefaults
         bundledCache.byPostScriptName = byPS
+        bundledCache.visualProfileByPS = profileByPS
         bundledCache.lock.unlock()
         return discovered
     }
@@ -139,6 +281,107 @@ enum CustomFontManager {
         let hit = bundledCache.byPostScriptName[postScriptName]
         bundledCache.lock.unlock()
         return hit
+    }
+
+    static func visualProfile(for record: CustomFontRecord) -> FontVisualProfile {
+        _ = registerBundledComicFonts()
+        bundledCache.lock.lock()
+        let bundled = bundledCache.visualProfileByPS[record.postScriptName]
+        bundledCache.lock.unlock()
+        if let bundled { return bundled }
+
+        let lower = (record.fileName + " " + record.displayName).lowercased()
+        let traits = UIFont(name: record.postScriptName, size: 16)?.fontDescriptor.symbolicTraits ?? []
+        let isItalic = traits.contains(.traitItalic) || lower.contains("italic") || lower.contains("oblique")
+        let isCondensed = traits.contains(.traitCondensed) || lower.contains("condensed") || lower.contains("narrow")
+        let weight: FontWeightClass = {
+            if lower.contains("black") || lower.contains("heavy") || lower.contains("ultra") || lower.contains("shout") {
+                return .heavy
+            }
+            if traits.contains(.traitBold) || lower.contains("bold") {
+                return .bold
+            }
+            if lower.contains("light") || lower.contains("thin") || lower.contains("whisper") {
+                return .light
+            }
+            return .regular
+        }()
+        let stroke: FontStrokeStyle = {
+            if traits.contains(.traitMonoSpace) || lower.contains("pixel") || lower.contains("droid") || lower.contains("mono") {
+                return .pixel
+            }
+            if lower.contains("horror") || lower.contains("creepy") || lower.contains("evil") || lower.contains("blood") {
+                return .horror
+            }
+            if lower.contains("brush") || lower.contains("shout") || lower.contains("sfx") || lower.contains("banger") {
+                return .brush
+            }
+            if lower.contains("serif") || lower.contains("editorial") || lower.contains("times") || lower.contains("georgia") {
+                return .serif
+            }
+            if lower.contains("hand") || lower.contains("script") || lower.contains("comic") || lower.contains("bouncy") || lower.contains("alley") {
+                return .handwritten
+            }
+            return .sans
+        }()
+        return FontVisualProfile(
+            strokeStyle: stroke,
+            weight: weight,
+            isItalic: isItalic,
+            isCondensed: isCondensed,
+            isAllCaps: record.isAllCapsOnly
+        )
+    }
+
+    static func matchBestFont(
+        for originalProfile: FontVisualProfile,
+        role: MangaFontRole,
+        customFonts: [CustomFontRecord]
+    ) -> CustomFontRecord? {
+        let bundled = bundledComicFonts()
+        var pool: [CustomFontRecord] = []
+        var seen = Set<String>()
+        for r in customFonts + bundled where r.supportsVietnamese {
+            if seen.insert(r.postScriptName).inserted {
+                pool.append(r)
+            }
+        }
+        guard !pool.isEmpty else { return defaultBundledComicFont(for: role) }
+
+        var bestRecord: CustomFontRecord? = nil
+        var bestScore = Int.min
+        for rec in pool {
+            let p = visualProfile(for: rec)
+            var score = 0
+            if p.strokeStyle == originalProfile.strokeStyle {
+                score += 40
+            } else if (p.strokeStyle == .brush && originalProfile.strokeStyle == .horror)
+                        || (p.strokeStyle == .horror && originalProfile.strokeStyle == .brush)
+                        || (p.strokeStyle == .handwritten && originalProfile.strokeStyle == .sans)
+                        || (p.strokeStyle == .sans && originalProfile.strokeStyle == .handwritten) {
+                score += 12
+            }
+
+            let wDiff = abs(p.weight.rank - originalProfile.weight.rank)
+            if wDiff == 0 {
+                score += 20
+            } else if wDiff == 1 {
+                score += 10
+            }
+
+            if p.isItalic == originalProfile.isItalic { score += 15 }
+            if rec.suggestedRole == role { score += 25 }
+            if p.isAllCaps == originalProfile.isAllCaps || rec.isAllCapsOnly == originalProfile.isAllCaps {
+                score += 10
+            }
+            if !rec.isBundled { score += 4 }
+
+            if score > bestScore {
+                bestScore = score
+                bestRecord = rec
+            }
+        }
+        return bestRecord ?? defaultBundledComicFont(for: role)
     }
 
     struct InspectedFontMeta: Sendable {
@@ -429,7 +672,7 @@ enum CustomFontManager {
         emphasis: MangaTextEmphasis = .normal,
         role: MangaFontRole = .dialogue
     ) -> Font {
-        let clamped = max(7.5, min(size, 52.0))
+        let clamped = max(5.5, min(size, 52.0))
         if let ps = postScriptName, !ps.isEmpty, UIFont(name: ps, size: clamped) != nil {
             var f = Font.custom(ps, fixedSize: clamped)
             if emphasis == .italic { f = f.italic() }
@@ -456,7 +699,7 @@ enum CustomFontManager {
         emphasis: MangaTextEmphasis = .normal,
         role: MangaFontRole = .dialogue
     ) -> UIFont {
-        let clamped = max(7.5, min(size, 52.0))
+        let clamped = max(5.5, min(size, 52.0))
         if let ps = postScriptName, !ps.isEmpty, let custom = UIFont(name: ps, size: clamped) {
             if emphasis == .italic, let desc = custom.fontDescriptor.withSymbolicTraits(custom.fontDescriptor.symbolicTraits.union(.traitItalic)) {
                 return UIFont(descriptor: desc, size: clamped)

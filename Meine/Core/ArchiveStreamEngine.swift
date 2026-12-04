@@ -1259,6 +1259,21 @@ enum LocalFolderScanner {
         let accessing = folderURL.startAccessingSecurityScopedResource()
         defer { if accessing { folderURL.stopAccessingSecurityScopedResource() } }
 
+        let rootValues = try? folderURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
+        if rootValues?.isRegularFile == true, folderURL.pathExtension.lowercased() == "zip" {
+            let fSize = Int64(rootValues?.fileSize ?? 0)
+            if fSize > LazyZIPArchiveEngine.thresholdBytes,
+               let mounted = try? LazyZIPArchiveEngine.mountSource(at: folderURL, customSourceID: customSourceID),
+               !mounted.catalog.isEmpty {
+                return FolderScanReport(
+                    manifest: mounted,
+                    totalFilesSeen: mounted.catalog.count,
+                    unsupportedExtensions: [],
+                    permissionDenied: false
+                )
+            }
+        }
+
         let fm = FileManager.default
         let rootName = folderURL.lastPathComponent
         var rawFiles: [(url: URL, isEvictedICloud: Bool)] = []
@@ -1511,8 +1526,20 @@ enum LocalFolderScanner {
 
             if comicArchiveExts.contains(ext) {
                 if ext == "zip", !entry.isEvictedICloud {
+                    let fSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+                    if fSize > LazyZIPArchiveEngine.thresholdBytes,
+                       let mounted = try? LazyZIPArchiveEngine.mountSource(at: fileURL),
+                       !mounted.catalog.isEmpty {
+                        items.append(contentsOf: mounted.catalog)
+                        continue
+                    }
                     let hasImages = (try? ZIPStreamArchive.sortedImageEntries(at: fileURL).isEmpty == false) ?? true
                     if !hasImages {
+                        if let mounted = try? LazyZIPArchiveEngine.mountSource(at: fileURL),
+                           !mounted.catalog.isEmpty {
+                            items.append(contentsOf: mounted.catalog)
+                            continue
+                        }
                         unsupportedExtCounts["zip (không chứa ảnh)", default: 0] += 1
                         continue
                     }
@@ -2563,5 +2590,364 @@ private extension UInt64 {
         return overflow ? UInt64.max : prod
     }
 }
+
+/// Zero-extraction virtual mounting for giant archives (>128 MB, up to multi-GB libraries).
+/// Indexes ONLY the ZIP Central Directory in milliseconds (`meine-zip://entry?...`), then materializes individual entries on demand.
+enum LazyZIPArchiveEngine {
+    static let scheme = "meine-zip"
+    static let thresholdBytes: Int64 = 128 * 1024 * 1024
+
+    static func isLazyZIPURL(_ urlString: String?) -> Bool {
+        guard let urlString else { return false }
+        return urlString.lowercased().hasPrefix("\(scheme)://")
+    }
+
+    static func buildURL(archivePath: String, entryName: String) -> String {
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = "entry"
+        comps.queryItems = [
+            URLQueryItem(name: "archive", value: archivePath),
+            URLQueryItem(name: "entry", value: entryName)
+        ]
+        return comps.string ?? "\(scheme)://entry"
+    }
+
+    static func parseURL(_ urlString: String) -> (archiveURL: URL, entryName: String)? {
+        guard let comps = URLComponents(string: urlString),
+              comps.scheme?.lowercased() == scheme,
+              let items = comps.queryItems,
+              let archive = items.first(where: { $0.name == "archive" })?.value,
+              let entry = items.first(where: { $0.name == "entry" })?.value,
+              !archive.isEmpty,
+              !entry.isEmpty else {
+            return nil
+        }
+        let parts = entry.split(separator: "/")
+        guard !parts.contains("..") else { return nil }
+        let rawURL = URL(fileURLWithPath: archive)
+        let resolvedURL: URL = {
+            if FileManager.default.fileExists(atPath: rawURL.path) {
+                return rawURL
+            }
+            if let range = archive.range(of: "/Documents/"),
+               let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let rel = String(archive[range.upperBound...])
+                let candidate = docs.appendingPathComponent(rel)
+                if FileManager.default.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+            return rawURL
+        }()
+        return (resolvedURL, entry)
+    }
+
+    static func mountSource(
+        at zipURL: URL,
+        customSourceID: SourceID? = nil,
+        displayName: String? = nil
+    ) throws -> SourceManifest {
+        let accessed = zipURL.startAccessingSecurityScopedResource()
+        defer { if accessed { zipURL.stopAccessingSecurityScopedResource() } }
+
+        let allEntries = try ZIPStreamArchive.indexEntries(at: zipURL)
+        let valid = allEntries.filter { !$0.isDirectory && !$0.isSystemJunk && !$0.isSymlink && !$0.isEncrypted }
+
+        let archivePath = zipURL.path
+        let rootBaseName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? displayName!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : zipURL.deletingPathExtension().lastPathComponent
+
+        var items: [CatalogItem] = []
+        items.reserveCapacity(min(20_000, max(16, valid.count)))
+        var imageBuckets: [String: [ZIPEntry]] = [:]
+
+        for entry in valid {
+            let fileName = (entry.name as NSString).lastPathComponent
+            let ext = (fileName as NSString).pathExtension.lowercased()
+            let stem = (fileName as NSString).deletingPathExtension
+            let parentDir = (entry.name as NSString).deletingLastPathComponent
+            let parentName = (parentDir as NSString).lastPathComponent
+            let parsed = LocalFolderScanner.parseFilename(fileName)
+            let vURL = buildURL(archivePath: archivePath, entryName: entry.name)
+            let idHash = String(StableHash.sha256Hex(of: "\(archivePath)::\(entry.name)").prefix(12))
+
+            if LocalFolderScanner.imageExts.contains(ext) {
+                let lower = stem.lowercased()
+                if lower != "poster" && lower != "cover" && lower != "folder" && lower != "artwork" {
+                    imageBuckets[parentDir, default: []].append(entry)
+                }
+                continue
+            }
+
+            if LocalFolderScanner.videoExts.contains(ext) {
+                let series = parsed.season != nil && !parentName.isEmpty ? parentName : nil
+                let sub = parsed.year.map { "\($0) · ZIP trực tiếp" }
+                    ?? (parsed.season.map { "Mùa \($0) · Tập \(parsed.episode ?? 1)" } ?? "Video ZIP · Stream nhanh")
+                items.append(CatalogItem(
+                    id: "lazy-vid-\(idHash)",
+                    title: parsed.title,
+                    subtitle: sub,
+                    kind: .cinema,
+                    symbol: "film",
+                    streamURL: vURL,
+                    badge: ext.uppercased(),
+                    tags: ["LazyZIP"],
+                    seriesID: series,
+                    episode: parsed.episode
+                ))
+                continue
+            }
+
+            if LocalFolderScanner.audioExts.contains(ext) {
+                let split = MediaFolderGrouper.splitArtistAndTitle(parsed.title)
+                let album = parentName.isEmpty ? nil : parentName
+                items.append(CatalogItem(
+                    id: "lazy-aud-\(idHash)",
+                    title: split.title,
+                    subtitle: split.artist ?? album ?? "Nhạc ZIP",
+                    kind: .music,
+                    symbol: "music.note",
+                    streamURL: vURL,
+                    badge: ext.uppercased(),
+                    tags: [MediaKind.music.accessibilityName, "LazyZIP"],
+                    artist: split.artist,
+                    album: album,
+                    seriesID: "lazy-album-\(String(StableHash.sha256Hex(of: parentDir).prefix(10)))"
+                ))
+                continue
+            }
+
+            if LocalFolderScanner.comicArchiveExts.contains(ext) && ext != "zip" {
+                items.append(CatalogItem(
+                    id: "lazy-com-\(idHash)",
+                    title: parsed.title,
+                    subtitle: "Truyện \(ext.uppercased()) · ZIP trực tiếp",
+                    kind: .manga,
+                    symbol: "book.pages",
+                    streamURL: vURL,
+                    badge: ext.uppercased(),
+                    tags: ["LazyZIP"],
+                    seriesID: parentName.isEmpty ? nil : parentName
+                ))
+                continue
+            }
+
+            if LocalFolderScanner.novelExts.contains(ext) {
+                items.append(CatalogItem(
+                    id: "lazy-nov-\(idHash)",
+                    title: parsed.title,
+                    subtitle: "Sách \(ext.uppercased()) · ZIP trực tiếp",
+                    kind: .novel,
+                    symbol: "text.book.closed",
+                    streamURL: vURL,
+                    badge: ext.uppercased(),
+                    tags: ["LazyZIP"]
+                ))
+                continue
+            }
+        }
+
+        for (dir, entriesInDir) in imageBuckets where !entriesInDir.isEmpty {
+            let sorted = entriesInDir.sorted {
+                ($0.name as NSString).lastPathComponent.localizedStandardCompare(($1.name as NSString).lastPathComponent) == .orderedAscending
+            }
+            let folderTitle = (dir as NSString).lastPathComponent
+            let title = folderTitle.isEmpty ? rootBaseName : folderTitle
+            let dirHash = String(StableHash.sha256Hex(of: "\(archivePath)::\(dir)").prefix(12))
+            let pages = sorted.map { buildURL(archivePath: archivePath, entryName: $0.name) }
+            items.append(CatalogItem(
+                id: "lazy-img-\(dirHash)",
+                title: title,
+                subtitle: "\(sorted.count) trang · ZIP trực tiếp",
+                kind: .manga,
+                symbol: "book.pages",
+                badge: "\(sorted.count)p",
+                tags: ["LazyZIP"],
+                pageURLs: pages
+            ))
+        }
+
+        items.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        let sid = customSourceID ?? SourceID(rawValue: "local.lazyzip.\(StableHash.sha256Hex(of: zipURL.standardizedFileURL.path.lowercased()).prefix(12))")
+        return SourceManifest(
+            id: sid,
+            name: rootBaseName.isEmpty ? "Kho ZIP lớn" : rootBaseName,
+            version: "lazyzip-5.7",
+            updateURL: nil,
+            passwordProtected: false,
+            upstreams: [UpstreamDescriptor(
+                id: "lazy-zip",
+                kind: .local,
+                config: .object(["path": .string(archivePath), "lazyZIP": .bool(true)]),
+                name: rootBaseName
+            )],
+            mirrors: [],
+            home: nil,
+            catalog: items
+        )
+    }
+
+    private static let cacheDirectory: URL = {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = caches.appendingPathComponent("MeineLazyZIP", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    static func registerExternalBookmark(_ data: Data, forArchivePath path: String) {
+        LazyZIPBookmarkRegistry.shared.set(data, forPath: path)
+    }
+
+    static func resolveEntryIfNeeded(urlString: String) async throws -> URL? {
+        guard isLazyZIPURL(urlString) else { return nil }
+        guard let (archiveURL, entryName) = parseURL(urlString) else {
+            throw MeineError.invalidSource
+        }
+        let ext = (entryName as NSString).pathExtension
+        let safeExt = ext.isEmpty ? "bin" : ext.replacingOccurrences(of: #"[^A-Za-z0-9]"#, with: "", options: .regularExpression)
+        let hash = String(StableHash.sha256Hex(of: "\(archiveURL.path)::\(entryName)").prefix(24))
+        let destURL = cacheDirectory.appendingPathComponent("\(hash).\(safeExt)")
+
+        return try await LazyZIPCacheCoordinator.shared.resolve(
+            archiveURL: archiveURL,
+            entryName: entryName,
+            cacheDirectory: cacheDirectory,
+            destURL: destURL
+        )
+    }
+}
+
+private final class LazyZIPBookmarkRegistry: @unchecked Sendable {
+    static let shared = LazyZIPBookmarkRegistry()
+    private let lock = NSLock()
+    private var bookmarks: [String: Data] = [:]
+
+    func set(_ data: Data, forPath path: String) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        bookmarks[path] = data
+        bookmarks[(path as NSString).standardizingPath] = data
+        lock.unlock()
+    }
+
+    func get(forPath path: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return bookmarks[path] ?? bookmarks[(path as NSString).standardizingPath]
+    }
+}
+
+private actor LazyZIPCacheCoordinator {
+    static let shared = LazyZIPCacheCoordinator()
+
+    private var directoryCache: [String: [ZIPEntry]] = [:]
+    private var directoryOrder: [String] = []
+    private var inFlight: [String: Task<URL, Error>] = [:]
+
+    func resolve(
+        archiveURL: URL,
+        entryName: String,
+        cacheDirectory: URL,
+        destURL: URL
+    ) async throws -> URL {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destURL.path),
+           let sz = (try? destURL.resourceValues(forKeys: [.fileSizeKey]).fileSize), sz > 0 {
+            return destURL
+        }
+
+        let key = destURL.path
+        if let existing = inFlight[key] {
+            return try await existing.value
+        }
+
+        let vals = try? archiveURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let dirKey = "\(archiveURL.path)|\(vals?.fileSize ?? 0)|\(Int64(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+        let cachedEntries = directoryCache[dirKey]
+
+        let task = Task<URL, Error> {
+            let result = try await Task.detached(priority: .userInitiated) { () -> (url: URL, entries: [ZIPEntry], newDirKey: String?) in
+                var targetURL = archiveURL
+                var accessed = targetURL.startAccessingSecurityScopedResource()
+                var stale = false
+                if !accessed && !FileManager.default.isReadableFile(atPath: targetURL.path),
+                   let bm = LazyZIPBookmarkRegistry.shared.get(forPath: targetURL.path),
+                   let resolved = try? URL(resolvingBookmarkData: bm, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                    targetURL = resolved
+                    accessed = resolved.startAccessingSecurityScopedResource()
+                }
+                defer {
+                    if accessed { targetURL.stopAccessingSecurityScopedResource() }
+                }
+
+                let vals2 = try? targetURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let key2 = "\(targetURL.path)|\(vals2?.fileSize ?? 0)|\(Int64(vals2?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+                let entries: [ZIPEntry]
+                let newKey: String?
+                if let cachedEntries {
+                    entries = cachedEntries
+                    newKey = nil
+                } else {
+                    entries = try ZIPStreamArchive.indexEntries(at: targetURL)
+                    newKey = key2
+                }
+                guard let targetEntry = entries.first(where: { $0.name == entryName }) else {
+                    throw MeineError.invalidSource
+                }
+                let data = try ZIPStreamArchive.readEntry(targetEntry, from: targetURL)
+                try data.write(to: destURL, options: .atomic)
+                return (destURL, entries, newKey)
+            }.value
+
+            if let newKey = result.newDirKey {
+                self.storeDirectory(result.entries, forKey: newKey)
+            }
+            Self.trimCacheDirectory(cacheDirectory, maxBytes: 512 * 1024 * 1024)
+            return result.url
+        }
+
+        inFlight[key] = task
+        defer { inFlight.removeValue(forKey: key) }
+        return try await task.value
+    }
+
+    private func storeDirectory(_ entries: [ZIPEntry], forKey key: String) {
+        if directoryCache[key] == nil {
+            directoryOrder.append(key)
+        }
+        directoryCache[key] = entries
+        while directoryOrder.count > 8 {
+            let oldest = directoryOrder.removeFirst()
+            directoryCache.removeValue(forKey: oldest)
+        }
+    }
+
+    private static func trimCacheDirectory(_ cacheDirectory: URL, maxBytes: Int) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        var total = 0
+        var records: [(url: URL, size: Int, date: Date)] = []
+        for u in urls {
+            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let sz = v?.fileSize ?? 0
+            total += sz
+            records.append((u, sz, v?.contentModificationDate ?? .distantPast))
+        }
+        guard total > maxBytes else { return }
+        for item in records.sorted(by: { $0.date < $1.date }) {
+            guard total > maxBytes else { break }
+            try? fm.removeItem(at: item.url)
+            total -= item.size
+        }
+    }
+}
+
 
 

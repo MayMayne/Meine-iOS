@@ -36,6 +36,14 @@ enum MangaReaderBackground: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
+@Observable
+private final class MangaTurboUIState {
+    var progress: MangaTurboBatchProgress? = nil
+    var revision: Int = 0
+    var activeRunID: UUID? = nil
+}
+
 struct MangaReaderView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
@@ -111,9 +119,10 @@ struct MangaReaderView: View {
 
     // Lightweight On-Device OCR + Color-Matched Bubble Mask AI Translator (synced to app.mangaTranslationSettings)
     @State private var peekOriginal = false
-    @State private var translateRevision = 0
     @State private var translateErrorBanner: String?
     @State private var lookaheadTask: Task<Void, Never>?
+    @State private var turboUI = MangaTurboUIState()
+    @State private var turboTask: Task<Void, Never>? = nil
 
     private var bubbleTranslateEnabled: Bool {
         get { app.mangaTranslationSettings.enabled }
@@ -449,7 +458,7 @@ struct MangaReaderView: View {
                         }
                         await MangaBubbleTranslationEngine.shared.clearSeriesHistory(seriesKey: activeMangaContextKey)
                         translateErrorBanner = nil
-                        translateRevision &+= 1
+                        turboUI.revision &+= 1
                         app.showHUD("Đã lưu Bảng tên & dịch lại trang \(pageIndex + 1)")
                     }
                 }
@@ -518,6 +527,9 @@ struct MangaReaderView: View {
         .onDisappear {
             lookaheadTask?.cancel()
             lookaheadTask = nil
+            turboTask?.cancel()
+            turboTask = nil
+            turboUI.activeRunID = nil
             autoscroll = false
             fastScrollActive = false
             UIApplication.shared.isIdleTimerDisabled = false
@@ -864,7 +876,7 @@ struct MangaReaderView: View {
                     customFonts: app.customFonts,
                     isRTLPage: mode == .singleHorizontalRTL,
                     peekOriginal: peekOriginal,
-                    translateRevision: translateRevision,
+                    translateRevision: turboUI.revision,
                     storyContext: activeMangaContext,
                     aiConfig: app.aiConfig,
                     onTranslateError: { msg in
@@ -1504,6 +1516,68 @@ struct MangaReaderView: View {
             }
             .buttonStyle(.plain)
 
+            // Turbo Batch Multi-Page Translator Card (Hardware OCR Pool + Phrase Memory + 120-Bubble Waves)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "bolt.circle.fill")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dịch siêu tốc cả chương (Turbo)")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Đa luồng OCR · Bộ nhớ cụm từ · Gộp lô AI song song")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                if let p = turboUI.progress {
+                    ProgressView(value: Double(p.completedPages), total: Double(max(1, p.totalPages)))
+                        .tint(app.theme.filledAccentColor)
+                    HStack {
+                        Text("\(p.completedPages)/\(p.totalPages) trang · \(String(format: "%.2fs", p.elapsedSeconds)) · \(p.cacheHits) cache")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if !p.isDone {
+                            Button("Dừng") {
+                                HapticTap.light()
+                                turboTask?.cancel()
+                                turboTask = nil
+                                turboUI.activeRunID = nil
+                                turboUI.progress = MangaTurboBatchProgress(
+                                    completedPages: p.completedPages,
+                                    totalPages: p.totalPages,
+                                    cacheHits: p.cacheHits,
+                                    elapsedSeconds: p.elapsedSeconds,
+                                    isDone: true
+                                )
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                        }
+                    }
+                }
+
+                if turboUI.progress == nil || turboUI.progress?.isDone == true {
+                    Button {
+                        HapticTap.medium()
+                        bubbleTranslateEnabled = true
+                        startTurboChapterTranslation()
+                    } label: {
+                        Label(
+                            turboUI.progress == nil ? "Dịch siêu tốc \(pageCount) trang (Turbo)" : "Dịch lại Turbo (\(pageCount) trang)",
+                            systemImage: "bolt.fill"
+                        )
+                    }
+                    .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                    .disabled(activeChapter == nil)
+                }
+            }
+            .padding(12)
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
@@ -1534,10 +1608,29 @@ struct MangaReaderView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if translateBackend == .aiGateway && app.aiConfig.apiKey.isEmpty && !app.aiConfig.provider.isLocal {
-                    Text("Mẹo: Chưa cấu hình AI Gateway? Chọn \"Google Dịch miễn phí\" hoặc thiết lập AI trong Cài đặt › AI & Giọng nói.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if translateBackend == .aiGateway {
+                    if !app.textCapableAIProviders.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(app.textCapableAIProviders) { prov in
+                                    let on = app.activeAIProviderInstance?.id == prov.id
+                                    MeineChoiceChip(
+                                        title: prov.label,
+                                        systemImage: prov.vendor.symbol,
+                                        isSelected: on
+                                    ) {
+                                        app.selectActiveAIProvider(prov.id)
+                                        app.syncActiveAIProviderToGateway()
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    } else if app.aiConfig.apiKey.isEmpty && !app.aiConfig.provider.isLocal {
+                        Text("Mẹo: Chưa cấu hình AI Gateway? Chọn \"Google Dịch miễn phí\" hoặc thiết lập AI trong Cài đặt › AI & Giọng nói.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -1694,7 +1787,7 @@ struct MangaReaderView: View {
                             storyContext: activeMangaContext
                         )
                         translateErrorBanner = nil
-                        translateRevision &+= 1
+                        turboUI.revision &+= 1
                         app.showHUD("Đang dịch lại trang \(pageIndex + 1)…")
                     }
                 } label: {
@@ -2023,6 +2116,12 @@ struct MangaReaderView: View {
            let offlineURL = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id) {
             target.localArchivePath = offlineURL.path
         }
+        if target.localArchivePath == nil,
+           LazyZIPArchiveEngine.isLazyZIPURL(target.streamURL),
+           let rawZip = target.streamURL,
+           let extractedArchive = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: rawZip) {
+            target.localArchivePath = extractedArchive.path
+        }
         if target.pageURLs.isEmpty && target.localArchivePath == nil && target.detailURL != nil {
             let resolvedPages = await MangaChapterPageResolver.resolvePages(for: target, source: app.source(byID: sourceID))
             if !resolvedPages.isEmpty {
@@ -2093,6 +2192,118 @@ struct MangaReaderView: View {
                     aiConfig: aiCfg
                 )
             }
+        }
+    }
+
+    private func startTurboChapterTranslation() {
+        guard let chap = activeChapter else { return }
+        turboTask?.cancel()
+
+        let totalCount = chap.pageCount
+        guard totalCount > 0 else { return }
+
+        let cache = chap.cache
+        let title = chap.item.seriesTitle ?? chap.item.title
+        let lang = resolvedTargetLanguage
+        let backend = translateBackend
+        let speed = ocrSpeed
+        let srcLang = app.mangaTranslationSettings.sourceLanguage
+        let isRTL = mode == .singleHorizontalRTL
+        let aiCfg = app.aiConfig
+        let crop = autoCrop
+        let ctx = activeMangaContext
+        let startIdx = pageIndex
+        let fontHints: [(id: String, role: String, name: String)] = app.customFonts
+            .filter { $0.supportsVietnamese }
+            .prefix(12)
+            .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
+
+        let runID = UUID()
+        let uiState = turboUI
+        uiState.activeRunID = runID
+        uiState.progress = MangaTurboBatchProgress(
+            completedPages: 0,
+            totalPages: totalCount,
+            cacheHits: 0,
+            elapsedSeconds: 0,
+            isDone: false
+        )
+
+        let startedAt = Date()
+        let orderedIndices = Array(0..<totalCount).sorted { abs($0 - startIdx) < abs($1 - startIdx) }
+
+        turboTask = Task {
+            var completedSoFar = 0
+            var cacheHitsSoFar = 0
+            let waveSize = 48
+
+            for waveStart in stride(from: 0, to: orderedIndices.count, by: waveSize) {
+                if Task.isCancelled { break }
+                let waveIndices = Array(orderedIndices[waveStart..<min(orderedIndices.count, waveStart + waveSize)])
+
+                // Load wave page bitmaps concurrently without exhausting jetsam on huge 1000-page omnibuses
+                var wavePages: [(index: Int, pageKey: String, image: UIImage)] = []
+                wavePages.reserveCapacity(waveIndices.count)
+                for idx in waveIndices {
+                    if Task.isCancelled { break }
+                    if let img = await cache.image(at: idx, autoCrop: crop) {
+                        let pKey = await cache.pageCacheKey(at: idx)
+                        wavePages.append((index: idx, pageKey: pKey, image: img))
+                    } else {
+                        completedSoFar += 1
+                    }
+                }
+                if Task.isCancelled { break }
+
+                if !wavePages.isEmpty {
+                    let baseCompleted = completedSoFar
+                    let baseHits = cacheHitsSoFar
+                    let waveResult = await MangaBubbleTranslationEngine.shared.translatePagesTurboBatch(
+                        pages: wavePages,
+                        startIndex: startIdx,
+                        seriesTitle: title,
+                        targetLanguage: lang,
+                        backend: backend,
+                        ocrSpeed: speed,
+                        sourceLanguage: srcLang,
+                        autoCrop: crop,
+                        isRTLPage: isRTL,
+                        storyContext: ctx,
+                        customFontHints: fontHints,
+                        aiConfig: aiCfg,
+                        onProgress: { waveProg in
+                            let overallDone = min(totalCount, baseCompleted + waveProg.completedPages)
+                            let overallHits = baseHits + waveProg.cacheHits
+                            let elapsed = Date().timeIntervalSince(startedAt)
+                            Task { @MainActor in
+                                guard uiState.activeRunID == runID else { return }
+                                uiState.progress = MangaTurboBatchProgress(
+                                    completedPages: overallDone,
+                                    totalPages: totalCount,
+                                    cacheHits: overallHits,
+                                    elapsedSeconds: elapsed,
+                                    isDone: false
+                                )
+                                uiState.revision &+= 1
+                            }
+                        }
+                    )
+                    completedSoFar = min(totalCount, baseCompleted + waveResult.completedPages)
+                    cacheHitsSoFar = baseHits + waveResult.cacheHits
+                }
+            }
+
+            guard !Task.isCancelled, uiState.activeRunID == runID else { return }
+            let elapsedTotal = Date().timeIntervalSince(startedAt)
+            uiState.progress = MangaTurboBatchProgress(
+                completedPages: min(totalCount, completedSoFar),
+                totalPages: totalCount,
+                cacheHits: cacheHitsSoFar,
+                elapsedSeconds: elapsedTotal,
+                isDone: true
+            )
+            uiState.revision &+= 1
+            self.turboTask = nil
         }
     }
 

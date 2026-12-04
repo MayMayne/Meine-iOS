@@ -86,6 +86,7 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
     var emphasis: MangaTextEmphasis
     var alignment: MangaTextAlign
     var outline: MangaOutlineStyle
+    var originalFontProfile: FontVisualProfile?
 
     init(
         id: String,
@@ -108,7 +109,8 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
         customFontID: String? = nil,
         emphasis: MangaTextEmphasis = .normal,
         alignment: MangaTextAlign = .center,
-        outline: MangaOutlineStyle = .none
+        outline: MangaOutlineStyle = .none,
+        originalFontProfile: FontVisualProfile? = nil
     ) {
         self.id = id
         self.rect = rect
@@ -131,12 +133,13 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
         self.emphasis = emphasis
         self.alignment = alignment
         self.outline = outline
+        self.originalFontProfile = originalFontProfile
     }
 
     enum CodingKeys: String, CodingKey {
         case id, rect, textRect, lineRects, originalText, translatedText, shape
         case bgR, bgG, bgB, bg2R, bg2G, bg2B, bgConfidence, fgDark, isVerticalSource
-        case role, customFontID, emphasis, alignment, outline
+        case role, customFontID, emphasis, alignment, outline, originalFontProfile
     }
 
     init(from decoder: Decoder) throws {
@@ -162,6 +165,7 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
         emphasis = try c.decodeIfPresent(MangaTextEmphasis.self, forKey: .emphasis) ?? .normal
         alignment = try c.decodeIfPresent(MangaTextAlign.self, forKey: .alignment) ?? .center
         outline = try c.decodeIfPresent(MangaOutlineStyle.self, forKey: .outline) ?? .none
+        originalFontProfile = try c.decodeIfPresent(FontVisualProfile.self, forKey: .originalFontProfile)
     }
 }
 
@@ -207,6 +211,12 @@ struct MangaPageAnalysisBuffer: Sendable {
         self.width = w
         self.height = h
         self.rgba = pixels
+    }
+
+    init(width: Int, height: Int, rgba: [UInt8]) {
+        self.width = max(1, width)
+        self.height = max(1, height)
+        self.rgba = rgba
     }
 
     @inline(__always)
@@ -546,6 +556,183 @@ struct MangaBubbleAppearance: Sendable {
     var bg2B: Double?
     var confidence: Double
     var fgDark: Bool
+    var originalFontProfile: FontVisualProfile? = nil
+}
+
+/// Zero-allocation CPU pixel analyzer (<0.4ms) that extracts stroke weight, slant, outline, ink color,
+/// and stroke style from the original speech bubble in the 480px sRGB buffer.
+enum OriginalFontStyleAnalyzer {
+    static func promptTag(for profile: FontVisualProfile) -> String {
+        var parts = [profile.strokeStyle.rawValue, profile.weight.rawValue]
+        if profile.isItalic { parts.append("italic") }
+        if profile.hasOutline { parts.append("outline") }
+        return parts.joined(separator: "-")
+    }
+
+    static func analyze(
+        in buffer: MangaPageAnalysisBuffer?,
+        rect: CGRect,
+        bgR: Double,
+        bgG: Double,
+        bgB: Double,
+        fgDark: Bool,
+        shape: MangaBubbleShape,
+        relativeScale: Double
+    ) -> FontVisualProfile {
+        let fallbackWeight: FontWeightClass = relativeScale >= 1.35 ? .heavy : (relativeScale <= 0.82 ? .light : .regular)
+        let fallbackStyle: FontStrokeStyle = {
+            if shape == .floating || shape == .spiky || relativeScale >= 1.35 { return .brush }
+            if shape == .rectBox { return .serif }
+            if !fgDark { return .horror }
+            return .handwritten
+        }()
+
+        guard let buffer, buffer.width > 8, buffer.height > 8 else {
+            return FontVisualProfile(
+                strokeStyle: fallbackStyle,
+                weight: fallbackWeight,
+                isItalic: false,
+                isCondensed: false,
+                isAllCaps: shape == .floating || relativeScale >= 1.25,
+                inkColorHex: fgDark ? "#111318" : "#F5F7FA",
+                hasOutline: shape == .floating
+            )
+        }
+
+        let bw = buffer.width
+        let bh = buffer.height
+        let x0 = max(1, Int(floor(rect.minX * CGFloat(bw))))
+        let y0 = max(1, Int(floor(rect.minY * CGFloat(bh))))
+        let x1 = min(bw - 2, Int(ceil(rect.maxX * CGFloat(bw))))
+        let y1 = min(bh - 2, Int(ceil(rect.maxY * CGFloat(bh))))
+        guard x1 - x0 >= 3, y1 - y0 >= 3 else {
+            return FontVisualProfile(
+                strokeStyle: fallbackStyle,
+                weight: fallbackWeight,
+                isItalic: false,
+                isCondensed: false,
+                isAllCaps: shape == .floating || relativeScale >= 1.25,
+                inkColorHex: fgDark ? "#111318" : "#F5F7FA",
+                hasOutline: shape == .floating
+            )
+        }
+
+        let bgLum = RelativeLuminance.value(r: bgR, g: bgG, b: bgB)
+        var inkCount = 0
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+        var minIX = x1, maxIX = x0, minIY = y1, maxIY = y0
+        var topSumX = 0.0, topCount = 0
+        var botSumX = 0.0, botCount = 0
+        var outlineHits = 0
+        var roughTransitions = 0
+        let midY = (y0 + y1) / 2
+
+        for y in y0...y1 {
+            var prevInk = false
+            for x in x0...x1 {
+                let off = (y * bw + x) * 4
+                let r = Double(buffer.rgba[off]) / 255.0
+                let g = Double(buffer.rgba[off + 1]) / 255.0
+                let b = Double(buffer.rgba[off + 2]) / 255.0
+                let dist = hypot(r - bgR, hypot(g - bgG, b - bgB))
+                let lum = RelativeLuminance.value(r: r, g: g, b: b)
+                let polarityOK = fgDark ? (lum < bgLum - 0.10) : (lum > bgLum + 0.10)
+                let isInk = dist > 0.24 && polarityOK
+
+                if isInk {
+                    inkCount += 1
+                    sumR += r; sumG += g; sumB += b
+                    if x < minIX { minIX = x }
+                    if x > maxIX { maxIX = x }
+                    if y < minIY { minIY = y }
+                    if y > maxIY { maxIY = y }
+                    if y < midY {
+                        topSumX += Double(x); topCount += 1
+                    } else {
+                        botSumX += Double(x); botCount += 1
+                    }
+                    if !prevInk { roughTransitions += 1 }
+                    // Check immediate left/right neighbor for opposing high-contrast stroke halo
+                    if outlineHits < 24 {
+                        let loff = (y * bw + (x - 1)) * 4
+                        let lr = Double(buffer.rgba[loff]) / 255.0
+                        let lg = Double(buffer.rgba[loff + 1]) / 255.0
+                        let lb = Double(buffer.rgba[loff + 2]) / 255.0
+                        let nLum = RelativeLuminance.value(r: lr, g: lg, b: lb)
+                        if (fgDark && nLum > 0.88 && abs(nLum - bgLum) > 0.18)
+                            || (!fgDark && nLum < 0.14 && abs(nLum - bgLum) > 0.18) {
+                            outlineHits += 1
+                        }
+                    }
+                }
+                prevInk = isInk
+            }
+        }
+
+        guard inkCount > 4 else {
+            return FontVisualProfile(
+                strokeStyle: fallbackStyle,
+                weight: fallbackWeight,
+                isItalic: false,
+                isCondensed: false,
+                isAllCaps: shape == .floating || relativeScale >= 1.25,
+                inkColorHex: fgDark ? "#111318" : "#F5F7FA",
+                hasOutline: outlineHits >= 4
+            )
+        }
+
+        let boxW = max(1, maxIX - minIX + 1)
+        let boxH = max(1, maxIY - minIY + 1)
+        let density = Double(inkCount) / Double(boxW * boxH)
+
+        let weight: FontWeightClass = {
+            if relativeScale >= 1.38 || density >= 0.34 { return .heavy }
+            if density >= 0.22 { return .bold }
+            if density < 0.11 { return .light }
+            return .regular
+        }()
+
+        let slantShear: Double = {
+            guard topCount > 2, botCount > 2 else { return 0 }
+            let meanTop = topSumX / Double(topCount)
+            let meanBot = botSumX / Double(botCount)
+            return (meanTop - meanBot) / Double(max(4, boxH))
+        }()
+        let isItalic = slantShear > 0.14
+        let roughness = Double(roughTransitions) / Double(max(1, inkCount))
+        let hasOutline = shape == .floating ? (outlineHits >= 3) : (outlineHits >= 6)
+
+        let style: FontStrokeStyle = {
+            if shape == .floating || shape == .spiky || (relativeScale >= 1.40 && weight == .heavy) {
+                return .brush
+            }
+            if !fgDark && (weight == .heavy || roughness > 0.34) {
+                return .horror
+            }
+            if shape == .rectBox && (weight == .regular || weight == .light) && !isItalic {
+                return .serif
+            }
+            if roughness < 0.24 && weight == .regular && !isItalic && shape != .oval {
+                return .sans
+            }
+            return .handwritten
+        }()
+
+        let avgR = Int((min(1, max(0, sumR / Double(inkCount))) * 255.0).rounded())
+        let avgG = Int((min(1, max(0, sumG / Double(inkCount))) * 255.0).rounded())
+        let avgB = Int((min(1, max(0, sumB / Double(inkCount))) * 255.0).rounded())
+        let hex = String(format: "#%02X%02X%02X", avgR, avgG, avgB)
+
+        return FontVisualProfile(
+            strokeStyle: style,
+            weight: weight,
+            isItalic: isItalic,
+            isCondensed: Double(boxW) < Double(boxH) * 0.55 && shape == .oval,
+            isAllCaps: shape == .floating || shape == .spiky || relativeScale >= 1.25,
+            inkColorHex: hex,
+            hasOutline: hasOutline
+        )
+    }
 }
 
 enum MangaBubbleColorSampler {
@@ -744,9 +931,9 @@ enum MangaBubbleColorSampler {
             shape = .oval
         }
 
-        // Expand safe interior text rect gently for tall vertical Japanese bubbles so horizontal Vietnamese text breathes!
+        // Expand safe interior text rect generously for tall vertical Japanese bubbles so horizontal Vietnamese text breathes!
         var textRect = r
-        if shape == .oval && leakedRatio < 0.22 && fillCount > (rw * rh / 3) {
+        if (shape == .oval || shape == .rectBox) && leakedRatio < 0.24 && fillCount > (rw * rh / 4) {
             let segRect = CGRect(
                 x: CGFloat(minFX) / CGFloat(bw),
                 y: CGFloat(minFY) / CGFloat(bh),
@@ -757,7 +944,7 @@ enum MangaBubbleColorSampler {
             let safeInsetX = segRect.width * 0.08
             let safeInsetY = segRect.height * 0.07
             let expanded = segRect.insetBy(dx: safeInsetX, dy: safeInsetY)
-            if expanded.width >= r.width && expanded.width <= r.width * 1.48 && expanded.height >= r.height * 0.9 {
+            if expanded.width >= r.width && expanded.width <= r.width * 2.6 && expanded.height >= r.height * 0.85 {
                 textRect = expanded.union(r)
             }
         }
@@ -778,6 +965,17 @@ enum MangaBubbleColorSampler {
         let effectiveLum = useGrad
             ? (RelativeLuminance.value(r: topDom.r, g: topDom.g, b: topDom.b) + RelativeLuminance.value(r: botDom.r, g: botDom.g, b: botDom.b)) * 0.5
             : RelativeLuminance.value(r: finalR, g: finalG, b: finalB)
+        let fgDark = effectiveLum > 0.36
+        let origFont = OriginalFontStyleAnalyzer.analyze(
+            in: buffer,
+            rect: r,
+            bgR: useGrad ? topDom.r : finalR,
+            bgG: useGrad ? topDom.g : finalG,
+            bgB: useGrad ? topDom.b : finalB,
+            fgDark: fgDark,
+            shape: shape,
+            relativeScale: cluster.relativeScale
+        )
 
         return MangaBubbleAppearance(
             maskRect: r,
@@ -790,7 +988,8 @@ enum MangaBubbleColorSampler {
             bg2G: useGrad ? botDom.g : nil,
             bg2B: useGrad ? botDom.b : nil,
             confidence: confidence,
-            fgDark: effectiveLum > 0.36
+            fgDark: fgDark,
+            originalFontProfile: origFont
         )
     }
 
@@ -1024,7 +1223,7 @@ enum MangaBubbleStyleClassifier {
     }
 }
 
-/// CoreText binary-search speech-bubble typesetter (exact Vietnamese diacritic height, zero mid-word splitting, cached at 120fps).
+/// CoreText binary-search speech-bubble typesetter (exact Vietnamese diacritic height, optical line balance, 5.5pt floor, zero mid-word splitting, cached at 120fps).
 enum MangaBubbleTypesetter {
     struct FitResult: Equatable, Sendable {
         var fontSize: CGFloat
@@ -1037,6 +1236,32 @@ enum MangaBubbleTypesetter {
     }
 
     private static let fitCache = FitCacheBox()
+
+    static func balanceLines(_ text: String, maxWidth: CGFloat, font: UIFont, lineSpacing: CGFloat = 1.2) -> String {
+        guard !text.contains("\n"), maxWidth > 24 else { return text }
+        let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard words.count >= 3, words.count <= 12 else { return text }
+
+        let singleAttrs: [NSAttributedString.Key: Any] = [.font: font]
+        let fullW = (text as NSString).size(withAttributes: singleAttrs).width
+        guard fullW > maxWidth * 1.04 && fullW <= maxWidth * 1.92 else { return text }
+
+        var bestCandidate: String? = nil
+        var bestDiff = CGFloat.greatestFiniteMagnitude
+        for splitIdx in 1..<words.count {
+            let left = words[0..<splitIdx].joined(separator: " ")
+            let right = words[splitIdx..<words.count].joined(separator: " ")
+            let lw = (left as NSString).size(withAttributes: singleAttrs).width
+            let rw = (right as NSString).size(withAttributes: singleAttrs).width
+            guard lw <= maxWidth - 2.0, rw <= maxWidth - 2.0 else { continue }
+            let diff = abs(lw - rw)
+            if diff < bestDiff {
+                bestDiff = diff
+                bestCandidate = left + "\n" + right
+            }
+        }
+        return bestCandidate ?? text
+    }
 
     static func fit(
         bubbleID: String,
@@ -1051,11 +1276,11 @@ enum MangaBubbleTypesetter {
         supportsUppercaseVN: Bool
     ) -> FitResult {
         let shouldUpper = (emphasis == .uppercase || emphasis == .boldUppercase || isAllCapsFont) && supportsUppercaseVN
-        let displayText = shouldUpper ? text.uppercased(with: Locale(identifier: "vi_VN")) : text
+        let rawDisplay = shouldUpper ? text.uppercased(with: Locale(identifier: "vi_VN")) : text
 
         let qw = Int((boxSize.width / 4.0).rounded()) * 4
         let qh = Int((boxSize.height / 4.0).rounded()) * 4
-        let cacheKey = "\(bubbleID)|\(qw)x\(qh)|\(postScriptName ?? role.rawValue)|\(emphasis.rawValue)|\(Int((fontScale * 100).rounded()))|\(shouldUpper ? 1 : 0)"
+        let cacheKey = "\(bubbleID)|\(qw)x\(qh)|\(postScriptName ?? role.rawValue)|\(emphasis.rawValue)|\(Int((fontScale * 100).rounded()))|\(shouldUpper ? 1 : 0)|\(rawDisplay.count)"
         fitCache.lock.lock()
         if let hit = fitCache.entries[cacheKey] {
             fitCache.lock.unlock()
@@ -1063,26 +1288,31 @@ enum MangaBubbleTypesetter {
         }
         fitCache.lock.unlock()
 
-        // Oval balloons narrow horizontally near top/bottom — inset safely so text hugs the balloon curve cleanly
-        let insetXFactor: CGFloat = (shape == .oval) ? 0.12 : 0.06
-        let insetYFactor: CGFloat = (shape == .oval) ? 0.09 : 0.06
-        let innerW = max(18, boxSize.width * (1.0 - insetXFactor * 2))
-        let innerH = max(14, boxSize.height * (1.0 - insetYFactor * 2))
+        // Oval balloons narrow horizontally near top/bottom — CoreText uses slightly tighter inset than SwiftUI overlay
+        // so rendered SwiftUI text ALWAYS has >= room than measured!
+        let insetXFactor: CGFloat = (shape == .oval) ? 0.11 : 0.05
+        let insetYFactor: CGFloat = (shape == .oval) ? 0.08 : 0.05
+        let innerW = max(16, boxSize.width * (1.0 - insetXFactor * 2))
+        let innerH = max(12, boxSize.height * (1.0 - insetYFactor * 2))
 
-        let words = displayText.split(whereSeparator: \.isWhitespace).map(String.init)
-        let longestWord = words.max(by: { $0.count < $1.count }) ?? displayText
+        let words = rawDisplay.split(whereSeparator: \.isWhitespace).map(String.init)
+        let longestWord = words.max(by: { $0.count < $1.count }) ?? rawDisplay
 
+        let scaleFactor = CGFloat(max(0.72, min(1.35, fontScale)))
         let maxCap: CGFloat = (role == .sfx || role == .shout) ? 42.0 : 28.0
-        var low: CGFloat = 8.0
-        var high: CGFloat = min(maxCap, max(12.0, min(innerW * 0.45, innerH * 0.72)))
+        let baseHigh = min(maxCap, max(10.0, min(innerW * 0.45, innerH * 0.72)))
+        var high = min(maxCap, max(6.0, baseHigh * scaleFactor))
+        var low: CGFloat = 5.5
+        if high < low { high = low }
         var best: CGFloat = low
 
         let para = NSMutableParagraphStyle()
         para.alignment = .center
         para.lineBreakMode = .byWordWrapping
-        para.lineHeightMultiple = 1.15 // Generous vertical clearance for Vietnamese stacked diacritics (Ắ, Ậ, Ự)
+        para.lineHeightMultiple = 1.08
+        para.lineSpacing = 1.2
 
-        for _ in 0..<7 {
+        for _ in 0..<9 {
             let mid = (low + high) * 0.5
             let uiFont = CustomFontManager.comicUIFont(postScriptName: postScriptName, size: mid, emphasis: emphasis, role: role)
             let attrs: [NSAttributedString.Key: Any] = [
@@ -1090,17 +1320,16 @@ enum MangaBubbleTypesetter {
                 .paragraphStyle: para
             ]
 
-            // Ensure longest word fits without mid-word split (unless a single giant token exceeds width even at 8pt)
             let wordSize = (longestWord as NSString).size(withAttributes: attrs)
-            let wordFits = wordSize.width <= innerW + 2.0 || mid <= 9.5
+            let wordFits = wordSize.width <= innerW + 1.0 || mid <= 6.0
 
-            let rect = (displayText as NSString).boundingRect(
+            let rect = (rawDisplay as NSString).boundingRect(
                 with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: attrs,
                 context: nil
             )
-            if wordFits && ceil(rect.height) <= innerH && ceil(rect.width) <= innerW + 2.0 {
+            if wordFits && ceil(rect.height) <= innerH && ceil(rect.width) <= innerW + 1.0 {
                 best = mid
                 low = mid
             } else {
@@ -1108,8 +1337,41 @@ enum MangaBubbleTypesetter {
             }
         }
 
-        let scaled = max(7.5, min(maxCap, best * CGFloat(max(0.72, min(1.35, fontScale)))))
-        let res = FitResult(fontSize: scaled, displayText: displayText)
+        // Verify strict fit invariant (never multiply best by fontScale after search!)
+        var verifiedSize = max(5.5, min(maxCap, best))
+        for _ in 0..<4 {
+            let uiFont = CustomFontManager.comicUIFont(postScriptName: postScriptName, size: verifiedSize, emphasis: emphasis, role: role)
+            let attrs: [NSAttributedString.Key: Any] = [.font: uiFont, .paragraphStyle: para]
+            let rect = (rawDisplay as NSString).boundingRect(
+                with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs,
+                context: nil
+            )
+            if (ceil(rect.height) <= innerH && ceil(rect.width) <= innerW + 1.0) || verifiedSize <= 5.5 {
+                break
+            }
+            verifiedSize = max(5.5, verifiedSize - 0.5)
+        }
+
+        // Optical 2-line balance (re-checked strictly against innerW / innerH so it can never cause overflow)
+        let fittedFont = CustomFontManager.comicUIFont(postScriptName: postScriptName, size: verifiedSize, emphasis: emphasis, role: role)
+        var finalText = rawDisplay
+        let candidateBalanced = balanceLines(rawDisplay, maxWidth: innerW, font: fittedFont)
+        if candidateBalanced != rawDisplay {
+            let attrs: [NSAttributedString.Key: Any] = [.font: fittedFont, .paragraphStyle: para]
+            let bRect = (candidateBalanced as NSString).boundingRect(
+                with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs,
+                context: nil
+            )
+            if ceil(bRect.height) <= innerH && ceil(bRect.width) <= innerW + 1.0 {
+                finalText = candidateBalanced
+            }
+        }
+
+        let res = FitResult(fontSize: verifiedSize, displayText: finalText)
 
         fitCache.lock.lock()
         if fitCache.entries.count > 600 {
@@ -1118,6 +1380,106 @@ enum MangaBubbleTypesetter {
         fitCache.entries[cacheKey] = res
         fitCache.lock.unlock()
         return res
+    }
+}
+
+struct MangaTurboBatchProgress: Equatable, Sendable {
+    var completedPages: Int
+    var totalPages: Int
+    var cacheHits: Int
+    var elapsedSeconds: Double
+    var isDone: Bool
+}
+
+/// Persistent cross-page & cross-chapter normalized phrase memory cache (cap 10,000 entries)
+/// so repeated SFX, catchphrases, and short lines resolve in microseconds without duplicate AI calls.
+actor MangaPhraseMemoryCache {
+    struct PhraseEntry: Codable, Equatable, Sendable {
+        var translated: String
+        var role: MangaFontRole
+        var emphasis: MangaTextEmphasis
+        var alignment: MangaTextAlign
+        var outline: MangaOutlineStyle
+    }
+
+    static let shared = MangaPhraseMemoryCache()
+
+    private let maxEntries = 10_000
+    private let diskURL: URL
+    private var entries: [String: PhraseEntry] = [:]
+    private var lruOrder: [String] = []
+    private var writesSinceFlush = 0
+    private var didLoad = false
+
+    init(storageURL: URL? = nil) {
+        if let storageURL {
+            self.diskURL = storageURL
+        } else {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            let dir = caches.appendingPathComponent("MeineMangaTrans", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            self.diskURL = dir.appendingPathComponent("phrase-memory-v1.json")
+        }
+    }
+
+    static func normalize(_ raw: String) -> String {
+        let components = raw.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        return components.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func loadIfNeeded() {
+        guard !didLoad else { return }
+        didLoad = true
+        guard let data = try? Data(contentsOf: diskURL, options: .mappedIfSafe),
+              let saved = try? JSONDecoder().decode([String: PhraseEntry].self, from: data) else {
+            return
+        }
+        entries = saved
+        lruOrder = Array(saved.keys)
+    }
+
+    private func key(text: String, targetLang: String) -> String? {
+        let norm = Self.normalize(text)
+        guard !norm.isEmpty, norm.count <= 180 else { return nil }
+        return "\(targetLang)|\(norm)"
+    }
+
+    func lookup(text: String, targetLang: String) -> PhraseEntry? {
+        loadIfNeeded()
+        guard let k = key(text: text, targetLang: targetLang), let hit = entries[k] else { return nil }
+        return hit
+    }
+
+    func store(text: String, targetLang: String, entry: PhraseEntry) {
+        loadIfNeeded()
+        guard let k = key(text: text, targetLang: targetLang) else { return }
+        if entries[k] == nil {
+            lruOrder.append(k)
+        }
+        entries[k] = entry
+        while lruOrder.count > maxEntries {
+            let oldest = lruOrder.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
+        writesSinceFlush &+= 1
+        if writesSinceFlush >= 64 {
+            flushToDisk()
+        }
+    }
+
+    func flushToDisk() {
+        loadIfNeeded()
+        writesSinceFlush = 0
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        try? data.write(to: diskURL, options: .atomic)
+    }
+
+    func clear() {
+        didLoad = true
+        entries.removeAll()
+        lruOrder.removeAll()
+        try? FileManager.default.removeItem(at: diskURL)
     }
 }
 
@@ -1139,14 +1501,23 @@ actor MangaBubbleTranslationEngine {
     private var recentSeriesPairs: [String: [(original: String, translated: String)]] = [:]
     private var diskWriteCount: Int = 0
 
-    // Decoupled concurrency pools: on-device Neural Engine OCR never waits behind slow remote AI HTTP replies!
-    private let maxOCRJobs = 2
+    // Decoupled concurrency pools: hardware-scaled Neural Engine OCR + HTTP/2 concurrent AI waves
+    private let maxOCRJobs = max(3, min(8, ProcessInfo.processInfo.activeProcessorCount))
     private var activeOCRJobs = 0
     private var ocrWaiters: [CheckedContinuation<Void, Never>] = []
 
-    private let maxAIJobs = 3
+    private let maxAIJobs = 10
     private var activeAIJobs = 0
     private var aiWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private static func computeMaxCharBudget(appearance: MangaBubbleAppearance, isVertical: Bool) -> Int {
+        let tw = max(0.03, Double(appearance.textRect.width))
+        let th = max(0.03, Double(appearance.textRect.height))
+        let area = tw * th
+        let rawBudget = Int((area * 9500.0).rounded())
+        let narrowPenalty = (isVertical && tw < 0.08) ? 0.80 : 1.0
+        return min(220, max(12, Int(Double(rawBudget) * narrowPenalty)))
+    }
 
     private func acquireOCRSlot() async {
         if activeOCRJobs < maxOCRJobs {
@@ -1380,6 +1751,8 @@ actor MangaBubbleTranslationEngine {
                     let midY = item.cluster.rect.midY
                     let posBand = midY < 0.30 ? "top" : (midY > 0.70 ? "bot" : "mid")
                     let bgKind = (item.appearance.shape == .floating) ? "art" : (item.appearance.fgDark ? "light" : "dark")
+                    let fontTag = item.appearance.originalFontProfile.map(OriginalFontStyleAnalyzer.promptTag) ?? ""
+                    let maxChars = Self.computeMaxCharBudget(appearance: item.appearance, isVertical: item.cluster.isVertical)
                     return MangaBubblePromptInput(
                         index: idx,
                         text: item.cluster.text,
@@ -1389,7 +1762,9 @@ actor MangaBubbleTranslationEngine {
                         relativeScale: item.cluster.relativeScale,
                         bgKind: bgKind,
                         posBand: posBand,
-                        charCount: item.cluster.text.count
+                        charCount: item.cluster.text.count,
+                        originalFontTag: fontTag,
+                        maxCharBudget: maxChars
                     )
                 }
                 let structured = try await AIGatewayClient.shared.translateMangaBubblesStructured(
@@ -1444,7 +1819,8 @@ actor MangaBubbleTranslationEngine {
                             customFontID: aiItem.fontID,
                             emphasis: reconciled.emphasis,
                             alignment: reconciled.alignment,
-                            outline: reconciled.outline
+                            outline: reconciled.outline,
+                            originalFontProfile: item.appearance.originalFontProfile
                         ))
                     } else {
                         let fixedOrig = MangaBubbleStyleClassifier.applyCharacterFixRules(item.cluster.text, context: storyContext)
@@ -1477,7 +1853,8 @@ actor MangaBubbleTranslationEngine {
                             role: fallback.role,
                             emphasis: fallback.emphasis,
                             alignment: fallback.alignment,
-                            outline: fallback.outline
+                            outline: fallback.outline,
+                            originalFontProfile: item.appearance.originalFontProfile
                         ))
                     }
                 }
@@ -1526,7 +1903,8 @@ actor MangaBubbleTranslationEngine {
                         role: styled.role,
                         emphasis: styled.emphasis,
                         alignment: styled.alignment,
-                        outline: styled.outline
+                        outline: styled.outline,
+                        originalFontProfile: item.appearance.originalFontProfile
                     ))
                 }
             }
@@ -1561,6 +1939,545 @@ actor MangaBubbleTranslationEngine {
             inFlight.removeValue(forKey: key)
             throw error
         }
+    }
+
+    private struct TurboDetectedBubble: Sendable {
+        let cluster: MangaClusteredBubble
+        let appearance: MangaBubbleAppearance
+    }
+
+    private struct TurboPendingPage: Sendable {
+        let index: Int
+        let pageKey: String
+        let cacheKey: String
+        let detected: [TurboDetectedBubble]
+    }
+
+    private struct TurboResolvedBubble: Sendable {
+        var translatedText: String
+        var role: MangaFontRole
+        var customFontID: String?
+        var emphasis: MangaTextEmphasis
+        var alignment: MangaTextAlign
+        var outline: MangaOutlineStyle
+        var skipOverlay: Bool = false
+    }
+
+    private struct TurboWorkBubble: Sendable {
+        let pageArrayIdx: Int
+        let bubbleIdx: Int
+        let cluster: MangaClusteredBubble
+        let appearance: MangaBubbleAppearance
+    }
+
+    private struct TurboWaveItemResult: Sendable {
+        let pageArrayIdx: Int
+        let bubbleIdx: Int
+        let resolved: TurboResolvedBubble
+    }
+
+    private nonisolated static func runTurboMegaWave(
+        _ slice: [TurboWorkBubble],
+        backend: MangaTranslateBackend,
+        seriesTitle: String,
+        targetLangCode: String,
+        targetLangName: String,
+        storyContext: StoryAIContext?,
+        customFontHints: [(id: String, role: String, name: String)],
+        aiConfig: AIGatewayConfig?
+    ) async -> [TurboWaveItemResult] {
+        var waveOut: [TurboWaveItemResult] = []
+        waveOut.reserveCapacity(slice.count)
+
+        switch backend {
+        case .aiGateway:
+            let inputs = slice.enumerated().map { idx, wb -> MangaBubblePromptInput in
+                let midY = wb.cluster.rect.midY
+                let posBand = midY < 0.30 ? "top" : (midY > 0.70 ? "bot" : "mid")
+                let bgKind = (wb.appearance.shape == .floating) ? "art" : (wb.appearance.fgDark ? "light" : "dark")
+                let fontTag = wb.appearance.originalFontProfile.map(OriginalFontStyleAnalyzer.promptTag) ?? ""
+                let maxChars = Self.computeMaxCharBudget(appearance: wb.appearance, isVertical: wb.cluster.isVertical)
+                return MangaBubblePromptInput(
+                    index: idx,
+                    text: wb.cluster.text,
+                    shape: wb.appearance.shape,
+                    isDarkBg: !wb.appearance.fgDark,
+                    isVertical: wb.cluster.isVertical,
+                    relativeScale: wb.cluster.relativeScale,
+                    bgKind: bgKind,
+                    posBand: posBand,
+                    charCount: wb.cluster.text.count,
+                    originalFontTag: fontTag,
+                    maxCharBudget: maxChars
+                )
+            }
+            let structured = (try? await AIGatewayClient.shared.translateMangaBubblesStructured(
+                bubbles: inputs,
+                seriesTitle: seriesTitle,
+                targetLanguage: targetLangName,
+                storyContext: storyContext,
+                previousPairs: [],
+                customFontHints: customFontHints,
+                using: aiConfig
+            )) ?? []
+            let byIdx = Dictionary(uniqueKeysWithValues: structured.map { ($0.index, $0) })
+
+            for (idx, wb) in slice.enumerated() {
+                let bgLum = RelativeLuminance.value(r: wb.appearance.bgR, g: wb.appearance.bgG, b: wb.appearance.bgB)
+                if let aiItem = byIdx[idx] {
+                    let rawTrans = aiItem.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let fixedTrans = MangaBubbleStyleClassifier.applyCharacterFixRules(
+                        rawTrans.isEmpty ? wb.cluster.text : rawTrans,
+                        context: storyContext
+                    )
+                    let reconciled = MangaBubbleStyleClassifier.reconcileAIRole(
+                        aiRole: aiItem.role,
+                        aiEmphasis: aiItem.emphasis,
+                        aiOutline: aiItem.outline,
+                        aiAlignment: aiItem.alignment,
+                        originalText: wb.cluster.text,
+                        translatedText: fixedTrans,
+                        shape: wb.appearance.shape,
+                        bgLuminance: bgLum,
+                        bgConfidence: wb.appearance.confidence,
+                        relativeScale: wb.cluster.relativeScale
+                    )
+                    if !aiItem.skipOverlay && !rawTrans.isEmpty {
+                        await MangaPhraseMemoryCache.shared.store(
+                            text: wb.cluster.text,
+                            targetLang: targetLangCode,
+                            entry: MangaPhraseMemoryCache.PhraseEntry(
+                                translated: rawTrans,
+                                role: reconciled.role,
+                                emphasis: reconciled.emphasis,
+                                alignment: reconciled.alignment,
+                                outline: reconciled.outline
+                            )
+                        )
+                    }
+                    waveOut.append(TurboWaveItemResult(
+                        pageArrayIdx: wb.pageArrayIdx,
+                        bubbleIdx: wb.bubbleIdx,
+                        resolved: TurboResolvedBubble(
+                            translatedText: fixedTrans,
+                            role: reconciled.role,
+                            customFontID: aiItem.fontID,
+                            emphasis: reconciled.emphasis,
+                            alignment: reconciled.alignment,
+                            outline: reconciled.outline,
+                            skipOverlay: aiItem.skipOverlay
+                        )
+                    ))
+                }
+            }
+
+        case .googleFree:
+            let texts = slice.map(\.cluster.text)
+            let translatedTexts = (try? await NonAITranslator.translateGoogleWeb(texts, targetLang: targetLangCode)) ?? []
+            for (idx, wb) in slice.enumerated() {
+                let rawTrans = idx < translatedTexts.count
+                    ? translatedTexts[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                    : wb.cluster.text
+                let finalTrans = MangaBubbleStyleClassifier.applyCharacterFixRules(
+                    rawTrans.isEmpty ? wb.cluster.text : rawTrans,
+                    context: storyContext
+                )
+                let bgLum = RelativeLuminance.value(r: wb.appearance.bgR, g: wb.appearance.bgG, b: wb.appearance.bgB)
+                let styled = MangaBubbleStyleClassifier.classify(
+                    originalText: wb.cluster.text,
+                    translatedText: finalTrans,
+                    shape: wb.appearance.shape,
+                    bgLuminance: bgLum,
+                    bgConfidence: wb.appearance.confidence,
+                    relativeScale: wb.cluster.relativeScale
+                )
+                if !styled.skipOverlay && !rawTrans.isEmpty {
+                    await MangaPhraseMemoryCache.shared.store(
+                        text: wb.cluster.text,
+                        targetLang: targetLangCode,
+                        entry: MangaPhraseMemoryCache.PhraseEntry(
+                            translated: rawTrans,
+                            role: styled.role,
+                            emphasis: styled.emphasis,
+                            alignment: styled.alignment,
+                            outline: styled.outline
+                        )
+                    )
+                }
+                waveOut.append(TurboWaveItemResult(
+                    pageArrayIdx: wb.pageArrayIdx,
+                    bubbleIdx: wb.bubbleIdx,
+                    resolved: TurboResolvedBubble(
+                        translatedText: finalTrans,
+                        role: styled.role,
+                        customFontID: nil,
+                        emphasis: styled.emphasis,
+                        alignment: styled.alignment,
+                        outline: styled.outline,
+                        skipOverlay: styled.skipOverlay
+                    )
+                ))
+            }
+        }
+        return waveOut
+    }
+
+    func translatePagesTurboBatch(
+        pages: [(index: Int, pageKey: String, image: UIImage)],
+        startIndex: Int,
+        seriesTitle: String,
+        targetLanguage: MangaTargetLanguage,
+        backend: MangaTranslateBackend,
+        ocrSpeed: MangaOCRSpeed,
+        sourceLanguage: MangaSourceLanguage = .auto,
+        autoCrop: Bool = false,
+        isRTLPage: Bool = false,
+        storyContext: StoryAIContext? = nil,
+        customFontHints: [(id: String, role: String, name: String)] = [],
+        aiConfig: AIGatewayConfig?,
+        onProgress: @escaping @Sendable (MangaTurboBatchProgress) -> Void
+    ) async -> MangaTurboBatchProgress {
+        let startTime = Date()
+        let totalPages = pages.count
+        guard totalPages > 0 else {
+            let empty = MangaTurboBatchProgress(completedPages: 0, totalPages: 0, cacheHits: 0, elapsedSeconds: 0, isDone: true)
+            onProgress(empty)
+            return empty
+        }
+
+        let ordered = pages.sorted { lhs, rhs in
+            abs(lhs.index - startIndex) < abs(rhs.index - startIndex)
+        }
+        let modelID = (backend == .aiGateway) ? (aiConfig?.model ?? "") : ""
+        let ctxDigest = Self.contextDigest(for: storyContext)
+        let targetLangCode = targetLanguage.code
+        let targetLangName = targetLanguage.aiName
+
+        var completedPages = 0
+        var cacheHits = 0
+
+        struct UncachedOCRInput: Sendable {
+            let pageIndex: Int
+            let pageKey: String
+            let cacheKey: String
+            let cgImage: CGImage
+        }
+        var ocrQueue: [UncachedOCRInput] = []
+        ocrQueue.reserveCapacity(ordered.count)
+
+        // Phase 1: Instant per-page RAM + Disk cache sweep
+        for item in ordered {
+            if Task.isCancelled { break }
+            let key = Self.cacheKey(
+                pageKey: item.pageKey,
+                targetLang: targetLangCode,
+                backend: backend,
+                ocrSpeed: ocrSpeed,
+                sourceLanguage: sourceLanguage,
+                autoCrop: autoCrop,
+                modelID: modelID,
+                contextDigest: ctxDigest
+            )
+            if cachedBubbles(
+                pageKey: item.pageKey,
+                targetLang: targetLangCode,
+                backend: backend,
+                ocrSpeed: ocrSpeed,
+                sourceLanguage: sourceLanguage,
+                autoCrop: autoCrop,
+                modelID: modelID,
+                storyContext: storyContext
+            ) != nil {
+                completedPages += 1
+                cacheHits += 1
+            } else if let cg = Self.uprightCGImage(from: item.image) {
+                ocrQueue.append(UncachedOCRInput(pageIndex: item.index, pageKey: item.pageKey, cacheKey: key, cgImage: cg))
+            } else {
+                completedPages += 1
+            }
+        }
+
+        onProgress(MangaTurboBatchProgress(
+            completedPages: completedPages,
+            totalPages: totalPages,
+            cacheHits: cacheHits,
+            elapsedSeconds: Date().timeIntervalSince(startTime),
+            isDone: completedPages >= totalPages
+        ))
+
+        if ocrQueue.isEmpty || Task.isCancelled {
+            let finalProg = MangaTurboBatchProgress(
+                completedPages: completedPages,
+                totalPages: totalPages,
+                cacheHits: cacheHits,
+                elapsedSeconds: Date().timeIntervalSince(startTime),
+                isDone: true
+            )
+            onProgress(finalProg)
+            return finalProg
+        }
+
+        // Phase 2: Bounded hardware-scaled concurrent OCR (maxOCRJobs = 3...8, 960px turbo downscale)
+        var pendingPages: [TurboPendingPage] = []
+        pendingPages.reserveCapacity(ocrQueue.count)
+        let effectiveOCRSlots = max(3, maxOCRJobs)
+        var nextOCRIdx = 0
+
+        await withTaskGroup(of: (Int, String, String, [TurboDetectedBubble])?.self) { group in
+            while nextOCRIdx < min(effectiveOCRSlots, ocrQueue.count) {
+                let job = ocrQueue[nextOCRIdx]
+                nextOCRIdx += 1
+                group.addTask {
+                    guard !Task.isCancelled else { return nil }
+                    let rawBlocks = (try? Self.runTiledVisionOCR(
+                        cgImage: job.cgImage,
+                        speed: ocrSpeed,
+                        sourceLanguage: sourceLanguage,
+                        turboMaxWidth: 960
+                    )) ?? []
+                    guard !rawBlocks.isEmpty else {
+                        return (job.pageIndex, job.pageKey, job.cacheKey, [])
+                    }
+                    let pageSize = CGSize(width: job.cgImage.width, height: job.cgImage.height)
+                    let analysisBuf = MangaPageAnalysisBuffer(cgImage: job.cgImage, maxWidth: 480)
+                    let clusters = MangaBubbleClusterer.clusterDetailed(
+                        rawBlocks,
+                        imageSize: pageSize,
+                        isRTLPage: isRTLPage,
+                        buffer: analysisBuf
+                    )
+                    let mapped = clusters.map { cluster in
+                        let app = MangaBubbleColorSampler.analyzeBubble(in: analysisBuf, cgImage: job.cgImage, cluster: cluster)
+                        return TurboDetectedBubble(cluster: cluster, appearance: app)
+                    }
+                    return (job.pageIndex, job.pageKey, job.cacheKey, mapped)
+                }
+            }
+
+            while let done = await group.next() {
+                if let res = done {
+                    if res.3.isEmpty {
+                        storeMemory([], for: res.2)
+                        completedPages += 1
+                    } else {
+                        pendingPages.append(TurboPendingPage(index: res.0, pageKey: res.1, cacheKey: res.2, detected: res.3))
+                    }
+                }
+                if nextOCRIdx < ocrQueue.count && !Task.isCancelled {
+                    let job = ocrQueue[nextOCRIdx]
+                    nextOCRIdx += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return nil }
+                        let rawBlocks = (try? Self.runTiledVisionOCR(
+                            cgImage: job.cgImage,
+                            speed: ocrSpeed,
+                            sourceLanguage: sourceLanguage,
+                            turboMaxWidth: 960
+                        )) ?? []
+                        guard !rawBlocks.isEmpty else {
+                            return (job.pageIndex, job.pageKey, job.cacheKey, [])
+                        }
+                        let pageSize = CGSize(width: job.cgImage.width, height: job.cgImage.height)
+                        let analysisBuf = MangaPageAnalysisBuffer(cgImage: job.cgImage, maxWidth: 480)
+                        let clusters = MangaBubbleClusterer.clusterDetailed(
+                            rawBlocks,
+                            imageSize: pageSize,
+                            isRTLPage: isRTLPage,
+                            buffer: analysisBuf
+                        )
+                        let mapped = clusters.map { cluster in
+                            let app = MangaBubbleColorSampler.analyzeBubble(in: analysisBuf, cgImage: job.cgImage, cluster: cluster)
+                            return TurboDetectedBubble(cluster: cluster, appearance: app)
+                        }
+                        return (job.pageIndex, job.pageKey, job.cacheKey, mapped)
+                    }
+                }
+            }
+        }
+
+        pendingPages.sort { abs($0.index - startIndex) < abs($1.index - startIndex) }
+
+        // Phase 3: Cross-page Phrase Memory lookup + build mega-batches of 120 bubbles
+        var resolvedPerPage: [[TurboResolvedBubble?]] = pendingPages.map {
+            Array(repeating: nil, count: $0.detected.count)
+        }
+        var unresolvedWork: [TurboWorkBubble] = []
+
+        for pIdx in pendingPages.indices {
+            let page = pendingPages[pIdx]
+            for bIdx in page.detected.indices {
+                let b = page.detected[bIdx]
+                if let phraseHit = await MangaPhraseMemoryCache.shared.lookup(text: b.cluster.text, targetLang: targetLangCode) {
+                    let fixed = MangaBubbleStyleClassifier.applyCharacterFixRules(phraseHit.translated, context: storyContext)
+                    resolvedPerPage[pIdx][bIdx] = TurboResolvedBubble(
+                        translatedText: fixed,
+                        role: phraseHit.role,
+                        customFontID: nil,
+                        emphasis: phraseHit.emphasis,
+                        alignment: phraseHit.alignment,
+                        outline: phraseHit.outline
+                    )
+                    cacheHits += 1
+                } else {
+                    unresolvedWork.append(TurboWorkBubble(pageArrayIdx: pIdx, bubbleIdx: bIdx, cluster: b.cluster, appearance: b.appearance))
+                }
+            }
+        }
+
+        // Phase 4: Dispatch up to 10 concurrent HTTP/2 mega-batches (up to 120 bubbles/request)
+        if !unresolvedWork.isEmpty && !Task.isCancelled {
+            let batchSize = 120
+            var slices: [[TurboWorkBubble]] = []
+            for start in stride(from: 0, to: unresolvedWork.count, by: batchSize) {
+                let end = min(unresolvedWork.count, start + batchSize)
+                slices.append(Array(unresolvedWork[start..<end]))
+            }
+
+            let effectiveWaves = max(1, min(maxAIJobs, slices.count))
+            var nextSliceIdx = 0
+
+            await withTaskGroup(of: [TurboWaveItemResult].self) { group in
+                while nextSliceIdx < effectiveWaves {
+                    let waveSlice = slices[nextSliceIdx]
+                    nextSliceIdx += 1
+                    group.addTask {
+                        await Self.runTurboMegaWave(
+                            waveSlice,
+                            backend: backend,
+                            seriesTitle: seriesTitle,
+                            targetLangCode: targetLangCode,
+                            targetLangName: targetLangName,
+                            storyContext: storyContext,
+                            customFontHints: customFontHints,
+                            aiConfig: aiConfig
+                        )
+                    }
+                }
+                while let results = await group.next() {
+                    for r in results {
+                        if resolvedPerPage.indices.contains(r.pageArrayIdx),
+                           resolvedPerPage[r.pageArrayIdx].indices.contains(r.bubbleIdx) {
+                            resolvedPerPage[r.pageArrayIdx][r.bubbleIdx] = r.resolved
+                        }
+                    }
+                    if nextSliceIdx < slices.count && !Task.isCancelled {
+                        let waveSlice = slices[nextSliceIdx]
+                        nextSliceIdx += 1
+                        group.addTask {
+                            await Self.runTurboMegaWave(
+                                waveSlice,
+                                backend: backend,
+                                seriesTitle: seriesTitle,
+                                targetLangCode: targetLangCode,
+                                targetLangName: targetLangName,
+                                storyContext: storyContext,
+                                customFontHints: customFontHints,
+                                aiConfig: aiConfig
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 5: Assemble final per-page TranslatedBubbles, cache on RAM + disk, and stream telemetry
+        for pIdx in pendingPages.indices {
+            if Task.isCancelled { break }
+            let pending = pendingPages[pIdx]
+            var finalBubbles: [TranslatedBubble] = []
+            finalBubbles.reserveCapacity(pending.detected.count)
+
+            for (bIdx, item) in pending.detected.enumerated() {
+                if let r = resolvedPerPage[pIdx][bIdx] {
+                    if r.skipOverlay { continue }
+                    finalBubbles.append(TranslatedBubble(
+                        id: "\(pending.cacheKey)-\(bIdx)",
+                        rect: item.appearance.maskRect,
+                        textRect: item.appearance.textRect,
+                        lineRects: item.cluster.lineRects,
+                        originalText: item.cluster.text,
+                        translatedText: r.translatedText,
+                        shape: item.appearance.shape,
+                        bgR: item.appearance.bgR,
+                        bgG: item.appearance.bgG,
+                        bgB: item.appearance.bgB,
+                        bg2R: item.appearance.bg2R,
+                        bg2G: item.appearance.bg2G,
+                        bg2B: item.appearance.bg2B,
+                        bgConfidence: item.appearance.confidence,
+                        fgDark: item.appearance.fgDark,
+                        isVerticalSource: item.cluster.isVertical,
+                        role: r.role,
+                        customFontID: r.customFontID,
+                        emphasis: r.emphasis,
+                        alignment: r.alignment,
+                        outline: r.outline,
+                        originalFontProfile: item.appearance.originalFontProfile
+                    ))
+                } else {
+                    let bgLum = RelativeLuminance.value(r: item.appearance.bgR, g: item.appearance.bgG, b: item.appearance.bgB)
+                    let fixedOrig = MangaBubbleStyleClassifier.applyCharacterFixRules(item.cluster.text, context: storyContext)
+                    let fallback = MangaBubbleStyleClassifier.classify(
+                        originalText: item.cluster.text,
+                        translatedText: fixedOrig,
+                        shape: item.appearance.shape,
+                        bgLuminance: bgLum,
+                        bgConfidence: item.appearance.confidence,
+                        relativeScale: item.cluster.relativeScale
+                    )
+                    if fallback.skipOverlay { continue }
+                    finalBubbles.append(TranslatedBubble(
+                        id: "\(pending.cacheKey)-\(bIdx)",
+                        rect: item.appearance.maskRect,
+                        textRect: item.appearance.textRect,
+                        lineRects: item.cluster.lineRects,
+                        originalText: item.cluster.text,
+                        translatedText: fixedOrig,
+                        shape: item.appearance.shape,
+                        bgR: item.appearance.bgR,
+                        bgG: item.appearance.bgG,
+                        bgB: item.appearance.bgB,
+                        bg2R: item.appearance.bg2R,
+                        bg2G: item.appearance.bg2G,
+                        bg2B: item.appearance.bg2B,
+                        bgConfidence: item.appearance.confidence,
+                        fgDark: item.appearance.fgDark,
+                        isVerticalSource: item.cluster.isVertical,
+                        role: fallback.role,
+                        emphasis: fallback.emphasis,
+                        alignment: fallback.alignment,
+                        outline: fallback.outline,
+                        originalFontProfile: item.appearance.originalFontProfile
+                    ))
+                }
+            }
+
+            storeMemory(finalBubbles, for: pending.cacheKey)
+            if let encoded = try? JSONEncoder().encode(finalBubbles) {
+                let file = cacheRoot.appendingPathComponent("\(pending.cacheKey).json")
+                try? encoded.write(to: file, options: .atomic)
+            }
+            completedPages += 1
+            onProgress(MangaTurboBatchProgress(
+                completedPages: completedPages,
+                totalPages: totalPages,
+                cacheHits: cacheHits,
+                elapsedSeconds: Date().timeIntervalSince(startTime),
+                isDone: false
+            ))
+        }
+
+        trimDiskCacheIfNeeded(maxBytes: 40 * 1024 * 1024)
+        await MangaPhraseMemoryCache.shared.flushToDisk()
+        let doneProg = MangaTurboBatchProgress(
+            completedPages: completedPages,
+            totalPages: totalPages,
+            cacheHits: cacheHits,
+            elapsedSeconds: Date().timeIntervalSince(startTime),
+            isDone: true
+        )
+        onProgress(doneProg)
+        return doneProg
     }
 
     private func trimDiskCacheIfNeeded(maxBytes: Int) {
@@ -1654,14 +2571,16 @@ actor MangaBubbleTranslationEngine {
     private nonisolated static func runTiledVisionOCR(
         cgImage: CGImage,
         speed: MangaOCRSpeed,
-        sourceLanguage: MangaSourceLanguage
+        sourceLanguage: MangaSourceLanguage,
+        turboMaxWidth: Int? = nil
     ) throws -> [MangaBubbleOCRBlock] {
         let rawW = cgImage.width
         let rawH = cgImage.height
         guard rawW > 16, rawH > 16 else { return [] }
 
         let isTallWebtoon = Double(rawH) > Double(rawW) * 2.25
-        let ocrImage = downsampleForOCR(cgImage, maxWidth: isTallWebtoon ? 1200 : 1360)
+        let targetW = turboMaxWidth ?? (isTallWebtoon ? 1200 : 1360)
+        let ocrImage = downsampleForOCR(cgImage, maxWidth: targetW)
         let imgW = ocrImage.width
         let imgH = ocrImage.height
 
@@ -1916,9 +2835,11 @@ struct MangaBubbleOverlayView: View {
                 outlineStyle: effectiveOutline,
                 alignment: textAlign
             )
-            .padding(.horizontal, bubble.shape == .oval ? max(4, textW * 0.10) : max(3, textW * 0.05))
-            .padding(.vertical, max(2, textH * 0.05))
+            .minimumScaleFactor(0.75)
+            .padding(.horizontal, bubble.shape == .oval ? max(2, textW * 0.09) : max(2, textW * 0.04))
+            .padding(.vertical, max(2, textH * 0.04))
             .frame(width: textW, height: textH)
+            .clipped()
             .position(x: textX + textW / 2, y: textY + textH / 2)
         }
     }
@@ -1938,13 +2859,13 @@ struct MangaBubbleOverlayView: View {
                 .font(font)
                 .foregroundStyle(ink)
                 .multilineTextAlignment(alignment)
-                .lineSpacing(1.6)
+                .lineSpacing(1.2)
         case .subtleHalo:
             Text(text)
                 .font(font)
                 .foregroundStyle(ink)
                 .multilineTextAlignment(alignment)
-                .lineSpacing(1.6)
+                .lineSpacing(1.2)
                 .shadow(color: outlineColor.opacity(0.88), radius: 1.4, x: 0, y: 0)
         case .comicStroke:
             ZStack {
@@ -1955,21 +2876,21 @@ struct MangaBubbleOverlayView: View {
                         .font(font)
                         .foregroundStyle(outlineColor)
                         .multilineTextAlignment(alignment)
-                        .lineSpacing(1.6)
+                        .lineSpacing(1.2)
                         .offset(x: dx, y: dy)
                 }
                 Text(text)
                     .font(font)
                     .foregroundStyle(ink)
                     .multilineTextAlignment(alignment)
-                    .lineSpacing(1.6)
+                    .lineSpacing(1.2)
             }
         case .horrorGlow:
             Text(text)
                 .font(font)
                 .foregroundStyle(ink)
                 .multilineTextAlignment(alignment)
-                .lineSpacing(1.8)
+                .lineSpacing(1.2)
                 .shadow(color: Color.red.opacity(0.55), radius: 2.5, x: 0, y: 0)
         }
     }
@@ -1986,6 +2907,10 @@ struct MangaBubbleOverlayView: View {
         }
         if let rolePS = settings.assignedFontPSName(for: bubble.role), let matched = lookupFontRecord(psName: rolePS) {
             return matched
+        }
+        if let origProfile = bubble.originalFontProfile,
+           let visuallyMatched = CustomFontManager.matchBestFont(for: origProfile, role: bubble.role, customFonts: customFonts) {
+            return visuallyMatched
         }
         return CustomFontManager.defaultBundledComicFont(for: bubble.role)
     }

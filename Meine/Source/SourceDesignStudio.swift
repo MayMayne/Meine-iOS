@@ -508,6 +508,18 @@ struct MergedHubConfigSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
 
+    @State private var draftSelectedIDs: Set<String> = []
+    @State private var newGroupName: String = ""
+    @State private var didInit = false
+
+    private var allVisibleIDs: Set<String> {
+        Set(app.visibleSources.map(\.id.rawValue))
+    }
+
+    private var trimmedGroupName: String {
+        newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -547,10 +559,82 @@ struct MergedHubConfigSheet: View {
                     }
                 }
 
-                Section("Nguồn tham gia") {
-                    let allIncluded = app.mergedSourceIDs.isEmpty
+                if !app.customMergeGroups.isEmpty {
+                    Section("Nhóm gộp đã lưu") {
+                        ForEach(app.customMergeGroups) { group in
+                            let isActive = app.isMergedHome && app.activeMergeGroupID == group.id
+                            HStack(spacing: 10) {
+                                Button {
+                                    HapticTap.selection()
+                                    app.activateMergeGroup(group)
+                                    app.isMergedHome = true
+                                    draftSelectedIDs = Set(group.sourceIDs).intersection(allVisibleIDs)
+                                    app.showHUD("Đã bật nhóm \"\(group.name)\"")
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: isActive ? "checkmark.circle.fill" : "square.stack.3d.up.fill")
+                                            .foregroundStyle(isActive ? app.theme.filledAccentColor : .secondary)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(group.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text("\(group.sourceIDs.count) nguồn")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(role: .destructive) {
+                                    HapticTap.light()
+                                    app.deleteCustomMergeGroup(id: group.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.red)
+                                        .frame(width: 34, height: 34)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Xoá nhóm \(group.name)")
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    HStack(spacing: 10) {
+                        Button {
+                            HapticTap.selection()
+                            draftSelectedIDs = allVisibleIDs
+                            app.selectAllMergedSources()
+                        } label: {
+                            Label("Chọn tất cả", systemImage: "checkmark.circle.badge.plus")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(app.theme.filledAccentColor)
+
+                        Button {
+                            HapticTap.light()
+                            draftSelectedIDs.removeAll()
+                        } label: {
+                            Label("Bỏ chọn", systemImage: "xmark.circle")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.secondary)
+                    }
+                    .padding(.vertical, 2)
+
                     ForEach(app.visibleSources, id: \.id) { src in
-                        let included = allIncluded || app.mergedSourceIDs.contains(src.id.rawValue)
+                        let included = draftSelectedIDs.contains(src.id.rawValue)
+                        let sym = src.design?.iconSymbol ?? (src.catalog.first?.symbol ?? "antenna.radiowaves.left.and.right")
                         Button {
                             HapticTap.selection()
                             toggleSourceInMerge(src.id.rawValue)
@@ -558,6 +642,10 @@ struct MergedHubConfigSheet: View {
                             HStack(spacing: 10) {
                                 Image(systemName: included ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(included ? app.theme.filledAccentColor : .secondary)
+                                Image(systemName: sym)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                    .frame(width: 24)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(src.name)
                                         .font(.subheadline.weight(.medium))
@@ -568,17 +656,60 @@ struct MergedHubConfigSheet: View {
                                 }
                                 Spacer()
                             }
+                            .contentShape(Rectangle())
                         }
                     }
+                } header: {
+                    Text("Nguồn tham gia (\(draftSelectedIDs.count)/\(app.visibleSources.count))")
+                } footer: {
+                    if draftSelectedIDs.isEmpty {
+                        Text("Hãy chọn ít nhất 1 nguồn để áp dụng hoặc lưu thành nhóm gộp.")
+                    }
+                }
+
+                Section("Lưu nhóm gộp mới") {
+                    TextField("Tên nhóm (vd: Phim 4K, Truyện tranh...)", text: $newGroupName)
+                        .textInputAutocapitalization(.words)
+                        .submitLabel(.done)
+
+                    Button {
+                        HapticTap.success()
+                        let name = trimmedGroupName
+                        guard !name.isEmpty, !draftSelectedIDs.isEmpty else { return }
+                        app.saveCustomMergeGroup(name: name, sourceIDs: draftSelectedIDs)
+                        app.isMergedHome = true
+                        app.persistSoon()
+                        newGroupName = ""
+                        app.showHUD("Đã lưu nhóm \"\(name)\"")
+                    } label: {
+                        Label("Lưu nhóm gộp mới", systemImage: "folder.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                    .disabled(trimmedGroupName.isEmpty || draftSelectedIDs.isEmpty)
                 }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Gộp nguồn")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                guard !didInit else { return }
+                didInit = true
+                if let gid = app.activeMergeGroupID,
+                   let grp = app.customMergeGroups.first(where: { $0.id == gid }) {
+                    draftSelectedIDs = Set(grp.sourceIDs).intersection(allVisibleIDs)
+                } else if !app.mergedSourceIDs.isEmpty {
+                    draftSelectedIDs = app.mergedSourceIDs.intersection(allVisibleIDs)
+                } else {
+                    draftSelectedIDs = allVisibleIDs
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Xong") { dismiss() }
-                        .foregroundStyle(app.theme.filledAccentColor)
+                    Button(draftSelectedIDs.isEmpty ? "Đóng" : "Áp dụng") {
+                        applyDraftAndDismiss()
+                    }
+                    .foregroundStyle(app.theme.filledAccentColor)
                 }
             }
         }
@@ -586,14 +717,27 @@ struct MergedHubConfigSheet: View {
     }
 
     private func toggleSourceInMerge(_ rawID: String) {
-        let allIDs = Set(app.visibleSources.map(\.id.rawValue))
-        var next = app.mergedSourceIDs.isEmpty ? allIDs : app.mergedSourceIDs
-        if next.contains(rawID) {
-            if next.count > 1 { next.remove(rawID) }
+        if draftSelectedIDs.contains(rawID) {
+            draftSelectedIDs.remove(rawID)
         } else {
-            next.insert(rawID)
+            draftSelectedIDs.insert(rawID)
         }
-        app.mergedSourceIDs = next == allIDs ? [] : next
+        syncDraftToAppIfValid()
+    }
+
+    private func syncDraftToAppIfValid() {
+        guard !draftSelectedIDs.isEmpty else { return }
+        app.activeMergeGroupID = nil
+        app.mergedSourceIDs = draftSelectedIDs
         app.persistSoon()
+    }
+
+    private func applyDraftAndDismiss() {
+        if !draftSelectedIDs.isEmpty {
+            app.mergedSourceIDs = draftSelectedIDs
+            app.isMergedHome = true
+            app.persistSoon()
+        }
+        dismiss()
     }
 }

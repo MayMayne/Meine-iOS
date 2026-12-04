@@ -35,13 +35,6 @@ struct IPTVParsedPlaylist: Sendable {
 }
 
 enum IPTVExtendedParser {
-    private static let attrRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"([a-zA-Z0-9_-]+)=["']([^"']*)["']"#
-    )
-    private static let epgHeaderRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?:url-tvg|x-tvg-url)=["']([^"']+)["']"#
-    )
-
     /// Strips Kodi/IPTV pipe headers (`https://.../live.m3u8|User-Agent=Foo&Referer=Bar`)
     /// into clean URL + HTTP headers map.
     static func splitPipeHeaders(from rawURL: String) -> (cleanURL: String, headers: [String: String]) {
@@ -75,17 +68,16 @@ enum IPTVExtendedParser {
 
     /// Parses full extended M3U / M3U8 playlists supporting `tvg-id`, `tvg-logo`, `tvg-chno`, `group-title`,
     /// `#EXTGRP:`, `#EXTVLCOPT:http-user-agent=...`, `#EXTVLCOPT:http-referrer=...`, `#EXTHTTP:{...}`,
-    /// Kodi pipe headers, and `url-tvg` XMLTV EPG pointers.
+    /// Kodi pipe headers, and `url-tvg` XMLTV EPG pointers using zero-regex single-pass scanning.
     static func parseExtendedM3U(
         _ text: String,
         upstreamID: String,
         origin: URL? = nil,
         defaultHeaders: [String: String] = [:],
-        maxItems: Int = 1500
+        maxItems: Int = 25_000
     ) -> IPTVParsedPlaylist {
-        let lines = text.components(separatedBy: .newlines)
         var items: [CatalogItem] = []
-        items.reserveCapacity(min(256, lines.count / 2))
+        items.reserveCapacity(min(25_000, max(64, text.utf8.count / 110)))
         var epgURL: String? = nil
         var perStreamHeaders: [String: [String: String]] = [:]
 
@@ -96,24 +88,27 @@ enum IPTVExtendedParser {
         var pendingChNo: String?
         var pendingHeaders: [String: String] = [:]
         var isLiveHint = true
+        var stopParsing = false
 
-        for rawLine in lines {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
+        text.enumerateLines { rawLine, stop in
+            if stopParsing {
+                stop = true
+                return
+            }
+            let line = trimASCIIWhitespace(rawLine[...])
+            guard !line.isEmpty else { return }
 
             if line.hasPrefix("#EXTM3U") {
-                if epgURL == nil, let rx = epgHeaderRegex {
-                    let ns = line as NSString
-                    if let m = rx.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges >= 2 {
-                        let rawEPG = ns.substring(with: m.range(at: 1))
-                            .components(separatedBy: ",").first?
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let rawEPG, !rawEPG.isEmpty {
-                            epgURL = DynamicAPIMapper.resolveAssetURL(rawEPG, baseURL: nil, fallbackOrigin: origin) ?? rawEPG
-                        }
+                if epgURL == nil {
+                    let rawEPG = scanQuotedAttribute(names: ["url-tvg", "x-tvg-url"], in: line)
+                        .flatMap { $0.split(separator: ",").first }
+                        .map { trimASCIIWhitespace($0) }
+                    if let rawEPG, !rawEPG.isEmpty {
+                        let s = String(rawEPG)
+                        epgURL = DynamicAPIMapper.resolveAssetURL(s, baseURL: nil, fallbackOrigin: origin) ?? s
                     }
                 }
-                continue
+                return
             }
 
             if line.hasPrefix("#EXTINF") {
@@ -123,73 +118,63 @@ enum IPTVExtendedParser {
                 pendingChNo = nil
                 pendingHeaders = [:]
 
-                // Duration: -1 or 0 indicates live channel; positive > 60 indicates VOD
-                let afterTag = line.dropFirst("#EXTINF:".count)
-                if let durToken = afterTag.split(whereSeparator: { $0 == " " || $0 == "," }).first,
+                let afterTag = line.dropFirst("#EXTINF".count)
+                let afterColon = afterTag.first == ":" ? afterTag.dropFirst() : afterTag
+                if let durToken = afterColon.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" || $0 == "," }).first,
                    let durVal = Double(durToken), durVal > 30 {
                     isLiveHint = false
                 } else {
                     isLiveHint = true
                 }
 
-                if let rx = attrRegex {
-                    let ns = line as NSString
-                    for m in rx.matches(in: line, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 3 {
-                        let key = ns.substring(with: m.range(at: 1)).lowercased()
-                        let val = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !val.isEmpty else { continue }
-                        switch key {
-                        case "tvg-logo", "logo": pendingLogo = val
-                        case "group-title", "group": pendingGroup = val
-                        case "tvg-id": pendingTvgID = val
-                        case "tvg-name": if pendingTitle == nil { pendingTitle = val }
-                        case "tvg-chno", "channel-id": pendingChNo = val
-                        case "http-user-agent", "user-agent": pendingHeaders["User-Agent"] = val
-                        case "http-referrer", "http-referer", "referer": pendingHeaders["Referer"] = val
-                        default: break
-                        }
-                    }
+                let parsed = parseEXTINFLine(line)
+                pendingLogo = parsed.logo
+                pendingGroup = parsed.group
+                pendingTvgID = parsed.tvgID
+                pendingChNo = parsed.chNo
+                if let t = parsed.title { pendingTitle = t }
+                for (k, v) in parsed.headers {
+                    pendingHeaders[k] = v
                 }
-                if let comma = line.lastIndex(of: ",") {
-                    let tailTitle = String(line[line.index(after: comma)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !tailTitle.isEmpty { pendingTitle = tailTitle }
-                }
-                continue
+                return
             }
 
             if line.hasPrefix("#EXTGRP:") {
-                let grp = String(line.dropFirst("#EXTGRP:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !grp.isEmpty { pendingGroup = grp }
-                continue
+                let grp = trimASCIIWhitespace(line.dropFirst("#EXTGRP:".count))
+                if !grp.isEmpty { pendingGroup = String(grp) }
+                return
             }
 
             if line.hasPrefix("#EXTVLCOPT:") {
-                let opt = String(line.dropFirst("#EXTVLCOPT:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let opt = trimASCIIWhitespace(line.dropFirst("#EXTVLCOPT:".count))
                 if let eq = opt.firstIndex(of: "=") {
-                    let k = String(opt[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let v = String(opt[opt.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let k = trimASCIIWhitespace(opt[..<eq])
+                    let v = trimASCIIWhitespace(opt[opt.index(after: eq)...])
                     if !k.isEmpty, !v.isEmpty {
-                        pendingHeaders[normalizeHeaderKey(k)] = v
+                        pendingHeaders[normalizeHeaderKey(String(k))] = String(v)
                     }
                 }
-                continue
+                return
             }
 
             if line.hasPrefix("#EXTHTTP:") {
-                let jsonStr = String(line.dropFirst("#EXTHTTP:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let d = jsonStr.data(using: .utf8),
+                let jsonStr = trimASCIIWhitespace(line.dropFirst("#EXTHTTP:".count))
+                if let d = String(jsonStr).data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                     for (k, v) in obj {
                         pendingHeaders[normalizeHeaderKey(k)] = "\(v)"
                     }
                 }
-                continue
+                return
             }
 
-            if line.hasPrefix("#") { continue }
+            if line.hasPrefix("#KODIPROP:") {
+                return
+            }
 
-            // Stream URL line (supports http/https/rtmp/rtsp + Kodi pipe headers)
-            let (rawStream, pipeHdrs) = splitPipeHeaders(from: line)
+            if line.hasPrefix("#") { return }
+
+            let (rawStream, pipeHdrs) = splitPipeHeaders(from: String(line))
             let resolvedURL: String? = {
                 let lower = rawStream.lowercased()
                 if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtsp://") || lower.hasPrefix("mms://") {
@@ -198,7 +183,7 @@ enum IPTVExtendedParser {
                 return DynamicAPIMapper.resolveAssetURL(rawStream, baseURL: nil, fallbackOrigin: origin)
             }()
 
-            guard let resolved = resolvedURL, !resolved.isEmpty else { continue }
+            guard let resolved = resolvedURL, !resolved.isEmpty else { return }
 
             var mergedHdrs = defaultHeaders
             for (k, v) in pendingHeaders { mergedHdrs[k] = v }
@@ -247,10 +232,138 @@ enum IPTVExtendedParser {
             pendingChNo = nil
             pendingHeaders = [:]
             isLiveHint = true
-            if items.count >= maxItems { break }
+            if items.count >= maxItems {
+                stopParsing = true
+                stop = true
+            }
         }
 
         return IPTVParsedPlaylist(items: items, epgURL: epgURL, perStreamHeaders: perStreamHeaders)
+    }
+
+    @inline(__always)
+    private static func trimASCIIWhitespace(_ s: Substring) -> Substring {
+        var start = s.startIndex
+        var end = s.endIndex
+        while start < end && (s[start] == " " || s[start] == "\t" || s[start] == "\r") {
+            start = s.index(after: start)
+        }
+        while end > start {
+            let prev = s.index(before: end)
+            if s[prev] == " " || s[prev] == "\t" || s[prev] == "\r" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return s[start..<end]
+    }
+
+    private static func scanQuotedAttribute(names: [String], in line: Substring) -> Substring? {
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == "=" {
+                // Walk backwards to grab key token
+                var kStart = idx
+                while kStart > line.startIndex {
+                    let prev = line.index(before: kStart)
+                    let pc = line[prev]
+                    if pc == " " || pc == "\t" || pc == "," || pc == ":" { break }
+                    kStart = prev
+                }
+                let rawKey = line[kStart..<idx].lowercased()
+                let next = line.index(after: idx)
+                if next < line.endIndex, line[next] == "\"" || line[next] == "'" {
+                    let q = line[next]
+                    let vStart = line.index(after: next)
+                    if let vEnd = line[vStart...].firstIndex(of: q) {
+                        if names.contains(rawKey) {
+                            return line[vStart..<vEnd]
+                        }
+                        idx = line.index(after: vEnd)
+                        continue
+                    }
+                }
+            }
+            idx = line.index(after: idx)
+        }
+        return nil
+    }
+
+    private struct ParsedEXTINFAttributes {
+        var title: String? = nil
+        var logo: String? = nil
+        var group: String? = nil
+        var tvgID: String? = nil
+        var chNo: String? = nil
+        var headers: [String: String] = [:]
+    }
+
+    private static func parseEXTINFLine(_ line: Substring) -> ParsedEXTINFAttributes {
+        var result = ParsedEXTINFAttributes()
+        var idx = line.startIndex
+        var inQuote: Character? = nil
+        var lastUnquotedComma: Substring.Index? = nil
+
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if let q = inQuote {
+                if ch == q { inQuote = nil }
+                idx = line.index(after: idx)
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                inQuote = ch
+                idx = line.index(after: idx)
+                continue
+            }
+            if ch == "," {
+                lastUnquotedComma = idx
+                idx = line.index(after: idx)
+                continue
+            }
+            if ch == "=" {
+                var kStart = idx
+                while kStart > line.startIndex {
+                    let prev = line.index(before: kStart)
+                    let pc = line[prev]
+                    if pc == " " || pc == "\t" || pc == "," || pc == ":" { break }
+                    kStart = prev
+                }
+                let rawKey = line[kStart..<idx].lowercased()
+                let next = line.index(after: idx)
+                if next < line.endIndex, line[next] == "\"" || line[next] == "'" {
+                    let q = line[next]
+                    let vStart = line.index(after: next)
+                    if let vEnd = line[vStart...].firstIndex(of: q) {
+                        let val = trimASCIIWhitespace(line[vStart..<vEnd])
+                        if !val.isEmpty {
+                            let sVal = String(val)
+                            switch rawKey {
+                            case "tvg-logo", "logo": result.logo = sVal
+                            case "group-title", "group": result.group = sVal
+                            case "tvg-id": result.tvgID = sVal
+                            case "tvg-name": if result.title == nil { result.title = sVal }
+                            case "tvg-chno", "channel-id": result.chNo = sVal
+                            case "http-user-agent", "user-agent": result.headers["User-Agent"] = sVal
+                            case "http-referrer", "http-referer", "referer": result.headers["Referer"] = sVal
+                            default: break
+                            }
+                        }
+                        idx = line.index(after: vEnd)
+                        continue
+                    }
+                }
+            }
+            idx = line.index(after: idx)
+        }
+
+        if let comma = lastUnquotedComma {
+            let tail = trimASCIIWhitespace(line[line.index(after: comma)...])
+            if !tail.isEmpty { result.title = String(tail) }
+        }
+        return result
     }
 
     /// Parses 1 or multiple direct player links (one per line, optional `Title | URL`, optional Kodi pipe headers)
@@ -464,36 +577,43 @@ enum XtreamCodesEngine {
         let includeVOD = config["includeVOD"]?.bool ?? true
         let includeSeries = config["includeSeries"]?.bool ?? true
 
-        // Fetch Live + VOD + Series categories & streams concurrently!
-        async let liveCatsTask = fetchJSON(server: server, user: user, pass: pass, action: "get_live_categories")
-        async let liveStreamsTask = fetchJSON(server: server, user: user, pass: pass, action: "get_live_streams")
-        async let vodCatsTask: JSONValue? = includeVOD ? fetchJSON(server: server, user: user, pass: pass, action: "get_vod_categories") : nil
-        async let vodStreamsTask: JSONValue? = includeVOD ? fetchJSON(server: server, user: user, pass: pass, action: "get_vod_streams") : nil
-        async let seriesStreamsTask: JSONValue? = includeSeries ? fetchJSON(server: server, user: user, pass: pass, action: "get_series") : nil
+        // Fetch Live + VOD + Series categories & streams concurrently as Sendable Data? for Swift 6 safety!
+        async let liveCatsData = fetchRawData(server: server, user: user, pass: pass, action: "get_live_categories")
+        async let liveStreamsData = fetchRawData(server: server, user: user, pass: pass, action: "get_live_streams")
+        async let vodCatsData: Data? = includeVOD ? fetchRawData(server: server, user: user, pass: pass, action: "get_vod_categories") : nil
+        async let vodStreamsData: Data? = includeVOD ? fetchRawData(server: server, user: user, pass: pass, action: "get_vod_streams") : nil
+        async let seriesStreamsData: Data? = includeSeries ? fetchRawData(server: server, user: user, pass: pass, action: "get_series") : nil
 
-        let (liveCats, liveStreams, vodCats, vodStreams, seriesStreams) = await (liveCatsTask, liveStreamsTask, vodCatsTask, vodStreamsTask, seriesStreamsTask)
+        let (lcD, lsD, vcD, vsD, ssD) = await (liveCatsData, liveStreamsData, vodCatsData, vodStreamsData, seriesStreamsData)
+        let liveCats = decodeJSONArray(lcD)
+        let liveStreams = decodeJSONArray(lsD)
+        let vodCats = decodeJSONArray(vcD)
+        let vodStreams = decodeJSONArray(vsD)
+        let seriesStreams = decodeJSONArray(ssD)
 
         var catNames: [String: String] = [:]
-        for arr in [liveCats?.array, vodCats?.array].compactMap({ $0 }) {
+        for arr in [liveCats, vodCats].compactMap({ $0 }) {
             for c in arr {
-                if let cid = c["category_id"]?.stringified, let cname = c["category_name"]?.string {
+                if let cid = stringified(c["category_id"]), let cname = stringVal(c["category_name"]) {
                     catNames[cid] = cname
                 }
             }
         }
 
+        let estimated = (liveStreams?.count ?? 0) + (vodStreams?.count ?? 0) + (seriesStreams?.count ?? 0)
         var items: [CatalogItem] = []
+        items.reserveCapacity(min(25_000, max(64, estimated)))
 
         // 1) Live TV Channels
-        if let arr = liveStreams?.array {
-            for (idx, row) in arr.prefix(800).enumerated() {
-                guard let sid = row["stream_id"]?.stringified,
-                      let title = row["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
-                let catName = row["category_id"]?.stringified.flatMap { catNames[$0] } ?? "Live TV"
+        if let arr = liveStreams {
+            for (idx, row) in arr.prefix(20_000).enumerated() {
+                guard let sid = stringified(row["stream_id"]),
+                      let title = stringVal(row["name"])?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
+                let catName = stringified(row["category_id"]).flatMap { catNames[$0] } ?? "Live TV"
                 let hlsURL = "\(server)/live/\(user)/\(pass)/\(sid).m3u8"
                 let tsURL = "\(server)/live/\(user)/\(pass)/\(sid).ts"
                 var tags = ["IPTV", "Xtream", catName]
-                if let epg = row["epg_channel_id"]?.string, !epg.isEmpty { tags.append("epg:\(epg)") }
+                if let epg = stringVal(row["epg_channel_id"]), !epg.isEmpty { tags.append("epg:\(epg)") }
                 items.append(CatalogItem(
                     id: "\(upstreamID)-live-\(sid)-\(idx)",
                     title: title,
@@ -501,7 +621,7 @@ enum XtreamCodesEngine {
                     kind: .cinema,
                     symbol: "tv.fill",
                     streamURL: hlsURL,
-                    coverURL: row["stream_icon"]?.string,
+                    coverURL: stringVal(row["stream_icon"]),
                     genres: [catName],
                     badge: "LIVE",
                     tags: tags,
@@ -511,12 +631,12 @@ enum XtreamCodesEngine {
         }
 
         // 2) VOD Movies
-        if let arr = vodStreams?.array {
-            for (idx, row) in arr.prefix(300).enumerated() {
-                guard let sid = row["stream_id"]?.stringified,
-                      let title = row["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
-                let ext = row["container_extension"]?.string ?? "mp4"
-                let catName = row["category_id"]?.stringified.flatMap { catNames[$0] } ?? "VOD Phim"
+        if let arr = vodStreams {
+            for (idx, row) in arr.prefix(3_000).enumerated() {
+                guard let sid = stringified(row["stream_id"]),
+                      let title = stringVal(row["name"])?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
+                let ext = stringVal(row["container_extension"]) ?? "mp4"
+                let catName = stringified(row["category_id"]).flatMap { catNames[$0] } ?? "VOD Phim"
                 let vodURL = "\(server)/movie/\(user)/\(pass)/\(sid).\(ext)"
                 items.append(CatalogItem(
                     id: "\(upstreamID)-vod-\(sid)-\(idx)",
@@ -525,9 +645,9 @@ enum XtreamCodesEngine {
                     kind: .cinema,
                     symbol: "film",
                     streamURL: vodURL,
-                    coverURL: row["stream_icon"]?.string,
+                    coverURL: stringVal(row["stream_icon"]),
                     genres: [catName],
-                    rating: row["rating_5based"]?.double,
+                    rating: doubleVal(row["rating_5based"]),
                     badge: ext.uppercased(),
                     tags: ["IPTV", "VOD", catName]
                 ))
@@ -535,20 +655,20 @@ enum XtreamCodesEngine {
         }
 
         // 3) Series
-        if let arr = seriesStreams?.array {
-            for (idx, row) in arr.prefix(200).enumerated() {
-                guard let sid = row["series_id"]?.stringified,
-                      let title = row["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
+        if let arr = seriesStreams {
+            for (idx, row) in arr.prefix(2_000).enumerated() {
+                guard let sid = stringified(row["series_id"]),
+                      let title = stringVal(row["name"])?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
                 items.append(CatalogItem(
                     id: "\(upstreamID)-ser-\(sid)-\(idx)",
                     title: title,
-                    subtitle: row["genre"]?.string ?? "Phim bộ Xtream",
+                    subtitle: stringVal(row["genre"]) ?? "Phim bộ Xtream",
                     kind: .cinema,
                     symbol: "film.stack",
                     streamURL: nil,
-                    coverURL: row["cover"]?.string,
-                    synopsis: row["plot"]?.string,
-                    genres: (row["genre"]?.string ?? "Series").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) },
+                    coverURL: stringVal(row["cover"]),
+                    synopsis: stringVal(row["plot"]),
+                    genres: (stringVal(row["genre"]) ?? "Series").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) },
                     badge: "SERIES",
                     tags: ["IPTV", "Series"],
                     seriesID: "\(upstreamID)-series-\(sid)",
@@ -568,6 +688,48 @@ enum XtreamCodesEngine {
             return ([], "Không lấy được kênh từ Xtream Codes (kiểm tra Server / Username / Password).")
         }
         return (items, nil)
+    }
+
+    private static func stringVal(_ raw: Any?) -> String? {
+        if let s = raw as? String { return s }
+        return nil
+    }
+
+    private static func stringified(_ raw: Any?) -> String? {
+        if let s = raw as? String { return s }
+        if let n = raw as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private static func doubleVal(_ raw: Any?) -> Double? {
+        if let d = raw as? Double { return d }
+        if let n = raw as? NSNumber { return n.doubleValue }
+        if let s = raw as? String { return Double(s) }
+        return nil
+    }
+
+    private static func fetchRawData(server: String, user: String, pass: String, action: String) async -> Data? {
+        var comps = URLComponents(string: "\(server)/player_api.php")
+        comps?.queryItems = [
+            URLQueryItem(name: "username", value: user),
+            URLQueryItem(name: "password", value: pass),
+            URLQueryItem(name: "action", value: action)
+        ]
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 18
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            return nil
+        }
+        return data
+    }
+
+    private static func decodeJSONArray(_ data: Data?) -> [[String: Any]]? {
+        guard let data else { return nil }
+        return try? JSONSerialization.jsonObject(with: data, options: []) as? [[String: Any]]
     }
 
     static func fetchSeriesDetail(work: CatalogWork, detailSchemeURL: String) async -> CatalogWork? {

@@ -819,6 +819,15 @@ enum VBookUpstreamEngine {
         page: Int,
         genre: SourceGenre?
     ) async -> CatalogPageResult {
+        let rawScriptURL = (config["scriptURL"]?.string ?? config["pluginZipURL"]?.string ?? config["url"]?.string ?? "").lowercased()
+        if config["nuvioScript"]?.bool == true || rawScriptURL.hasSuffix(".js") {
+            return CatalogPageResult(
+                items: [],
+                hasNextPage: false,
+                nextPage: page,
+                error: "Plugin Nuvio (.js) là trình tìm luồng phát (stream resolver) — hãy dùng kèm Stremio Addon (manifest.json) để duyệt danh mục phim."
+            )
+        }
         guard let zipURL = config["pluginZipURL"]?.string ?? config["url"]?.string,
               let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không tải được gói plugin vBook (.zip).")

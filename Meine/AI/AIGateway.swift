@@ -685,6 +685,7 @@ actor AIGatewayClient {
         - "sfx": Floating sound effects / onomatopoeia drawn over artwork (bg=art/floating, short katakana/hangul/action sounds like BÙM, XOẸT, RẦM, THÌNH THỊCH) (e="boldUppercase", o="comicStroke").
 
         Pick emphasis "e" (normal|bold|italic|uppercase|boldUppercase), align "a" (center|leading), outline "o" (none|subtleHalo|comicStroke|horrorGlow).
+        Keep Vietnamese wording concise inside maxC (when given) so tall narrow speech bubbles never overflow, and match typography style hinted by font= when present.
         Set "skip":true ONLY for scanlation watermarks, website URLs, page numbers, or OCR garbage.\(extraSection)
 
         Return ONLY valid compact JSON with NO markdown or commentary:
@@ -694,7 +695,9 @@ actor AIGatewayClient {
         let userLines = bubbles.map { b -> String in
             let scaleStr = String(format: "%.2f", b.relativeScale)
             let dirTag = b.isVertical ? ",vert" : ""
-            return "[\(b.index)] (shape=\(b.shape.rawValue),bg=\(b.bgKind),pos=\(b.posBand),scale=\(scaleStr),len=\(b.charCount)\(dirTag)) \(b.text)"
+            let fontTag = b.originalFontTag.isEmpty ? "" : ",font=\(b.originalFontTag)"
+            let maxCTag = b.maxCharBudget > 0 ? ",maxC=\(b.maxCharBudget)" : ""
+            return "[\(b.index)] (shape=\(b.shape.rawValue),bg=\(b.bgKind),pos=\(b.posBand),scale=\(scaleStr),len=\(b.charCount)\(dirTag)\(fontTag)\(maxCTag)) \(b.text)"
         }.joined(separator: "\n")
 
         return (systemPrompt, userLines)
@@ -1532,6 +1535,8 @@ struct MangaBubblePromptInput: Sendable {
     var bgKind: String
     var posBand: String
     var charCount: Int
+    var originalFontTag: String
+    var maxCharBudget: Int
 
     init(
         index: Int,
@@ -1542,7 +1547,9 @@ struct MangaBubblePromptInput: Sendable {
         relativeScale: Double,
         bgKind: String? = nil,
         posBand: String = "mid",
-        charCount: Int? = nil
+        charCount: Int? = nil,
+        originalFontTag: String = "",
+        maxCharBudget: Int = 0
     ) {
         self.index = index
         self.text = text
@@ -1553,6 +1560,8 @@ struct MangaBubblePromptInput: Sendable {
         self.bgKind = bgKind ?? (shape == .floating ? "art" : (isDarkBg ? "dark" : "light"))
         self.posBand = posBand
         self.charCount = charCount ?? text.count
+        self.originalFontTag = originalFontTag
+        self.maxCharBudget = maxCharBudget
     }
 }
 

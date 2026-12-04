@@ -657,6 +657,7 @@ private enum HomeSheet: Identifiable {
     case theme
     case filter
     case webView(URL, String, SourceID)
+    case liveTVHub
 
     var id: String {
         switch self {
@@ -669,6 +670,7 @@ private enum HomeSheet: Identifiable {
         case .theme: return "theme"
         case .filter: return "filter"
         case .webView(let url, _, let sid): return "web-\(sid.rawValue)-\(url.absoluteString)"
+        case .liveTVHub: return "liveTVHub"
         }
     }
 }
@@ -711,7 +713,7 @@ struct HomeView: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
-                        if app.visibleSources.count > 1 || app.isMergedHome {
+                        if app.visibleSources.count > 1 || app.isMergedHome || !app.allLiveTVChannels.isEmpty {
                             sourceSwitcherStrip
                         }
 
@@ -743,7 +745,7 @@ struct HomeView: View {
                 .refreshable {
                     await app.syncDocumentsLibrarySources(force: false)
                     if let active = app.selectedHomeSource {
-                        if UpstreamRunner.supportsBrowseTabs(for: active),
+                        if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id)),
                            !app.browseState(for: active.id).items.isEmpty {
                             app.loadBrowseTab(sourceID: active.id, reset: true)
                         } else if active.hasDynamicUpstream {
@@ -822,9 +824,17 @@ struct HomeView: View {
                     SourceWebViewSheet(url: url, title: title) {
                         Task {
                             await app.rehydrateSource(sid, force: true)
-                            if let src = app.source(byID: sid), UpstreamRunner.supportsBrowseTabs(for: src) {
+                            if let src = app.source(byID: sid), UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id)) {
                                 app.loadBrowseTab(sourceID: sid, reset: true)
                             }
+                        }
+                    }
+                case .liveTVHub:
+                    LiveTVHubView { sid, channel in
+                        activeSheet = nil
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(220))
+                            homePath.append(Route.item(sid.rawValue, channel.id, nil))
                         }
                     }
                 }
@@ -833,7 +843,7 @@ struct HomeView: View {
             .task(id: app.selectedHomeSource?.id) {
                 if let active = app.selectedHomeSource {
                     app.prefetchLeadingCovers(for: active, limit: 12)
-                    if UpstreamRunner.supportsBrowseTabs(for: active) {
+                    if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id)) {
                         app.loadGenresIfNeeded(sourceID: active.id)
                     }
                     if active.catalog.isEmpty,
@@ -910,7 +920,7 @@ struct HomeView: View {
                         activeFilterTags.removeAll()
                         browseGenreExpanded = false
                         app.prefetchLeadingCovers(for: src, limit: 12)
-                        if UpstreamRunner.supportsBrowseTabs(for: src) {
+                        if UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id)) {
                             app.loadGenresIfNeeded(sourceID: src.id)
                         }
                         if src.catalog.contains(where: { $0.kind == .music }) {
@@ -946,14 +956,63 @@ struct HomeView: View {
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
 
-                if app.visibleSources.count >= 2 || app.isMergedHome {
-                    let on = app.isMergedHome
+                ForEach(app.customMergeGroups) { group in
+                    let isGroupSelected = app.isMergedHome && app.activeMergeGroupID == group.id
                     Button {
                         HapticTap.selection()
                         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                            app.activateMergeGroup(group)
                             app.isMergedHome = true
                         }
+                        selectedCategory = "Tất cả"
+                        activeFilterTags.removeAll()
+                        browseGenreExpanded = false
                         app.persistSoon()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.caption.weight(.semibold))
+                            Text(group.name)
+                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(isGroupSelected ? .bold : .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isGroupSelected ? app.theme.filledAccentInkColor : unselectedInk)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 42)
+                        .background {
+                            if isGroupSelected {
+                                pillShape
+                                    .fill(app.theme.filledAccentColor)
+                                    .matchedGeometryEffect(id: "homeSourcePill", in: homePillNS)
+                            } else {
+                                pillShape
+                                    .fill(unselectedFill)
+                                    .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
+                            }
+                        }
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    .accessibilityLabel("Nhóm gộp \(group.name)")
+                    .accessibilityAddTraits(isGroupSelected ? .isSelected : [])
+                }
+
+                if app.visibleSources.count >= 2 || app.isMergedHome {
+                    let hasActiveGroup = app.activeMergeGroupID != nil && app.customMergeGroups.contains(where: { $0.id == app.activeMergeGroupID })
+                    let on = app.isMergedHome && !hasActiveGroup
+                    Button {
+                        let hasExplicitConfig = !app.mergedSourceIDs.isEmpty || !app.customMergeGroups.isEmpty
+                        if !hasExplicitConfig && !app.isMergedHome {
+                            HapticTap.light()
+                            activeSheet = .mergedConfig
+                        } else {
+                            HapticTap.selection()
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                                app.activeMergeGroupID = nil
+                                app.isMergedHome = true
+                            }
+                            app.persistSoon()
+                        }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "square.stack.3d.up.fill")
@@ -980,6 +1039,57 @@ struct HomeView: View {
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                     .accessibilityLabel("Gộp nhiều nguồn")
                     .accessibilityAddTraits(on ? .isSelected : [])
+                }
+
+                if app.isMergedHome {
+                    Button {
+                        HapticTap.light()
+                        activeSheet = .mergedConfig
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.caption.weight(.semibold))
+                            Text("Tuỳ chọn gộp")
+                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
+                        }
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 42)
+                        .background {
+                            pillShape
+                                .fill(unselectedFill)
+                                .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
+                        }
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    .accessibilityLabel("Tuỳ chọn nhóm gộp nguồn")
+                }
+
+                if !app.allLiveTVChannels.isEmpty {
+                    Button {
+                        HapticTap.light()
+                        activeSheet = .liveTVHub
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "tv")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                            Text("Truyền hình")
+                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
+                        }
+                        .foregroundStyle(unselectedInk)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 42)
+                        .background {
+                            pillShape
+                                .fill(unselectedFill)
+                                .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
+                        }
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    .accessibilityLabel("Mở Truyền hình Trực tuyến")
                 }
             }
             .padding(.vertical, 2)
@@ -1038,7 +1148,7 @@ struct HomeView: View {
                 }
             )
 
-            let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source)
+            let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: app.effectiveShowNSFW(for: source.id))
             let browseState = supportsBrowse ? app.browseState(for: source.id) : SourceBrowseState()
             let usingLiveBrowse = supportsBrowse && (
                 !browseState.items.isEmpty
