@@ -1337,7 +1337,7 @@ actor AIGatewayClient {
             urlString = "\(trimmedBase)/v1/audio/transcriptions"
         }
         guard let url = URL(string: urlString) else {
-            throw AIGatewayError.invalidBaseURL
+            throw AIGatewayError.transport("AI Base URL không hợp lệ.")
         }
         hostsCalled.append(url.host ?? url.absoluteString)
 

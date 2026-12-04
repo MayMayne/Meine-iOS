@@ -6611,7 +6611,7 @@ struct AudioPlayerView: View {
                     for up in upstreams {
                         let cfg = DynamicAPIConfig.parse(from: up.config)
                         guard let tpl = cfg.lyricsURL, !tpl.isEmpty,
-                              let url = DynamicAPIConfig.expandURLTemplate(
+                              let url = DynamicAPIMapper.expandURLTemplate(
                                   tpl,
                                   id: track.id,
                                   slug: track.id,
