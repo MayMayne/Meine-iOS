@@ -647,7 +647,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         // Also check shared cookie jar for Google Drive / SharePoint / Dropbox session cookies
         if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
             let host = (url.host ?? "").lowercased()
-            if host.contains("sharepoint.com") || host.contains("dropbox") || host.contains("gofile.io") {
+            if host.contains("google.com") || host.contains("googleusercontent.com") || host.contains("sharepoint.com") || host.contains("dropbox") || host.contains("gofile.io") {
                 return true
             }
         }

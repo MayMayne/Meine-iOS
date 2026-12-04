@@ -416,7 +416,7 @@ final class LiveAudioSubtitleEngine {
     }
 
     /// Exports accumulated live cues as standard UTF-8 `.srt` text.
-    static func formatSRT(cues: [SubtitleCue]) -> String {
+    nonisolated static func formatSRT(cues: [SubtitleCue]) -> String {
         func stamp(_ seconds: Double) -> String {
             let safe = max(0, seconds)
             let totalMs = Int((safe * 1000.0).rounded())

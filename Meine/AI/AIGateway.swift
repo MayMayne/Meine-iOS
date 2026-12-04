@@ -756,8 +756,8 @@ actor AIGatewayClient {
             systemLines.append("Phim: \(movieTitle)")
         }
         if let ctx = context {
-            if !ctx.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                systemLines.append("Bối cảnh: \(ctx.summary.prefix(240))")
+            if !ctx.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                systemLines.append("Bối cảnh: \(ctx.storySynopsis.prefix(240))")
             }
             if !ctx.pronounRules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 systemLines.append("Xưng hô: \(ctx.pronounRules.prefix(240))")

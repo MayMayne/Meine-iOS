@@ -5686,7 +5686,7 @@ final class MeineLogicTests: XCTestCase {
         }
 
         // 2) Strict role gate: Shout role never selects a Cute Chibi or Dialogue font
-        let lightProfile = FontVisualProfile(strokeStyle: .rounded, weight: .light, isItalic: false, isAllCaps: false, inkColorHex: "#111318")
+        let lightProfile = FontVisualProfile(strokeStyle: .handwritten, weight: .light, isItalic: false, isAllCaps: false, inkColorHex: "#111318")
         let shoutMatch = CustomFontManager.matchBestFont(for: lightProfile, role: .shout, customFonts: [])
         XCTAssertEqual(shoutMatch?.suggestedRole, .shout)
         let systemMatch = CustomFontManager.matchBestFont(for: lightProfile, role: .system, customFonts: [])
@@ -5705,9 +5705,9 @@ final class MeineLogicTests: XCTestCase {
         let profile = OriginalFontStyleAnalyzer.analyze(
             in: buf,
             rect: CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90),
-            bgR: 252,
-            bgG: 252,
-            bgB: 252,
+            bgR: 252.0 / 255.0,
+            bgG: 252.0 / 255.0,
+            bgB: 252.0 / 255.0,
             fgDark: true,
             shape: .oval,
             relativeScale: 1.15
@@ -5748,7 +5748,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(q["uuid"], "99887766-5544-3322-1100-aabbccddeeff")
         XCTAssertEqual(q["resourcekey"], "0-RkTestKey")
 
-        // 2) Embedded Drive folder HTML boundary fix: last file entry is never dropped
+        // 2) Embedded Drive folder HTML boundary fix: last file entry is never dropped even with Drive footer folder link
         let embeddedHTML = """
         <div class="flip-entry" id="entry-1FirstFileID1234567890" data-id="1FirstFileID1234567890">
           <div class="flip-entry-title">Episode 01.mp4</div>
@@ -5756,10 +5756,11 @@ final class MeineLogicTests: XCTestCase {
         <div class="flip-entry" id="entry-2LastFileID0987654321" data-id="2LastFileID0987654321">
           <div class="flip-entry-title">Episode 02.mkv</div>
         </div>
+        <div class="flip-entries-footer"><a href="https://drive.google.com/drive/folders/OTHERFOLDER12345">Open in Drive</a></div>
         """
         let parsed = DrivePublicResolver.parseEmbeddedFolderHTMLDetailed(embeddedHTML)
         XCTAssertEqual(parsed.files.count, 2)
-        XCTAssertEqual(parsed.files.last?.name, "Episode 02.mkv")
+        XCTAssertEqual(parsed.files.last?.filename, "Episode 02.mkv")
 
         // 3) Google Drive public folders must NOT be marked as expiring download URLs (prevents launch 429 storms)
         XCTAssertFalse(UpstreamKind.googleDrivePublic.hasExpiringDownloadURLs)
@@ -5774,12 +5775,13 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(CinemaFormatSupport.mimeType(forBadge: "M4V", url: driveURL), "video/mp4")
         XCTAssertEqual(CinemaFormatSupport.mimeType(forBadge: "MKV", url: driveURL), "video/x-matroska")
 
-        // LocalMediaHeaderProxy detects when VLC needs loopback relay (Authorization / Referer / Cookie / Drive)
-        XCTAssertTrue(LocalMediaHeaderProxy.needsRelay(for: driveURL, headers: [:]))
+        // LocalMediaHeaderProxy routes Bearer/Cookie/Origin headers through loopback relay while letting VLC handle plain CDN/Referer directly
         let plainCDN = try XCTUnwrap(URL(string: "https://cdn.example.com/movie.mkv"))
         XCTAssertFalse(LocalMediaHeaderProxy.needsRelay(for: plainCDN, headers: [:]))
+        XCTAssertFalse(LocalMediaHeaderProxy.needsRelay(for: plainCDN, headers: ["Referer": "https://site.example.com/"]))
         XCTAssertTrue(LocalMediaHeaderProxy.needsRelay(for: plainCDN, headers: ["Authorization": "Bearer secret"]))
-        XCTAssertTrue(LocalMediaHeaderProxy.needsRelay(for: plainCDN, headers: ["Referer": "https://site.example.com/"]))
+        XCTAssertTrue(LocalMediaHeaderProxy.needsRelay(for: plainCDN, headers: ["Cookie": "session=abc123"]))
+        XCTAssertTrue(LocalMediaHeaderProxy.needsRelay(for: driveURL, headers: ["Origin": "https://drive.google.com"]))
     }
 
     func testV59MihonCMSFingerprintingComickSuwayomiGraphQLAndAnikku() throws {

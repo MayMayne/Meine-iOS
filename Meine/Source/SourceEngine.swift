@@ -9654,6 +9654,8 @@ enum GenreSlugHelper {
 /// Lightweight atomic JSON snapshot cache under `Caches/meine-source-snapshots/` powering <10ms instant cold launches,
 /// instant browse-tab SWR painting, and remembered CMS/mirror winners across app restarts.
 enum SourceDiskSnapshotStore {
+    private static let ioQueue = DispatchQueue(label: "meine.source.snapshot.io", qos: .utility)
+
     private static func baseDirectory(namespace: String) -> URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
@@ -9670,43 +9672,57 @@ enum SourceDiskSnapshotStore {
         return dir.appendingPathComponent("\(StableHash.sha256Hex(of: key)).json")
     }
 
-    static func read<T: Decodable>(_ type: T.Type, namespace: String, key: String) -> T? {
-        guard let url = fileURL(namespace: namespace, key: key),
-              let data = try? Data(contentsOf: url) else {
-            return nil
-        }
-        return try? JSONDecoder().decode(T.self, from: data)
-    }
-
-    static func writeSync<T: Encodable>(_ value: T, namespace: String, key: String) {
+    private static func writeDirect<T: Encodable>(_ value: T, namespace: String, key: String) {
         guard let url = fileURL(namespace: namespace, key: key),
               let data = try? JSONEncoder().encode(value) else { return }
         try? data.write(to: url, options: .atomic)
     }
 
+    static func read<T: Decodable>(_ type: T.Type, namespace: String, key: String) -> T? {
+        ioQueue.sync {
+            guard let url = fileURL(namespace: namespace, key: key),
+                  let data = try? Data(contentsOf: url) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(T.self, from: data)
+        }
+    }
+
+    static func writeSync<T: Encodable>(_ value: T, namespace: String, key: String) {
+        ioQueue.sync {
+            writeDirect(value, namespace: namespace, key: key)
+        }
+    }
+
     static func writeAsync<T: Encodable & Sendable>(_ value: T, namespace: String, key: String) {
-        Task.detached(priority: .utility) {
-            Self.writeSync(value, namespace: namespace, key: key)
+        ioQueue.async {
+            writeDirect(value, namespace: namespace, key: key)
         }
     }
 
     static func remove(namespace: String, key: String) {
-        guard let url = fileURL(namespace: namespace, key: key) else { return }
-        try? FileManager.default.removeItem(at: url)
+        ioQueue.sync {
+            guard let url = fileURL(namespace: namespace, key: key) else { return }
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     static func clearNamespace(_ namespace: String) {
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
-        let dir = caches
-            .appendingPathComponent("meine-source-snapshots", isDirectory: true)
-            .appendingPathComponent(namespace, isDirectory: true)
-        try? FileManager.default.removeItem(at: dir)
+        ioQueue.sync {
+            guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+            let dir = caches
+                .appendingPathComponent("meine-source-snapshots", isDirectory: true)
+                .appendingPathComponent(namespace, isDirectory: true)
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 
     static func clearAll() {
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
-        let dir = caches.appendingPathComponent("meine-source-snapshots", isDirectory: true)
-        try? FileManager.default.removeItem(at: dir)
+        ioQueue.sync {
+            guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+            let dir = caches.appendingPathComponent("meine-source-snapshots", isDirectory: true)
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 }
 

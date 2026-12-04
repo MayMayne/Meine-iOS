@@ -274,7 +274,7 @@ struct CinemaPlayerView: View {
                 subtitleTranslator.saveContextMetadata()
             }
         }
-        .onChange(of: playing) { _, isPlaying in
+        .onChange(of: host.isPlaying) { _, isPlaying in
             liveSTT.setPlaybackActive(isPlaying)
         }
         .onDisappear {
@@ -1341,9 +1341,9 @@ struct CinemaPlayerView: View {
                                         await host.attachAudioMixIfPossible(forceForLiveSTT: true)
                                     }
                                     if preferMic || !host.hasLiveAudioTap {
-                                        await liveSTT.startMicrophoneFallback(dsp: dsp, isPlaying: { host.playing }) { host.currentSeconds() }
+                                        await liveSTT.startMicrophoneFallback(dsp: dsp, isPlaying: { host.isPlaying }) { host.currentSeconds() }
                                     } else {
-                                        await liveSTT.startInternalAudioTap(dsp: dsp, isPlaying: { host.playing }) { host.currentSeconds() }
+                                        await liveSTT.startInternalAudioTap(dsp: dsp, isPlaying: { host.isPlaying }) { host.currentSeconds() }
                                     }
                                 }
                             } else {
@@ -1376,9 +1376,9 @@ struct CinemaPlayerView: View {
                                             await host.attachAudioMixIfPossible(forceForLiveSTT: true)
                                         }
                                         if preferMic || !host.hasLiveAudioTap {
-                                            await liveSTT.startMicrophoneFallback(dsp: dsp, isPlaying: { host.playing }) { host.currentSeconds() }
+                                            await liveSTT.startMicrophoneFallback(dsp: dsp, isPlaying: { host.isPlaying }) { host.currentSeconds() }
                                         } else {
-                                            await liveSTT.startInternalAudioTap(dsp: dsp, isPlaying: { host.playing }) { host.currentSeconds() }
+                                            await liveSTT.startInternalAudioTap(dsp: dsp, isPlaying: { host.isPlaying }) { host.currentSeconds() }
                                         }
                                     }
                                 }
@@ -4564,7 +4564,7 @@ final class CinemaPlaybackHost {
         guard usingVLC else { return }
         let st = vlcPlayer.state
         switch st {
-        case .opening, .buffering:
+        case .opening:
             if !vlcHasEverPlayed { isOpeningStream = true }
         case .playing:
             isOpeningStream = false
