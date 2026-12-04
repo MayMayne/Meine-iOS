@@ -3520,7 +3520,7 @@ struct MangaBubbleOverlayView: View {
         var r = inkRGB.r, g = inkRGB.g, b = inkRGB.b
         let curLum = RelativeLuminance.value(r: r, g: g, b: b)
         if contrastRatio(curLum, bgLum) >= 4.5 {
-            return Color(red: r, green: g, b: b)
+            return Color(red: r, green: g, blue: b)
         }
         let targetDarker = bgLum > 0.42
         for step in 1...10 {
@@ -3530,7 +3530,7 @@ struct MangaBubbleOverlayView: View {
             let tb = targetDarker ? max(0, b * (1.0 - t)) : min(1, b + (1.0 - b) * t)
             if contrastRatio(RelativeLuminance.value(r: tr, g: tg, b: tb), bgLum) >= 4.5 {
                 r = tr; g = tg; b = tb
-                return Color(red: r, green: g, b: b)
+                return Color(red: r, green: g, blue: b)
             }
         }
         return targetDarker
