@@ -3842,7 +3842,7 @@ final class CinemaPlaybackHost {
         #if canImport(VLCKitSPM)
         guard usingVLC, isPlaying else { return false }
         let st = vlcPlayer.state
-        return st == .error || st == .ended
+        return st == VLCMediaPlayerState.error || (st == VLCMediaPlayerState.stopped && currentSeconds() > 2.0)
         #else
         return false
         #endif
