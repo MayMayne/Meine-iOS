@@ -5454,7 +5454,9 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(aniSrc.mirrorURLs, ["https://mirror.anitest.example.com"])
 
         let animeManifest = MihonRepoParser.buildMeineManifest(for: aniSrc, ext: parsed.extensions.first)
-        XCTAssertEqual(animeManifest.defaultKind, .cinema)
+        XCTAssertEqual(animeManifest.upstreams.first?.config["defaultKind"]?.string, "cinema")
+        XCTAssertEqual(animeManifest.upstreams.first?.config["isAnime"]?.bool, true)
+        XCTAssertTrue(animeManifest.id.rawValue.hasPrefix("anime."))
 
         // 2) vBook top-level JSON array preserving movie / tv types
         let vbookArrayJSON = """
@@ -5608,11 +5610,12 @@ final class MeineLogicTests: XCTestCase {
 
         // 3) 3-line balanced wrapping stays within maxWidth
         let font = UIFont.systemFont(ofSize: 13)
-        let maxW: CGFloat = 115
         let longVN = "Chúng ta phải rời khỏi đây ngay lập tức trước khi trời tối"
+        let measuredW = (longVN as NSString).size(withAttributes: [.font: font]).width
+        let maxW = ceil(measuredW / 2.4)
         let balanced = MangaBubbleTypesetter.balanceLines(longVN, maxWidth: maxW, font: font)
         let lines = balanced.components(separatedBy: "\n")
-        XCTAssertGreaterThanOrEqual(lines.count, 2)
+        XCTAssertEqual(lines.count, 3)
         for line in lines {
             let w = (line as NSString).size(withAttributes: [.font: font]).width
             XCTAssertLessThanOrEqual(w, maxW)

@@ -472,7 +472,7 @@ enum MangaBubbleClusterer {
             guard !contentItems.isEmpty else { continue }
 
             let verticalCount = contentItems.filter(\.isVertical).count
-            let isVertical = verticalCount > contentItems.count / 2
+            let isVertical = verticalCount > 0 && verticalCount * 2 >= contentItems.count
 
             let ordered: [PxBlock]
             if isVertical {
@@ -1908,7 +1908,7 @@ actor MangaBubbleTranslationEngine {
                     )
                 }
 
-                var byIdx: [Int: MangaAIStructuredBubble] = [:]
+                var byIdx: [Int: MangaBubbleStructuredTranslation] = [:]
                 if !inputs.isEmpty {
                     let structured = try await AIGatewayClient.shared.translateMangaBubblesStructured(
                         bubbles: inputs,

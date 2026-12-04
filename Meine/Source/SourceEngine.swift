@@ -8378,7 +8378,11 @@ enum MihonRepoParser {
             }
         }
 
-        let isAnimePkg = pkg.lowercased().contains("aniyomi") || pkg.lowercased().contains("anikku") || name.lowercased().contains("anime")
+        let lowerPkg = pkg.lowercased()
+        let lowerName = name.lowercased()
+        let isAnimePkg = lowerPkg.contains("aniyomi") || lowerPkg.contains("anikku")
+            || lowerPkg.contains("animeextension") || lowerPkg.contains("anime")
+            || lowerName.contains("anime") || lowerName.contains("aniyomi") || lowerName.contains("anikku")
         if isAnimePkg {
             sources = sources.map {
                 MihonSourceEntry(id: $0.id, name: $0.name, lang: $0.lang, baseURL: $0.baseURL, mirrorURLs: $0.mirrorURLs, isAnime: true)
@@ -8515,9 +8519,13 @@ enum MihonRepoParser {
             let isAnimeExt = repoIsAnime
                 || lowerPkg.contains("aniyomi")
                 || lowerPkg.contains("anikku")
+                || lowerPkg.contains("animeextension")
+                || lowerPkg.contains("anime")
                 || (item["isAnime"]?.bool == true)
                 || (item["type"]?.string ?? "").lowercased().contains("anime")
                 || lowerName.contains("anime")
+                || lowerName.contains("aniyomi")
+                || lowerName.contains("anikku")
 
             var sources: [MihonSourceEntry] = rawSources.enumerated().compactMap { sIdx, s in
                 guard let sName = s["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !sName.isEmpty else { return nil }
