@@ -57,7 +57,7 @@ struct MangaReaderView: View {
     }
 
     private enum MangaModal: Identifiable {
-        case mode, zone, filter, scroll, chapters, translate, fontStudio
+        case mode, zone, filter, scroll, chapters, translate, fontStudio, glossary
         case webView(URL)
 
         var id: String {
@@ -69,6 +69,7 @@ struct MangaReaderView: View {
             case .chapters: return "chapters"
             case .translate: return "translate"
             case .fontStudio: return "fontStudio"
+            case .glossary: return "glossary"
             case .webView(let url): return "web:\(url.absoluteString)"
             }
         }
@@ -198,6 +199,14 @@ struct MangaReaderView: View {
         case .black, .darkGray:
             return .dark
         }
+    }
+
+    private var activeMangaContextKey: String {
+        app.mangaContextKey(for: activeItem)
+    }
+
+    private var activeMangaContext: StoryAIContext {
+        app.context(for: activeMangaContextKey)
     }
 
     private var resolvedTargetLanguage: MangaTargetLanguage {
@@ -419,6 +428,32 @@ struct MangaReaderView: View {
             case .fontStudio:
                 MangaFontRoleStudioSheet()
                     .environment(app)
+            case .glossary:
+                MangaGlossaryContextSheet(
+                    storyKey: activeMangaContextKey,
+                    seriesTitle: activeItem.seriesTitle ?? activeItem.title
+                ) {
+                    Task {
+                        if let chap = activeChapter {
+                            let key = await chap.cache.pageCacheKey(at: pageIndex)
+                            await MangaBubbleTranslationEngine.shared.invalidate(
+                                pageKey: key,
+                                targetLang: targetLanguageCode,
+                                backend: translateBackend,
+                                ocrSpeed: ocrSpeed,
+                                sourceLanguage: app.mangaTranslationSettings.sourceLanguage,
+                                autoCrop: autoCrop,
+                                modelID: translateBackend == .aiGateway ? app.aiConfig.model : "",
+                                storyContext: activeMangaContext
+                            )
+                        }
+                        await MangaBubbleTranslationEngine.shared.clearSeriesHistory(seriesKey: activeMangaContextKey)
+                        translateErrorBanner = nil
+                        translateRevision &+= 1
+                        app.showHUD("Đã lưu Bảng tên & dịch lại trang \(pageIndex + 1)")
+                    }
+                }
+                .environment(app)
             case .chapters:
                 chapterListSheet
             case .webView(let url):
@@ -453,10 +488,21 @@ struct MangaReaderView: View {
                 autoscroll = false
                 fastScrollActive = false
             }
+            saveMangaReaderDefaults()
             persist()
         }
+        .onChange(of: zonePreset) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: readerBackground) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: orientation) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: webtoonGap) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: horizontalPadding) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: smartInvert) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: enhanceUnsharp) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: autoCrop) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: scrollSpeed) { _, _ in saveMangaReaderDefaults() }
         .onChange(of: keepScreenAwake) { _, awake in
             UIApplication.shared.isIdleTimerDisabled = awake
+            saveMangaReaderDefaults()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
@@ -819,6 +865,7 @@ struct MangaReaderView: View {
                     isRTLPage: mode == .singleHorizontalRTL,
                     peekOriginal: peekOriginal,
                     translateRevision: translateRevision,
+                    storyContext: activeMangaContext,
                     aiConfig: app.aiConfig,
                     onTranslateError: { msg in
                         translateErrorBanner = msg
@@ -1421,6 +1468,42 @@ struct MangaReaderView: View {
             }
             .buttonStyle(.plain)
 
+            // Character Glossary & Fix Rules CTA (per-series context + Bảng tên + Bảng sửa lỗi nhân vật)
+            Button {
+                HapticTap.light()
+                activeModal = .glossary
+            } label: {
+                let ctx = activeMangaContext
+                let nameCount = ctx.glossaryEntries.count
+                let fixCount = ctx.negative.count
+                HStack(spacing: 12) {
+                    Image(systemName: "person.text.rectangle.fill")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .frame(width: 36, height: 36)
+                        .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Bối cảnh · Bảng tên & Sửa lỗi nhân vật")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(
+                            (nameCount > 0 || fixCount > 0)
+                                ? "\(nameCount) tên nhân vật · \(fixCount) quy tắc sửa lỗi · Giữ mạch 8 câu thoại trước"
+                                : "Thiết lập tên nhân vật, xưng hô, bối cảnh & sửa lỗi dịch lặp"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
@@ -1511,16 +1594,24 @@ struct MangaReaderView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Kiểu che bóng thoại").font(.subheadline.weight(.semibold))
-                HStack(spacing: 8) {
+                Text("Kiểu che chữ gốc (OCR)").font(.subheadline.weight(.semibold))
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                     ForEach(MangaMaskStyle.allCases) { mStyle in
                         let selected = model.mangaTranslationSettings.maskStyle == mStyle
+                        let shortTitle: String = {
+                            switch mStyle {
+                            case .tightTextFit: return "Sát chữ (+1–2px)"
+                            case .adaptive: return "Khớp màu khung"
+                            case .cleanWhite: return "Trắng toàn khung"
+                            case .translucent: return "Bán trong suốt"
+                            }
+                        }()
                         Button {
                             HapticTap.selection()
                             model.mangaTranslationSettings.maskStyle = mStyle
                             model.persistSoon()
                         } label: {
-                            Text(mStyle == .adaptive ? "Khớp màu" : (mStyle == .cleanWhite ? "Trắng sạch" : "Bán trong"))
+                            Text(shortTitle)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                 .frame(maxWidth: .infinity, minHeight: 38)
@@ -1531,6 +1622,28 @@ struct MangaReaderView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                }
+                if model.mangaTranslationSettings.maskStyle == .tightTextFit {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Viền mở rộng đè chữ")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Text(String(format: "+%.1f px", model.mangaTranslationSettings.maskBorderPaddingPx))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { model.mangaTranslationSettings.maskBorderPaddingPx },
+                                set: { model.mangaTranslationSettings.maskBorderPaddingPx = $0; model.persistSoon() }
+                            ),
+                            in: 1.0...4.0,
+                            step: 0.5
+                        )
+                        .tint(app.theme.filledAccentColor)
+                    }
+                    .padding(.top, 4)
                 }
             }
 
@@ -1559,7 +1672,7 @@ struct MangaReaderView: View {
             ))
             .tint(app.theme.filledAccentColor)
 
-            Toggle("Dịch trước 1 trang tiếp theo", isOn: Binding(
+            Toggle("Dịch trước 2 trang tiếp theo", isOn: Binding(
                 get: { model.mangaTranslationSettings.lookaheadEnabled },
                 set: { model.mangaTranslationSettings.lookaheadEnabled = $0; model.persistSoon() }
             ))
@@ -1577,7 +1690,8 @@ struct MangaReaderView: View {
                             ocrSpeed: ocrSpeed,
                             sourceLanguage: app.mangaTranslationSettings.sourceLanguage,
                             autoCrop: autoCrop,
-                            modelID: translateBackend == .aiGateway ? app.aiConfig.model : ""
+                            modelID: translateBackend == .aiGateway ? app.aiConfig.model : "",
+                            storyContext: activeMangaContext
                         )
                         translateErrorBanner = nil
                         translateRevision &+= 1
@@ -1840,8 +1954,45 @@ struct MangaReaderView: View {
 
     // MARK: - Continuous Multi-Chapter Lifecycle & Persistence
 
+    private func applySavedReaderDefaults() {
+        let d = app.mangaReaderDefaults
+        mode = d.readingMode
+        zonePreset = d.tapZonePreset
+        readerBackground = MangaReaderBackground(rawValue: d.backgroundRaw) ?? .black
+        orientation = d.orientationLock
+        webtoonGap = d.webtoonGap
+        horizontalPadding = d.horizontalPadding
+        smartInvert = d.smartInvert
+        enhanceUnsharp = d.enhanceUnsharp
+        autoCrop = d.autoCrop
+        keepScreenAwake = d.keepScreenAwake
+        scrollSpeed = d.autoScrollSpeed
+        UIApplication.shared.isIdleTimerDisabled = d.keepScreenAwake
+    }
+
+    private func saveMangaReaderDefaults() {
+        guard didBootstrap else { return }
+        var d = app.mangaReaderDefaults
+        d.readingMode = mode
+        d.tapZonePreset = zonePreset
+        d.backgroundRaw = readerBackground.rawValue
+        d.orientationLock = orientation
+        d.webtoonGap = webtoonGap
+        d.horizontalPadding = horizontalPadding
+        d.smartInvert = smartInvert
+        d.enhanceUnsharp = enhanceUnsharp
+        d.autoCrop = autoCrop
+        d.keepScreenAwake = keepScreenAwake
+        d.autoScrollSpeed = scrollSpeed
+        if app.mangaReaderDefaults != d {
+            app.mangaReaderDefaults = d
+            app.persistSoon()
+        }
+    }
+
     private func bootstrap() async {
         guard !didBootstrap else { return }
+        applySavedReaderDefaults()
         didBootstrap = true
         chapterStreamGeneration &+= 1
         let gen = chapterStreamGeneration
@@ -1873,7 +2024,7 @@ struct MangaReaderView: View {
             target.localArchivePath = offlineURL.path
         }
         if target.pageURLs.isEmpty && target.localArchivePath == nil && target.detailURL != nil {
-            let resolvedPages = await MangaChapterPageResolver.resolvePages(for: target)
+            let resolvedPages = await MangaChapterPageResolver.resolvePages(for: target, source: app.source(byID: sourceID))
             if !resolvedPages.isEmpty {
                 target.pageURLs = resolvedPages
                 if seriesChapters.indices.contains(index) {
@@ -1883,7 +2034,12 @@ struct MangaReaderView: View {
         }
         let cache = MangaRingBufferCache()
         let pixelW = Int(max(viewportWidth, 390) * max(displayScale, 2.0))
-        let count = await cache.configure(archivePath: target.localArchivePath, pageURLs: target.pageURLs, screenPixelWidth: pixelW)
+        let count = await cache.configure(
+            archivePath: target.localArchivePath,
+            pageURLs: target.pageURLs,
+            screenPixelWidth: pixelW,
+            prefetchAhead: app.mangaReaderDefaults.preloadPagesAhead
+        )
         return LoadedMangaChapter(chapterIndex: index, item: target, cache: cache, resolvedPageCount: count)
     }
 
@@ -1906,30 +2062,37 @@ struct MangaReaderView: View {
         let isRTL = mode == .singleHorizontalRTL
         let aiCfg = app.aiConfig
         let crop = autoCrop
+        let ctx = activeMangaContext
+        let pageCount = chapter.pageCount
         let fontHints: [(id: String, role: String, name: String)] = app.customFonts
             .filter { $0.supportsVietnamese }
             .prefix(12)
             .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
 
         lookaheadTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 140_000_000)
-            guard !Task.isCancelled else { return }
-            guard let nextImg = await cache.image(at: nextPageIndex, autoCrop: crop) else { return }
-            guard !Task.isCancelled else { return }
-            let key = await cache.pageCacheKey(at: nextPageIndex)
-            _ = try? await MangaBubbleTranslationEngine.shared.translatePage(
-                image: nextImg,
-                pageKey: key,
-                seriesTitle: title,
-                targetLanguage: lang,
-                backend: backend,
-                ocrSpeed: speed,
-                sourceLanguage: srcLang,
-                autoCrop: crop,
-                isRTLPage: isRTL,
-                customFontHints: fontHints,
-                aiConfig: aiCfg
-            )
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            // Prefetch next 2 pages smoothly so swiping/scrolling feels instant!
+            for offset in 0..<2 {
+                let targetIdx = nextPageIndex + offset
+                guard targetIdx < pageCount, !Task.isCancelled else { break }
+                guard let nextImg = await cache.image(at: targetIdx, autoCrop: crop) else { continue }
+                guard !Task.isCancelled else { break }
+                let key = await cache.pageCacheKey(at: targetIdx)
+                _ = try? await MangaBubbleTranslationEngine.shared.translatePage(
+                    image: nextImg,
+                    pageKey: key,
+                    seriesTitle: title,
+                    targetLanguage: lang,
+                    backend: backend,
+                    ocrSpeed: speed,
+                    sourceLanguage: srcLang,
+                    autoCrop: crop,
+                    isRTLPage: isRTL,
+                    storyContext: ctx,
+                    customFontHints: fontHints,
+                    aiConfig: aiCfg
+                )
+            }
         }
     }
 
@@ -2123,6 +2286,7 @@ private struct MangaCachedPageView: View {
     var isRTLPage: Bool
     var peekOriginal: Bool
     var translateRevision: Int
+    var storyContext: StoryAIContext
     var aiConfig: AIGatewayConfig
     var onTranslateError: (String) -> Void
 
@@ -2135,14 +2299,17 @@ private struct MangaCachedPageView: View {
 
     var body: some View {
         let modelID = (translateBackend == .aiGateway) ? aiConfig.model : ""
-        let translateTaskID = "\(chapterID)-\(index)-\(autoCrop)-\(translateEnabled)-\(translateBackend.rawValue)-\(targetLanguage.code)-\(ocrSpeed.rawValue)-\(translationSettings.sourceLanguage.rawValue)-\(modelID)-\(translateRevision)-\(uiImage != nil)"
+        let ctxDigest = MangaBubbleTranslationEngine.contextDigest(for: storyContext)
+        let displayedImage = uiImage ?? (retryNonce == 0 ? cache.syncCachedImage(at: index, autoCrop: autoCrop) : nil)
+        let effectiveAspect = cache.syncCachedAspectRatio(at: index) ?? aspectHint
+        let translateTaskID = "\(chapterID)-\(index)-\(autoCrop)-\(translateEnabled)-\(translateBackend.rawValue)-\(targetLanguage.code)-\(ocrSpeed.rawValue)-\(translationSettings.sourceLanguage.rawValue)-\(modelID)-\(ctxDigest)-\(translateRevision)-\(displayedImage != nil)"
 
         Group {
-            if let uiImage {
-                let aspect = uiImage.size.width > 0 ? (uiImage.size.height / uiImage.size.width) : aspectHint
+            if let displayedImage {
+                let aspect = displayedImage.size.width > 0 ? (displayedImage.size.height / displayedImage.size.width) : effectiveAspect
                 let frameH = height ?? (width * aspect)
                 ZStack {
-                    Image(uiImage: uiImage)
+                    Image(uiImage: displayedImage)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .modifier(MangaMetalFilterModifier(smartInvert: smartInvert, enhance: enhance))
@@ -2201,10 +2368,10 @@ private struct MangaCachedPageView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .frame(width: width, height: height ?? (width * aspectHint))
+                .frame(width: width, height: height ?? (width * effectiveAspect))
             } else {
                 ProgressView()
-                    .frame(width: width, height: height ?? (width * aspectHint))
+                    .frame(width: width, height: height ?? (width * effectiveAspect))
             }
         }
         .onChange(of: autoCrop) { _, _ in
@@ -2216,6 +2383,13 @@ private struct MangaCachedPageView: View {
         }
         .task(id: "\(chapterID)-\(index)-\(autoCrop)-\(retryNonce)") {
             failed = false
+            if retryNonce == 0, let syncHit = cache.syncCachedImage(at: index, autoCrop: autoCrop) {
+                uiImage = syncHit
+                if syncHit.size.width > 0 {
+                    aspectHint = syncHit.size.height / syncHit.size.width
+                }
+                return
+            }
             if let cachedAspect = await cache.cachedAspectRatio(at: index), cachedAspect > 0.2 {
                 aspectHint = cachedAspect
             }
@@ -2229,7 +2403,7 @@ private struct MangaCachedPageView: View {
             }
         }
         .task(id: translateTaskID) {
-            guard translateEnabled, let img = uiImage else {
+            guard translateEnabled, let img = displayedImage else {
                 if !translateEnabled { bubbles = [] }
                 isTranslating = false
                 return
@@ -2243,7 +2417,8 @@ private struct MangaCachedPageView: View {
                 ocrSpeed: ocrSpeed,
                 sourceLanguage: srcLang,
                 autoCrop: autoCrop,
-                modelID: modelID
+                modelID: modelID,
+                storyContext: storyContext
             ) {
                 bubbles = hit
                 isTranslating = false
@@ -2266,6 +2441,7 @@ private struct MangaCachedPageView: View {
                     sourceLanguage: srcLang,
                     autoCrop: autoCrop,
                     isRTLPage: isRTLPage,
+                    storyContext: storyContext,
                     customFontHints: fontHints,
                     aiConfig: aiConfig
                 )
@@ -2679,3 +2855,355 @@ private final class MangaOrientationController: UIViewController {
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }
 }
+
+// MARK: - Per-Series Manga Context, Character Glossary (Bảng tên) & Fix Rules (Bảng sửa lỗi)
+
+struct MangaGlossaryContextSheet: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    let storyKey: String
+    let seriesTitle: String
+    var onSaveAndRetranslate: () -> Void
+
+    @State private var draft = StoryAIContext.empty(storyID: "")
+    @State private var didLoad = false
+
+    // Single character glossary entry fields
+    @State private var newOrigName = ""
+    @State private var newTransName = ""
+    @State private var newPronounHint = ""
+    @State private var bulkImportText = ""
+    @State private var showBulkImport = false
+
+    // Character fix / negative rule fields
+    @State private var wrongTerm = ""
+    @State private var rightTerm = ""
+    @State private var freeNegativeRule = ""
+
+    private let mangaTonePresets: [(title: String, genre: String, pronoun: String)] = [
+        ("Shonen / Hành động", "Manga hành động kịch tính, câu thoại gọn, dứt khoát, giàu năng lượng.", "Bạn bè gọi cậu-tớ hoặc mày-tao thân thiết; kẻ thù gọi ngươi-ta; đàn anh gọi anh/tiền bối."),
+        ("Manhwa Hệ thống", "Manhwa hiện đại + hệ thống RPG, giữ nguyên thuật ngữ kỹ năng, hạng thợ săn, thông báo ngắn gọn.", "Đồng đội dùng anh/em/cậu/tôi tự nhiên; khung hệ thống dùng văn phong máy móc ngắn gọn."),
+        ("Tu tiên / Cổ trang", "Manhua tiên hiệp/kiếm hiệp, dùng từ Hán-Việt chuẩn, khí phách nhưng dễ đọc.", "Bậc trên-dưới dùng ta-ngươi / tại hạ-các hạ / sư huynh-sư muội / tiền bối-vãn bối."),
+        ("Học đường / Rom-Com", "Đời thường học đường tự nhiên, trẻ trung, biểu cảm hài hước hoặc ngọt ngào.", "Học sinh cùng lớp dùng cậu-tớ hoặc tên riêng; người lớn dùng cháu/em - anh/chị/thầy/cô.")
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(seriesTitle)
+                            .font(.subheadline.weight(.bold))
+                        Text("Dữ liệu lưu riêng theo từng bộ truyện và tự động gửi kèm 8 câu thoại liền trước để AI nắm trọn bối cảnh, tên riêng và xưng hô xuyên suốt các chương.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(mangaTonePresets, id: \.title) { preset in
+                                Button {
+                                    HapticTap.selection()
+                                    draft.genrePrompt = preset.genre
+                                    if draft.pronounRules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        draft.pronounRules = preset.pronoun
+                                    }
+                                } label: {
+                                    Text(preset.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 7)
+                                        .background(app.theme.filledAccentColor.opacity(0.13), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Bộ truyện & Văn phong nhanh")
+                }
+
+                Section {
+                    TextField("Tóm tắt bối cảnh (VD: Thế giới hầm ngục, main là thợ săn hạng E…)", text: $draft.storySynopsis, axis: .vertical)
+                        .lineLimit(2...5)
+                    TextField("Thể loại / Giọng dịch (VD: Hài hước, sắc bén, thoại gọn)", text: $draft.genrePrompt, axis: .vertical)
+                        .lineLimit(1...3)
+                    TextField("Quy tắc xưng hô chung (VD: Jinwoo gọi Cha Hae-In là cô/anh…)", text: $draft.pronounRules, axis: .vertical)
+                        .lineLimit(2...4)
+                } header: {
+                    Text("Bối cảnh & Xưng hô chung")
+                }
+
+                Section {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            TextField("Tên gốc (VD: ソン・ジヌ / Gojo)", text: $newOrigName)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Image(systemName: "arrow.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("Tên dịch chuẩn", text: $newTransName)
+                        }
+                        HStack(spacing: 8) {
+                            TextField("Xưng hô / Vai vế (tuỳ chọn, VD: nam, gọi 'tôi/cậu')", text: $newPronounHint)
+                                .font(.caption)
+                            Button {
+                                addGlossaryEntry()
+                            } label: {
+                                Label("Thêm", systemImage: "plus.circle.fill")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(app.theme.filledAccentColor)
+                            .disabled(newOrigName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newTransName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    DisclosureGroup("Nhập nhanh nhiều tên (mỗi dòng: Gốc = Dịch | Xưng hô)", isExpanded: $showBulkImport) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextEditor(text: $bulkImportText)
+                                .frame(minHeight: 84)
+                                .font(.caption.monospaced())
+                            Button("Nhập danh sách vào Bảng tên") {
+                                importBulkGlossary()
+                            }
+                            .font(.caption.weight(.bold))
+                            .disabled(bulkImportText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+
+                    if draft.glossaryEntries.isEmpty {
+                        Text("Chưa có nhân vật hoặc thuật ngữ nào.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(draft.glossaryEntries) { entry in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.original)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                        Image(systemName: "arrow.right")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                        Text(entry.translated)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                    }
+                                    if !entry.pronoun.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        Text(entry.pronoun)
+                                            .font(.caption2)
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                    }
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    draft.glossaryEntries.removeAll { $0.id == entry.id }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Bảng tên nhân vật & Thuật ngữ (\(draft.glossaryEntries.count))")
+                }
+
+                Section {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            TextField("Từ hay dịch sai (VD: Cố Du)", text: $wrongTerm)
+                            Image(systemName: "arrow.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("Sửa thành (VD: Gojo)", text: $rightTerm)
+                        }
+                        HStack {
+                            Text("Tự động sửa cho cả AI và Google Dịch")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                addReplacementFixRule()
+                            } label: {
+                                Label("Thêm sửa lỗi", systemImage: "wrench.and.screwdriver.fill")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(app.theme.filledAccentColor)
+                            .disabled(wrongTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || rightTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    HStack(spacing: 8) {
+                        TextField("Hoặc ghi quy tắc cấm AI (VD: Không gọi sư phụ là ông chủ)", text: $freeNegativeRule)
+                            .font(.caption)
+                        Button("Thêm") {
+                            addFreeNegativeRule()
+                        }
+                        .font(.caption.weight(.bold))
+                        .disabled(freeNegativeRule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if draft.negative.isEmpty {
+                        Text("Chưa có quy tắc sửa lỗi nhân vật nào.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(draft.negative.enumerated()), id: \.offset) { idx, rule in
+                            HStack(spacing: 8) {
+                                Image(systemName: rule.contains("=>") ? "wand.and.stars" : "nosign")
+                                    .font(.caption)
+                                    .foregroundStyle(rule.contains("=>") ? app.theme.filledAccentColor : .orange)
+                                Text(rule)
+                                    .font(.subheadline)
+                                Spacer()
+                                Button(role: .destructive) {
+                                    if draft.negative.indices.contains(idx) {
+                                        draft.negative.remove(at: idx)
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Bảng sửa lỗi nhân vật & Quy tắc cấm (\(draft.negative.count))")
+                } footer: {
+                    Text("Các dòng dạng \"Sai => Đúng\" được tự động áp dụng để sửa chuẩn tên nhân vật, xưng hô hoặc thuật ngữ bị OCR/máy dịch nhầm.")
+                }
+
+                Section {
+                    Button {
+                        HapticTap.medium()
+                        saveDraft()
+                        dismiss()
+                        onSaveAndRetranslate()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("Lưu & Dịch lại trang này", systemImage: "sparkles")
+                                .font(.subheadline.weight(.bold))
+                            Spacer()
+                        }
+                    }
+                    .foregroundStyle(app.theme.filledAccentColor)
+                }
+            }
+            .navigationTitle("Bảng tên & Sửa lỗi")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        HapticTap.selection()
+                        saveDraft()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                guard !didLoad else { return }
+                didLoad = true
+                draft = app.context(for: storyKey)
+            }
+        }
+    }
+
+    private func addGlossaryEntry() {
+        let orig = newOrigName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trans = newTransName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hint = newPronounHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !orig.isEmpty, !trans.isEmpty else { return }
+        HapticTap.selection()
+        if let idx = draft.glossaryEntries.firstIndex(where: { $0.original.caseInsensitiveCompare(orig) == .orderedSame }) {
+            draft.glossaryEntries[idx].translated = trans
+            draft.glossaryEntries[idx].pronoun = hint
+        } else {
+            draft.glossaryEntries.insert(GlossaryEntry(original: orig, translated: trans, pronoun: hint), at: 0)
+        }
+        newOrigName = ""
+        newTransName = ""
+        newPronounHint = ""
+    }
+
+    private func importBulkGlossary() {
+        let lines = bulkImportText.components(separatedBy: .newlines)
+        var added = 0
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let parts = line.components(separatedBy: "|")
+            let pairPart = parts[0]
+            let hint = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            var orig = ""
+            var trans = ""
+            for sep in ["=>", "->", "=", ":"] {
+                if let r = pairPart.range(of: sep) {
+                    orig = pairPart[..<r.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                    trans = pairPart[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+            guard !orig.isEmpty, !trans.isEmpty else { continue }
+            if let idx = draft.glossaryEntries.firstIndex(where: { $0.original.caseInsensitiveCompare(orig) == .orderedSame }) {
+                draft.glossaryEntries[idx].translated = trans
+                if !hint.isEmpty { draft.glossaryEntries[idx].pronoun = hint }
+            } else {
+                draft.glossaryEntries.append(GlossaryEntry(original: orig, translated: trans, pronoun: hint))
+            }
+            added += 1
+        }
+        if added > 0 {
+            HapticTap.selection()
+            bulkImportText = ""
+            showBulkImport = false
+        }
+    }
+
+    private func addReplacementFixRule() {
+        let w = wrongTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        let r = rightTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !w.isEmpty, !r.isEmpty else { return }
+        HapticTap.selection()
+        let rule = "\(w) => \(r)"
+        if !draft.negative.contains(rule) {
+            draft.negative.insert(rule, at: 0)
+        }
+        wrongTerm = ""
+        rightTerm = ""
+    }
+
+    private func addFreeNegativeRule() {
+        let rule = freeNegativeRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rule.isEmpty else { return }
+        HapticTap.selection()
+        if !draft.negative.contains(rule) {
+            draft.negative.insert(rule, at: 0)
+        }
+        freeNegativeRule = ""
+    }
+
+    private func saveDraft() {
+        var cleaned = draft
+        cleaned.storyID = storyKey
+        app.updateContext(cleaned)
+        app.persistSoon()
+    }
+}
+

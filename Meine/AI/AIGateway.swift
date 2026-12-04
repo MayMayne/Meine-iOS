@@ -602,13 +602,113 @@ actor AIGatewayClient {
         )
     }
 
+    /// Builds a context-rich system & user prompt for manga/manhwa translation including series glossary (Bảng tên),
+    /// negative/character fix rules (Bảng sửa lỗi), rolling dialogue continuity, and a strict 8-role comic font decision rubric.
+    nonisolated static func buildMangaTranslationPrompts(
+        bubbles: [MangaBubblePromptInput],
+        seriesTitle: String,
+        targetLanguage: String = "tiếng Việt",
+        storyContext: StoryAIContext? = nil,
+        previousLines: [String] = [],
+        previousPairs: [(original: String, translated: String)] = [],
+        customFontHints: [(id: String, role: String, name: String)] = []
+    ) -> (system: String, user: String) {
+        var contextBlocks: [String] = []
+
+        if let ctx = storyContext {
+            let synopsis = ctx.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !synopsis.isEmpty {
+                contextBlocks.append("SERIES SYNOPSIS & TONE:\n\(synopsis)")
+            }
+            let genre = ctx.genrePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !genre.isEmpty {
+                contextBlocks.append("GENRE / STYLE:\n\(genre)")
+            }
+            let pronouns = ctx.pronounRules.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !pronouns.isEmpty {
+                contextBlocks.append("PRONOUN & ADDRESSING RULES (XƯNG HÔ BẮT BUỘC):\n\(pronouns)")
+            }
+            if !ctx.glossaryEntries.isEmpty {
+                let lines = ctx.glossaryEntries.prefix(60).compactMap { entry -> String? in
+                    let orig = entry.original.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trans = entry.translated.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !orig.isEmpty, !trans.isEmpty else { return nil }
+                    let hint = entry.pronoun.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return hint.isEmpty ? "- \(orig) => \(trans)" : "- \(orig) => \(trans) [Xưng hô/Ghi chú: \(hint)]"
+                }
+                if !lines.isEmpty {
+                    contextBlocks.append("CHARACTER & TERM GLOSSARY (BẢNG TÊN NHÂN VẬT — PHẢI DỊCH CHÍNH XÁC):\n" + lines.joined(separator: "\n"))
+                }
+            }
+            let negativeRules = ctx.negative
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !negativeRules.isEmpty {
+                let lines = negativeRules.prefix(40).map { "- \($0)" }
+                contextBlocks.append("CORRECTION & FORBIDDEN RULES (BẢNG SỬA LỖI NHÂN VẬT & CẤM DÙNG):\n" + lines.joined(separator: "\n"))
+            }
+            let custom = ctx.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !custom.isEmpty {
+                contextBlocks.append("EXTRA INSTRUCTIONS:\n\(custom)")
+            }
+        }
+
+        if !previousPairs.isEmpty {
+            let pairLines = previousPairs.suffix(8).map { pair in
+                "- \(pair.original) => \(pair.translated)"
+            }
+            contextBlocks.append("PREVIOUS DIALOGUE FOR CONTINUITY (GIỮ MẠCH XƯNG HÔ & NGỮ CẢNH):\n" + pairLines.joined(separator: "\n"))
+        } else if !previousLines.isEmpty {
+            let joined = previousLines.suffix(6).joined(separator: " | ")
+            contextBlocks.append("PREVIOUS DIALOGUE FOR CONTINUITY: \(joined)")
+        }
+
+        if !customFontHints.isEmpty {
+            let listed = customFontHints.prefix(16).map { "\($0.id) [role=\($0.role), style=\($0.name)]" }.joined(separator: "; ")
+            contextBlocks.append("OPTIONAL CUSTOM FONTS (set \"f\" to exact ID ONLY when it fits the bubble's mood/role better than default, otherwise omit \"f\"):\n\(listed)")
+        }
+
+        let extraSection = contextBlocks.isEmpty ? "" : ("\n\n" + contextBlocks.joined(separator: "\n\n"))
+
+        let systemPrompt = """
+        You are an elite manga/manhwa/webtoon translator & professional comic letterer translating into \(targetLanguage) for series "\(seriesTitle)".
+        Translate each bubble naturally, idiomatically, and concisely so it fits cleanly inside comic balloons while strictly preserving character names, pronouns, relationships, and scene continuity.
+
+        STRICT COMIC FONT ROLE DECISION MATRIX — choose "r" carefully for EVERY bubble (do NOT default everything to "dialogue"!):
+        - "dialogue": Normal spoken speech inside standard oval/round speech bubbles (e="normal", o="none").
+        - "shout": Screaming, anger, battle cries, shock, spiky/burst bubbles, scale>=1.35, or multiple "!"/"?!" (e="boldUppercase", o="none" or "comicStroke" on art).
+        - "thought": Inner monologue, quiet whisper, parenthesized "(...)" text, hesitant "..." speech, cloud/dashed bubbles, or small scale<=0.82 (e="italic", o="none").
+        - "narration": Rectangular/square caption boxes (shape=rectBox), narrator commentary, time/location cards ("3 năm sau…"), or formal exposition (e="normal", a="leading" if long, o="none").
+        - "horror": Dark/black background bubbles (bg=dark) with menacing, eerie, threatening, trembling, or psychological dread lines (e="normal" or "bold", o="horrorGlow").
+        - "cute": Chibi, teasing, flirty, cheerful, sweet lines with "~", "♡", "♪", playful giggles, or comedy moments (e="normal", o="none").
+        - "system": RPG status windows, game notifications, "[...]"/"【...】" brackets, skills, quests, levels, AI/robot/hologram readouts (e="bold", o="none" or "comicStroke").
+        - "sfx": Floating sound effects / onomatopoeia drawn over artwork (bg=art/floating, short katakana/hangul/action sounds like BÙM, XOẸT, RẦM, THÌNH THỊCH) (e="boldUppercase", o="comicStroke").
+
+        Pick emphasis "e" (normal|bold|italic|uppercase|boldUppercase), align "a" (center|leading), outline "o" (none|subtleHalo|comicStroke|horrorGlow).
+        Set "skip":true ONLY for scanlation watermarks, website URLs, page numbers, or OCR garbage.\(extraSection)
+
+        Return ONLY valid compact JSON with NO markdown or commentary:
+        {"b":[{"i":0,"t":"translated","r":"dialogue","e":"normal","a":"center","o":"none","skip":false}]}
+        """
+
+        let userLines = bubbles.map { b -> String in
+            let scaleStr = String(format: "%.2f", b.relativeScale)
+            let dirTag = b.isVertical ? ",vert" : ""
+            return "[\(b.index)] (shape=\(b.shape.rawValue),bg=\(b.bgKind),pos=\(b.posBand),scale=\(scaleStr),len=\(b.charCount)\(dirTag)) \(b.text)"
+        }.joined(separator: "\n")
+
+        return (systemPrompt, userLines)
+    }
+
     /// Structured text-only AI manga translator that chooses the ideal comic font role, emphasis, alignment, and outline
     /// for EVERY speech bubble (Dialogue / Shout / Thought / Narration / Horror / Cute / System / SFX) in a single compact JSON call.
     func translateMangaBubblesStructured(
         bubbles: [MangaBubblePromptInput],
         seriesTitle: String,
         targetLanguage: String = "tiếng Việt",
+        storyContext: StoryAIContext? = nil,
         previousLines: [String] = [],
+        previousPairs: [(original: String, translated: String)] = [],
         customFontHints: [(id: String, role: String, name: String)] = [],
         using overrideConfig: AIGatewayConfig? = nil
     ) async throws -> [MangaBubbleStructuredTranslation] {
@@ -618,33 +718,17 @@ actor AIGatewayClient {
             throw AIGatewayError.transport("Model hiện tại (\(cfg.model)) là model giọng nói (TTS), không dùng để dịch chữ. Hãy chọn model văn bản trong AI Gateway.")
         }
 
-        let fontHintText: String = {
-            guard !customFontHints.isEmpty else { return "" }
-            let listed = customFontHints.prefix(12).map { "\($0.id)(\($0.role):\($0.name))" }.joined(separator: ", ")
-            return "\nOptional custom font IDs (set \"f\" only when strongly fitting, else omit): \(listed)."
-        }()
-        let prevHintText: String = previousLines.isEmpty
-            ? ""
-            : "\nPrevious page dialogue for pronoun continuity: " + previousLines.prefix(3).joined(separator: " | ")
+        let prompts = Self.buildMangaTranslationPrompts(
+            bubbles: bubbles,
+            seriesTitle: seriesTitle,
+            targetLanguage: targetLanguage,
+            storyContext: storyContext,
+            previousLines: previousLines,
+            previousPairs: previousPairs,
+            customFontHints: customFontHints
+        )
 
-        let systemPrompt = """
-        You are an expert manga/manhwa translator & comic letterer translating into \(targetLanguage) for series "\(seriesTitle)".
-        Translate each speech bubble naturally, punchily, and concisely so it fits cleanly inside comic speech balloons.
-        For EACH bubble, also pick the best comic lettering role "r" from:
-        dialogue (normal speech), shout (scream/anger/combat), thought (whisper/inner thought), narration (square caption box), horror (creepy/menacing/dark), cute (chibi/sweet/playful), system (RPG/game/robot window), sfx (floating sound effect).
-        Pick emphasis "e" (normal|bold|italic|uppercase|boldUppercase), align "a" (center|leading), outline "o" (none|subtleHalo|comicStroke|horrorGlow).
-        Set "skip":true ONLY for scanlation watermarks, website URLs, page numbers, or OCR garbage.\(fontHintText)\(prevHintText)
-        Return ONLY valid compact JSON with NO markdown or extra commentary:
-        {"b":[{"i":0,"t":"translated","r":"dialogue","e":"normal","a":"center","o":"none","skip":false}]}
-        """
-
-        let userLines = bubbles.map { b -> String in
-            let scaleStr = String(format: "%.2f", b.relativeScale)
-            let darkTag = b.isDarkBg ? ",dark" : ""
-            return "[\(b.index)] (\(b.shape.rawValue)\(darkTag),scale=\(scaleStr)) \(b.text)"
-        }.joined(separator: "\n")
-
-        let rawReply = try await completeRaw(system: systemPrompt, user: userLines, using: cfg)
+        let rawReply = try await completeRaw(system: prompts.system, user: prompts.user, using: cfg)
         return Self.parseStructuredMangaResponse(rawReply, inputs: bubbles)
     }
 
@@ -1445,6 +1529,31 @@ struct MangaBubblePromptInput: Sendable {
     var isDarkBg: Bool
     var isVertical: Bool
     var relativeScale: Double
+    var bgKind: String
+    var posBand: String
+    var charCount: Int
+
+    init(
+        index: Int,
+        text: String,
+        shape: MangaBubbleShape,
+        isDarkBg: Bool,
+        isVertical: Bool,
+        relativeScale: Double,
+        bgKind: String? = nil,
+        posBand: String = "mid",
+        charCount: Int? = nil
+    ) {
+        self.index = index
+        self.text = text
+        self.shape = shape
+        self.isDarkBg = isDarkBg
+        self.isVertical = isVertical
+        self.relativeScale = relativeScale
+        self.bgKind = bgKind ?? (shape == .floating ? "art" : (isDarkBg ? "dark" : "light"))
+        self.posBand = posBand
+        self.charCount = charCount ?? text.count
+    }
 }
 
 struct MangaBubbleStructuredTranslation: Codable, Equatable, Sendable {

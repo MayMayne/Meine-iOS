@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-enum CinemaAspectMode: String, CaseIterable, Identifiable {
+enum CinemaAspectMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case fit
     case smartCrop
     case fill
@@ -23,7 +23,7 @@ enum CinemaAspectMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum CinemaEngineMode: String, CaseIterable, Identifiable {
+enum CinemaEngineMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case auto
     case videoToolbox
     case ffmpegVLC

@@ -459,46 +459,54 @@ struct SourceImportSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum CreatorTab: String, CaseIterable, Identifiable {
-        case localTemplate = "Local"
-        case dynamicAPI = "API Động"
-        case markdownGuide = "Hướng dẫn"
-        case quickImport = "Nạp nhanh"
+        case api = "API"
+        case web = "Trang Web"
+        case iptvAndLinks = "IPTV & Link"
+        case filesCloud = "Tệp & Cloud"
+        var id: String { rawValue }
+    }
+
+    enum IPTVSubMode: String, CaseIterable, Identifiable {
+        case m3u = "IPTV M3U"
+        case xtream = "Xtream API"
+        case directLinks = "Link Phát"
         var id: String { rawValue }
     }
 
     private enum ActivePicker: Identifiable {
         case qr
         case jsonFile
+        case vbookZipFile
         case multiMediaFiles
+        case guide
         case shareGuide(URL)
         case keiyoushiBrowser(MihonRepoIndex)
+        case vbookBrowser(VBookRepoIndex)
 
         var id: String {
             switch self {
             case .qr: return "qr"
             case .jsonFile: return "jsonFile"
+            case .vbookZipFile: return "vbookZipFile"
             case .multiMediaFiles: return "multiMediaFiles"
+            case .guide: return "guide"
             case .shareGuide: return "shareGuide"
             case .keiyoushiBrowser(let repo): return "keiyoushi:\(repo.repoURL)"
+            case .vbookBrowser(let repo): return "vbook:\(repo.repoURL)"
             }
         }
     }
 
-    @State private var selectedTab: CreatorTab = .localTemplate
+    @State private var selectedTab: CreatorTab = .api
+    @State private var apiSubMode: Int = 0
+    @State private var iptvSubMode: IPTVSubMode = .m3u
+    @State private var filesSubMode: Int = 0
     @State private var activePicker: ActivePicker?
     @State private var pendingKeiyoushiRepo: MihonRepoIndex?
+    @State private var pendingVBookRepo: VBookRepoIndex?
     @State private var showRawMarkdown = false
 
-    // Pillar 1: Local Source Template Creator, ZIP Folder Import & Managed Folders
-    @State private var selectedTemplate: LocalSourceTemplate = .musicLossless
-    @State private var localSourceName: String = ""
-    @State private var localSourceTagline: String = ""
-    @State private var localAccentHex: String = "#5A67D8"
-    @State private var restrictToTemplateKind: Bool = false
-    @State private var managedFolders: [(name: String, url: URL, relativeSubpath: String)] = []
-    @State private var zipProgress: ZIPExtractionProgress? = nil
-
-    // Pillar 2: Interactive Dynamic API Mapper & Live API Search Builder
+    // Tab 1: API & Universal Import (Dynamic REST/GraphQL + JSON/YAML/QR)
     @State private var apiSourceName: String = ""
     @State private var apiDefaultKind: MediaKind = .cinema
     @State private var apiMethod: String = "GET"
@@ -534,7 +542,63 @@ struct SourceImportSheet: View {
     @State private var apiTesting: Bool = false
     @State private var apiTestResult: DynamicAPITestResult?
 
-    // Pillar 4: Universal Cloud Drive & Quick Import
+    // Tab 2: Website CSS Scraper & vBook / Mihon Extension Repos
+    @State private var webSourceName: String = ""
+    @State private var webTargetURL: String = ""
+    @State private var webSearchURL: String = ""
+    @State private var webDefaultKind: MediaKind = .manga
+    @State private var webItemSelector: String = ""
+    @State private var webTitleSelector: String = ""
+    @State private var webLinkSelector: String = ""
+    @State private var webCoverSelector: String = ""
+    @State private var webChapterSelector: String = ""
+    @State private var webChapterImageSelector: String = ""
+    @State private var webChapterTextSelector: String = ""
+    @State private var webHeadersText: String = ""
+    @State private var showWebSelectors: Bool = false
+    @State private var webInspecting: Bool = false
+    @State private var webInspectSummary: String? = nil
+    @State private var webPreviewItems: [CatalogItem] = []
+    @State private var vbookRepoURL: String = ""
+    @State private var vbookLoading: Bool = false
+    @State private var mihonRepoURL: String = ""
+
+    // Tab 3: IPTV M3U/M3U8, Xtream Codes API & Direct Player Links / Podcast RSS
+    @State private var iptvName: String = ""
+    @State private var iptvURL: String = ""
+    @State private var iptvRawM3U: String = ""
+    @State private var iptvEPGURL: String = ""
+    @State private var iptvUserAgent: String = ""
+    @State private var iptvReferer: String = ""
+    @State private var iptvTesting: Bool = false
+    @State private var iptvTestSummary: String? = nil
+    @State private var iptvPreviewItems: [CatalogItem] = []
+
+    @State private var xtreamName: String = ""
+    @State private var xtreamServerURL: String = ""
+    @State private var xtreamUsername: String = ""
+    @State private var xtreamPassword: String = ""
+    @State private var xtreamIncludeVOD: Bool = true
+    @State private var xtreamIncludeSeries: Bool = true
+    @State private var xtreamTesting: Bool = false
+    @State private var xtreamTestSummary: String? = nil
+    @State private var xtreamPreviewItems: [CatalogItem] = []
+
+    @State private var directName: String = ""
+    @State private var directKind: MediaKind = .cinema
+    @State private var directLinksText: String = ""
+    @State private var directUserAgent: String = ""
+    @State private var directReferer: String = ""
+
+    // Tab 4: Cloud Drives, NAS & Local Folder / ZIP / Managed Meine Folders
+    @State private var selectedTemplate: LocalSourceTemplate = .musicLossless
+    @State private var localSourceName: String = ""
+    @State private var localSourceTagline: String = ""
+    @State private var localAccentHex: String = "#5A67D8"
+    @State private var restrictToTemplateKind: Bool = false
+    @State private var managedFolders: [(name: String, url: URL, relativeSubpath: String)] = []
+    @State private var zipProgress: ZIPExtractionProgress? = nil
+
     @State private var urlText = ""
     @State private var jsonText = ""
     @State private var rawLargeJSONPayload: String? = nil
@@ -564,7 +628,7 @@ struct SourceImportSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("Chế độ tạo nguồn", selection: $selectedTab) {
+                Picker("Phương pháp nguồn", selection: $selectedTab) {
                     ForEach(CreatorTab.allCases) { tab in
                         Text(tab.rawValue).tag(tab)
                     }
@@ -608,14 +672,14 @@ struct SourceImportSheet: View {
                 }
 
                 switch selectedTab {
-                case .localTemplate:
-                    localTemplateCreatorBody
-                case .dynamicAPI:
-                    dynamicAPIBuilderBody
-                case .markdownGuide:
-                    markdownGuideBody
-                case .quickImport:
-                    quickImportBody
+                case .api:
+                    apiHubBody
+                case .web:
+                    webAndVBookBody
+                case .iptvAndLinks:
+                    iptvAndDirectLinksBody
+                case .filesCloud:
+                    filesAndCloudBody
                 }
             }
             .background(MetallicCanvasBackground(animated: false))
@@ -625,11 +689,23 @@ struct SourceImportSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { dismiss() }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        HapticTap.light()
+                        activePicker = .guide
+                    } label: {
+                        Image(systemName: "book.pages")
+                    }
+                    .accessibilityLabel("Hướng dẫn tạo nguồn")
+                }
             }
             .sheet(item: $activePicker, onDismiss: {
                 if let repo = pendingKeiyoushiRepo {
                     pendingKeiyoushiRepo = nil
                     activePicker = .keiyoushiBrowser(repo)
+                } else if let vRepo = pendingVBookRepo {
+                    pendingVBookRepo = nil
+                    activePicker = .vbookBrowser(vRepo)
                 }
             }) { picker in
                 switch picker {
@@ -640,17 +716,8 @@ struct SourceImportSheet: View {
                             app.importManifest(manifest)
                             dismiss()
                         } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.lowercased().hasPrefix("webdav") {
-                            selectedTab = .quickImport
-                            if MihonRepoParser.isMihonRepoURL(trimmed) {
-                                urlText = trimmed
-                                Task { await loadURL() }
-                            } else if CloudDriveDetector.detect(trimmed) != nil {
-                                cloudURL = trimmed
-                                Task { await importCloudDrive() }
-                            } else {
-                                urlText = trimmed
-                                Task { await loadURL() }
-                            }
+                            urlText = trimmed
+                            Task { await loadURL() }
                         } else {
                             inlineError = "Mã QR không hợp lệ hoặc không đúng định dạng Meine."
                         }
@@ -659,6 +726,10 @@ struct SourceImportSheet: View {
                     DocumentPicker(contentTypes: [.item, .json, .plainText, .data]) { url in
                         importSourceFile(url)
                     }
+                case .vbookZipFile:
+                    DocumentPicker(contentTypes: [.zip, .archive, .data, .item]) { url in
+                        importLocalVBookPluginZip(url)
+                    }
                 case .multiMediaFiles:
                     MultiDocumentPicker(
                         contentTypes: [.movie, .video, .audio, .mp3, .mpeg4Movie, .pdf, .zip, .plainText, .image, .data, .item],
@@ -666,10 +737,29 @@ struct SourceImportSheet: View {
                     ) { urls in
                         importPickedMediaFiles(urls)
                     }
+                case .guide:
+                    NavigationStack {
+                        markdownGuideBody
+                            .navigationTitle("Hướng dẫn cấu trúc nguồn")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .topBarTrailing) {
+                                    Button("Đóng") { activePicker = nil }
+                                }
+                            }
+                    }
                 case .shareGuide(let fileURL):
                     ShareSheet(items: [fileURL])
                 case .keiyoushiBrowser(let repo):
                     KeiyoushiRepoBrowserSheet(repo: repo) { manifest, shouldCloseAll in
+                        app.importManifest(manifest)
+                        if shouldCloseAll {
+                            activePicker = nil
+                            dismiss()
+                        }
+                    }
+                case .vbookBrowser(let repo):
+                    VBookRepoBrowserSheet(repo: repo) { manifest, shouldCloseAll in
                         app.importManifest(manifest)
                         if shouldCloseAll {
                             activePicker = nil
@@ -1961,355 +2051,363 @@ struct SourceImportSheet: View {
         return creds
     }
 
-    private var quickImportBody: some View {
+    // MARK: - Tab 1: API & Universal Import (URL / JSON / YAML / QR + Dynamic REST/GraphQL Mapper)
+
+    private var apiHubBody: some View {
         let hasPayload = rawLargeJSONPayload != nil || !jsonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let detected = liveDetectedCloud
-        let unsupportedReason = CloudDriveDetector.unsupportedHostReason(for: cloudURL)
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                // 0) Verified 5-Category Multi-App Starter Hub (1-Tap Live Sources — Phim, Truyện tranh, Sách, Nhạc)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles.rectangle.stack.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        Text("Kho nguồn sống đa nền tảng (1 chạm)")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                    }
-                    Text("Nguồn thật đã kiểm chứng hoạt động ổn định cho đầy đủ thể loại: Phim HLS, Truyện tranh VI/EN (tự giải mã ảnh), Truyện chữ/Sách mở và Nhạc MP3.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        return VStack(spacing: 0) {
+            Picker("Chế độ API", selection: $apiSubMode) {
+                Text("Nhập URL / JSON / QR").tag(0)
+                Text("Tạo API động").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
 
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                        Button {
-                            HapticTap.medium()
-                            app.importManifest(MeineStarterSources.kkPhimLive())
-                            dismiss()
-                        } label: {
-                            Label("Phim · KKPhim", systemImage: "film.stack")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                        Button {
-                            HapticTap.medium()
-                            app.importManifest(MeineStarterSources.mangaVerifiedBundle())
-                            dismiss()
-                        } label: {
-                            Label("Truyện tranh Live", systemImage: "books.vertical")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                        Button {
-                            HapticTap.medium()
-                            app.importManifest(MeineStarterSources.gutendexBooksLive())
-                            dismiss()
-                        } label: {
-                            Label("Sách · Gutendex", systemImage: "book.closed")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                        Button {
-                            HapticTap.medium()
-                            app.importManifest(MeineStarterSources.audiusMusicLive())
-                            dismiss()
-                        } label: {
-                            Label("Nhạc · Audius", systemImage: "music.note.list")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-                    }
-
-                    Button {
-                        HapticTap.success()
-                        let starters = MeineStarterSources.allVerifiedStarterSources()
-                        for s in starters {
-                            app.importManifest(s)
-                        }
-                        app.showHUD("Đã cài trọn bộ \(starters.count) nguồn sống (Phim · Truyện · Sách · Nhạc)")
-                        dismiss()
-                    } label: {
-                        Label("Cài trọn bộ 4 nguồn sống ngay", systemImage: "bolt.circle.fill")
-                    }
-                    .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                }
-                .padding(14)
-                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-
-                // 1) Universal Cloud Drive & Network Storage (13 Providers + Custom Domain Auto-Probe)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: detected?.kind.symbol ?? "externaldrive.badge.icloud")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        Text("Cloud & NAS")
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Menu {
-                            Button {
-                                cloudProviderOverride = nil
-                                cloudTestSummary = nil
-                                cloudPreviewItems = []
-                            } label: {
-                                Label("Tự nhận diện", systemImage: cloudProviderOverride == nil ? "checkmark" : "wand.and.stars")
+            if apiSubMode == 1 {
+                dynamicAPIBuilderBody
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        // Universal Multi-App URL Import (auto-routes API, Website, vBook, Mihon, Stremio, OPDS, IPTV, Direct Player Link, Cloud!)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "link.circle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                Text("Nhập nhanh từ liên kết (Đa chuẩn)")
+                                    .font(.subheadline.weight(.semibold))
                             }
-                            Divider()
-                            ForEach(UpstreamKind.cloudStorageKinds, id: \.self) { kind in
-                                Button {
-                                    cloudProviderOverride = kind
-                                    cloudTestSummary = nil
-                                    cloudPreviewItems = []
-                                } label: {
-                                    Label(kind.displayName, systemImage: cloudProviderOverride == kind ? "checkmark" : kind.symbol)
+                            Text("Tự nhận diện: Meine (.json/.yaml), Stremio (manifest.json), OPDS Sách, vBook (plugin.json / .zip), Mihon / Aidoku (index.pb), IPTV M3U, Podcast RSS, Link phát trực tiếp (.m3u8/.mp4/.mp3) hoặc Trang Web bất kỳ.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            TextField("Dán bất kỳ liên kết nguồn, kho tiện ích, API hoặc trang web…", text: $urlText)
+                                .padding(11)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button {
+                                Task { await loadURL() }
+                            } label: {
+                                Label(busy ? "Đang phân tích & tải…" : "Tải & Nạp nguồn", systemImage: "arrow.down.circle.fill")
+                            }
+                            .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                            .disabled(busy || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        .padding(14)
+                        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+
+                        // Paste JSON / YAML Manifest (TextKit 1 fixed-height editor — zero paste freeze!)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("Dán JSON / YAML")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                if let large = rawLargeJSONPayload {
+                                    Text("\(max(1, large.utf8.count / 1024)) KB")
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(cloudProviderOverride?.displayName ?? "Tự nhận")
-                                    .font(.caption.weight(.bold))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2)
-                            }
-                            .foregroundStyle(app.theme.filledAccentColor)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .background(app.theme.filledAccentColor.opacity(0.14), in: app.theme.pillShape())
-                            .contentShape(Rectangle())
-                        }
-                    }
 
-                    Text("Hỗ trợ 13 dịch vụ: Google Drive, OneDrive, Dropbox, WebDAV/NAS, Nextcloud, Alist, S3/R2, HTTP Index, pCloud, Pixeldrain, Gofile, Yandex Disk, MediaFire.")
+                            FastCodeTextView(
+                                text: Binding(
+                                    get: { jsonText },
+                                    set: { newVal in
+                                        jsonText = newVal
+                                        if rawLargeJSONPayload != nil {
+                                            rawLargeJSONPayload = nil
+                                        }
+                                    }
+                                ),
+                                placeholder: "{ \"id\": \"...\", \"name\": \"...\", \"upstreams\": [...] }",
+                                onLargePaste: { largeText in
+                                    applyLargePastedPayload(largeText)
+                                }
+                            )
+                            .frame(height: 164)
+                            .background(app.theme.surfaceCardFill, in: app.theme.controlShape())
+                            .overlay(app.theme.controlShape().strokeBorder(app.theme.chipBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    paste()
+                                } label: {
+                                    Label("Dán nhanh", systemImage: "doc.on.clipboard")
+                                }
+                                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                                Button {
+                                    importJSON()
+                                } label: {
+                                    Label(busy ? "Đang nạp…" : "Nạp nguồn", systemImage: "checkmark.circle.fill")
+                                }
+                                .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                                .disabled(busy || !hasPayload)
+                            }
+                        }
+                        .padding(14)
+                        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+
+                        // File & QR Quick Actions
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Tệp nguồn & Mã QR")
+                                .font(.subheadline.weight(.semibold))
+                            HStack(spacing: 10) {
+                                Button {
+                                    HapticTap.light()
+                                    activePicker = .jsonFile
+                                } label: {
+                                    Label("Chọn tệp nguồn", systemImage: "doc")
+                                }
+                                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                                Button {
+                                    HapticTap.light()
+                                    activePicker = .qr
+                                } label: {
+                                    Label("Quét mã QR", systemImage: "qrcode.viewfinder")
+                                }
+                                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                            }
+                        }
+                        .padding(14)
+                        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                    }
+                    .padding(16)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
+        }
+    }
+
+    // MARK: - Tab 2: Website CSS Scraper Auto-Inspector + vBook JS Extension Engine + Mihon/Aidoku Repos
+
+    private var webAndVBookBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // 1) Live Website HTML Auto-Inspector & CSS Selector Builder (Works on ANY Website!)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "safari.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        Text("Tạo nguồn từ Trang Web (HTML & CSS)")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Text("Dán địa chỉ bất kỳ trang web phim, truyện tranh, truyện chữ hoặc nhạc rồi bấm \"Quét tự động\" để Meine tự phân tích DOM & điền bộ chọn CSS.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    TextField("Dán liên kết Cloud / WebDAV / NAS…", text: $cloudURL)
+                    TextField("Tên nguồn Web (tuỳ chọn)", text: $webSourceName)
+                        .padding(11)
+                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+
+                    TextField("URL trang danh sách (VD: https://example.com/truyen)", text: $webTargetURL)
                         .padding(11)
                         .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                         .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .onChange(of: cloudURL) { _, _ in
-                            cloudTestSummary = nil
-                            cloudPreviewItems = []
-                        }
 
-                    if let unsupportedReason {
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(app.theme.warningColor)
-                            Text(unsupportedReason)
-                                .font(.caption2)
-                                .foregroundStyle(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(app.theme.warningColor.opacity(0.12), in: app.theme.controlShape())
-                    } else if let detected {
+                    ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            Image(systemName: detected.kind.symbol)
-                                .font(.caption2.weight(.bold))
-                            Text("Đã nhận diện: \(detected.kind.displayName)")
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                            Spacer()
+                            ForEach([MediaKind.manga, .novel, .cinema, .music], id: \.self) { kind in
+                                MeineChoiceChip(title: kind.accessibilityName, isSelected: webDefaultKind == kind) {
+                                    webDefaultKind = kind
+                                }
+                            }
                         }
-                        .foregroundStyle(app.theme.filledAccentColor)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(app.theme.filledAccentColor.opacity(0.12), in: app.theme.pillShape())
                     }
 
-                    TextField("Tên nguồn riêng (tuỳ chọn)", text: $cloudSourceName)
-                        .padding(11)
-                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
-
-                    DisclosureGroup(isExpanded: $showCloudAdvanced) {
+                    DisclosureGroup(isExpanded: $showWebSelectors) {
                         VStack(spacing: 8) {
-                            TextField("Tên đăng nhập", text: $cloudUsername)
-                                .padding(11)
+                            TextField("Search URL (tuỳ chọn, VD: https://site.com/search?q={query})", text: $webSearchURL)
+                                .padding(10)
                                 .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                            SecureField("Mật khẩu", text: $cloudPassword)
-                                .padding(11)
+                                .font(.caption.monospaced())
+                            TextField("itemSelector (VD: .item, article, .story-card)", text: $webItemSelector)
+                                .padding(10)
                                 .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
-                            SecureField("Mã truy cập (Token)", text: $cloudToken)
-                                .padding(11)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
-                            TextField("Thư mục con (VD: /Music)", text: $cloudSubpath)
-                                .padding(11)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                                .onChange(of: cloudSubpath) { _, _ in
-                                    cloudPreviewItems = []
-                                }
+                                .font(.caption.monospaced())
+                            TextField("titleSelector (VD: h3 a, .title)", text: $webTitleSelector)
+                                .padding(10)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption.monospaced())
+                            TextField("linkSelector (VD: a[href], h3 a)", text: $webLinkSelector)
+                                .padding(10)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption.monospaced())
+                            TextField("coverSelector (VD: img, .thumb img)", text: $webCoverSelector)
+                                .padding(10)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption.monospaced())
+                            TextField("chapterSelector (VD: .chapter-list a)", text: $webChapterSelector)
+                                .padding(10)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption.monospaced())
+                            if webDefaultKind == .manga {
+                                TextField("chapterImageSelector (VD: .reading-detail img)", text: $webChapterImageSelector)
+                                    .padding(10)
+                                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(.caption.monospaced())
+                            } else if webDefaultKind == .novel {
+                                TextField("chapterTextSelector (VD: #chapter-c, .chapter-content)", text: $webChapterTextSelector)
+                                    .padding(10)
+                                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(.caption.monospaced())
+                            }
+                            TextField("Headers tuỳ chỉnh (Key: Value mỗi dòng)", text: $webHeadersText, axis: .vertical)
+                                .lineLimit(2...4)
+                                .padding(10)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.caption.monospaced())
                         }
                         .padding(.top, 6)
                     } label: {
-                        Label("Xác thực & Thư mục con", systemImage: "key.horizontal")
+                        Label("Tuỳ chỉnh CSS Selectors & Headers", systemImage: "curlybraces.square")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
+                            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                     }
 
-                    if let summary = cloudTestSummary {
+                    if let summary = webInspectSummary {
                         HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: cloudTestSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(cloudTestSucceeded ? app.theme.successColor : app.theme.warningColor)
+                            Image(systemName: webPreviewItems.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(webPreviewItems.isEmpty ? app.theme.warningColor : app.theme.successColor)
                             Text(summary)
                                 .font(.caption)
-                                .foregroundStyle(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer()
                         }
                         .padding(10)
                         .background(
-                            (cloudTestSucceeded ? app.theme.successColor : app.theme.warningColor).opacity(0.12),
+                            (webPreviewItems.isEmpty ? app.theme.warningColor : app.theme.successColor).opacity(0.12),
                             in: app.theme.controlShape()
                         )
                     }
 
                     HStack(spacing: 10) {
                         Button {
-                            Task { await testCloudDrive() }
+                            Task { await inspectWebSite() }
                         } label: {
-                            if cloudTesting {
+                            if webInspecting {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Label("Kiểm tra", systemImage: "antenna.radiowaves.left.and.right")
+                                Label("Quét tự động", systemImage: "wand.and.stars")
                             }
                         }
                         .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                        .disabled(busy || cloudTesting || cloudURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(webInspecting || webTargetURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                         Button {
-                            Task { await importCloudDrive() }
+                            saveWebScraperSource()
                         } label: {
-                            Label(busy ? "Đang kết nối…" : "Tạo nguồn", systemImage: "cloud.fill")
+                            Label("Tạo nguồn Web", systemImage: "globe.badge.chevron.backward")
                         }
                         .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                        .disabled(busy || cloudTesting || cloudURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(webTargetURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
-                // 2) Universal Multi-App URL Import (Meine JSON/YAML, Stremio, OPDS, IPTV M3U, Podcast RSS, Aidoku, Mihon/Tachimanga, Cloud)
+                // 2) vBook Extension Ecosystem (Native JavaScriptCore Runtime + plugin.json / video_plugin.json / audio.json / plugin.zip!)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Nhập liên kết nguồn từ ứng dụng khác")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Tự nhận diện: Meine (.json/.yaml), Stremio (manifest.json), OPDS Sách, IPTV (.m3u/.m3u8), Podcast RSS, Aidoku / Mihon / Tachimanga (index.pb · index.min.json) hoặc Cloud.")
+                    HStack(spacing: 8) {
+                        Image(systemName: "puzzlepiece.extension.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        Text("Tiện ích mở rộng vBook (JS · plugin.zip)")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Text("Hỗ trợ chạy trực tiếp extension JavaScript của vBook (Truyện chữ, Truyện tranh, Video, Audio) bằng JavaScriptCore ngay trên iPhone. Dán link kho `plugin.json` / `video_plugin.json` / `audio.json` hoặc link `plugin.zip`.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    TextField("Dán bất kỳ liên kết nguồn, kho tiện ích, OPDS, M3U, RSS…", text: $urlText)
+
+                    TextField("Dán link kho plugin.json hoặc link plugin.zip…", text: $vbookRepoURL)
                         .padding(11)
                         .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                         .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Button {
-                        Task { await loadURL() }
-                    } label: {
-                        Label(busy ? "Đang phân tích & tải…" : "Tải & Nạp nguồn", systemImage: "arrow.down.circle.fill")
-                    }
-                    .buttonStyle(MeineButtonStyle(.secondary))
-                    .disabled(busy || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                .padding(14)
-                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-
-                // 3) Paste JSON / YAML (TextKit 1 fixed-height editor — zero Form layout hang!)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Dán JSON / YAML")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        if let large = rawLargeJSONPayload {
-                            Text("\(max(1, large.utf8.count / 1024)) KB")
-                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentColor)
-                        }
-                    }
-
-                    FastCodeTextView(
-                        text: Binding(
-                            get: { jsonText },
-                            set: { newVal in
-                                jsonText = newVal
-                                if rawLargeJSONPayload != nil {
-                                    rawLargeJSONPayload = nil
-                                }
-                            }
-                        ),
-                        placeholder: "{ \"id\": \"...\", \"name\": \"...\", \"catalog\": [...] }",
-                        onLargePaste: { largeText in
-                            applyLargePastedPayload(largeText)
-                        }
-                    )
-                    .frame(height: 164)
-                    .background(app.theme.surfaceCardFill, in: app.theme.controlShape())
-                    .overlay(app.theme.controlShape().strokeBorder(app.theme.chipBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
 
                     HStack(spacing: 10) {
                         Button {
-                            paste()
+                            Task { await openVBookRepo() }
                         } label: {
-                            Label("Dán nhanh", systemImage: "doc.on.clipboard")
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                        Button {
-                            importJSON()
-                        } label: {
-                            Label(busy ? "Đang nạp…" : "Nạp nguồn", systemImage: "checkmark.circle.fill")
+                            if vbookLoading {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Mở kho / Nạp link", systemImage: "tray.and.arrow.down.fill")
+                            }
                         }
                         .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                        .disabled(busy || !hasPayload)
+                        .disabled(vbookLoading || vbookRepoURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        Button {
+                            HapticTap.light()
+                            activePicker = .vbookZipFile
+                        } label: {
+                            Label("File .zip", systemImage: "doc.zipper")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                     }
                 }
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
-                // 4) Local File & QR (Personal folder creation lives in Tab 1 "Local")
+                // 3) Mihon / Komikku / Tachimanga / Aidoku Repo Browser
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Tệp & Mã QR")
-                        .font(.subheadline.weight(.semibold))
-
-                    HStack(spacing: 10) {
-                        Button {
-                            HapticTap.light()
-                            activePicker = .jsonFile
-                        } label: {
-                            Label("Chọn tệp", systemImage: "doc")
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                        Button {
-                            HapticTap.light()
-                            activePicker = .qr
-                        } label: {
-                            Label("Quét QR", systemImage: "qrcode.viewfinder")
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    HStack(spacing: 8) {
+                        Image(systemName: "books.vertical.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        Text("Kho nguồn Truyện tranh (Mihon / Komikku / Aidoku)")
+                            .font(.subheadline.weight(.semibold))
                     }
+                    Text("Dán liên kết `index.pb` hoặc `index.min.json` để duyệt và chọn từng nguồn truyện tranh tương thích chạy mượt trên iOS.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    TextField("https://.../index.pb hoặc index.min.json", text: $mihonRepoURL)
+                        .padding(11)
+                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button {
+                        Task { await openMihonRepo() }
+                    } label: {
+                        Label(busy ? "Đang mở kho…" : "Duyệt kho tiện ích", systemImage: "arrow.down.doc.fill")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    .disabled(busy || mihonRepoURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
@@ -2317,6 +2415,861 @@ struct SourceImportSheet: View {
             .padding(16)
         }
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    // MARK: - Tab 3: IPTV M3U/M3U8, Xtream Codes API & Direct Player Links / Podcast RSS
+
+    private var iptvAndDirectLinksBody: some View {
+        VStack(spacing: 0) {
+            Picker("Loại luồng phát", selection: $iptvSubMode) {
+                ForEach(IPTVSubMode.allCases) { sub in
+                    Text(sub.rawValue).tag(sub)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    switch iptvSubMode {
+                    case .m3u:
+                        iptvM3UCard
+                    case .xtream:
+                        xtreamCodesCard
+                    case .directLinks:
+                        directPlayerLinksCard
+                    }
+                }
+                .padding(16)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+    }
+
+    private var iptvM3UCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "tv.and.mediabox")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+                Text("Danh sách kênh IPTV (.m3u / .m3u8)")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text("Hỗ trợ đầy đủ #EXTVLCOPT, #EXTHTTP, tham số |User-Agent=...&Referer=..., phân nhóm group-title, lịch phát sóng EPG (XMLTV) và chuyển kênh trực tiếp trong trình phát.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextField("Tên nguồn IPTV (VD: Truyền hình VN)", text: $iptvName)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+
+            TextField("URL danh sách .m3u / .m3u8 (hoặc dán nội dung bên dưới)", text: $iptvURL)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            TextField("URL lịch phát sóng EPG XMLTV (tuỳ chọn)", text: $iptvEPGURL)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            HStack(spacing: 8) {
+                TextField("User-Agent (tuỳ chọn)", text: $iptvUserAgent)
+                    .padding(10)
+                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+                TextField("Referer (tuỳ chọn)", text: $iptvReferer)
+                    .padding(10)
+                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+            }
+
+            Text("Hoặc dán trực tiếp nội dung #EXTM3U:")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            FastCodeTextView(text: $iptvRawM3U, placeholder: "#EXTM3U\n#EXTINF:-1 group-title=\"VTV\",VTV1 HD\nhttps://...")
+                .frame(height: 112)
+                .background(app.theme.surfaceCardFill, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.chipBorderColor, lineWidth: 0.7))
+
+            if let summary = iptvTestSummary {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: iptvPreviewItems.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(iptvPreviewItems.isEmpty ? app.theme.warningColor : app.theme.successColor)
+                    Text(summary)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(10)
+                .background(
+                    (iptvPreviewItems.isEmpty ? app.theme.warningColor : app.theme.successColor).opacity(0.12),
+                    in: app.theme.controlShape()
+                )
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await testIPTVPlaylist() }
+                } label: {
+                    if iptvTesting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Kiểm tra kênh", systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                .disabled(iptvTesting || (iptvURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && iptvRawM3U.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+
+                Button {
+                    Task { await saveIPTVSource() }
+                } label: {
+                    Label(busy ? "Đang nạp…" : "Tạo nguồn IPTV", systemImage: "tv.fill")
+                }
+                .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                .disabled(busy || (iptvURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && iptvRawM3U.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            }
+        }
+        .padding(14)
+        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+    }
+
+    private var xtreamCodesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "play.tv.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+                Text("Tài khoản IPTV Xtream Codes API")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text("Kết nối máy chủ Xtream Codes (Live TV + Kho phim VOD + Phim bộ Series). Mật khẩu được lưu bảo mật trong Apple Keychain.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextField("Tên nguồn (VD: IPTV Nhà)", text: $xtreamName)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+
+            TextField("Địa chỉ Server (VD: http://iptv.example.com:8080)", text: $xtreamServerURL)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            TextField("Username", text: $xtreamUsername)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            SecureField("Password", text: $xtreamPassword)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+
+            Toggle("Nạp thêm kho phim lẻ (VOD)", isOn: $xtreamIncludeVOD)
+                .font(.subheadline)
+                .tint(app.theme.filledAccentColor)
+            Toggle("Nạp thêm kho phim bộ (Series)", isOn: $xtreamIncludeSeries)
+                .font(.subheadline)
+                .tint(app.theme.filledAccentColor)
+
+            if let summary = xtreamTestSummary {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: xtreamPreviewItems.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(xtreamPreviewItems.isEmpty ? app.theme.warningColor : app.theme.successColor)
+                    Text(summary)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(10)
+                .background(
+                    (xtreamPreviewItems.isEmpty ? app.theme.warningColor : app.theme.successColor).opacity(0.12),
+                    in: app.theme.controlShape()
+                )
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await testXtreamAccount() }
+                } label: {
+                    if xtreamTesting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Kiểm tra", systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                .disabled(xtreamTesting || xtreamServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || xtreamUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button {
+                    saveXtreamSource()
+                } label: {
+                    Label("Tạo nguồn Xtream", systemImage: "play.tv.fill")
+                }
+                .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                .disabled(xtreamServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || xtreamUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+    }
+
+    private var directPlayerLinksCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "play.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+                Text("Link Trình Phát Trực Tiếp (Stream / Audio / Live)")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text("Dán 1 hoặc nhiều liên kết phát trực tiếp (.m3u8, .mp4, .mkv, .mp3, .flac, rtmp://, rtsp://). Hỗ trợ mỗi dòng dạng \"Tên hiển thị | https://...\" hoặc chỉ dán thẳng URL.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextField("Tên nguồn phát (VD: Danh sách phát riêng)", text: $directName)
+                .padding(11)
+                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach([MediaKind.cinema, .music, .shorts], id: \.self) { kind in
+                        MeineChoiceChip(title: kind.accessibilityName, isSelected: directKind == kind) {
+                            directKind = kind
+                        }
+                    }
+                }
+            }
+
+            FastCodeTextView(
+                text: $directLinksText,
+                placeholder: "Tập 1 | https://cdn.example.com/ep1.m3u8\nhttps://cdn.example.com/movie.mp4"
+            )
+            .frame(height: 136)
+            .background(app.theme.surfaceCardFill, in: app.theme.controlShape())
+            .overlay(app.theme.controlShape().strokeBorder(app.theme.chipBorderColor, lineWidth: 0.7))
+
+            HStack(spacing: 8) {
+                TextField("User-Agent (tuỳ chọn)", text: $directUserAgent)
+                    .padding(10)
+                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+                TextField("Referer (tuỳ chọn)", text: $directReferer)
+                    .padding(10)
+                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+            }
+
+            Button {
+                saveDirectMediaLinksSource()
+            } label: {
+                Label("Tạo nguồn phát ngay", systemImage: "play.circle.fill")
+            }
+            .buttonStyle(MeineButtonStyle(.primary, compact: true))
+            .disabled(directLinksText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(14)
+        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+    }
+
+    // MARK: - Tab 4: Cloud Drives / NAS & Local Folder / ZIP / Managed Folders
+
+    private var filesAndCloudBody: some View {
+        let detected = liveDetectedCloud
+        let unsupportedReason = CloudDriveDetector.unsupportedHostReason(for: cloudURL)
+
+        return VStack(spacing: 0) {
+            Picker("Lưu trữ", selection: $filesSubMode) {
+                Text("Cloud & NAS").tag(0)
+                Text("Thư mục máy / ZIP").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+
+            if filesSubMode == 1 {
+                localTemplateCreatorBody
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Image(systemName: detected?.kind.symbol ?? "externaldrive.badge.icloud")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                Text("Cloud & NAS")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Menu {
+                                    Button {
+                                        cloudProviderOverride = nil
+                                        cloudTestSummary = nil
+                                        cloudPreviewItems = []
+                                    } label: {
+                                        Label("Tự nhận diện", systemImage: cloudProviderOverride == nil ? "checkmark" : "wand.and.stars")
+                                    }
+                                    Divider()
+                                    ForEach(UpstreamKind.cloudStorageKinds, id: \.self) { kind in
+                                        Button {
+                                            cloudProviderOverride = kind
+                                            cloudTestSummary = nil
+                                            cloudPreviewItems = []
+                                        } label: {
+                                            Label(kind.displayName, systemImage: cloudProviderOverride == kind ? "checkmark" : kind.symbol)
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(cloudProviderOverride?.displayName ?? "Tự nhận")
+                                            .font(.caption.weight(.bold))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.caption2)
+                                    }
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 44)
+                                    .background(app.theme.filledAccentColor.opacity(0.14), in: app.theme.pillShape())
+                                    .contentShape(Rectangle())
+                                }
+                            }
+
+                            Text("Hỗ trợ 13 dịch vụ: Google Drive, OneDrive, Dropbox, WebDAV/NAS, Nextcloud, Alist, S3/R2, HTTP Index, pCloud, Pixeldrain, Gofile, Yandex Disk, MediaFire.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            TextField("Dán liên kết Cloud / WebDAV / NAS…", text: $cloudURL)
+                                .padding(11)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .onChange(of: cloudURL) { _, _ in
+                                    cloudTestSummary = nil
+                                    cloudPreviewItems = []
+                                }
+
+                            if let unsupportedReason {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(app.theme.warningColor)
+                                    Text(unsupportedReason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.primary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(app.theme.warningColor.opacity(0.12), in: app.theme.controlShape())
+                            } else if let detected {
+                                HStack(spacing: 6) {
+                                    Image(systemName: detected.kind.symbol)
+                                        .font(.caption2.weight(.bold))
+                                    Text("Đã nhận diện: \(detected.kind.displayName)")
+                                        .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(app.theme.filledAccentColor.opacity(0.12), in: app.theme.pillShape())
+                            }
+
+                            TextField("Tên nguồn riêng (tuỳ chọn)", text: $cloudSourceName)
+                                .padding(11)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+
+                            DisclosureGroup(isExpanded: $showCloudAdvanced) {
+                                VStack(spacing: 8) {
+                                    TextField("Tên đăng nhập", text: $cloudUsername)
+                                        .padding(11)
+                                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                    SecureField("Mật khẩu", text: $cloudPassword)
+                                        .padding(11)
+                                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                                    SecureField("Mã truy cập (Token)", text: $cloudToken)
+                                        .padding(11)
+                                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                                    TextField("Thư mục con (VD: /Music)", text: $cloudSubpath)
+                                        .padding(11)
+                                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .onChange(of: cloudSubpath) { _, _ in
+                                            cloudPreviewItems = []
+                                        }
+                                }
+                                .padding(.top, 6)
+                            } label: {
+                                Label("Xác thực & Thư mục con", systemImage: "key.horizontal")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+
+                            if let summary = cloudTestSummary {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: cloudTestSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundStyle(cloudTestSucceeded ? app.theme.successColor : app.theme.warningColor)
+                                    Text(summary)
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer()
+                                }
+                                .padding(10)
+                                .background(
+                                    (cloudTestSucceeded ? app.theme.successColor : app.theme.warningColor).opacity(0.12),
+                                    in: app.theme.controlShape()
+                                )
+                            }
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    Task { await testCloudDrive() }
+                                } label: {
+                                    if cloudTesting {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Label("Kiểm tra", systemImage: "antenna.radiowaves.left.and.right")
+                                    }
+                                }
+                                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                                .disabled(busy || cloudTesting || cloudURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                Button {
+                                    Task { await importCloudDrive() }
+                                } label: {
+                                    Label(busy ? "Đang kết nối…" : "Tạo nguồn", systemImage: "cloud.fill")
+                                }
+                                .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                                .disabled(busy || cloudTesting || cloudURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(14)
+                        .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                    }
+                    .padding(16)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
+        }
+    }
+
+    // MARK: - Web Scraper, vBook, IPTV, Xtream & Direct Link Action Handlers
+
+    private func parseHeadersLines(_ raw: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard let colon = trimmed.firstIndex(of: ":") else { continue }
+            let k = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+            let v = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty && !v.isEmpty { out[k] = v }
+        }
+        return out
+    }
+
+    private func inspectWebSite() async {
+        inlineError = nil
+        webInspectSummary = nil
+        webPreviewItems = []
+        let raw = webTargetURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        webInspecting = true
+        defer { webInspecting = false }
+
+        let hdrs = parseHeadersLines(webHeadersText)
+        let res = await CSSWebScraperEngine.inspectAndTest(
+            urlString: raw,
+            kind: webDefaultKind,
+            itemSelector: webItemSelector,
+            titleSelector: webTitleSelector,
+            linkSelector: webLinkSelector,
+            coverSelector: webCoverSelector,
+            headers: hdrs
+        )
+        if let err = res.errorMessage {
+            webInspectSummary = err
+            return
+        }
+        if webSourceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !res.pageTitle.isEmpty {
+            webSourceName = String(res.pageTitle.prefix(42))
+        }
+        if webItemSelector.isEmpty, let s = res.suggestedItemSelector { webItemSelector = s }
+        if webTitleSelector.isEmpty, let s = res.suggestedTitleSelector { webTitleSelector = s }
+        if webLinkSelector.isEmpty, let s = res.suggestedLinkSelector { webLinkSelector = s }
+        if webCoverSelector.isEmpty, let s = res.suggestedCoverSelector { webCoverSelector = s }
+        webPreviewItems = res.items
+        if !res.items.isEmpty {
+            let sample = res.items.prefix(3).map(\.title).joined(separator: ", ")
+            webInspectSummary = "Tìm thấy \(res.items.count) mục trên trang (\(sample)). Nhấn \"Tạo nguồn Web\" để dùng ngay!"
+            showWebSelectors = true
+        } else if !res.detectedStreams.isEmpty {
+            webInspectSummary = "Phát hiện \(res.detectedStreams.count) luồng video/âm thanh nhúng trực tiếp! Nhấn \"Tạo nguồn Web\" để mở xem ngay."
+        } else {
+            webInspectSummary = "Trang web tải được (HTTP \(res.statusCode)) nhưng chưa tự nhận thẻ nội dung — hãy điền CSS Selector thủ công ở mục Tuỳ chỉnh hoặc mở WebView."
+            showWebSelectors = true
+        }
+    }
+
+    private func saveWebScraperSource() {
+        inlineError = nil
+        let raw = webTargetURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
+            inlineError = "URL trang web không hợp lệ."
+            return
+        }
+        let cleanName = webSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = cleanName.isEmpty ? (url.host ?? "Nguồn Web") : cleanName
+        let slug = String(StableHash.sha256Hex(of: url.absoluteString).prefix(10))
+
+        var cfg: [String: JSONValue] = [
+            "url": .string(url.absoluteString),
+            "defaultKind": .string(webDefaultKind.rawValue)
+        ]
+        let trimmedSearch = webSearchURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSearch.isEmpty { cfg["searchURL"] = .string(trimmedSearch) }
+        if !webItemSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["itemSelector"] = .string(webItemSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if !webTitleSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["titleSelector"] = .string(webTitleSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if !webLinkSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["linkSelector"] = .string(webLinkSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if !webCoverSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["coverSelector"] = .string(webCoverSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if !webChapterSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["chapterSelector"] = .string(webChapterSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if !webChapterImageSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["chapterImageSelector"] = .string(webChapterImageSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if !webChapterTextSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["chapterTextSelector"] = .string(webChapterTextSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let hdrs = parseHeadersLines(webHeadersText)
+        if !hdrs.isEmpty {
+            cfg["headers"] = .object(hdrs.mapValues { .string($0) })
+        }
+
+        let manifest = SourceManifest(
+            id: SourceID(rawValue: "web.\(slug)"),
+            name: finalName,
+            version: "1.0",
+            design: SourceDesignTheme(
+                eyebrow: nil,
+                tagline: "Nguồn Trang Web (\(url.host ?? "HTML"))",
+                iconSymbol: webDefaultKind.symbol,
+                accentHex: "#0EA5E9",
+                fontStyle: webDefaultKind == .novel ? "editorialSerif" : "cleanSans",
+                cardStyle: "glass",
+                defaultLayout: webDefaultKind == .manga ? "grid3" : "grid2",
+                cornerRadius: 20
+            ),
+            upstreams: [
+                UpstreamDescriptor(id: "web-scraper", kind: .scraper, config: .object(cfg))
+            ],
+            catalog: webPreviewItems
+        )
+        app.importManifest(manifest)
+        dismiss()
+    }
+
+    private func openVBookRepo() async {
+        inlineError = nil
+        let raw = vbookRepoURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
+            inlineError = "URL kho vBook không hợp lệ."
+            return
+        }
+        vbookLoading = true
+        defer { vbookLoading = false }
+
+        if url.pathExtension.lowercased() == "zip" {
+            let manifest = VBookRepoParser.makeManifestFromPluginZipURL(url)
+            app.importManifest(manifest)
+            dismiss()
+            return
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+            guard (200..<300).contains(code) else {
+                inlineError = "Không tải được kho vBook (HTTP \(code))."
+                return
+            }
+            if let repo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
+                activePicker = .vbookBrowser(repo)
+            } else {
+                inlineError = "Tệp JSON không phải định dạng kho plugin vBook (`plugin.json` / `video_plugin.json` / `audio.json`)."
+            }
+        } catch {
+            inlineError = "Lỗi tải kho vBook: \(error.localizedDescription)"
+        }
+    }
+
+    private func importLocalVBookPluginZip(_ url: URL) {
+        inlineError = nil
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let caches = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let destDir = caches.appendingPathComponent("Meine/VBookLocalPlugins", isDirectory: true)
+        try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let destURL = destDir.appendingPathComponent("\(UUID().uuidString.prefix(8))-\(url.lastPathComponent)")
+        do {
+            try FileManager.default.copyItem(at: url, to: destURL)
+            let manifest = VBookRepoParser.makeManifestFromPluginZipURL(destURL, customName: url.deletingPathExtension().lastPathComponent)
+            app.importManifest(manifest)
+            dismiss()
+        } catch {
+            inlineError = "Không sao chép được tệp plugin.zip: \(error.localizedDescription)"
+        }
+    }
+
+    private func openMihonRepo() async {
+        inlineError = nil
+        let raw = mihonRepoURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let repo = try await MihonRepoParser.fetchAndParse(from: raw)
+            activePicker = .keiyoushiBrowser(repo)
+        } catch {
+            inlineError = "Không đọc được kho tiện ích: \(error.localizedDescription)"
+        }
+    }
+
+    private func iptvCustomHeaders() -> [String: String] {
+        var h: [String: String] = [:]
+        let ua = iptvUserAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ref = iptvReferer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ua.isEmpty { h["User-Agent"] = ua }
+        if !ref.isEmpty { h["Referer"] = ref }
+        return h
+    }
+
+    private func testIPTVPlaylist() async {
+        inlineError = nil
+        iptvTestSummary = nil
+        iptvPreviewItems = []
+        iptvTesting = true
+        defer { iptvTesting = false }
+
+        let headers = iptvCustomHeaders()
+        let rawPaste = iptvRawM3U.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawPaste.isEmpty {
+            let parsed = IPTVExtendedParser.parseExtendedM3U(rawPaste, upstreamID: "iptv-m3u", defaultHeaders: headers)
+            iptvPreviewItems = parsed.items
+            if iptvEPGURL.isEmpty, let epg = parsed.epgURL { iptvEPGURL = epg }
+            iptvTestSummary = parsed.items.isEmpty
+                ? "Nội dung M3U không chứa kênh phát hợp lệ."
+                : "Tìm thấy \(parsed.items.count) kênh thuộc \(parsed.groups.count) nhóm."
+            return
+        }
+
+        let rawURL = iptvURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = CloudDriveDetector.normalizedHTTPURL(from: rawURL) else {
+            iptvTestSummary = "URL danh sách IPTV không hợp lệ."
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 18
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        do {
+            let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+            guard (200..<300).contains(code) else {
+                iptvTestSummary = "Máy chủ IPTV phản hồi mã HTTP \(code)."
+                return
+            }
+            let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+            let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: "iptv-m3u", origin: url, defaultHeaders: headers)
+            iptvPreviewItems = parsed.items
+            if iptvEPGURL.isEmpty, let epg = parsed.epgURL { iptvEPGURL = epg }
+            iptvTestSummary = parsed.items.isEmpty
+                ? "Không phân tích được kênh nào từ liên kết M3U này."
+                : "Sẵn sàng: \(parsed.items.count) kênh · \(parsed.groups.count) nhóm\(parsed.epgURL != nil ? " · Có EPG" : "")."
+        } catch {
+            iptvTestSummary = "Lỗi tải danh sách IPTV: \(error.localizedDescription)"
+        }
+    }
+
+    private func saveIPTVSource() async {
+        inlineError = nil
+        busy = true
+        defer { busy = false }
+        let headers = iptvCustomHeaders()
+        let rawPaste = iptvRawM3U.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawURL = iptvURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = iptvName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let epg = iptvEPGURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !rawPaste.isEmpty {
+            let parsed = IPTVExtendedParser.parseExtendedM3U(rawPaste, upstreamID: "iptv-m3u", defaultHeaders: headers)
+            guard !parsed.items.isEmpty else {
+                inlineError = "Không tìm thấy kênh hợp lệ trong nội dung M3U."
+                return
+            }
+            let slug = String(StableHash.sha256Hex(of: rawPaste).prefix(10))
+            var cfg: [String: JSONValue] = ["m3uText": .string(rawPaste)]
+            if !epg.isEmpty { cfg["epgURL"] = .string(epg) }
+            else if let autoEPG = parsed.epgURL { cfg["epgURL"] = .string(autoEPG) }
+            if !headers.isEmpty { cfg["headers"] = .object(headers.mapValues { .string($0) }) }
+
+            let manifest = SourceManifest(
+                id: SourceID(rawValue: "iptv.paste.\(slug)"),
+                name: cleanName.isEmpty ? "IPTV Trực tuyến" : cleanName,
+                version: "1.0",
+                design: SourceDesignTheme(
+                    eyebrow: nil,
+                    tagline: "\(parsed.items.count) kênh IPTV · \(parsed.groups.count) nhóm",
+                    iconSymbol: "tv.and.mediabox",
+                    accentHex: "#EF4444",
+                    fontStyle: "cleanSans",
+                    cardStyle: "glass",
+                    defaultLayout: "grid2",
+                    cornerRadius: 18
+                ),
+                upstreams: [UpstreamDescriptor(id: "iptv-m3u", kind: .iptvM3U, config: .object(cfg))],
+                catalog: parsed.items
+            )
+            app.importManifest(manifest)
+            dismiss()
+            return
+        }
+
+        guard let url = CloudDriveDetector.normalizedHTTPURL(from: rawURL) else {
+            inlineError = "URL danh sách IPTV không hợp lệ."
+            return
+        }
+        var preloaded = iptvPreviewItems
+        var resolvedEPG = epg
+        if preloaded.isEmpty {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 18
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+            if let (data, _) = try? await MeineNetwork.apiSession.data(for: req) {
+                let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+                let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: "iptv-m3u", origin: url, defaultHeaders: headers)
+                preloaded = parsed.items
+                if resolvedEPG.isEmpty, let autoEPG = parsed.epgURL { resolvedEPG = autoEPG }
+            }
+        }
+        let slug = String(StableHash.sha256Hex(of: url.absoluteString).prefix(10))
+        var cfg: [String: JSONValue] = ["url": .string(url.absoluteString)]
+        if !resolvedEPG.isEmpty { cfg["epgURL"] = .string(resolvedEPG) }
+        if !headers.isEmpty { cfg["headers"] = .object(headers.mapValues { .string($0) }) }
+
+        let manifest = SourceManifest(
+            id: SourceID(rawValue: "iptv.\(slug)"),
+            name: cleanName.isEmpty ? (url.host ?? "IPTV Playlist") : cleanName,
+            version: "1.0",
+            design: SourceDesignTheme(
+                eyebrow: nil,
+                tagline: preloaded.isEmpty ? "Danh sách kênh IPTV trực tiếp" : "\(preloaded.count) kênh IPTV trực tiếp",
+                iconSymbol: "tv.and.mediabox",
+                accentHex: "#EF4444",
+                fontStyle: "cleanSans",
+                cardStyle: "glass",
+                defaultLayout: "grid2",
+                cornerRadius: 18
+            ),
+            upstreams: [UpstreamDescriptor(id: "iptv-m3u", kind: .iptvM3U, config: .object(cfg))],
+            catalog: preloaded
+        )
+        app.importManifest(manifest)
+        dismiss()
+    }
+
+    private func testXtreamAccount() async {
+        inlineError = nil
+        xtreamTestSummary = nil
+        xtreamPreviewItems = []
+        xtreamTesting = true
+        defer { xtreamTesting = false }
+
+        let cfg: JSONValue = .object([
+            "serverURL": .string(xtreamServerURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "username": .string(xtreamUsername.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "password": .string(xtreamPassword),
+            "includeVOD": .bool(xtreamIncludeVOD),
+            "includeSeries": .bool(xtreamIncludeSeries)
+        ])
+        let res = await XtreamCodesEngine.fetchCatalog(upstreamID: "xtream-test", config: cfg)
+        if let err = res.error, res.items.isEmpty {
+            xtreamTestSummary = err
+        } else {
+            xtreamPreviewItems = res.items
+            xtreamTestSummary = "Kết nối Xtream thành công: \(res.items.count) kênh & phim!"
+        }
+    }
+
+    private func saveXtreamSource() {
+        inlineError = nil
+        let manifest = XtreamCodesEngine.makeManifest(
+            name: xtreamName,
+            serverURL: xtreamServerURL,
+            username: xtreamUsername,
+            password: xtreamPassword,
+            includeVOD: xtreamIncludeVOD,
+            includeSeries: xtreamIncludeSeries,
+            preloadedCatalog: xtreamPreviewItems
+        )
+        app.importManifest(manifest)
+        dismiss()
+    }
+
+    private func saveDirectMediaLinksSource() {
+        inlineError = nil
+        var headers: [String: String] = [:]
+        let ua = directUserAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ref = directReferer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ua.isEmpty { headers["User-Agent"] = ua }
+        if !ref.isEmpty { headers["Referer"] = ref }
+        guard let manifest = IPTVExtendedParser.makeDirectMediaManifest(
+            name: directName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Link phát trực tiếp" : directName,
+            rawLinksText: directLinksText,
+            defaultKind: directKind,
+            headers: headers
+        ) else {
+            inlineError = "Chưa tìm thấy liên kết phát hợp lệ (http/https/rtmp/rtsp)."
+            return
+        }
+        app.importManifest(manifest)
+        dismiss()
     }
 
     private func exportMarkdownGuideFile() {
@@ -2332,10 +3285,36 @@ struct SourceImportSheet: View {
     private func loadURL() async {
         inlineError = nil
         let raw = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
         if let unsupported = CloudDriveDetector.unsupportedHostReason(for: raw) {
             inlineError = unsupported
             return
         }
+        // 0a) Direct media / stream player links (mp4, mkv, m3u8, mp3, flac, rtmp, rtsp...)
+        if IPTVExtendedParser.isDirectPlayerLinkURL(raw) {
+            let lower = raw.lowercased()
+            let inferredKind: MediaKind = (lower.contains(".mp3") || lower.contains(".flac") || lower.contains(".m4a") || lower.contains(".wav") || lower.contains(".ogg") || lower.contains(".aac")) ? .music : .cinema
+            let hostName = URL(string: raw)?.host ?? "Link phát trực tiếp"
+            if let manifest = IPTVExtendedParser.makeDirectMediaManifest(
+                name: hostName,
+                rawLinksText: raw,
+                defaultKind: inferredKind
+            ) {
+                app.importManifest(manifest)
+                dismiss()
+                return
+            }
+        }
+        // 0b) Direct vBook plugin.zip URL
+        if let directZipURL = URL(string: raw),
+           raw.lowercased().hasSuffix(".zip"),
+           (raw.lowercased().contains("plugin") || raw.lowercased().contains("vbook")) {
+            let manifest = VBookRepoParser.makeManifestFromPluginZipURL(directZipURL)
+            app.importManifest(manifest)
+            dismiss()
+            return
+        }
+        // 0c) Mihon / Aidoku extension repository
         if MihonRepoParser.isMihonRepoURL(raw) {
             busy = true
             defer { busy = false }
@@ -2347,6 +3326,19 @@ struct SourceImportSheet: View {
             }
             return
         }
+        // 0d) vBook extension repository (`plugin.json` / `video_plugin.json` / `audio.json`)
+        if VBookRepoParser.isLikelyVBookRepoURL(raw) {
+            busy = true
+            defer { busy = false }
+            do {
+                let repo = try await VBookRepoParser.fetchRepoIndex(from: raw)
+                activePicker = .vbookBrowser(repo)
+            } catch {
+                inlineError = "Không đọc được kho tiện ích vBook: \(error.localizedDescription)"
+            }
+            return
+        }
+        // 0e) Known Cloud Drive URL
         if let detected = CloudDriveDetector.detect(raw) {
             let manifest = CloudDriveDetector.makeManifest(detection: detected, customName: nil)
             app.importManifest(manifest)
@@ -2371,70 +3363,94 @@ struct SourceImportSheet: View {
                 return
             }
             let etag = http?.value(forHTTPHeaderField: "ETag")
+            let contentType = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
 
-            // 1) Try Mihon/Aidoku repo index (`index.pb` / `index.min.json`)
-            if let repo = await Task.detached(priority: .userInitiated, operation: {
-                MihonRepoParser.parse(data: data, repoURL: url.absoluteString)
-            }).value, !repo.extensions.isEmpty {
+            enum SniffedPayload: Sendable {
+                case vbookRepo(VBookRepoIndex)
+                case mihonRepo(MihonRepoIndex)
+                case manifest(SourceManifest)
+                case htmlWebsite
+                case unknown
+            }
+
+            let sniffed: SniffedPayload = await Task.detached(priority: .userInitiated) {
+                // 1) vBook repo index JSON (`plugin.json` / `video_plugin.json` / `audio.json`)
+                if let vRepo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
+                    return .vbookRepo(vRepo)
+                }
+                // 2) Mihon / Aidoku repo index (`index.pb` / `index.min.json`)
+                if let repo = MihonRepoParser.parse(data: data, repoURL: url.absoluteString), !repo.extensions.isEmpty {
+                    return .mihonRepo(repo)
+                }
+                // 3) Native Meine JSON/YAML manifest
+                if var manifest = try? SourceImporter.decode(data: data) {
+                    if manifest.updateURL == nil { manifest.updateURL = url }
+                    manifest.etag = etag
+                    return .manifest(manifest)
+                }
+                // 4) Stremio Addon manifest.json
+                if let stremioManifest = StremioAddonEngine.parseManifestIfStremio(data: data, manifestURL: url) {
+                    return .manifest(stremioManifest)
+                }
+                // 5) OPDS 1.2 Atom XML / OPDS 2.0 JSON ebook catalog
+                if let opdsManifest = OPDSEngine.parseManifestIfOPDS(data: data, feedURL: url) {
+                    return .manifest(opdsManifest)
+                }
+                // 6) IPTV M3U/M3U8 playlist (Extended M3U parser)
+                if let m3uManifest = IPTVM3UEngine.parseManifestIfM3U(data: data, playlistURL: url) {
+                    return .manifest(m3uManifest)
+                }
+                // 7) Podcast / Audio RSS 2.0 feed
+                if let rssManifest = PodcastRSSEngine.parseManifestIfPodcastRSS(data: data, feedURL: url) {
+                    return .manifest(rssManifest)
+                }
+                // 8) HTML Website page -> offer automatic Web Scraper inspection
+                if contentType.contains("text/html") || contentType.contains("application/xhtml") {
+                    return .htmlWebsite
+                }
+                if let head = String(data: data.prefix(512), encoding: .utf8)?.lowercased(),
+                   (head.contains("<!doctype html") || head.contains("<html") || head.contains("<head")) {
+                    return .htmlWebsite
+                }
+                return .unknown
+            }.value
+
+            switch sniffed {
+            case .vbookRepo(let vRepo):
+                activePicker = .vbookBrowser(vRepo)
+                return
+            case .mihonRepo(let repo):
                 activePicker = .keiyoushiBrowser(repo)
                 return
-            }
-
-            // 2) Try native Meine JSON/YAML manifest
-            if var manifest = try? await Task.detached(priority: .userInitiated, operation: {
-                try SourceImporter.decode(data: data)
-            }).value {
-                if manifest.updateURL == nil { manifest.updateURL = url }
-                manifest.etag = etag
+            case .manifest(let manifest):
                 app.importManifest(manifest)
                 dismiss()
                 return
-            }
-
-            // 3) Try Stremio Addon manifest.json
-            if let stremioManifest = await Task.detached(priority: .userInitiated, operation: {
-                StremioAddonEngine.parseManifestIfStremio(data: data, manifestURL: url)
-            }).value {
-                app.importManifest(stremioManifest)
-                dismiss()
+            case .htmlWebsite:
+                // Prefer Cloud/Autoindex probe first (e.g. Alist / Nginx HTTP Index)
+                if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
+                    let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
+                    app.importManifest(manifest)
+                    dismiss()
+                    return
+                }
+                // Route seamlessly into the Website Auto-Inspector tab!
+                selectedTab = .web
+                webTargetURL = url.absoluteString
+                if webSourceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    webSourceName = url.host ?? ""
+                }
+                await inspectWebSite()
                 return
+            case .unknown:
+                if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
+                    let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
+                    app.importManifest(manifest)
+                    dismiss()
+                    return
+                }
+                inlineError = "URL không khớp định dạng hỗ trợ (Meine JSON/YAML, vBook, Stremio, OPDS, IPTV M3U, Podcast RSS, Trang Web HTML hoặc Cloud Drive)."
             }
-
-            // 4) Try OPDS 1.2 Atom XML / OPDS 2.0 JSON ebook catalog
-            if let opdsManifest = await Task.detached(priority: .userInitiated, operation: {
-                OPDSEngine.parseManifestIfOPDS(data: data, feedURL: url)
-            }).value {
-                app.importManifest(opdsManifest)
-                dismiss()
-                return
-            }
-
-            // 5) Try IPTV M3U/M3U8 playlist
-            if let m3uManifest = await Task.detached(priority: .userInitiated, operation: {
-                IPTVM3UEngine.parseManifestIfM3U(data: data, playlistURL: url)
-            }).value {
-                app.importManifest(m3uManifest)
-                dismiss()
-                return
-            }
-
-            // 6) Try Podcast / Audio RSS 2.0 feed
-            if let rssManifest = await Task.detached(priority: .userInitiated, operation: {
-                PodcastRSSEngine.parseManifestIfPodcastRSS(data: data, feedURL: url)
-            }).value {
-                app.importManifest(rssManifest)
-                dismiss()
-                return
-            }
-
-            // 7) Probe unknown Cloud / WebDAV / Alist / HTTP Autoindex URL
-            if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
-                let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
-                app.importManifest(manifest)
-                dismiss()
-                return
-            }
-            inlineError = "URL không khớp định dạng hỗ trợ (Meine JSON/YAML, Stremio, OPDS, IPTV M3U, Podcast RSS, Aidoku/Mihon hoặc Cloud Drive)."
         } catch {
             inlineError = "Không tải được nguồn từ URL: \(error.localizedDescription)"
         }
@@ -2559,6 +3575,10 @@ struct SourceImportSheet: View {
 
     private func importSourceFile(_ url: URL) {
         guard !busy else { return }
+        if url.pathExtension.lowercased() == "zip" {
+            importLocalVBookPluginZip(url)
+            return
+        }
         inlineError = nil
         busy = true
         Task {
@@ -2566,6 +3586,7 @@ struct SourceImportSheet: View {
             enum FileImportOutcome: Sendable {
                 case manifest(SourceManifest)
                 case repo(MihonRepoIndex)
+                case vbookRepo(VBookRepoIndex)
                 case error(String)
             }
             let outcome: FileImportOutcome = await Task.detached(priority: .userInitiated) {
@@ -2574,18 +3595,34 @@ struct SourceImportSheet: View {
                 guard let data = try? Data(contentsOf: url) else {
                     return .error("Không thể đọc tệp nguồn đã chọn.")
                 }
+                if let vRepo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.lastPathComponent) {
+                    return .vbookRepo(vRepo)
+                }
                 if let repo = MihonRepoParser.parse(data: data, repoURL: url.lastPathComponent), !repo.extensions.isEmpty {
                     return .repo(repo)
                 }
-                if let text = String(data: data, encoding: .utf8), text.contains("#EXTM3U") && text.contains("#EXTINF") {
-                    let items = IPTVM3UEngine.parsePlaylistText(text, upstreamID: "m3u-file")
-                    if !items.isEmpty {
+                if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+                   text.contains("#EXTM3U") && text.contains("#EXTINF") {
+                    let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: "m3u-file", origin: nil)
+                    if !parsed.items.isEmpty {
                         let name = url.deletingPathExtension().lastPathComponent
+                        var cfg: [String: JSONValue] = [:]
+                        if let epg = parsed.epgURL { cfg["epgURL"] = .string(epg) }
                         return .manifest(SourceManifest(
                             id: SourceID(rawValue: "iptv.file.\(StableHash.sha256Hex(of: data).prefix(10))"),
                             name: name.isEmpty ? "IPTV Playlist" : name,
                             version: "1.0",
-                            catalog: items
+                            design: SourceDesignTheme(
+                                eyebrow: nil,
+                                tagline: "\(parsed.items.count) kênh IPTV từ tệp M3U",
+                                iconSymbol: "tv.and.mediabox",
+                                accentHex: "#EF4444",
+                                fontStyle: "cleanSans",
+                                cardStyle: "glass",
+                                defaultLayout: "grid2"
+                            ),
+                            upstreams: cfg.isEmpty ? [] : [UpstreamDescriptor(id: "m3u-file", kind: .iptvM3U, config: .object(cfg))],
+                            catalog: parsed.items
                         ))
                     }
                 }
@@ -2606,6 +3643,12 @@ struct SourceImportSheet: View {
                     pendingKeiyoushiRepo = repo
                 } else {
                     activePicker = .keiyoushiBrowser(repo)
+                }
+            case .vbookRepo(let vRepo):
+                if activePicker != nil {
+                    pendingVBookRepo = vRepo
+                } else {
+                    activePicker = .vbookBrowser(vRepo)
                 }
             case .error(let msg):
                 inlineError = msg
@@ -2719,44 +3762,9 @@ struct KeiyoushiRepoBrowserSheet: View {
     }
 
     var body: some View {
+        let rows = filteredEntries
         NavigationStack {
             List {
-                // 1-Tap Verified Live Manga Pack
-                Section {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "sparkles.rectangle.stack.fill")
-                                .font(.title2.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 44, height: 44)
-                                .background(Color(hex: "#FF6740"), in: app.theme.controlShape())
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Gói Truyện Tranh Live (VI + Global)")
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.primary)
-                                Text("MangaDex VI/EN · Cứu Truyện (tự giải mã DRM) — API trực tiếp siêu mượt")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-
-                        Button {
-                            HapticTap.success()
-                            let bundle = MihonRepoParser.buildCuratedBundleManifest(from: repo)
-                            onImportManifest(bundle, true)
-                        } label: {
-                            Label("Cài gói Truyện Tranh Live ngay (1 chạm)", systemImage: "bolt.circle.fill")
-                        }
-                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                    }
-                    .padding(.vertical, 4)
-                } header: {
-                    Text("Khuyên dùng · Đã giải mã \(repo.extensions.count) tiện ích")
-                } footer: {
-                    Text("Các tiện ích Android chạy mã Kotlin riêng không thể chạy trực tiếp trên iOS — hãy giữ bật bộ lọc tương thích hoặc kết nối máy chủ Suwayomi để dùng 100% tiện ích.")
-                }
-
                 // Filter bar
                 Section {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -2790,16 +3798,20 @@ struct KeiyoushiRepoBrowserSheet: View {
                     Toggle("Hiện nguồn 18+ (NSFW)", isOn: $includeNSFW)
                         .font(.subheadline)
                         .tint(app.theme.filledAccentColor)
+                } header: {
+                    Text("Đã giải mã \(repo.extensions.count) tiện ích")
+                } footer: {
+                    Text("Các tiện ích Android chạy mã Kotlin riêng không thể chạy trực tiếp trên iOS — hãy giữ bật bộ lọc tương thích hoặc kết nối máy chủ Suwayomi để dùng 100% tiện ích.")
                 }
 
                 // Extension list
-                Section("Danh sách nguồn (\(filteredEntries.count))") {
-                    if filteredEntries.isEmpty {
+                Section("Danh sách nguồn (\(rows.count))") {
+                    if rows.isEmpty {
                         Text("Không có nguồn tương thích iOS ở bộ lọc ngôn ngữ này. Hãy chọn \"Tất cả\" hoặc tắt bộ lọc tương thích để xem thêm.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(filteredEntries.prefix(250)) { row in
+                        ForEach(rows.prefix(250)) { row in
                             let alreadyAdded = importedKeys.contains(row.id)
                             let badgeTint = tierColor(row.tier)
                             HStack(spacing: 12) {
@@ -2850,7 +3862,7 @@ struct KeiyoushiRepoBrowserSheet: View {
             .searchable(
                 text: $searchText,
                 placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Tìm MangaDex, Cứu Truyện, WeebCentral…"
+                prompt: "Tìm nguồn truyện theo tên hoặc tên miền…"
             )
             .navigationTitle(repo.name)
             .navigationBarTitleDisplayMode(.inline)
@@ -2862,6 +3874,195 @@ struct KeiyoushiRepoBrowserSheet: View {
             .onAppear {
                 if !repo.allLanguages.contains("vi") {
                     selectedLang = "all"
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Native iOS vBook Extension Repo Browser (`plugin.json` / `video_plugin.json` / `audio.json`)
+
+struct VBookRepoBrowserSheet: View {
+    let repo: VBookRepoIndex
+    var onImportManifest: (SourceManifest, Bool) -> Void
+
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    enum CategoryFilter: String, CaseIterable, Identifiable {
+        case all = "Tất cả"
+        case novel = "Truyện chữ"
+        case comic = "Truyện tranh"
+        case video = "Video"
+        case audio = "Âm thanh"
+
+        var id: String { rawValue }
+
+        func matches(_ entry: VBookRepoEntry) -> Bool {
+            switch self {
+            case .all: return true
+            case .novel: return entry.mediaKind == .novel
+            case .comic: return entry.mediaKind == .manga
+            case .video: return entry.mediaKind == .cinema
+            case .audio: return entry.mediaKind == .music
+            }
+        }
+    }
+
+    @State private var searchText = ""
+    @State private var selectedCategory: CategoryFilter = .all
+    @State private var includeNSFW = false
+    @State private var importedIDs: Set<String> = []
+
+    private var filteredEntries: [VBookRepoEntry] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var out: [VBookRepoEntry] = []
+        out.reserveCapacity(repo.entries.count)
+        for entry in repo.entries {
+            if !includeNSFW && entry.isNSFW { continue }
+            if !selectedCategory.matches(entry) { continue }
+            if !q.isEmpty {
+                let hay = "\(entry.name) \(entry.source) \(entry.description) \(entry.author) \(entry.type)".lowercased()
+                if !hay.contains(q) { continue }
+            }
+            out.append(entry)
+        }
+        return out.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private func badgeColor(for kind: MediaKind) -> Color {
+        switch kind {
+        case .manga: return Color(hex: "#E11D48")
+        case .cinema: return Color(hex: "#2563EB")
+        case .music: return Color(hex: "#7C3AED")
+        default: return Color(hex: "#D97706")
+        }
+    }
+
+    private func kindLabel(_ kind: MediaKind) -> String {
+        switch kind {
+        case .manga: return "Truyện tranh"
+        case .cinema: return "Video"
+        case .music: return "Âm thanh"
+        default: return "Truyện chữ"
+        }
+    }
+
+    var body: some View {
+        let rows = filteredEntries
+        NavigationStack {
+            List {
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(CategoryFilter.allCases) { cat in
+                                let picked = selectedCategory == cat
+                                Button {
+                                    HapticTap.selection()
+                                    selectedCategory = cat
+                                } label: {
+                                    Text(cat.rawValue)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 34)
+                                        .background(
+                                            picked ? app.theme.filledAccentColor : app.theme.chipUnselectedFill,
+                                            in: app.theme.pillShape()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Toggle("Hiện tiện ích 18+ (NSFW)", isOn: $includeNSFW)
+                        .font(.subheadline)
+                        .tint(app.theme.filledAccentColor)
+                } header: {
+                    Text("vBook JavaScriptCore · \(repo.entries.count) tiện ích")
+                } footer: {
+                    Text("Các tiện ích vBook (.zip) chạy trực tiếp trên JavaScriptCore gốc của iOS (hỗ trợ home, detail, toc, chap, search, genre). Chạm Thêm để cài riêng từng nguồn.")
+                }
+
+                Section("Danh sách tiện ích (\(rows.count))") {
+                    if rows.isEmpty {
+                        Text("Không có tiện ích phù hợp bộ lọc hiện tại.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(rows.prefix(300)) { entry in
+                            let alreadyAdded = importedIDs.contains(entry.id)
+                            let tint = badgeColor(for: entry.mediaKind)
+                            HStack(spacing: 12) {
+                                Image(systemName: entry.mediaKind.symbol)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 36, height: 36)
+                                    .background(tint, in: app.theme.controlShape())
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("v\(entry.version)")
+                                            .font(.caption2.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    HStack(spacing: 6) {
+                                        Text(kindLabel(entry.mediaKind))
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(tint)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(tint.opacity(0.14), in: Capsule())
+                                        if let host = URL(string: entry.source)?.host, !host.isEmpty {
+                                            Text(host)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    if !entry.description.isEmpty {
+                                        Text(entry.description)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer(minLength: 6)
+                                Button {
+                                    HapticTap.medium()
+                                    importedIDs.insert(entry.id)
+                                    let manifest = VBookRepoParser.makeManifest(from: entry, repoURL: repo.repoURL)
+                                    onImportManifest(manifest, false)
+                                } label: {
+                                    Label(alreadyAdded ? "Đã thêm" : "Thêm", systemImage: alreadyAdded ? "checkmark" : "plus")
+                                }
+                                .buttonStyle(MeineButtonStyle(alreadyAdded ? .subtle : .secondary, fullWidth: false, compact: true))
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .contentMargins(.bottom, 36, for: .scrollContent)
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "Tìm TruyenFull, NetTruyen, TangThuVien…"
+            )
+            .navigationTitle(repo.author.isEmpty ? "Kho vBook" : repo.author)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Xong") { dismiss() }
                 }
             }
         }

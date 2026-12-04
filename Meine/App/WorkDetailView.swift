@@ -798,11 +798,12 @@ struct WorkDetailView: View {
                 hydratedWork = enriched
                 detailLoadFailed = false
                 app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
-                // Warm the resume/first manga chapter page list in background so opening Reader is instant!
+                // Warm the resume/first manga chapter page list + leading 2 pages in background so opening Reader is instant!
                 if enriched.kind == .manga {
                     let targetChapter = resolveResumeTarget(for: enriched).item
                     Task.detached(priority: .utility) {
-                        _ = await MangaChapterPageResolver.resolvePages(for: targetChapter)
+                        let pages = await MangaChapterPageResolver.resolvePages(for: targetChapter, source: src)
+                        MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 2)
                     }
                 }
             } else {
@@ -810,8 +811,10 @@ struct WorkDetailView: View {
             }
         } else if current.kind == .manga {
             let targetChapter = resolveResumeTarget(for: current).item
+            let src = app.source(byID: sourceID)
             Task.detached(priority: .utility) {
-                _ = await MangaChapterPageResolver.resolvePages(for: targetChapter)
+                let pages = await MangaChapterPageResolver.resolvePages(for: targetChapter, source: src)
+                MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 2)
             }
         }
     }

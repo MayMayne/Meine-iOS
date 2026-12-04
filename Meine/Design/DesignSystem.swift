@@ -1375,32 +1375,14 @@ struct TactileCardButtonStyle: ButtonStyle {
     }
 }
 
-/// Crisp, GPU-friendly progressive entrance choreography (zero expensive offscreen blur passes).
+/// Instant, zero-stutter entrance modifier (avoids hidden-opacity sleep delays during source switches).
 struct ProgressiveRevealModifier: ViewModifier {
     var index: Int
     var active: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var revealed = false
 
     func body(content: Content) -> some View {
-        let shown = active && revealed
         content
-            .opacity(shown ? 1 : 0)
-            .offset(y: (shown || reduceMotion) ? 0 : 14)
-            .scaleEffect((shown || reduceMotion) ? 1.0 : 0.97, anchor: .top)
-            .task(id: active) {
-                guard active else {
-                    revealed = false
-                    return
-                }
-                guard !revealed else { return }
-                let delaySec = reduceMotion ? 0.01 : (0.02 + MeineMotion.staggerDelay(for: index))
-                try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
-                guard !Task.isCancelled else { return }
-                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.revealCurve) {
-                    revealed = true
-                }
-            }
+            .opacity(active ? 1 : 0)
     }
 }
 
@@ -3439,11 +3421,11 @@ private actor CoverImageCoordinator {
 
     private var inFlight: [String: InFlightEntry] = [:]
     private var visibleActiveSlots: Int = 0
-    private let maxVisibleConcurrent: Int = 6
+    private let maxVisibleConcurrent: Int = 10
     private var visibleWaiters: [(id: UUID, cont: CheckedContinuation<Bool, Never>)] = []
 
     private var prefetchActiveSlots: Int = 0
-    private let maxPrefetchConcurrent: Int = 2
+    private let maxPrefetchConcurrent: Int = 4
     private var prefetchWaiters: [(id: UUID, cont: CheckedContinuation<Bool, Never>)] = []
 
     private var cancelledWaiters: Set<UUID> = []
@@ -3558,13 +3540,21 @@ private actor CoverImageCoordinator {
             }
 
             let urlString = url.absoluteString
-            // Fast concurrent, actor-free pre-downsampled thumbnail disk hit (already downsampled to `bucket` px)
+            // Fast concurrent, actor-free pre-downsampled thumbnail disk hit (checks exact bucket, then larger cached buckets to avoid 3x re-downloads!)
             let diskHit: UIImage? = await Task.detached(priority: taskPriority) {
-                guard let thumbData = ThumbnailDiskCache.read(urlString: urlString, bucket: bucket) else { return nil }
-                if let fast = UIImage(data: thumbData) {
-                    return fast.preparingForDisplay() ?? fast
+                if let thumbData = ThumbnailDiskCache.read(urlString: urlString, bucket: bucket) {
+                    if let fast = UIImage(data: thumbData) {
+                        return fast.preparingForDisplay() ?? fast
+                    }
+                    return CoverImagePipeline.downsample(data: thumbData, maxPixelSize: bucket)
                 }
-                return CoverImagePipeline.downsample(data: thumbData, maxPixelSize: bucket)
+                for larger in [384, 720] where larger > bucket {
+                    if let largerData = ThumbnailDiskCache.read(urlString: urlString, bucket: larger),
+                       let down = CoverImagePipeline.downsample(data: largerData, maxPixelSize: bucket) {
+                        return down
+                    }
+                }
+                return nil
             }.value
             if let diskHit {
                 CoverImagePipeline.storeMemory(diskHit, for: memKey)
@@ -3573,7 +3563,7 @@ private actor CoverImageCoordinator {
 
             guard !Task.isCancelled else { return nil }
             if isPrefetch && ScrollMotionGate.isCurrentlyScrolling { return nil }
-            var req = URLRequest(url: url, timeoutInterval: 20)
+            var req = URLRequest(url: url, timeoutInterval: 14)
             req.cachePolicy = .returnCacheDataElseLoad
             CloudHTTPAuthRegistry.shared.apply(to: &req)
 
@@ -3709,26 +3699,29 @@ enum CoverImagePipeline {
         return await CoverImageCoordinator.shared.fetch(memKey: memKey, url: url, bucket: bucket, isPrefetch: isPrefetch)
     }
 
-    /// Warms up upcoming cover artwork into memory and `ThumbnailDiskCache` using the dedicated 2-slot prefetch pool
-    /// (automatically paused during scroll flings so visible cells stay locked at 120Hz).
+    /// Warms up upcoming cover artwork into memory and `ThumbnailDiskCache` concurrently (automatically paused during scroll flings).
     static func prefetch(urls: [String], maxPixelSize: Int = 360) {
         guard !ScrollMotionGate.isCurrentlyScrolling else { return }
         var seen = Set<String>()
         var targets: [String] = []
-        targets.reserveCapacity(min(urls.count, 10))
+        targets.reserveCapacity(min(urls.count, 12))
         for raw in urls where !raw.isEmpty {
             let (memKey, _) = cacheKey(urlString: raw, maxPixelSize: maxPixelSize)
             if memoryImage(for: memKey) == nil, seen.insert(memKey).inserted {
                 targets.append(raw)
-                if targets.count >= 10 { break }
+                if targets.count >= 12 { break }
             }
         }
         guard !targets.isEmpty else { return }
         let snapshot = targets
         Task.detached(priority: .utility) {
-            for raw in snapshot {
-                if ScrollMotionGate.isCurrentlyScrolling { break }
-                _ = await CoverImagePipeline.load(urlString: raw, maxPixelSize: maxPixelSize, isPrefetch: true)
+            await withTaskGroup(of: Void.self) { group in
+                for raw in snapshot {
+                    group.addTask {
+                        if ScrollMotionGate.isCurrentlyScrolling { return }
+                        _ = await CoverImagePipeline.load(urlString: raw, maxPixelSize: maxPixelSize, isPrefetch: true)
+                    }
+                }
             }
         }
     }

@@ -4673,4 +4673,405 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(starters.count, 4)
         XCTAssertTrue(starters.allSatisfy { !$0.upstreams.isEmpty })
     }
+
+    // MARK: - v5.6 Tests (HTML DOM/CSS Scraper, vBook JSC Runtime, Extended IPTV/EPG, Manga Context & Guardrail, Player/Reader Defaults, Caching)
+
+    func testV56HTMLDOMAndCSSScraper() throws {
+        let html = """
+        <!doctype html>
+        <html>
+        <body>
+          <div id="grid">
+            <article class="card featured" data-id="101">
+              <a class="link" href="/truyen/dai-phung">
+                <img data-src="https://cdn.example.com/cover1.jpg" alt="Cover 1" />
+                <h3 class="title">Đại Phụng Đả Canh Nhân</h3>
+              </a>
+              <span class="badge">Full</span>
+            </article>
+            <article class="card" data-id="102">
+              <a class="link" href="/truyen/pham-nhan">
+                <img src="/img/cover2.png" alt="Cover 2" />
+                <h3 class="title">Phàm Nhân Tu Tiên</h3>
+              </a>
+            </article>
+            <article class="card ad">
+              <span class="title">Quảng cáo</span>
+            </article>
+          </div>
+        </body>
+        </html>
+        """
+        let doc = HTMLParser.parse(html)
+        let cards = CSSSelectorEngine.select("#grid > article.card:not(.ad)", in: doc)
+        XCTAssertEqual(cards.count, 2)
+        XCTAssertEqual(cards.first?.attr("data-id"), "101")
+
+        let containsMatch = CSSSelectorEngine.select("h3:contains(Phàm Nhân)", in: doc)
+        XCTAssertEqual(containsMatch.count, 1)
+        XCTAssertEqual(containsMatch.first?.text(), "Phàm Nhân Tu Tiên")
+
+        let origin = try XCTUnwrap(URL(string: "https://novels.example.com/list"))
+        let config: JSONValue = .object([
+            "itemSelector": .string("#grid > article.card:not(.ad)"),
+            "titleSelector": .string("h3.title"),
+            "linkSelector": .string("a.link"),
+            "coverSelector": .string("img")
+        ])
+        let items = CSSWebScraperEngine.extractItems(
+            html: html,
+            originURL: origin,
+            upstreamID: "web-test",
+            config: config,
+            defaultKind: .novel
+        )
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items[0].title, "Đại Phụng Đả Canh Nhân")
+        XCTAssertEqual(items[0].coverURL, "https://cdn.example.com/cover1.jpg")
+        XCTAssertEqual(items[1].coverURL, "https://novels.example.com/img/cover2.png")
+    }
+
+    func testV56VBookJSRuntimeAndRepoParser() throws {
+        // 1) Parse vBook plugin.json repo index
+        let repoJSON = """
+        {
+          "metadata": { "author": "Community vBook", "description": "Kho truyện Việt" },
+          "data": [
+            {
+              "name": "TruyenTest",
+              "author": "Dev",
+              "path": "extensions/truyentest/plugin.zip",
+              "version": 3,
+              "source": "https://truyentest.example.com",
+              "description": "Đọc truyện chữ nhanh",
+              "type": "novel",
+              "locale": "vi_VN"
+            },
+            {
+              "name": "MangaTest",
+              "author": "Dev",
+              "path": "https://raw.example.com/mangatest/plugin.zip",
+              "version": 2,
+              "source": "https://mangatest.example.com",
+              "description": "Truyện tranh",
+              "type": "comic",
+              "locale": "vi_VN"
+            }
+          ]
+        }
+        """
+        let repo = try XCTUnwrap(
+            VBookRepoParser.parseRepoIndex(
+                data: Data(repoJSON.utf8),
+                repoURL: "https://raw.example.com/repo/plugin.json"
+            )
+        )
+        XCTAssertEqual(repo.entries.count, 2)
+        XCTAssertEqual(repo.entries[0].mediaKind, .novel)
+        XCTAssertEqual(repo.entries[1].mediaKind, .manga)
+        XCTAssertEqual(repo.entries[0].path, "https://raw.example.com/repo/extensions/truyentest/plugin.zip")
+
+        let manifest = VBookRepoParser.makeManifest(from: repo.entries[0], repoURL: repo.repoURL)
+        XCTAssertEqual(manifest.upstreams.first?.kind, .vbookJS)
+        XCTAssertEqual(manifest.methodGroups, [.web])
+
+        // 2) Execute synchronous vBook JavaScript using mock fetch + Html.parse + Response.success
+        let jsCode = """
+        function execute(url, page) {
+            let res = fetch(url + "?p=" + page);
+            if (!res.ok) return Response.error("HTTP " + res.status);
+            let doc = res.html();
+            let list = [];
+            doc.select(".book-item").forEach(e => {
+                list.push({
+                    name: e.select("a.name").text(),
+                    link: e.select("a.name").attr("href"),
+                    cover: e.select("img").attr("src")
+                });
+            });
+            return Response.success(list, "2");
+        }
+        """
+        let mockHTML = """
+        <div class="book-item"><a class="name" href="/book/1">Kiếm Lai</a><img src="/c1.jpg"/></div>
+        <div class="book-item"><a class="name" href="/book/2">Tiên Nghịch</a><img src="/c2.jpg"/></div>
+        """
+        let result = VBookJSRuntime.runSynchronously(
+            code: jsCode,
+            pluginID: "test.vbook",
+            baseHost: "https://truyentest.example.com",
+            arguments: ["https://truyentest.example.com/hot", "1"],
+            mockFetch: { reqURL, _ in
+                (200, reqURL, ["Content-Type": "text/html"], Data(mockHTML.utf8))
+            }
+        )
+        XCTAssertTrue(result.ok, "Expected vBook JS execution to succeed: \(result.error ?? "")")
+        XCTAssertEqual(result.data2, "2")
+        XCTAssertEqual(result.dataJSON.array?.count, 2)
+        XCTAssertEqual(result.dataJSON.array?.first?["name"]?.string, "Kiếm Lai")
+    }
+
+    func testV56IPTVExtendedM3UDirectLinksAndEPG() throws {
+        let m3u = """
+        #EXTM3U url-tvg="https://epg.example.com/guide.xml"
+        #EXTINF:-1 tvg-id="vtv1.vn" tvg-name="VTV1 HD" tvg-logo="https://img.example.com/vtv1.png" group-title="Việt Nam",VTV1 HD
+        #EXTVLCOPT:http-user-agent=MeineTV/1.0
+        #EXTVLCOPT:http-referrer=https://tv.example.com/
+        https://live.example.com/vtv1/index.m3u8
+        #EXTINF:-1 tvg-id="hbo.us" group-title="Phim Truyện",HBO HD
+        https://live.example.com/hbo/playlist.m3u8|User-Agent=KodiPlayer&Referer=https://hbo.example.com
+        """
+        let parsed = IPTVExtendedParser.parseExtendedM3U(
+            m3u,
+            upstreamID: "iptv-test",
+            origin: URL(string: "https://iptv.example.com/list.m3u")
+        )
+        XCTAssertEqual(parsed.epgURL, "https://epg.example.com/guide.xml")
+        XCTAssertEqual(parsed.items.count, 2)
+        XCTAssertEqual(parsed.groups.count, 2)
+        XCTAssertEqual(parsed.items[0].title, "VTV1 HD")
+        XCTAssertEqual(parsed.items[0].subtitle, "Việt Nam")
+        XCTAssertEqual(parsed.items[0].badge, "LIVE")
+        XCTAssertEqual(IPTVExtendedParser.extractEPGChannelID(from: parsed.items[0]), "vtv1.vn")
+        XCTAssertEqual(parsed.items[1].streamURL, "https://live.example.com/hbo/playlist.m3u8")
+
+        // Direct player links + Kodi pipe headers
+        XCTAssertTrue(IPTVExtendedParser.isDirectPlayerLinkURL("https://cdn.example.com/movie.m3u8"))
+        XCTAssertTrue(IPTVExtendedParser.isDirectPlayerLinkURL("rtmp://stream.example.com/live/ch1"))
+        let directManifest = try XCTUnwrap(
+            IPTVExtendedParser.makeDirectMediaManifest(
+                name: "Kênh Riêng",
+                rawLinksText: "Phim Test | https://cdn.example.com/film.mp4\nhttps://cdn.example.com/live.m3u8|User-Agent=CustomUA",
+                defaultKind: .cinema
+            )
+        )
+        XCTAssertEqual(directManifest.catalog.count, 2)
+        XCTAssertEqual(directManifest.catalog[0].title, "Phim Test")
+        XCTAssertEqual(directManifest.upstreams.first?.kind, .directMedia)
+
+        // XMLTV EPG windowed parsing
+        let refDate = try XCTUnwrap(IPTVEPGStore.parseXMLTVDate("20261203120000 +0000"))
+        let xmltv = """
+        <tv>
+          <programme start="20261203113000 +0000" stop="20261203123000 +0000" channel="vtv1.vn">
+            <title>Thời sự trưa</title>
+            <desc>Bản tin tổng hợp</desc>
+          </programme>
+          <programme start="20261203123000 +0000" stop="20261203133000 +0000" channel="vtv1.vn">
+            <title>Phim tài liệu</title>
+          </programme>
+        </tv>
+        """
+        let schedule = IPTVEPGStore.parseXMLTVWindow(xmltv, referenceDate: refDate)
+        XCTAssertEqual(schedule["vtv1.vn"]?.count, 2)
+        XCTAssertEqual(schedule["vtv1.vn"]?.first?.title, "Thời sự trưa")
+    }
+
+    func testV56MangaContextFixRulesAndRoleGuardrail() throws {
+        // 1) MangaMaskStyle.tightTextFit default + maskBorderPaddingPx Codable round-trip
+        var transSettings = MangaTranslationSettings()
+        XCTAssertEqual(transSettings.maskStyle, .tightTextFit)
+        XCTAssertEqual(transSettings.maskBorderPaddingPx, 1.5, accuracy: 0.001)
+        transSettings.maskBorderPaddingPx = 2.5
+        let encoded = try JSONEncoder().encode(transSettings)
+        let decoded = try JSONDecoder().decode(MangaTranslationSettings.self, from: encoded)
+        XCTAssertEqual(decoded.maskStyle, .tightTextFit)
+        XCTAssertEqual(decoded.maskBorderPaddingPx, 2.5, accuracy: 0.001)
+
+        // 2) Deterministic character fix rules (`Sai => Đúng`)
+        let ctx = StoryAIContext(
+            storyID: "manga:solo-leveling",
+            glossaryEntries: [
+                GlossaryEntry(original: "성진우", translated: "Sung Jin-Woo", pronoun: "cậu / tôi")
+            ],
+            genrePrompt: "Action Fantasy Manhwa",
+            pronounRules: "Jin-Woo xưng tôi với thợ săn khác",
+            storySynopsis: "Thợ săn hạng E thăng cấp vô hạn.",
+            negative: ["Tống Chấn Vũ => Sung Jin-Woo", "hầm ngục cấp S -> Hầm Ngục Cấp S"]
+        )
+        let fixed = MangaBubbleStyleClassifier.applyCharacterFixRules(
+            "Tống Chấn Vũ vừa bước vào hầm ngục cấp S!",
+            context: ctx
+        )
+        XCTAssertEqual(fixed, "Sung Jin-Woo vừa bước vào Hầm Ngục Cấp S!")
+
+        // 3) AI prompt includes Glossary (Bảng tên), Fix rules (Bảng sửa lỗi), Rolling pairs & 8-role font matrix
+        let prompts = AIGatewayClient.buildMangaTranslationPrompts(
+            bubbles: [
+                MangaBubblePromptInput(
+                    index: 0,
+                    text: "[LEVEL UP!]",
+                    shape: .rectBox,
+                    isDarkBg: true,
+                    isVertical: false,
+                    relativeScale: 1.1,
+                    bgKind: "dark",
+                    posBand: "top",
+                    charCount: 11
+                )
+            ],
+            seriesTitle: "Solo Leveling",
+            targetLanguage: "tiếng Việt",
+            storyContext: ctx,
+            previousPairs: [("일어나라", "Trỗi dậy đi")]
+        )
+        XCTAssertTrue(prompts.system.contains("Sung Jin-Woo"))
+        XCTAssertTrue(prompts.system.contains("Tống Chấn Vũ => Sung Jin-Woo"))
+        XCTAssertTrue(prompts.system.contains("Trỗi dậy đi"))
+        XCTAssertTrue(prompts.system.contains("system"))
+        XCTAssertTrue(prompts.user.contains("bg=dark"))
+
+        // 4) Role reconciliation guardrail rescues unmistakable RPG system & spiky shout bubbles if AI lazily picks `.dialogue`
+        let rescuedSystem = MangaBubbleStyleClassifier.reconcileAIRole(
+            aiRole: .dialogue,
+            aiEmphasis: .normal,
+            aiOutline: .none,
+            aiAlignment: .center,
+            originalText: "[QUEST COMPLETE +100 EXP]",
+            translatedText: "[HOÀN THÀNH NHIỆM VỤ +100 EXP]",
+            shape: .rectBox,
+            bgLuminance: 0.12,
+            bgConfidence: 0.9,
+            relativeScale: 1.0
+        )
+        XCTAssertEqual(rescuedSystem.role, .system)
+
+        let rescuedShout = MangaBubbleStyleClassifier.reconcileAIRole(
+            aiRole: .dialogue,
+            aiEmphasis: .normal,
+            aiOutline: .none,
+            aiAlignment: .center,
+            originalText: "うおおおお!!",
+            translatedText: "TRÁNH RA NGAY!!",
+            shape: .spiky,
+            bgLuminance: 0.95,
+            bgConfidence: 0.9,
+            relativeScale: 1.5
+        )
+        XCTAssertEqual(rescuedShout.role, .shout)
+    }
+
+    func testV56PlayerReaderDefaultsAndMethodGroups() throws {
+        // 1) All 4 new persisted default structs round-trip cleanly with clamping
+        let cinema = CinemaPlayerDefaults(
+            engineMode: .ffmpegVLC,
+            aspectMode: .smartCrop,
+            playbackRate: 1.5,
+            smartSkipEnabled: false,
+            iptvAutoReconnect: true,
+            iptvPreferVLCForLive: true,
+            subtitleFontSize: 22,
+            subtitleBoxOpacity: 0.7,
+            subtitleDisplayModeRaw: "translated"
+        )
+        let cinemaDec = try JSONDecoder().decode(CinemaPlayerDefaults.self, from: try JSONEncoder().encode(cinema))
+        XCTAssertEqual(cinemaDec, cinema)
+
+        let manga = MangaReaderDefaults(
+            readingMode: .singleHorizontalRTL,
+            tapZonePreset: .kindle,
+            backgroundRaw: "sepia",
+            orientationLock: .sensor,
+            webtoonGap: 8,
+            horizontalPadding: 12,
+            smartInvert: true,
+            enhanceUnsharp: true,
+            autoCrop: true,
+            keepScreenAwake: false,
+            autoScrollSpeed: 90,
+            preloadPagesAhead: 12
+        )
+        let mangaDec = try JSONDecoder().decode(MangaReaderDefaults.self, from: try JSONEncoder().encode(manga))
+        XCTAssertEqual(mangaDec, manga)
+
+        let novel = NovelReaderDefaults(
+            fontScale: 21.0,
+            lineSpacing: 12,
+            textOpacity: 0.9,
+            pageMode: true,
+            autoScrollSpeed: 64,
+            translateEngineRaw: "deepLFree",
+            ttsSpeed: 1.2,
+            ttsPitch: 1.05,
+            ttsDialogueModulation: false,
+            ttsMixMusic: true,
+            ttsUseGateway: true
+        )
+        let novelDec = try JSONDecoder().decode(NovelReaderDefaults.self, from: try JSONEncoder().encode(novel))
+        XCTAssertEqual(novelDec, novel)
+        // Legacy multiplier (<= 3.0) migrates cleanly into point size
+        XCTAssertEqual(NovelReaderDefaults(fontScale: 1.0).fontScale, 19.0, accuracy: 0.001)
+
+        let shorts = ShortsPlayerDefaults(autoScrollNext: false, cleanMode: true)
+        let shortsDec = try JSONDecoder().decode(ShortsPlayerDefaults.self, from: try JSONEncoder().encode(shorts))
+        XCTAssertEqual(shortsDec, shorts)
+
+        // 2) UpstreamMethodGroup cleanly partitions multi-method sources
+        let multiSource = SourceManifest(
+            id: SourceID(rawValue: "test.multi"),
+            name: "Multi Method Source",
+            version: "1.0",
+            upstreams: [
+                UpstreamDescriptor(id: "u1", kind: .rest, config: .object([:])),
+                UpstreamDescriptor(id: "u2", kind: .scraper, config: .object([:])),
+                UpstreamDescriptor(id: "u3", kind: .iptvM3U, config: .object([:])),
+                UpstreamDescriptor(id: "u4", kind: .webdav, config: .object([:]))
+            ]
+        )
+        XCTAssertEqual(multiSource.methodGroups, [.api, .web, .streamIPTV, .cloudLocal])
+    }
+
+    func testV56BrowseAndDetailCacheCoalescing() async throws {
+        // 1) BrowsePageCache 5-minute SWR hit + per-source invalidation
+        let sampleItem = CatalogItem(
+            id: "b1",
+            title: "Sample Film",
+            subtitle: "2026",
+            kind: .cinema,
+            symbol: "film"
+        )
+        let sampleWork = try XCTUnwrap(
+            CatalogWorkGrouper.group(items: [sampleItem], sourceID: SourceID(rawValue: "cache.src")).first
+        )
+        await BrowsePageCache.shared.set(
+            sourceID: "cache.src",
+            sort: .popular,
+            genreSlug: nil,
+            items: [sampleItem],
+            works: [sampleWork],
+            hasNextPage: true
+        )
+        let hit = await BrowsePageCache.shared.get(sourceID: "cache.src", sort: .popular, genreSlug: nil)
+        XCTAssertNotNil(hit)
+        XCTAssertEqual(hit?.isStale, false)
+        XCTAssertEqual(hit?.page.works.count, 1)
+
+        await BrowsePageCache.shared.clear(sourceID: "cache.src")
+        let cleared = await BrowsePageCache.shared.get(sourceID: "cache.src", sort: .popular, genreSlug: nil)
+        XCTAssertNil(cleared)
+
+        // 2) WorkDetailCache request coalescing prevents duplicate concurrent upstream fetches
+        actor Counter {
+            var count = 0
+            func inc() { count += 1 }
+            func value() -> Int { count }
+        }
+        let counter = Counter()
+        let key = "coalesce-test-\(UUID().uuidString)"
+        async let r1 = WorkDetailCache.shared.resolveOrJoin(key) {
+            await counter.inc()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return sampleWork
+        }
+        async let r2 = WorkDetailCache.shared.resolveOrJoin(key) {
+            await counter.inc()
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return sampleWork
+        }
+        let (wA, wB) = await (r1, r2)
+        let fetchCount = await counter.value()
+        XCTAssertEqual(wA?.id, sampleWork.id)
+        XCTAssertEqual(wB?.id, sampleWork.id)
+        XCTAssertEqual(fetchCount, 1, "Concurrent resolveOrJoin calls for the same key must coalesce into 1 upstream fetch")
+    }
 }

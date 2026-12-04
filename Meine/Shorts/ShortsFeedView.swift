@@ -140,6 +140,16 @@ struct ShortsFeedView: View {
         .onAppear(perform: boot)
         .onChange(of: autoScrollNext) { _, enabled in
             pool.autoLoop = !enabled
+            if app.shortsDefaults.autoScrollNext != enabled {
+                app.shortsDefaults.autoScrollNext = enabled
+                app.persistSoon()
+            }
+        }
+        .onChange(of: cleanMode) { _, clean in
+            if app.shortsDefaults.cleanMode != clean {
+                app.shortsDefaults.cleanMode = clean
+                app.persistSoon()
+            }
         }
         .onChange(of: isHolding2x) { wasHolding, holding in
             if holding {
@@ -1222,6 +1232,8 @@ struct ShortsFeedView: View {
     }
 
     private func boot() {
+        autoScrollNext = app.shortsDefaults.autoScrollNext
+        cleanMode = app.shortsDefaults.cleanMode
         pool.autoLoop = !autoScrollNext
         pool.onPlayToEnd = {
             advanceToNextShort()

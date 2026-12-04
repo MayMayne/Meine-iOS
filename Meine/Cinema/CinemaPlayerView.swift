@@ -49,7 +49,7 @@ struct CinemaPlayerView: View {
     @State private var colorTintEnabled = false
 
     private enum CinemaModal: String, Identifiable {
-        case captions, options, colorStudio, openSubtitles, aiSubtitles, subtitleFilePicker
+        case captions, options, colorStudio, openSubtitles, aiSubtitles, subtitleFilePicker, channels
         var id: String { rawValue }
     }
 
@@ -116,8 +116,61 @@ struct CinemaPlayerView: View {
     @State private var showPlayTip = false
     @State private var suppressPlayTap = false
 
+    // IPTV Live Channel Zapping, EPG Now/Next, Auto-Reconnect & Persisted Defaults
+    @State private var didApplyCinemaDefaults = false
+    @State private var epgNowTitle: String? = nil
+    @State private var epgNextTitle: String? = nil
+    @State private var channelDrawerQuery = ""
+    @State private var selectedChannelGroup = "Tất cả"
+    @State private var liveFailoverAttempts = 0
+    @State private var liveStallTicks = 0
+    @State private var lastTickSeconds: Double = -1
+
     private let hudObsidian = Color(hex: "#0D1018")
     private var hudCyan: Color { Color(hex: app.theme.darkFilledAccentHex) }
+
+    private var isLiveChannel: Bool {
+        if activeItem.badge?.uppercased() == "LIVE" { return true }
+        if activeItem.tags.contains(where: { $0.caseInsensitiveCompare("IPTV") == .orderedSame || $0.caseInsensitiveCompare("LIVE") == .orderedSame }) {
+            return true
+        }
+        if activeItem.duration == nil, let raw = activeItem.streamURL?.lowercased(), raw.contains("/live/") {
+            return true
+        }
+        return false
+    }
+
+    private var liveChannelPool: [CatalogItem] {
+        guard let src = app.source(byID: sourceID) else { return [] }
+        if isLiveChannel {
+            let live = src.catalog.filter { item in
+                item.kind == .cinema && (
+                    item.badge?.uppercased() == "LIVE"
+                    || item.tags.contains(where: { $0.caseInsensitiveCompare("IPTV") == .orderedSame || $0.caseInsensitiveCompare("LIVE") == .orderedSame })
+                )
+            }
+            return live.isEmpty ? src.catalog.filter { $0.kind == .cinema } : live
+        }
+        if let sid = activeItem.seriesID, !sid.isEmpty {
+            let eps = app.itemsForSeries(sid, sourceID: sourceID)
+            if eps.count > 1 { return eps }
+        }
+        return []
+    }
+
+    private var previousChannelItem: CatalogItem? {
+        let pool = liveChannelPool
+        guard pool.count > 1, let idx = pool.firstIndex(where: { $0.id == activeItem.id }) else { return nil }
+        let prevIdx = (idx - 1 + pool.count) % pool.count
+        return pool[prevIdx]
+    }
+
+    private var nextChannelItem: CatalogItem? {
+        let pool = liveChannelPool
+        guard pool.count > 1, let idx = pool.firstIndex(where: { $0.id == activeItem.id }) else { return nil }
+        let nextIdx = (idx + 1) % pool.count
+        return pool[nextIdx]
+    }
 
     init(sourceID: SourceID, item: CatalogItem) {
         self.sourceID = sourceID
@@ -243,8 +296,17 @@ struct CinemaPlayerView: View {
                 DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
                     loadSubtitleFile(url)
                 }
+            case .channels:
+                channelDrawerSheet
             }
         }
+        .onChange(of: engineMode) { _, _ in saveCinemaDefaults() }
+        .onChange(of: aspectMode) { _, _ in saveCinemaDefaults() }
+        .onChange(of: playbackRate) { _, _ in saveCinemaDefaults() }
+        .onChange(of: smartSkipEnabled) { _, _ in saveCinemaDefaults() }
+        .onChange(of: subtitleDisplayMode) { _, _ in saveCinemaDefaults() }
+        .onChange(of: cueFontSize) { _, _ in saveCinemaDefaults() }
+        .onChange(of: cueBoxOpacity) { _, _ in saveCinemaDefaults() }
     }
 
     private var effectiveColorPreset: CinemaColorPreset {
@@ -683,17 +745,30 @@ struct CinemaPlayerView: View {
             .allowsHitTesting(false)
 
             VStack(spacing: 0) {
-                // TOP FROSTED OBSIDIAN BAR (Slim 4-item layout on portrait for generous title breathing room!)
+                // TOP FROSTED OBSIDIAN BAR (Slim layout + LIVE badge & Channel Zapping drawer when available!)
                 HStack(spacing: 4) {
                     IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: hudCyan) {
                         persist()
                         dismiss()
                     }
+                    if isLiveChannel {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 6, height: 6)
+                            Text("LIVE")
+                                .font(.caption2.weight(.black))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.red.opacity(0.82), in: Capsule())
+                    }
                     Text(activeItem.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if hlsAdBlockedStats.segments > 0 {
+                    if !isLiveChannel && hlsAdBlockedStats.segments > 0 {
                         Image(systemName: "shield.checkmark.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(app.theme.successColor)
@@ -701,6 +776,16 @@ struct CinemaPlayerView: View {
                             .accessibilityLabel("Đã chặn \(hlsAdBlockedStats.segments) quảng cáo")
                     }
                     Spacer(minLength: 8)
+                    if liveChannelPool.count > 1 {
+                        IconButton(
+                            systemName: isLiveChannel ? "tv.and.mediabox" : "list.bullet.rectangle",
+                            tooltip: isLiveChannel ? "Danh sách kênh IPTV" : "Danh sách tập",
+                            hierarchical: false,
+                            activeColor: hudCyan
+                        ) {
+                            presentModal(.channels)
+                        }
+                    }
                     IconButton(
                         systemName: app.inVault(sourceID: sourceID, item: activeItem) ? "bookmark.fill" : "bookmark",
                         tooltip: "Thư viện riêng",
@@ -750,15 +835,28 @@ struct CinemaPlayerView: View {
 
                 Spacer()
 
-                // CENTER PLAY/PAUSE + ±10s SEEK CLUSTER (Every button has a frosted obsidian halo!)
+                // CENTER PLAY/PAUSE + ±10s SEEK (or Prev/Next Channel Zapping for Live IPTV!)
                 HStack(spacing: 34) {
-                    IconButton(systemName: "gobackward.10", tooltip: "Tua lùi 10 giây", hierarchical: false, activeColor: hudCyan) {
-                        let t = max(0, seconds - 10)
-                        host.seek(to: t)
-                        seconds = t
-                        armHide()
+                    if isLiveChannel {
+                        IconButton(systemName: "backward.end.fill", tooltip: "Kênh trước", hierarchical: false, activeColor: hudCyan) {
+                            if let prev = previousChannelItem {
+                                HapticTap.selection()
+                                switchToEpisode(prev)
+                            }
+                            armHide()
+                        }
+                        .opacity(previousChannelItem != nil ? 1.0 : 0.35)
+                        .disabled(previousChannelItem == nil)
+                        .background(frostedObsidianCircle(size: 52, opacity: 0.72))
+                    } else {
+                        IconButton(systemName: "gobackward.10", tooltip: "Tua lùi 10 giây", hierarchical: false, activeColor: hudCyan) {
+                            let t = max(0, seconds - 10)
+                            host.seek(to: t)
+                            seconds = t
+                            armHide()
+                        }
+                        .background(frostedObsidianCircle(size: 52, opacity: 0.72))
                     }
-                    .background(frostedObsidianCircle(size: 52, opacity: 0.72))
 
                     Button {
                         if suppressPlayTap {
@@ -788,7 +886,7 @@ struct CinemaPlayerView: View {
                         }
                     )
                     .popover(isPresented: $showPlayTip, arrowEdge: .bottom) {
-                        Text(host.isPlaying ? "Tạm dừng phát phim" : "Phát phim")
+                        Text(host.isPlaying ? "Tạm dừng phát" : "Phát tiếp")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 9)
@@ -796,13 +894,26 @@ struct CinemaPlayerView: View {
                             .presentationBackground(.ultraThinMaterial)
                     }
 
-                    IconButton(systemName: "goforward.10", tooltip: "Tua tới 10 giây", hierarchical: false, activeColor: hudCyan) {
-                        let t = min(max(length, 1), seconds + 10)
-                        host.seek(to: t)
-                        seconds = t
-                        armHide()
+                    if isLiveChannel {
+                        IconButton(systemName: "forward.end.fill", tooltip: "Kênh tiếp theo", hierarchical: false, activeColor: hudCyan) {
+                            if let next = nextChannelItem {
+                                HapticTap.selection()
+                                switchToEpisode(next)
+                            }
+                            armHide()
+                        }
+                        .opacity(nextChannelItem != nil ? 1.0 : 0.35)
+                        .disabled(nextChannelItem == nil)
+                        .background(frostedObsidianCircle(size: 52, opacity: 0.72))
+                    } else {
+                        IconButton(systemName: "goforward.10", tooltip: "Tua tới 10 giây", hierarchical: false, activeColor: hudCyan) {
+                            let t = min(max(length, 1), seconds + 10)
+                            host.seek(to: t)
+                            seconds = t
+                            armHide()
+                        }
+                        .background(frostedObsidianCircle(size: 52, opacity: 0.72))
                     }
-                    .background(frostedObsidianCircle(size: 52, opacity: 0.72))
                 }
                 .foregroundStyle(.white)
 
@@ -824,33 +935,80 @@ struct CinemaPlayerView: View {
         let speedLabel = playbackRate == 1.0 ? "1x" : String(format: "%.2gx", playbackRate)
 
         return VStack(alignment: .leading, spacing: 6) {
-            // Row 1: Wide, comfortable full-width timeline scrubber
-            HStack(spacing: 10) {
-                Text(TimeCodes.format(shownSeconds))
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 48, alignment: .leading)
-                Slider(
-                    value: Binding(
-                        get: { shownSeconds },
-                        set: { sliderPreview = $0 }
-                    ),
-                    in: 0...max(length, 1),
-                    onEditingChanged: { editing in
-                        if !editing, let target = sliderPreview {
-                            host.seek(to: target)
-                            seconds = target
-                            sliderPreview = nil
-                            armHide()
+            // Row 1: Live IPTV EPG bar OR full-width VOD timeline scrubber
+            if isLiveChannel {
+                HStack(spacing: 10) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(host.isPlaying ? Color.red : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(host.usingVLC ? "TRỰC TIẾP · VLC" : "TRỰC TIẾP")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(epgNowTitle ?? (activeItem.genres.first ?? activeItem.subtitle))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        if let nextTitle = epgNextTitle {
+                            Text("Tiếp theo: \(nextTitle)")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.68))
+                                .lineLimit(1)
                         }
                     }
-                )
-                .tint(hudCyan)
-                .accessibilityLabel("Tiến trình phát")
-                Text(TimeCodes.format(length))
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.84))
-                    .frame(width: 48, alignment: .trailing)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        HapticTap.light()
+                        liveFailoverAttempts = 0
+                        boot(for: activeItem)
+                        app.showHUD("Đang tải lại luồng trực tiếp…")
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Color.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Tải lại kênh trực tiếp")
+                }
+                .padding(.vertical, 2)
+            } else {
+                HStack(spacing: 10) {
+                    Text(TimeCodes.format(shownSeconds))
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { shownSeconds },
+                            set: { sliderPreview = $0 }
+                        ),
+                        in: 0...max(length, 1),
+                        onEditingChanged: { editing in
+                            if !editing, let target = sliderPreview {
+                                host.seek(to: target)
+                                seconds = target
+                                sliderPreview = nil
+                                armHide()
+                            }
+                        }
+                    )
+                    .tint(hudCyan)
+                    .accessibilityLabel("Tiến trình phát")
+                    Text(TimeCodes.format(length))
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.84))
+                        .frame(width: 48, alignment: .trailing)
+                }
             }
 
             // Row 2: Unified Quick Player Actions — ALWAYS includes 1-tap Khóa ngang (Landscape Lock) in bottom-right with zero 375pt truncation!
@@ -2777,10 +2935,183 @@ struct CinemaPlayerView: View {
         )
     }
 
+    private func applyCinemaDefaultsIfNeeded() {
+        guard !didApplyCinemaDefaults else { return }
+        didApplyCinemaDefaults = true
+        let d = app.cinemaDefaults
+        engineMode = d.engineMode
+        aspectMode = d.aspectMode
+        playbackRate = d.playbackRate
+        smartSkipEnabled = d.smartSkipEnabled
+        subtitleDisplayMode = SubtitleDisplayMode(rawValue: d.subtitleDisplayModeRaw) ?? .bilingual
+        cueFontSize = d.subtitleFontSize
+        cueBoxOpacity = d.subtitleBoxOpacity
+    }
+
+    private func saveCinemaDefaults() {
+        guard didApplyCinemaDefaults else { return }
+        var d = app.cinemaDefaults
+        d.engineMode = engineMode
+        d.aspectMode = aspectMode
+        d.playbackRate = playbackRate
+        d.smartSkipEnabled = smartSkipEnabled
+        d.subtitleDisplayModeRaw = subtitleDisplayMode.rawValue
+        d.subtitleFontSize = cueFontSize
+        d.subtitleBoxOpacity = cueBoxOpacity
+        if app.cinemaDefaults != d {
+            app.cinemaDefaults = d
+            app.persistSoon()
+        }
+    }
+
+    private func refreshEPGForActiveChannel(target: CatalogItem, generation gen: Int) {
+        epgNowTitle = nil
+        epgNextTitle = nil
+        guard isLiveChannel else { return }
+        let epgID = IPTVExtendedParser.extractEPGChannelID(from: target)
+        let channelTitle = target.title
+        let epgURL = app.source(byID: sourceID)?.upstreams
+            .compactMap { $0.config["epgURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        Task(priority: .utility) {
+            if let epgURL, !epgURL.isEmpty {
+                await IPTVEPGStore.shared.loadIfNeeded(epgURLString: epgURL)
+            }
+            let info = await IPTVEPGStore.shared.nowAndNext(tvgID: epgID, channelName: channelTitle)
+            await MainActor.run {
+                guard bootGeneration == gen, activeItem.id == target.id else { return }
+                epgNowTitle = info.current?.title
+                epgNextTitle = info.next?.title
+            }
+        }
+    }
+
+    private var channelDrawerSheet: some View {
+        let pool = liveChannelPool
+        let allGroups: [String] = {
+            var set: [String] = ["Tất cả"]
+            var seen = Set<String>(["Tất cả"])
+            for item in pool {
+                let g = (item.genres.first ?? item.subtitle).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !g.isEmpty, seen.insert(g).inserted {
+                    set.append(g)
+                }
+            }
+            return set
+        }()
+        let trimmedQuery = channelDrawerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = pool.filter { ch in
+            let g = (ch.genres.first ?? ch.subtitle).trimmingCharacters(in: .whitespacesAndNewlines)
+            let groupOK = (selectedChannelGroup == "Tất cả") || (g == selectedChannelGroup)
+            let queryOK = trimmedQuery.isEmpty
+                || ch.title.lowercased().contains(trimmedQuery)
+                || g.lowercased().contains(trimmedQuery)
+            return groupOK && queryOK
+        }
+
+        return NavigationStack {
+            VStack(spacing: 0) {
+                if allGroups.count > 2 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(allGroups, id: \.self) { grp in
+                                let picked = selectedChannelGroup == grp
+                                Button {
+                                    HapticTap.selection()
+                                    selectedChannelGroup = grp
+                                } label: {
+                                    Text(grp)
+                                        .font(.caption.weight(picked ? .bold : .medium))
+                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            picked ? app.theme.filledAccentColor : Color.primary.opacity(0.08),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+                }
+
+                List(filtered) { ch in
+                    let isCurrent = ch.id == activeItem.id
+                    Button {
+                        HapticTap.selection()
+                        activeModal = nil
+                        if !isCurrent {
+                            switchToEpisode(ch)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            if let logo = ch.coverURL, !logo.isEmpty {
+                                CachedCoverImage(
+                                    urlString: logo,
+                                    fallbackSymbol: isLiveChannel ? "tv" : "film",
+                                    maxPixelSize: 160
+                                )
+                                .frame(width: 44, height: 32)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            } else {
+                                Image(systemName: isLiveChannel ? "tv.fill" : "play.rectangle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .secondary)
+                                    .frame(width: 36, height: 32)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ch.title)
+                                    .font(.subheadline.weight(isCurrent ? .bold : .medium))
+                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .primary)
+                                    .lineLimit(1)
+                                Text(ch.genres.first ?? ch.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer()
+
+                            if isCurrent {
+                                Text(isLiveChannel ? "ĐANG XEM" : "ĐANG PHÁT")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                        }
+                        .frame(minHeight: 44)
+                    }
+                }
+                .listStyle(.plain)
+            }
+            .searchable(text: $channelDrawerQuery, prompt: isLiveChannel ? "Tìm kênh IPTV…" : "Tìm tập…")
+            .navigationTitle(isLiveChannel ? "Kênh IPTV (\(filtered.count))" : "Danh sách tập (\(filtered.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { activeModal = nil }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationCornerRadius(28)
+    }
+
     private func boot(for target: CatalogItem) {
+        applyCinemaDefaultsIfNeeded()
         bootTask?.cancel()
         bootGeneration &+= 1
         let gen = bootGeneration
+        liveFailoverAttempts = 0
+        liveStallTicks = 0
+        lastTickSeconds = -1
+
+        let targetIsLive = (target.badge?.uppercased() == "LIVE")
+            || target.tags.contains(where: { $0.caseInsensitiveCompare("IPTV") == .orderedSame || $0.caseInsensitiveCompare("LIVE") == .orderedSame })
+            || (target.duration == nil && (target.streamURL?.lowercased().contains("/live/") == true))
 
         cachedNextEpisodeSourceItemID = target.id
         cachedNextEpisode = computeNextEpisode(for: target)
@@ -2800,6 +3131,7 @@ struct CinemaPlayerView: View {
         hlsAdBlockedStats = (0, 0)
         burnInAdDetector.resetForNewEpisode()
         LocalHLSProxyServer.shared.resetStats()
+        refreshEPGForActiveChannel(target: target, generation: gen)
 
         let targetID = target.id
         let offlineSubURL = app.downloads.localSubtitleURL(sourceID: sourceID, itemID: target.id)
@@ -2822,9 +3154,22 @@ struct CinemaPlayerView: View {
             let playable: URL
             if let offline = app.downloads.localMediaURL(sourceID: sourceID, itemID: target.id) {
                 playable = offline
-            } else if let raw = target.streamURL, let preferred = MediaLocator.url(for: raw) {
+            } else if let raw = target.streamURL, !raw.isEmpty, let preferred = MediaLocator.url(for: raw) {
                 let mirrors = target.mirrors.compactMap(MediaLocator.url)
-                playable = await StreamResolver.resolvePlayable(preferred: preferred, mirrors: mirrors)
+                playable = targetIsLive ? preferred : await StreamResolver.resolvePlayable(preferred: preferred, mirrors: mirrors)
+            } else if let detail = target.detailURL, detail.hasPrefix("vbook://chap|"),
+                      let resolvedVBook = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: detail),
+                      let url = MediaLocator.url(for: resolvedVBook.streamURL) {
+                if !resolvedVBook.headers.isEmpty {
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: resolvedVBook.streamURL,
+                        headers: resolvedVBook.headers,
+                        sourceID: sourceID.rawValue
+                    )
+                }
+                playable = url
+                cachedResolvedPlayURLItemID = target.id
+                cachedResolvedPlayURL = url
             } else {
                 return
             }
@@ -2836,9 +3181,9 @@ struct CinemaPlayerView: View {
                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
             }
 
-            // Tier 1: Transparently route HLS .m3u8 playlists through our deterministic in-stream Ad Cleaner Proxy
+            // Tier 1: Route VOD HLS .m3u8 playlists through our Ad Cleaner Proxy (NEVER intercept Live IPTV streams!)
             var effectiveURL = playable
-            if app.cinemaHLSAdBlockEnabled && HLSAdCleaner.isHLSURL(playable) {
+            if !targetIsLive && app.cinemaHLSAdBlockEnabled && HLSAdCleaner.isHLSURL(playable) {
                 effectiveURL = await LocalHLSProxyServer.shared.proxiedURL(for: playable)
             }
             guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
@@ -2847,15 +3192,22 @@ struct CinemaPlayerView: View {
             switch engineMode {
             case .ffmpegVLC: preferVLC = true
             case .videoToolbox: preferVLC = false
-            case .auto: preferVLC = CinemaFormatSupport.requiresExtendedDecoder(playable)
+            case .auto:
+                if targetIsLive && app.cinemaDefaults.iptvPreferVLCForLive {
+                    preferVLC = true
+                } else {
+                    preferVLC = CinemaFormatSupport.requiresExtendedDecoder(playable)
+                }
             }
 
-            host.load(url: effectiveURL, preferVLC: preferVLC)
+            host.load(url: effectiveURL, preferVLC: preferVLC, isLive: targetIsLive)
             host.setVolume(Float(volume))
-            host.setRate(playbackRate)
+            host.setRate(targetIsLive ? 1.0 : playbackRate)
             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
             host.configureColorPreset(app.effectiveCinemaColorPreset(forSeriesKey: activeSeriesKey), attachNow: false)
-            restore(for: target)
+            if !targetIsLive {
+                restore(for: target)
+            }
             host.play()
             armHide()
             if !host.usingVLC {
@@ -2968,17 +3320,52 @@ struct CinemaPlayerView: View {
                 skipUndoContext = nil
             }
 
-            // Automatic AVPlayer -> VLCKit fallback if AVPlayerItem fails on unsupported codec
-            if engineMode == .auto, !host.usingVLC, host.player.currentItem?.status == .failed, let url = playURL {
-                var fallbackURL = url
-                if app.cinemaHLSAdBlockEnabled && HLSAdCleaner.isHLSURL(url) {
-                    fallbackURL = await LocalHLSProxyServer.shared.proxiedURL(for: url)
+            // Capped Two-Way AVPlayer <-> VLCKit Failover + Live IPTV Auto-Reconnect Watchdog
+            if engineMode == .auto, liveFailoverAttempts < 4, let url = playURL {
+                if !host.usingVLC && host.player.currentItem?.status == .failed {
+                    liveFailoverAttempts += 1
+                    liveStallTicks = 0
+                    var fallbackURL = url
+                    if !isLiveChannel && app.cinemaHLSAdBlockEnabled && HLSAdCleaner.isHLSURL(url) {
+                        fallbackURL = await LocalHLSProxyServer.shared.proxiedURL(for: url)
+                    }
+                    host.load(url: fallbackURL, preferVLC: true, isLive: isLiveChannel)
+                    host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                    if !isLiveChannel { host.seek(to: seconds) }
+                    host.play()
+                    app.showHUD("Đã chuyển trình phát VLC tương thích")
+                } else if isLiveChannel && app.cinemaDefaults.iptvAutoReconnect && host.usingVLC && host.isVLCFailedOrStopped() {
+                    liveFailoverAttempts += 1
+                    liveStallTicks = 0
+                    let backoffNs = UInt64(min(liveFailoverAttempts, 3)) * 1_500_000_000
+                    app.showHUD("Đang kết nối lại luồng trực tiếp (\(liveFailoverAttempts)/4)…")
+                    try? await Task.sleep(nanoseconds: backoffNs)
+                    guard !Task.isCancelled else { break }
+                    // On first failure for HLS `.m3u8`, try native AVPlayer; otherwise reconnect VLC cleanly
+                    let tryAVPlayer = (liveFailoverAttempts == 1) && HLSAdCleaner.isHLSURL(url)
+                    host.load(url: url, preferVLC: !tryAVPlayer, isLive: true)
+                    host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                    host.play()
                 }
-                host.load(url: fallbackURL, preferVLC: true)
-                host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
-                host.seek(to: seconds)
-                host.play()
-                app.showHUD("Đã chuyển trình phát tương thích")
+            }
+
+            // Live stall detector: if live channel freezes > 14s while marked playing, auto-reconnect once
+            if isLiveChannel && app.cinemaDefaults.iptvAutoReconnect && host.isPlaying && liveFailoverAttempts < 4 {
+                if abs(seconds - lastTickSeconds) < 0.01 {
+                    liveStallTicks += 1
+                    if liveStallTicks >= 56, let url = playURL {
+                        liveStallTicks = 0
+                        liveFailoverAttempts += 1
+                        app.showHUD("Luồng bị đứng — đang tự kết nối lại…")
+                        host.load(url: url, preferVLC: host.usingVLC, isLive: true)
+                        host.play()
+                    }
+                } else {
+                    liveStallTicks = 0
+                    lastTickSeconds = seconds
+                }
+            } else {
+                liveStallTicks = 0
             }
 
             // Smart Sleep Timer fade-out
@@ -3390,7 +3777,7 @@ final class CinemaPlaybackHost {
     @ObservationIgnored let vlcPlayer = VLCMediaPlayer()
     #endif
 
-    func load(url: URL, preferVLC: Bool) {
+    func load(url: URL, preferVLC: Bool, isLive: Bool = false) {
         stopAll()
         hasLiveAudioTap = false
         hasLiveVideoComposition = false
@@ -3403,6 +3790,14 @@ final class CinemaPlaybackHost {
             let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: url)
             let media = VLCMedia(url: vlcResolved.url)
             for opt in vlcResolved.options { media?.addOption(opt) }
+            if isLive {
+                media?.addOption(":network-caching=1500")
+                media?.addOption(":live-caching=1500")
+                media?.addOption(":http-reconnect")
+                media?.addOption(":clock-jitter=0")
+            } else {
+                media?.addOption(":network-caching=1800")
+            }
             vlcPlayer.media = media
             applyEffectiveVolume()
             applyVLCModeEQ()
@@ -3417,22 +3812,40 @@ final class CinemaPlaybackHost {
             let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: url)
             asset = AVURLAsset(url: url, options: opts.isEmpty ? nil : opts)
         }
-        let gen = AVAssetImageGenerator(asset: asset)
-        gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 320, height: 180)
-        imageGenerator = gen
+        if !isLive {
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 320, height: 180)
+            imageGenerator = gen
 
-        let ocrGen = AVAssetImageGenerator(asset: asset)
-        ocrGen.appliesPreferredTrackTransform = true
-        ocrGen.maximumSize = CGSize(width: 640, height: 360)
-        ocrGen.requestedTimeToleranceBefore = CMTime(seconds: 1.5, preferredTimescale: 600)
-        ocrGen.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
-        ocrBox.set(ocrGen)
+            let ocrGen = AVAssetImageGenerator(asset: asset)
+            ocrGen.appliesPreferredTrackTransform = true
+            ocrGen.maximumSize = CGSize(width: 640, height: 360)
+            ocrGen.requestedTimeToleranceBefore = CMTime(seconds: 1.5, preferredTimescale: 600)
+            ocrGen.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
+            ocrBox.set(ocrGen)
+        } else {
+            imageGenerator = nil
+            ocrBox.set(nil)
+        }
 
         let item = AVPlayerItem(asset: asset)
+        if isLive {
+            item.preferredForwardBufferDuration = 3.0
+        }
         player.replaceCurrentItem(with: item)
         player.actionAtItemEnd = .pause
         applyEffectiveVolume()
+    }
+
+    func isVLCFailedOrStopped() -> Bool {
+        #if canImport(VLCKitSPM)
+        guard usingVLC, isPlaying else { return false }
+        let st = vlcPlayer.state
+        return st == .error || st == .ended
+        #else
+        return false
+        #endif
     }
 
     func configureColorPreset(_ preset: CinemaColorPreset, attachNow: Bool = true) {

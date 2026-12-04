@@ -547,9 +547,12 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     private func serveCleanedPlaylist(upstream: URL, conn: NWConnection) async {
         var req = URLRequest(url: upstream)
         req.timeoutInterval = 15
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        }
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               let raw = String(data: data, encoding: .utf8) else {

@@ -3,7 +3,7 @@ import Foundation
 import ImageIO
 import UIKit
 
-enum ReadingMode: String, Codable, CaseIterable {
+enum ReadingMode: String, Codable, CaseIterable, Sendable {
     case webtoon
     case singleVertical
     case singleHorizontalLTR
@@ -44,7 +44,7 @@ enum ReadingMode: String, Codable, CaseIterable {
     }
 }
 
-enum TapZonePreset: String, Codable, CaseIterable {
+enum TapZonePreset: String, Codable, CaseIterable, Sendable {
     case leftRight
     case outerEdges
     case lShape
@@ -277,6 +277,53 @@ actor MangaRingBufferCache {
     static let retainBehind = 2
     private static let maxConcurrentDecodes = 4
 
+    /// Thread-safe synchronous RAM mirror enabling 0ms zero-flash image hits during scroll-back.
+    private final class SyncImageBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var store: [Int: (image: UIImage, cropped: Bool)] = [:]
+        private var ratios: [Int: CGFloat] = [:]
+
+        func getImage(at index: Int, autoCrop: Bool) -> UIImage? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let entry = store[index], entry.cropped == autoCrop { return entry.image }
+            return nil
+        }
+
+        func getRatio(at index: Int) -> CGFloat? {
+            lock.lock()
+            defer { lock.unlock() }
+            return ratios[index]
+        }
+
+        func setImage(_ img: UIImage, at index: Int, autoCrop: Bool) {
+            lock.lock()
+            store[index] = (img, autoCrop)
+            if img.size.width > 0 { ratios[index] = img.size.height / img.size.width }
+            lock.unlock()
+        }
+
+        func remove(at index: Int) {
+            lock.lock()
+            store.removeValue(forKey: index)
+            lock.unlock()
+        }
+
+        func evictOutside(_ range: ClosedRange<Int>) {
+            lock.lock()
+            for k in store.keys where !range.contains(k) { store.removeValue(forKey: k) }
+            lock.unlock()
+        }
+
+        func removeAll(clearRatios: Bool = false) {
+            lock.lock()
+            store.removeAll()
+            if clearRatios { ratios.removeAll() }
+            lock.unlock()
+        }
+    }
+
+    private let syncMirror = SyncImageBox()
     private var archiveURL: URL?
     private var archiveEntries: [ZIPEntry] = []
     private var pdfURL: URL?
@@ -286,6 +333,7 @@ actor MangaRingBufferCache {
     private var aspectRatios: [Int: CGFloat] = [:]
     private var inFlight: [Int: (token: UUID, task: Task<UIImage?, Never>, cropped: Bool)] = [:]
     private var targetPixelWidth: Int = 1440
+    private var configuredPrefetchAhead: Int = MangaRingBufferCache.prefetchAhead
 
     private struct DecodeWaiter {
         let id: UUID
@@ -296,9 +344,47 @@ actor MangaRingBufferCache {
     private var activeDecodes = 0
     private var decodeWaiters: [DecodeWaiter] = []
 
-    func configure(archivePath: String?, pageURLs: [String], screenPixelWidth: Int = 1440) async -> Int {
+    nonisolated func syncCachedImage(at index: Int, autoCrop: Bool) -> UIImage? {
+        syncMirror.getImage(at: index, autoCrop: autoCrop)
+    }
+
+    nonisolated func syncCachedAspectRatio(at index: Int) -> CGFloat? {
+        syncMirror.getRatio(at: index)
+    }
+
+    /// Quietly downloads the first 1–2 chapter pages into `MangaPageDiskCache` from WorkDetailView so tapping Read renders Page 0 in <40ms!
+    nonisolated static func prewarmLeadingPages(urls: [String], count: Int = 2) {
+        let slice = Array(urls.prefix(max(1, min(count, 4))))
+        guard !slice.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                for rawURL in slice {
+                    group.addTask {
+                        let (cleanURLString, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
+                        guard !cleanURLString.isEmpty,
+                              let url = MediaLocator.url(for: cleanURLString),
+                              !url.isFileURL,
+                              MangaPageDiskCache.read(for: cleanURLString) == nil,
+                              MangaPageDiskCache.read(for: cleanURLString + "#unscrambled") == nil else { return }
+                        var req = URLRequest(url: url)
+                        req.timeoutInterval = 12
+                        CloudHTTPAuthRegistry.shared.apply(to: &req)
+                        if let (data, resp) = try? await MeineNetwork.mangaPageSession.data(for: req),
+                           (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                           !data.isEmpty {
+                            MangaPageDiskCache.write(data, for: cleanURLString)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func configure(archivePath: String?, pageURLs: [String], screenPixelWidth: Int = 1440, prefetchAhead: Int = MangaRingBufferCache.prefetchAhead) async -> Int {
         clearDecodedImages()
         aspectRatios.removeAll()
+        syncMirror.removeAll(clearRatios: true)
+        self.configuredPrefetchAhead = max(2, min(prefetchAhead, 16))
         self.targetPixelWidth = min(max(screenPixelWidth, 1080), 2048)
         self.pageURLs = pageURLs
         self.archiveURL = nil
@@ -347,6 +433,7 @@ actor MangaRingBufferCache {
     func image(at index: Int, autoCrop: Bool, forceReload: Bool = false) async -> UIImage? {
         if forceReload {
             decoded.removeValue(forKey: index)
+            syncMirror.remove(at: index)
             inFlight[index]?.task.cancel()
             inFlight.removeValue(forKey: index)
         }
@@ -383,39 +470,43 @@ actor MangaRingBufferCache {
         }
         // Store single buffer (never retain both raw + cropped bitmaps in RAM simultaneously)
         decoded[index] = (finalImage, autoCrop)
+        syncMirror.setImage(finalImage, at: index, autoCrop: autoCrop)
         if finalImage.size.width > 0 {
             aspectRatios[index] = finalImage.size.height / finalImage.size.width
         }
         return finalImage
     }
 
-    /// Prefetches the next 8 pages concurrently (bounded to 4 simultaneous decodes) and evicts pages outside the ring window.
+    /// Prefetches the current visible page FIRST (high priority, preventing Page-0 starvation!),
+    /// followed by configurable lookahead pages, and evicts pages outside the ring window.
     func updateWindow(around current: Int, autoCrop: Bool) {
         let count = totalPages()
         guard count > 0 else { return }
         let safe = min(max(current, 0), count - 1)
         let low = max(0, safe - Self.retainBehind)
-        let high = min(count - 1, safe + Self.prefetchAhead)
+        let high = min(count - 1, safe + configuredPrefetchAhead)
         let validRange = low...high
 
         for key in decoded.keys where !validRange.contains(key) {
             decoded.removeValue(forKey: key)
         }
+        syncMirror.evictOutside(validRange)
         for (key, entry) in inFlight where !validRange.contains(key) {
             entry.task.cancel()
             inFlight.removeValue(forKey: key)
         }
 
-        if safe + 1 <= high {
-            for idx in (safe + 1)...high where idx < count {
-                if decoded[idx] == nil && inFlight[idx] == nil {
-                    let token = UUID()
-                    let task = makeDecodeTask(for: idx, autoCrop: autoCrop, highPriority: false)
-                    inFlight[idx] = (token, task, autoCrop)
-                    Task { [weak self] in
-                        let img = await task.value
-                        await self?.storePrefetched(img, at: idx, token: token, autoCrop: autoCrop)
-                    }
+        // CRITICAL: Enqueue `safe` (current page, e.g. Page 0!) and `safe + 1` FIRST at highPriority
+        // so background prefetches NEVER starve the visible page!
+        for idx in safe...high where idx < count {
+            if decoded[idx] == nil && inFlight[idx] == nil {
+                let isImmediate = (idx <= safe + 1)
+                let token = UUID()
+                let task = makeDecodeTask(for: idx, autoCrop: autoCrop, highPriority: isImmediate)
+                inFlight[idx] = (token, task, autoCrop)
+                Task { [weak self] in
+                    let img = await task.value
+                    await self?.storePrefetched(img, at: idx, token: token, autoCrop: autoCrop)
                 }
             }
         }
@@ -424,6 +515,7 @@ actor MangaRingBufferCache {
     /// Evicts all in-memory decoded images for chapters far from the active viewport or on memory pressure.
     func clearDecodedImages() {
         decoded.removeAll()
+        syncMirror.removeAll(clearRatios: false)
         for entry in inFlight.values { entry.task.cancel() }
         inFlight.removeAll()
     }
@@ -433,12 +525,14 @@ actor MangaRingBufferCache {
         inFlight.removeValue(forKey: index)
         guard let img else { return }
         decoded[index] = (img, autoCrop)
+        syncMirror.setImage(img, at: index, autoCrop: autoCrop)
         if img.size.width > 0 {
             aspectRatios[index] = img.size.height / img.size.width
         }
     }
 
-    /// Cancellable LIFO decode slot acquisition prioritizing visible pages ahead of background prefetches.
+    /// Cancellable LIFO CPU-decode slot acquisition prioritizing visible pages ahead of background prefetches.
+    /// IMPORTANT: Acquired ONLY around CPU image decoding/unscrambling — NEVER held across network HTTP downloads!
     private func acquireDecodeSlot(highPriority: Bool) async -> Bool {
         if Task.isCancelled { return false }
         if activeDecodes < Self.maxConcurrentDecodes {
@@ -468,7 +562,6 @@ actor MangaRingBufferCache {
 
     private func releaseDecodeSlot() {
         if !decodeWaiters.isEmpty {
-            // Prefer the most recent high-priority visible request (LIFO), else most recent prefetch (LIFO)
             if let hiIdx = decodeWaiters.lastIndex(where: { $0.highPriority }) {
                 let next = decodeWaiters.remove(at: hiIdx)
                 next.continuation.resume(returning: true)
@@ -490,7 +583,60 @@ actor MangaRingBufferCache {
         let maxW = targetPixelWidth
 
         return Task.detached(priority: highPriority ? .userInitiated : .utility) { [weak self] in
-            guard let self else { return nil }
+            guard let self, !Task.isCancelled else { return nil }
+
+            // Stage 1 (I/O & Network): Fetch raw bytes WITHOUT holding a CPU decode slot!
+            var fetchedBytes: Data? = nil
+            var effectiveDRM: String? = nil
+            var cacheKeyToWrite: String? = nil
+            var writeUnscrambled = false
+
+            if let rawURL, pdfFileURL == nil, archURL == nil {
+                let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
+                let unscrambledKey = cleanURLString + "#unscrambled"
+                if let url = MediaLocator.url(for: cleanURLString) {
+                    if url.isFileURL {
+                        _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 10)
+                        fetchedBytes = try? Data(contentsOf: url, options: .mappedIfSafe)
+                        effectiveDRM = drmToken
+                    } else if drmToken != nil, let unscrambledData = MangaPageDiskCache.read(for: unscrambledKey) {
+                        // Already unscrambled on disk -> zero re-unscrambling cost!
+                        fetchedBytes = unscrambledData
+                        effectiveDRM = nil
+                    } else if let diskData = MangaPageDiskCache.read(for: cleanURLString) {
+                        fetchedBytes = diskData
+                        effectiveDRM = drmToken
+                        if drmToken != nil {
+                            cacheKeyToWrite = unscrambledKey
+                            writeUnscrambled = true
+                        }
+                    } else {
+                        var req = URLRequest(url: url)
+                        req.timeoutInterval = 18
+                        CloudHTTPAuthRegistry.shared.apply(to: &req)
+                        if let (data, response) = try? await MeineNetwork.mangaPageSession.data(for: req),
+                           (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
+                           !data.isEmpty,
+                           !Task.isCancelled {
+                            fetchedBytes = data
+                            effectiveDRM = drmToken
+                            if drmToken != nil {
+                                cacheKeyToWrite = unscrambledKey
+                                writeUnscrambled = true
+                            } else {
+                                cacheKeyToWrite = cleanURLString
+                                Task.detached(priority: .utility) {
+                                    MangaPageDiskCache.write(data, for: cleanURLString)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            guard !Task.isCancelled else { return nil }
+
+            // Stage 2 (CPU Decode): Acquire bounded decode slot ONLY for actual pixel decoding/unscrambling!
             guard await self.acquireDecodeSlot(highPriority: highPriority) else { return nil }
             defer { Task { await self.releaseDecodeSlot() } }
             guard !Task.isCancelled else { return nil }
@@ -502,29 +648,12 @@ actor MangaRingBufferCache {
                 if let data = try? ZIPStreamArchive.readEntry(entry, from: archURL) {
                     rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW, cuuTruyenDRM: nil)
                 }
-            } else if let rawURL {
-                let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
-                if let url = MediaLocator.url(for: cleanURLString) {
-                    if url.isFileURL {
-                        _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 10)
-                        if let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
-                            rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW, cuuTruyenDRM: drmToken)
-                        }
-                    } else if let diskData = MangaPageDiskCache.read(for: cleanURLString) {
-                        rawImg = Self.decodeWidthAware(data: diskData, maxPixelWidth: maxW, cuuTruyenDRM: drmToken)
-                    } else {
-                        var req = URLRequest(url: url)
-                        req.timeoutInterval = 20
-                        CloudHTTPAuthRegistry.shared.apply(to: &req)
-                        if let (data, response) = try? await MeineNetwork.mangaPageSession.data(for: req),
-                           (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
-                           !data.isEmpty,
-                           !Task.isCancelled {
-                            rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW, cuuTruyenDRM: drmToken)
-                            // Defer atomic disk write off the critical visible-page decode path
-                            Task.detached(priority: .utility) {
-                                MangaPageDiskCache.write(data, for: cleanURLString)
-                            }
+            } else if let bytes = fetchedBytes {
+                rawImg = Self.decodeWidthAware(data: bytes, maxPixelWidth: maxW, cuuTruyenDRM: effectiveDRM)
+                if writeUnscrambled, let unscrambledImg = rawImg, let saveKey = cacheKeyToWrite {
+                    Task.detached(priority: .utility) {
+                        if let jpg = unscrambledImg.jpegData(compressionQuality: 0.90) {
+                            MangaPageDiskCache.write(jpg, for: saveKey)
                         }
                     }
                 }
@@ -703,7 +832,7 @@ enum MangaPageSynth {
     }
 }
 
-enum MangaOrientationLock: String, CaseIterable, Identifiable {
+enum MangaOrientationLock: String, Codable, CaseIterable, Identifiable, Sendable {
     case portrait
     case landscape
     case sensor

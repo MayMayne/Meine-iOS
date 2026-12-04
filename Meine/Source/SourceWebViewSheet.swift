@@ -61,8 +61,38 @@ enum WebViewCookieBridge {
         }
     }
 
-    /// Re-hydrates all persisted `WKWebView` + `HTTPCookieStorage` cookies into `CloudHTTPAuthRegistry` on cold launch
-    /// so Cloudflare clearances and web-source logins stay active across app restarts.
+    /// Ultra-fast cold-launch cookie hydration reading ONLY `HTTPCookieStorage.shared` (0ms, zero WebKit daemon boot!).
+    /// Because `syncCookiesFromWebView` mirrors every WebView cookie into `HTTPCookieStorage.shared`, cold start stays instant.
+    nonisolated static func hydrateSharedHTTPCookiesFast() {
+        let sharedCookies = HTTPCookieStorage.shared.cookies ?? []
+        let now = Date()
+        let validCookies = sharedCookies.filter { cookie in
+            guard let expires = cookie.expiresDate else { return true }
+            return expires > now
+        }
+        guard !validCookies.isEmpty else { return }
+
+        var byDomain: [String: [HTTPCookie]] = [:]
+        for cookie in validCookies {
+            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            guard !domain.isEmpty else { continue }
+            byDomain[domain, default: []].append(cookie)
+        }
+        for (domain, domainCookies) in byDomain {
+            let headerValue = domainCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            CloudHTTPAuthRegistry.shared.register(
+                host: domain,
+                headers: [
+                    "Cookie": headerValue,
+                    "User-Agent": LiveMangaSourceEngine.browserUA,
+                    "Referer": "https://\(domain)/"
+                ]
+            )
+        }
+    }
+
+    /// Re-hydrates all persisted `WKWebView` + `HTTPCookieStorage` cookies into `CloudHTTPAuthRegistry`
+    /// (called lazily when WebView is opened or Cloudflare clearance is needed).
     static func hydrateAllPersistedCookies(websiteDataStore: WKWebsiteDataStore? = nil) async {
         let store = websiteDataStore ?? .default()
         let wkCookies = await store.httpCookieStore.allCookies()

@@ -2,11 +2,12 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// MARK: - Global Settings Root (Strictly 4 Items per Section 1.3)
+// MARK: - Global Settings Root
 
 enum SettingsRoute: Hashable {
     case sources
     case sourceDetail(SourceID)
+    case playerReader
     case ai
     case cache
     case backup
@@ -26,6 +27,13 @@ struct SettingsRootView: View {
                         symbol: "antenna.radiowaves.left.and.right",
                         title: "Nguồn",
                         detail: "\(app.sources.count) nguồn"
+                    )
+
+                    settingsRow(
+                        route: .playerReader,
+                        symbol: "play.rectangle.on.rectangle",
+                        title: "Trình phát & Trình đọc",
+                        detail: "Phim · Nhạc · Truyện"
                     )
 
                     settingsRow(
@@ -70,6 +78,8 @@ struct SettingsRootView: View {
                     SourceManagerView()
                 case .sourceDetail(let sourceID):
                     SourceDetailManagementView(sourceID: sourceID)
+                case .playerReader:
+                    PlayerReaderSettingsView()
                 case .ai:
                     ManageProvidersView()
                         .hidesMeineTabBar()
@@ -120,18 +130,20 @@ struct SettingsRootView: View {
     }
 }
 
-// MARK: - 1. Source Manager (Per-Source Health, Individual Updates, Starter Pack, URL/QR/Folder/ZIP)
+// MARK: - 1. Source Manager (Per-Source Health, Individual Updates, URL/QR/Folder/ZIP)
 
 private enum SourceManagerSheet: Identifiable {
     case creator
     case qr
     case keiyoushiBrowser(MihonRepoIndex)
+    case vbookBrowser(VBookRepoIndex)
 
     var id: String {
         switch self {
         case .creator: return "creator"
         case .qr: return "qr"
         case .keiyoushiBrowser(let repo): return "keiyoushi:\(repo.repoURL)"
+        case .vbookBrowser(let repo): return "vbook:\(repo.repoURL)"
         }
     }
 }
@@ -185,18 +197,7 @@ struct SourceManagerView: View {
                 Button {
                     activeSheet = .creator
                 } label: {
-                    Label("Tạo hoặc nạp nguồn (API · Web · Cloud · Đa app)", systemImage: "sparkles.rectangle.stack.badge.plus")
-                }
-
-                Button {
-                    HapticTap.medium()
-                    let starters = MeineStarterSources.allVerifiedStarterSources()
-                    for s in starters {
-                        app.importManifest(s)
-                    }
-                    app.showHUD("Đã cài \(starters.count) nguồn sống (Phim · Truyện · Sách · Nhạc)")
-                } label: {
-                    Label("Cài gói nguồn sống 5 thể loại (1 chạm)", systemImage: "bolt.circle.fill")
+                    Label("Tạo hoặc nạp nguồn (API · Web · vBook · IPTV · Cloud)", systemImage: "sparkles.rectangle.stack.badge.plus")
                 }
 
                 Button {
@@ -284,7 +285,13 @@ struct SourceManagerView: View {
                 ForEach(app.sources, id: \.id) { source in
                     let runtime = app.runtimeRecord(for: source.id)
                     let isUpdating = updatingSourceIDs.contains(source.id.rawValue)
-                    let engineLabel = source.upstreams.first?.kind.displayName ?? "Nội bộ"
+                    let groups = source.methodGroups
+                    let methodLabel: String = {
+                        if groups.count > 1 {
+                            return groups.map(\.shortTitle).joined(separator: " + ")
+                        }
+                        return source.upstreams.first?.kind.displayName ?? "Nội bộ"
+                    }()
                     let accentHex = source.design?.accentHex ?? "#177A94"
                     let iconSym = source.design?.iconSymbol ?? source.upstreams.first?.kind.symbol ?? "antenna.radiowaves.left.and.right"
 
@@ -314,7 +321,7 @@ struct SourceManagerView: View {
                                     Circle()
                                         .fill(healthColor(for: runtime))
                                         .frame(width: 7, height: 7)
-                                    Text(runtime.isPaused ? "Tạm dừng" : "\(source.catalog.count) mục · \(engineLabel)")
+                                    Text(runtime.isPaused ? "Tạm dừng" : "\(source.catalog.count) mục · \(methodLabel)")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -359,7 +366,7 @@ struct SourceManagerView: View {
             } header: {
                 Text("Quản lý từng nguồn (\(app.sources.count))")
             } footer: {
-                Text("Chạm vào từng nguồn để xem sức khỏe, cập nhật riêng, sửa URL/ánh xạ API, quản lý cookie WebView hoặc chẩn đoán lỗi 5 bước.")
+                Text("Chạm vào từng nguồn để xem sức khỏe, cập nhật riêng, chỉnh cấu hình tách biệt theo từng phương pháp (API, Trang Web, IPTV, Cloud), quản lý cookie WebView hoặc chẩn đoán lỗi 5 bước.")
             }
 
             if !app.localBookmarks.isEmpty {
@@ -418,6 +425,11 @@ struct SourceManagerView: View {
                     app.importManifest(manifest)
                     if closeAll { activeSheet = nil }
                 }
+            case .vbookBrowser(let repo):
+                VBookRepoBrowserSheet(repo: repo) { manifest, closeAll in
+                    app.importManifest(manifest)
+                    if closeAll { activeSheet = nil }
+                }
             }
         }
     }
@@ -429,6 +441,18 @@ struct SourceManagerView: View {
             app.showError(unsupported)
             return
         }
+        if IPTVExtendedParser.isDirectPlayerLinkURL(trimmed) {
+            let lower = trimmed.lowercased()
+            let kind: MediaKind = (lower.contains(".mp3") || lower.contains(".flac") || lower.contains(".m4a")) ? .music : .cinema
+            if let manifest = IPTVExtendedParser.makeDirectMediaManifest(
+                name: URL(string: trimmed)?.host ?? "Link phát trực tiếp",
+                rawLinksText: trimmed,
+                defaultKind: kind
+            ) {
+                app.importManifest(manifest)
+                return
+            }
+        }
         if MihonRepoParser.isMihonRepoURL(trimmed) {
             Task {
                 if let repo = try? await MihonRepoParser.fetchAndParse(from: trimmed) {
@@ -439,7 +463,21 @@ struct SourceManagerView: View {
             }
             return
         }
+        if VBookRepoParser.isLikelyVBookRepoURL(trimmed) {
+            Task {
+                if let repo = try? await VBookRepoParser.fetchRepoIndex(from: trimmed) {
+                    activeSheet = .vbookBrowser(repo)
+                } else {
+                    app.showError("Không đọc được kho tiện ích vBook từ mã QR.")
+                }
+            }
+            return
+        }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"), let url = URL(string: trimmed) {
+            if trimmed.lowercased().hasSuffix(".zip") && (trimmed.lowercased().contains("plugin") || trimmed.lowercased().contains("vbook")) {
+                app.importManifest(VBookRepoParser.makeManifestFromPluginZipURL(url))
+                return
+            }
             if let detected = CloudDriveDetector.detect(trimmed) {
                 let manifest = CloudDriveDetector.makeManifest(detection: detected, customName: nil)
                 app.importManifest(manifest)
@@ -447,6 +485,10 @@ struct SourceManagerView: View {
             }
             Task {
                 if let (data, _) = try? await MeineNetwork.apiSession.data(from: url) {
+                    if let vRepo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
+                        activeSheet = .vbookBrowser(vRepo)
+                        return
+                    }
                     if let repo = MihonRepoParser.parse(data: data, repoURL: url.absoluteString), !repo.extensions.isEmpty {
                         activeSheet = .keiyoushiBrowser(repo)
                         return
@@ -491,7 +533,7 @@ struct SourceManagerView: View {
     }
 }
 
-// MARK: - 1B. Dedicated Per-Source Manager & Individual Updater (`SourceDetailManagementView`)
+// MARK: - 1B. Dedicated Per-Source Manager & Individual Updater (`SourceDetailManagementView` — Grouped by Upstream Method)
 
 private enum SourceDetailModal: Identifiable {
     case webView(URL)
@@ -501,6 +543,262 @@ private enum SourceDetailModal: Identifiable {
         switch self {
         case .webView(let u): return "web:\(u.absoluteString)"
         case .jsonEditor: return "jsonEditor"
+        }
+    }
+}
+
+private struct EditableUpstreamDraft: Identifiable {
+    let id: String
+    var kind: UpstreamKind
+    var originalConfig: [String: JSONValue]
+
+    // Shared / API fields
+    var primaryURL: String = ""
+    var searchURL: String = ""
+    var detailURL: String = ""
+    var itemsPath: String = ""
+    var coverBaseURL: String = ""
+    var mirrorsText: String = ""
+    var headersText: String = ""
+
+    // Web CSS Scraper fields
+    var itemSelector: String = ""
+    var titleSelector: String = ""
+    var linkSelector: String = ""
+    var coverSelector: String = ""
+    var chapterSelector: String = ""
+    var chapterImageSelector: String = ""
+    var chapterTextSelector: String = ""
+
+    // vBook JS fields
+    var pluginZipURL: String = ""
+    var sourceURL: String = ""
+    var pluginType: String = "novel"
+
+    // IPTV / Xtream / Direct Media fields
+    var epgURL: String = ""
+    var xtreamUsername: String = ""
+    var xtreamPassword: String = ""
+    var xtreamIncludeVOD: Bool = true
+    var xtreamIncludeSeries: Bool = true
+    var directLinksText: String = ""
+
+    // Cloud Storage fields
+    var cloudSubpath: String = ""
+    var cloudUsername: String = ""
+    var cloudPassword: String = ""
+    var cloudToken: String = ""
+
+    init(upstream: UpstreamDescriptor, sourceIDRaw: String, sourceMirrors: [URL], isFirst: Bool) {
+        self.id = upstream.id
+        self.kind = upstream.kind
+        let cfg = upstream.config.object ?? [:]
+        self.originalConfig = cfg
+
+        let listOrBase = cfg["listURL"]?.string ?? cfg["baseURL"]?.string
+        let urlOrServer = cfg["url"]?.string ?? cfg["serverURL"]?.string
+        self.primaryURL = listOrBase ?? urlOrServer ?? ""
+        self.searchURL = cfg["searchURL"]?.string ?? ""
+        self.detailURL = cfg["detailURL"]?.string ?? ""
+        self.itemsPath = cfg["itemsPath"]?.string ?? ""
+        self.coverBaseURL = cfg["coverBaseURL"]?.string ?? ""
+
+        var mirrorSet: [String] = isFirst ? sourceMirrors.map(\.absoluteString) : []
+        for m in cfg["mirrors"]?.array?.compactMap(\.string) ?? [] where !mirrorSet.contains(m) {
+            mirrorSet.append(m)
+        }
+        self.mirrorsText = mirrorSet.joined(separator: "\n")
+
+        if let hdrObj = cfg["headers"]?.object {
+            self.headersText = hdrObj.keys.sorted().compactMap { k in
+                hdrObj[k]?.stringified.map { "\(k): \($0)" }
+            }.joined(separator: "\n")
+        }
+
+        // Web scraper selectors
+        self.itemSelector = cfg["itemSelector"]?.string ?? ""
+        self.titleSelector = cfg["titleSelector"]?.string ?? ""
+        self.linkSelector = cfg["linkSelector"]?.string ?? ""
+        self.coverSelector = cfg["coverSelector"]?.string ?? ""
+        self.chapterSelector = cfg["chapterSelector"]?.string ?? ""
+        self.chapterImageSelector = cfg["chapterImageSelector"]?.string ?? ""
+        self.chapterTextSelector = cfg["chapterTextSelector"]?.string ?? ""
+
+        // vBook JS
+        self.pluginZipURL = cfg["pluginZipURL"]?.string ?? ""
+        self.sourceURL = cfg["sourceURL"]?.string ?? ""
+        self.pluginType = cfg["pluginType"]?.string ?? "novel"
+
+        // IPTV / Xtream / Direct Media
+        self.epgURL = cfg["epgURL"]?.string ?? ""
+        let creds = CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDRaw)
+        self.xtreamUsername = (cfg["username"]?.string?.isEmpty == false ? cfg["username"]?.string : creds?.username) ?? ""
+        self.xtreamPassword = (cfg["password"]?.string?.isEmpty == false ? cfg["password"]?.string : creds?.password) ?? ""
+        self.xtreamIncludeVOD = cfg["includeVOD"]?.bool ?? true
+        self.xtreamIncludeSeries = cfg["includeSeries"]?.bool ?? true
+
+        if let linksStr = cfg["links"]?.string, !linksStr.isEmpty {
+            self.directLinksText = linksStr
+        } else if let linksArr = cfg["links"]?.array {
+            var lines: [String] = []
+            for entry in linksArr {
+                if let s = entry.string {
+                    lines.append(s)
+                } else if let obj = entry.object, let u = obj["url"]?.string {
+                    let t = obj["title"]?.string ?? ""
+                    lines.append(t.isEmpty ? u : "\(t) | \(u)")
+                }
+            }
+            self.directLinksText = lines.joined(separator: "\n")
+        } else if let rawLinks = cfg["rawLinks"]?.string {
+            self.directLinksText = rawLinks
+        }
+
+        // Cloud
+        self.cloudSubpath = cfg["path"]?.string ?? cfg["prefix"]?.string ?? ""
+        self.cloudUsername = (cfg["username"]?.string?.isEmpty == false ? cfg["username"]?.string : creds?.username) ?? ""
+        self.cloudPassword = (cfg["password"]?.string?.isEmpty == false ? cfg["password"]?.string : creds?.password) ?? ""
+        self.cloudToken = (cfg["token"]?.string?.isEmpty == false ? cfg["token"]?.string : creds?.token) ?? ""
+    }
+
+    static func newBlank(kind: UpstreamKind, existingCount: Int) -> EditableUpstreamDraft {
+        let uid = "\(kind.rawValue)-\(UUID().uuidString.prefix(6))"
+        return EditableUpstreamDraft(
+            upstream: UpstreamDescriptor(id: uid, kind: kind, config: .object([:])),
+            sourceIDRaw: "",
+            sourceMirrors: [],
+            isFirst: false
+        )
+    }
+
+    func toUpstreamDescriptor(sourceIDRaw: String) -> UpstreamDescriptor {
+        var dict = originalConfig
+        let pURL = primaryURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch kind {
+        case .rest, .graphql:
+            if !pURL.isEmpty { dict["listURL"] = .string(pURL) }
+            setOrRemove(&dict, key: "searchURL", value: searchURL)
+            setOrRemove(&dict, key: "detailURL", value: detailURL)
+            setOrRemove(&dict, key: "itemsPath", value: itemsPath)
+            setOrRemove(&dict, key: "coverBaseURL", value: coverBaseURL)
+
+        case .scraper:
+            if !pURL.isEmpty { dict["url"] = .string(pURL) }
+            setOrRemove(&dict, key: "searchURL", value: searchURL)
+            setOrRemove(&dict, key: "itemSelector", value: itemSelector)
+            setOrRemove(&dict, key: "titleSelector", value: titleSelector)
+            setOrRemove(&dict, key: "linkSelector", value: linkSelector)
+            setOrRemove(&dict, key: "coverSelector", value: coverSelector)
+            setOrRemove(&dict, key: "chapterSelector", value: chapterSelector)
+            setOrRemove(&dict, key: "chapterImageSelector", value: chapterImageSelector)
+            setOrRemove(&dict, key: "chapterTextSelector", value: chapterTextSelector)
+
+        case .vbookJS:
+            setOrRemove(&dict, key: "pluginZipURL", value: pluginZipURL)
+            setOrRemove(&dict, key: "sourceURL", value: sourceURL)
+            setOrRemove(&dict, key: "pluginType", value: pluginType)
+
+        case .iptvM3U:
+            if !pURL.isEmpty { dict["url"] = .string(pURL) }
+            setOrRemove(&dict, key: "epgURL", value: epgURL)
+
+        case .xtreamCodes:
+            let cleanServer = pURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !cleanServer.isEmpty {
+                dict["serverURL"] = .string(cleanServer)
+                dict["url"] = .string(cleanServer)
+            }
+            dict["includeVOD"] = .bool(xtreamIncludeVOD)
+            dict["includeSeries"] = .bool(xtreamIncludeSeries)
+            dict.removeValue(forKey: "username")
+            dict.removeValue(forKey: "password")
+            let u = xtreamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            let p = xtreamPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sourceIDRaw.isEmpty && (!u.isEmpty || !p.isEmpty) {
+                CloudHTTPAuthRegistry.saveCredentials(
+                    CloudAuthCredentials(username: u.isEmpty ? nil : u, password: p.isEmpty ? nil : p),
+                    forKey: sourceIDRaw
+                )
+            }
+
+        case .directMedia:
+            let cleanLinks = directLinksText.trimmingCharacters(in: .whitespacesAndNewlines)
+            dict["links"] = .string(cleanLinks)
+            dict.removeValue(forKey: "rawLinks")
+
+        case .opds, .podcastRSS:
+            if !pURL.isEmpty { dict["url"] = .string(pURL) }
+
+        case .local:
+            break
+
+        default:
+            if kind.isCloudStorage {
+                if !pURL.isEmpty { dict["url"] = .string(pURL) }
+                setOrRemove(&dict, key: "path", value: cloudSubpath)
+                if kind == .s3Public {
+                    setOrRemove(&dict, key: "prefix", value: cloudSubpath)
+                }
+                dict.removeValue(forKey: "username")
+                dict.removeValue(forKey: "password")
+                dict.removeValue(forKey: "token")
+                let u = cloudUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                let p = cloudPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+                let t = cloudToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !sourceIDRaw.isEmpty && (!u.isEmpty || !p.isEmpty || !t.isEmpty) {
+                    CloudHTTPAuthRegistry.saveCredentials(
+                        CloudAuthCredentials(
+                            username: u.isEmpty ? nil : u,
+                            password: p.isEmpty ? nil : p,
+                            token: t.isEmpty ? nil : t
+                        ),
+                        forKey: sourceIDRaw
+                    )
+                }
+            } else {
+                if !pURL.isEmpty { dict["baseURL"] = .string(pURL) }
+                setOrRemove(&dict, key: "searchURL", value: searchURL)
+                setOrRemove(&dict, key: "detailURL", value: detailURL)
+            }
+        }
+
+        // Mirrors & HTTP headers (applicable to all network upstreams)
+        if kind != .local {
+            let mirrorLines = mirrorsText
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if mirrorLines.isEmpty {
+                dict.removeValue(forKey: "mirrors")
+            } else {
+                dict["mirrors"] = .array(mirrorLines.map { .string($0) })
+            }
+
+            var parsedHeaders: [String: JSONValue] = [:]
+            for line in headersText.components(separatedBy: .newlines) {
+                let raw = line.trimmingCharacters(in: .whitespaces)
+                guard let colon = raw.firstIndex(of: ":") else { continue }
+                let k = String(raw[..<colon]).trimmingCharacters(in: .whitespaces)
+                let v = String(raw[raw.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                if !k.isEmpty && !v.isEmpty { parsedHeaders[k] = .string(v) }
+            }
+            if parsedHeaders.isEmpty {
+                dict.removeValue(forKey: "headers")
+            } else {
+                dict["headers"] = .object(parsedHeaders)
+            }
+        }
+
+        return UpstreamDescriptor(id: id, kind: kind, config: .object(dict))
+    }
+
+    private func setOrRemove(_ dict: inout [String: JSONValue], key: String, value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            dict.removeValue(forKey: key)
+        } else {
+            dict[key] = .string(trimmed)
         }
     }
 }
@@ -517,17 +815,11 @@ struct SourceDetailManagementView: View {
     @State private var diagnosticReport: SourceDiagnosticReport?
     @State private var activeModal: SourceDetailModal?
 
-    // Editable config fields (loaded once on appear)
+    // Editable config fields (loaded once on appear, divided cleanly by UpstreamMethodGroup)
     @State private var didLoadFields = false
     @State private var nameDraft = ""
     @State private var updateURLDraft = ""
-    @State private var primaryURLDraft = ""
-    @State private var searchURLDraft = ""
-    @State private var detailURLDraft = ""
-    @State private var itemsPathDraft = ""
-    @State private var coverBaseDraft = ""
-    @State private var mirrorsDraft = ""
-    @State private var headersDraft = ""
+    @State private var upstreamDrafts: [EditableUpstreamDraft] = []
     @State private var rawJSONDraft = ""
     @State private var jsonSaveError: String?
 
@@ -557,6 +849,16 @@ struct SourceDetailManagementView: View {
         case .authRequired, .unreachable: return .red
         case .unknown: return .secondary
         }
+    }
+
+    private var presentMethodGroups: [UpstreamMethodGroup] {
+        var seen: Set<UpstreamMethodGroup> = []
+        var out: [UpstreamMethodGroup] = []
+        for draft in upstreamDrafts {
+            let g = draft.kind.methodGroup
+            if seen.insert(g).inserted { out.append(g) }
+        }
+        return out
     }
 
     var body: some View {
@@ -628,44 +930,57 @@ struct SourceDetailManagementView: View {
     private func sourceDetailList(for source: SourceManifest) -> some View {
         let isUnlocked = app.unlocked.contains(source.id.rawValue)
         let webTarget = UpstreamRunner.webURL(forSource: source)
-        let engineLabel = source.upstreams.first?.kind.displayName ?? "Nguồn tĩnh / Nội bộ"
+        let groups = presentMethodGroups
 
         List {
-            // 1) Health & Summary Header
+            // 1) Health & Summary Header + Method Badges
             Section {
-                HStack(spacing: 14) {
-                    Image(systemName: source.design?.iconSymbol ?? source.upstreams.first?.kind.symbol ?? "antenna.radiowaves.left.and.right")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 48, height: 48)
-                        .background(Color(hex: source.design?.accentHex ?? "#177A94"), in: app.theme.controlShape())
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 14) {
+                        Image(systemName: source.design?.iconSymbol ?? source.upstreams.first?.kind.symbol ?? "antenna.radiowaves.left.and.right")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 48, height: 48)
+                            .background(Color(hex: source.design?.accentHex ?? "#177A94"), in: app.theme.controlShape())
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(source.name)
-                            .font(.headline)
-                            .lineLimit(2)
-                        HStack(spacing: 6) {
-                            Circle().fill(healthColor).frame(width: 8, height: 8)
-                            Text(runtime.isPaused ? "Đang tạm dừng" : runtime.health.label)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(healthColor)
-                            Text("·")
-                                .foregroundStyle(.secondary)
-                            Text(engineLabel)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        HStack(spacing: 8) {
-                            Text("\(source.catalog.count) mục")
-                            if case .healthy(let ms, _) = runtime.health, ms > 0 {
-                                Text("· \(ms) ms")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(source.name)
+                                .font(.headline)
+                                .lineLimit(2)
+                            HStack(spacing: 6) {
+                                Circle().fill(healthColor).frame(width: 8, height: 8)
+                                Text(runtime.isPaused ? "Đang tạm dừng" : runtime.health.label)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(healthColor)
                             }
-                            if let updatedAt = runtime.lastUpdatedAt {
-                                Text("· \(updatedAt, style: .relative)")
+                            HStack(spacing: 8) {
+                                Text("\(source.catalog.count) mục")
+                                if case .healthy(let ms, _) = runtime.health, ms > 0 {
+                                    Text("· \(ms) ms")
+                                }
+                                if let updatedAt = runtime.lastUpdatedAt {
+                                    Text("· \(updatedAt, style: .relative)")
+                                }
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !groups.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(groups) { g in
+                                    let count = upstreamDrafts.filter { $0.kind.methodGroup == g }.count
+                                    Label(count > 1 ? "\(g.shortTitle) (\(count))" : g.shortTitle, systemImage: g.symbol)
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(app.theme.filledAccentColor.opacity(0.12), in: Capsule())
+                                }
                             }
                         }
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.vertical, 4)
@@ -798,69 +1113,72 @@ struct SourceDetailManagementView: View {
                 Text("Kiểm tra & Gỡ lỗi nguồn")
             }
 
-            // 4) Endpoint, Mapping, Headers & Mirrors Editor
-            Section("Cấu hình URL · Ánh xạ · Mirror · Headers") {
+            // 4) General Source Identity
+            Section("Thông tin chung") {
                 TextField("Tên hiển thị nguồn", text: $nameDraft)
                 TextField("Update URL (.json / manifest)", text: $updateURLDraft)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.system(.caption, design: .monospaced))
+            }
 
-                if !source.upstreams.isEmpty && source.upstreams.first?.kind != .local {
-                    TextField("Endpoint chính (listURL / baseURL / url)", text: $primaryURLDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.system(.caption, design: .monospaced))
-
-                    if source.upstreams.first?.kind == .rest || source.upstreams.first?.kind == .graphql || source.upstreams.first?.kind == .scraper {
-                        TextField("Search URL ({query}, {page})", text: $searchURLDraft)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.system(.caption, design: .monospaced))
-
-                        TextField("Detail URL ({slug}, {id})", text: $detailURLDraft)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.system(.caption, design: .monospaced))
-
-                        TextField("itemsPath (VD: data.items)", text: $itemsPathDraft)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.system(.caption, design: .monospaced))
-
-                        TextField("coverBaseURL (VD: https://phimimg.com)", text: $coverBaseDraft)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.system(.caption, design: .monospaced))
+            // 5) Method-Divided Upstream Sections (API / Trang Web & vBook / IPTV & Link / Cloud & Tệp)
+            ForEach(groups) { group in
+                let draftIDs = upstreamDrafts.filter { $0.kind.methodGroup == group }.map(\.id)
+                Section {
+                    ForEach(draftIDs, id: \.self) { draftID in
+                        if let binding = safeDraftBinding(id: draftID) {
+                            upstreamEditorCard(draft: binding, source: source)
+                        }
                     }
+                } header: {
+                    Label(group.title, systemImage: group.symbol)
+                } footer: {
+                    Text(methodFooterNote(for: group))
+                }
+            }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Tên miền dự phòng / Mirrors (mỗi dòng 1 URL)")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        TextField("https://mirror1.example.com", text: $mirrorsDraft, axis: .vertical)
-                            .lineLimit(2...4)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.system(.caption, design: .monospaced))
+            // 6) Add Another Method Upstream + Save / JSON Actions
+            Section("Mở rộng & Lưu cấu hình") {
+                Menu {
+                    Button {
+                        addUpstream(kind: .rest)
+                    } label: {
+                        Label("Thêm phương pháp API (REST/JSON)", systemImage: "bolt.horizontal.circle")
                     }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("HTTP Headers tuỳ chỉnh (Key: Value mỗi dòng)")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        TextField("Authorization: Bearer …", text: $headersDraft, axis: .vertical)
-                            .lineLimit(2...4)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.system(.caption, design: .monospaced))
+                    Button {
+                        addUpstream(kind: .scraper)
+                    } label: {
+                        Label("Thêm phương pháp Trang Web (CSS Selector)", systemImage: "globe")
                     }
+                    Button {
+                        addUpstream(kind: .vbookJS)
+                    } label: {
+                        Label("Thêm tiện ích vBook (.zip)", systemImage: "puzzlepiece.extension")
+                    }
+                    Button {
+                        addUpstream(kind: .iptvM3U)
+                    } label: {
+                        Label("Thêm danh sách IPTV M3U/M3U8", systemImage: "tv.and.mediabox")
+                    }
+                    Button {
+                        addUpstream(kind: .xtreamCodes)
+                    } label: {
+                        Label("Thêm tài khoản Xtream Codes", systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                    Button {
+                        addUpstream(kind: .directMedia)
+                    } label: {
+                        Label("Thêm Link Phát trực tiếp", systemImage: "play.circle")
+                    }
+                } label: {
+                    Label("Thêm phương pháp khác vào nguồn này", systemImage: "plus.circle")
                 }
 
                 Button {
                     saveEditableFields(for: source)
                 } label: {
-                    Label("Lưu cấu hình & Cập nhật lại", systemImage: "checkmark.circle.fill")
+                    Label("Lưu toàn bộ cấu hình & Cập nhật lại", systemImage: "checkmark.circle.fill")
                         .font(.subheadline.weight(.semibold))
                 }
 
@@ -872,7 +1190,7 @@ struct SourceDetailManagementView: View {
                 }
             }
 
-            // 5) WebView Auth & Cookie Session Controls
+            // 7) WebView Auth & Cookie Session Controls
             if let webTarget {
                 Section("Phiên đăng nhập & Cookie WebView") {
                     HStack {
@@ -905,7 +1223,7 @@ struct SourceDetailManagementView: View {
                 }
             }
 
-            // 6) Security, Export & Delete
+            // 8) Security, Export & Delete
             Section("Bảo mật & Chia sẻ") {
                 if source.passwordProtected {
                     if isUnlocked {
@@ -960,6 +1278,191 @@ struct SourceDetailManagementView: View {
         .background(MetallicCanvasBackground(animated: false))
     }
 
+    private func safeDraftBinding(id: String) -> Binding<EditableUpstreamDraft>? {
+        guard let initial = upstreamDrafts.first(where: { $0.id == id }) else { return nil }
+        return Binding(
+            get: {
+                upstreamDrafts.first(where: { $0.id == id }) ?? initial
+            },
+            set: { updated in
+                if let idx = upstreamDrafts.firstIndex(where: { $0.id == id }) {
+                    upstreamDrafts[idx] = updated
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func upstreamEditorCard(draft binding: Binding<EditableUpstreamDraft>, source: SourceManifest) -> some View {
+        let draft = binding.wrappedValue
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(draft.kind.displayName, systemImage: draft.kind.symbol)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+                Spacer()
+                Text(draft.id)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if upstreamDrafts.count > 1 {
+                    Button(role: .destructive) {
+                        HapticTap.light()
+                        let targetID = draft.id
+                        upstreamDrafts.removeAll { $0.id == targetID }
+                    } label: {
+                        Image(systemName: "minus.circle.fill")
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Gỡ phương pháp \(draft.kind.displayName)")
+                }
+            }
+
+            switch draft.kind {
+            case .rest, .graphql:
+                monoField("Endpoint danh sách (listURL)", text: binding.primaryURL)
+                monoField("Search URL ({query}, {page})", text: binding.searchURL)
+                monoField("Detail URL ({slug}, {id})", text: binding.detailURL)
+                monoField("itemsPath (VD: data.items)", text: binding.itemsPath)
+                monoField("coverBaseURL (VD: https://cdn.example.com)", text: binding.coverBaseURL)
+                mirrorsAndHeadersFields(draft: binding)
+
+            case .scraper:
+                monoField("URL trang chủ / danh sách", text: binding.primaryURL)
+                monoField("Search URL ({query})", text: binding.searchURL)
+                monoField("itemSelector (VD: .item-card, article)", text: binding.itemSelector)
+                monoField("titleSelector (VD: h3 a, .title)", text: binding.titleSelector)
+                monoField("linkSelector (VD: a[href])", text: binding.linkSelector)
+                monoField("coverSelector (VD: img)", text: binding.coverSelector)
+                monoField("chapterSelector (danh sách chương)", text: binding.chapterSelector)
+                monoField("chapterImageSelector (ảnh truyện tranh)", text: binding.chapterImageSelector)
+                monoField("chapterTextSelector (nội dung truyện chữ)", text: binding.chapterTextSelector)
+                mirrorsAndHeadersFields(draft: binding)
+
+            case .vbookJS:
+                monoField("URL tệp plugin.zip", text: binding.pluginZipURL)
+                monoField("Trang web gốc (sourceURL)", text: binding.sourceURL)
+                Picker("Loại nội dung vBook", selection: binding.pluginType) {
+                    Text("Truyện chữ (novel)").tag("novel")
+                    Text("Truyện tranh (comic)").tag("comic")
+                    Text("Video / Phim (video)").tag("video")
+                    Text("Âm thanh (audio)").tag("audio")
+                }
+                .font(.caption)
+
+            case .iptvM3U:
+                monoField("Playlist URL (.m3u / .m3u8)", text: binding.primaryURL)
+                monoField("Lịch phát sóng EPG XMLTV (.xml / .xml.gz)", text: binding.epgURL)
+                mirrorsAndHeadersFields(draft: binding)
+
+            case .xtreamCodes:
+                monoField("Server URL (VD: http://tv.domain:8080)", text: binding.primaryURL)
+                TextField("Username", text: binding.xtreamUsername)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption)
+                SecureField("Password (lưu mã hóa trong Keychain)", text: binding.xtreamPassword)
+                    .font(.caption)
+                Toggle("Bao gồm Phim lẻ (VOD)", isOn: binding.xtreamIncludeVOD)
+                    .font(.caption)
+                    .tint(app.theme.filledAccentColor)
+                Toggle("Bao gồm Phim bộ (Series)", isOn: binding.xtreamIncludeSeries)
+                    .font(.caption)
+                    .tint(app.theme.filledAccentColor)
+
+            case .directMedia:
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Danh sách liên kết phát (mỗi dòng: URL hoặc Tên | URL)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("https://example.com/live.m3u8", text: binding.directLinksText, axis: .vertical)
+                        .lineLimit(3...6)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                }
+                mirrorsAndHeadersFields(draft: binding)
+
+            case .local:
+                HStack {
+                    Text("Nguồn thư mục cục bộ trên thiết bị")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Quét lại") {
+                        Task { _ = await app.rescanLocalSource(source.id) }
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+
+            default:
+                if draft.kind.isCloudStorage {
+                    monoField("URL Cloud / WebDAV / S3 / Alist", text: binding.primaryURL)
+                    monoField("Thư mục con (path / prefix)", text: binding.cloudSubpath)
+                    TextField("Tên đăng nhập (tuỳ chọn)", text: binding.cloudUsername)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption)
+                    SecureField("Mật khẩu (lưu Keychain)", text: binding.cloudPassword)
+                        .font(.caption)
+                    SecureField("Token / Bearer (lưu Keychain)", text: binding.cloudToken)
+                        .font(.caption)
+                } else {
+                    monoField("Endpoint chính (baseURL / url)", text: binding.primaryURL)
+                    mirrorsAndHeadersFields(draft: binding)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func monoField(_ placeholder: String, text: Binding<String>) -> some View {
+        TextField(placeholder, text: text)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .font(.system(.caption, design: .monospaced))
+    }
+
+    @ViewBuilder
+    private func mirrorsAndHeadersFields(draft binding: Binding<EditableUpstreamDraft>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Tên miền dự phòng / Mirrors (mỗi dòng 1 URL)")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            TextField("https://mirror1.example.com", text: binding.mirrorsText, axis: .vertical)
+                .lineLimit(2...4)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(.caption, design: .monospaced))
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            Text("HTTP Headers tuỳ chỉnh (Key: Value mỗi dòng)")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            TextField("Referer: https://example.com", text: binding.headersText, axis: .vertical)
+                .lineLimit(2...4)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(.caption, design: .monospaced))
+        }
+    }
+
+    private func methodFooterNote(for group: UpstreamMethodGroup) -> String {
+        switch group {
+        case .api: return "Cấu hình endpoint JSON/GraphQL, đường dẫn mảng itemsPath và tên miền dự phòng cho phương pháp API."
+        case .web: return "Cấu hình CSS Selector tách nội dung HTML hoặc gói tiện ích vBook JavaScriptCore."
+        case .streamIPTV: return "Cấu hình danh sách kênh M3U/EPG, tài khoản Xtream Codes (mã hóa Keychain) hoặc liên kết trình phát trực tiếp."
+        case .cloudLocal: return "Cấu hình kết nối Cloud/NAS hoặc quét lại thư mục cục bộ."
+        }
+    }
+
+    private func addUpstream(kind: UpstreamKind) {
+        HapticTap.selection()
+        upstreamDrafts.append(EditableUpstreamDraft.newBlank(kind: kind, existingCount: upstreamDrafts.count))
+    }
+
     private var rawJSONEditorSheet: some View {
         NavigationStack {
             VStack(spacing: 12) {
@@ -1006,27 +1509,13 @@ struct SourceDetailManagementView: View {
     private func loadFields(from source: SourceManifest) {
         nameDraft = source.name
         updateURLDraft = source.updateURL?.absoluteString ?? ""
-        if let first = source.upstreams.first {
-            primaryURLDraft = first.config["listURL"]?.string
-                ?? first.config["baseURL"]?.string
-                ?? first.config["url"]?.string
-                ?? ""
-            searchURLDraft = first.config["searchURL"]?.string ?? ""
-            detailURLDraft = first.config["detailURL"]?.string ?? ""
-            itemsPathDraft = first.config["itemsPath"]?.string ?? ""
-            coverBaseDraft = first.config["coverBaseURL"]?.string ?? ""
-            var mirrorSet: [String] = source.mirrors.map(\.absoluteString)
-            for m in first.config["mirrors"]?.array?.compactMap(\.string) ?? [] where !mirrorSet.contains(m) {
-                mirrorSet.append(m)
-            }
-            mirrorsDraft = mirrorSet.joined(separator: "\n")
-            if let hdrObj = first.config["headers"]?.object {
-                headersDraft = hdrObj.keys.sorted().compactMap { k in
-                    hdrObj[k]?.stringified.map { "\(k): \($0)" }
-                }.joined(separator: "\n")
-            } else {
-                headersDraft = ""
-            }
+        upstreamDrafts = source.upstreams.enumerated().map { idx, up in
+            EditableUpstreamDraft(
+                upstream: up,
+                sourceIDRaw: source.id.rawValue,
+                sourceMirrors: source.mirrors,
+                isFirst: idx == 0
+            )
         }
     }
 
@@ -1037,54 +1526,14 @@ struct SourceDetailManagementView: View {
         let trimmedUpdate = updateURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         edited.updateURL = trimmedUpdate.isEmpty ? nil : URL(string: trimmedUpdate)
 
-        let mirrorLines = mirrorsDraft
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        edited.mirrors = mirrorLines.compactMap { URL(string: $0) }
-
-        if var first = edited.upstreams.first, first.kind != .local {
-            var dict = first.config.object ?? [:]
-            let pURL = primaryURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !pURL.isEmpty {
-                if first.kind == .rest || first.kind == .graphql {
-                    dict["listURL"] = .string(pURL)
-                } else if first.kind == .opds || first.kind == .iptvM3U || first.kind == .podcastRSS || first.kind == .scraper || first.kind.isCloudStorage {
-                    dict["url"] = .string(pURL)
-                } else {
-                    dict["baseURL"] = .string(pURL)
-                }
-            }
-            if first.kind == .rest || first.kind == .graphql || first.kind == .scraper {
-                let sURL = searchURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                if sURL.isEmpty { dict.removeValue(forKey: "searchURL") } else { dict["searchURL"] = .string(sURL) }
-                let dURL = detailURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                if dURL.isEmpty { dict.removeValue(forKey: "detailURL") } else { dict["detailURL"] = .string(dURL) }
-                let ip = itemsPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                if ip.isEmpty { dict.removeValue(forKey: "itemsPath") } else { dict["itemsPath"] = .string(ip) }
-                let cb = coverBaseDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                if cb.isEmpty { dict.removeValue(forKey: "coverBaseURL") } else { dict["coverBaseURL"] = .string(cb) }
-            }
-            if mirrorLines.isEmpty {
-                dict.removeValue(forKey: "mirrors")
-            } else {
-                dict["mirrors"] = .array(mirrorLines.map { .string($0) })
-            }
-            var parsedHeaders: [String: JSONValue] = [:]
-            for line in headersDraft.components(separatedBy: .newlines) {
-                let raw = line.trimmingCharacters(in: .whitespaces)
-                guard let colon = raw.firstIndex(of: ":") else { continue }
-                let k = String(raw[..<colon]).trimmingCharacters(in: .whitespaces)
-                let v = String(raw[raw.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                if !k.isEmpty && !v.isEmpty { parsedHeaders[k] = .string(v) }
-            }
-            if parsedHeaders.isEmpty {
-                dict.removeValue(forKey: "headers")
-            } else {
-                dict["headers"] = .object(parsedHeaders)
-            }
-            first.config = .object(dict)
-            edited.upstreams[0] = first
+        if !upstreamDrafts.isEmpty {
+            edited.upstreams = upstreamDrafts.map { $0.toUpstreamDescriptor(sourceIDRaw: source.id.rawValue) }
+            // Keep top-level mirrors synced with first upstream's mirrors for compatibility
+            let firstMirrors = upstreamDrafts[0].mirrorsText
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .compactMap { $0.isEmpty ? nil : URL(string: $0) }
+            edited.mirrors = firstMirrors
         }
 
         app.updateSourceManifest(edited)
@@ -1098,7 +1547,6 @@ struct SourceDetailManagementView: View {
 
     private func prepareRawJSON(for source: SourceManifest) {
         var exportCopy = source
-        // Strip large cached catalog array when editing manifest config so the JSON editor stays snappy
         if exportCopy.catalog.count > 25 && !exportCopy.upstreams.isEmpty {
             exportCopy.catalog = []
         }
@@ -1116,6 +1564,577 @@ struct SourceDetailManagementView: View {
         let summary = await WebViewCookieBridge.cookieSummary(forHosts: hosts)
         cookieCount = summary.count
         cookieDomains = summary.domains
+    }
+}
+
+// MARK: - 1C. Dedicated Player & Reader Settings (`PlayerReaderSettingsView`)
+
+struct PlayerReaderSettingsView: View {
+    @Environment(AppModel.self) private var app
+    @State private var selectedSection: SettingsSection = .all
+    @State private var showFontStudio = false
+    @State private var confirmReset = false
+
+    enum SettingsSection: String, CaseIterable, Identifiable {
+        case all = "Tất cả"
+        case cinema = "Phim"
+        case audio = "Nhạc"
+        case manga = "Truyện"
+        case novel = "Chữ"
+        var id: String { rawValue }
+    }
+
+    private let cinemaRates: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+
+    var body: some View {
+        @Bindable var app = app
+        Form {
+            Section {
+                Picker("Nhóm cài đặt", selection: $selectedSection) {
+                    ForEach(SettingsSection.allCases) { sec in
+                        Text(sec.rawValue).tag(sec)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            // 1) Cinema & IPTV Defaults
+            if selectedSection == .all || selectedSection == .cinema {
+                Section {
+                    Picker("Động cơ phát video", selection: $app.cinemaDefaults.engineMode) {
+                        ForEach(CinemaEngineMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+
+                    Picker("Tỉ lệ khung hình", selection: $app.cinemaDefaults.aspectMode) {
+                        ForEach(CinemaAspectMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+
+                    Picker("Tốc độ phát mặc định", selection: $app.cinemaDefaults.playbackRate) {
+                        ForEach(cinemaRates, id: \.self) { rate in
+                            Text(String(format: "%.2gx", rate)).tag(rate)
+                        }
+                    }
+
+                    Picker("Âm thanh rạp (DSP / EQ)", selection: $app.cinemaAudioMode) {
+                        ForEach(CinemaAudioMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Khuếch đại âm lượng")
+                            Spacer()
+                            Text("\(Int(app.cinemaVolumeBoost * 100))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.cinemaVolumeBoost, in: 1.0...2.0, step: 0.1)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    Toggle("Lọc quảng cáo HLS tự động (VOD)", isOn: $app.cinemaHLSAdBlockEnabled)
+                        .tint(app.theme.filledAccentColor)
+
+                    Toggle("Tự bỏ qua Intro & chuyển tập", isOn: $app.cinemaDefaults.smartSkipEnabled)
+                        .tint(app.theme.filledAccentColor)
+
+                    Toggle("Ưu tiên VLC cho kênh IPTV Live", isOn: $app.cinemaDefaults.iptvPreferVLCForLive)
+                        .tint(app.theme.filledAccentColor)
+
+                    Toggle("Tự kết nối lại IPTV khi mất luồng", isOn: $app.cinemaDefaults.iptvAutoReconnect)
+                        .tint(app.theme.filledAccentColor)
+
+                    Picker("Chế độ phụ đề", selection: $app.cinemaDefaults.subtitleDisplayModeRaw) {
+                        ForEach(SubtitleDisplayMode.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Cỡ chữ phụ đề")
+                            Spacer()
+                            Text("\(Int(app.cinemaDefaults.subtitleFontSize)) pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.cinemaDefaults.subtitleFontSize, in: 12...34, step: 1)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Độ mờ nền hộp phụ đề")
+                            Spacer()
+                            Text("\(Int(app.cinemaDefaults.subtitleBoxOpacity * 100))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.cinemaDefaults.subtitleBoxOpacity, in: 0.0...0.95, step: 0.05)
+                            .tint(app.theme.filledAccentColor)
+                    }
+                } header: {
+                    Label("Trình phát Phim & IPTV", systemImage: "film.stack")
+                } footer: {
+                    Text("Tự động áp dụng mỗi khi mở phim hoặc chuyển kênh IPTV trực tiếp.")
+                }
+
+                Section {
+                    Toggle("Tự chuyển video ngắn kế tiếp", isOn: $app.shortsDefaults.autoScrollNext)
+                        .tint(app.theme.filledAccentColor)
+                    Toggle("Chế độ xem tối giản (ẩn nút phụ)", isOn: $app.shortsDefaults.cleanMode)
+                        .tint(app.theme.filledAccentColor)
+                } header: {
+                    Label("Phim ngắn (Shorts)", systemImage: "play.rectangle.on.rectangle.angled")
+                }
+            }
+
+            // 2) Music & Lyrics Defaults
+            if selectedSection == .all || selectedSection == .audio {
+                Section {
+                    Picker("Giao diện phát dọc", selection: $app.audioPlayerTemplate) {
+                        ForEach(AudioPlayerTemplate.allCases) { tpl in
+                            Text(tpl.title).tag(tpl)
+                        }
+                    }
+
+                    Picker("Giao diện xoay ngang", selection: $app.audioLandscapeTemplate) {
+                        ForEach(AudioLandscapeTemplate.allCases) { tpl in
+                            Text(tpl.title).tag(tpl)
+                        }
+                    }
+
+                    Picker("Âm thanh không gian", selection: $app.audioSpatialMode) {
+                        ForEach(SpatialAudioMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+
+                    Picker("Tốc độ & hiệu ứng nhạc", selection: $app.audioSpeedPreset) {
+                        ForEach(AudioSpeedPreset.allCases) { preset in
+                            Text(preset.title).tag(preset)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Chuyển bài mượt (Crossfade)")
+                            Spacer()
+                            Text(app.audioCrossfade <= 0.1 ? "Tắt" : "\(Int(app.audioCrossfade)) giây")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.audioCrossfade, in: 0...12, step: 1)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    Toggle("Phát liền mạch (Gapless)", isOn: $app.audioGaplessEnabled)
+                        .tint(app.theme.filledAccentColor)
+
+                    Toggle("Cân bằng âm lượng (ReplayGain)", isOn: $app.audioReplayGainEnabled)
+                        .tint(app.theme.filledAccentColor)
+
+                    Toggle("AutoMix chuyển nhịp thông minh", isOn: $app.audioAutomixEnabled)
+                        .tint(app.theme.filledAccentColor)
+
+                    Picker("Hiệu ứng lời bài hát", selection: $app.audioLyricDisplayStyle) {
+                        ForEach(LyricDisplayStyle.effectStyles) { style in
+                            Text(style.title).tag(style)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Cỡ chữ lời bài hát")
+                            Spacer()
+                            Text(String(format: "%.0f%%", app.audioLyricFontScale * 100))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.audioLyricFontScale, in: 0.85...1.35, step: 0.05)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    Picker("Ngôn ngữ dịch lời bài hát", selection: $app.lyricTranslationLanguage) {
+                        ForEach(LyricTranslationLanguage.allCases) { lang in
+                            Text(lang.title).tag(lang)
+                        }
+                    }
+                } header: {
+                    Label("Trình phát Nhạc & Lời bài hát", systemImage: "music.note.list")
+                }
+            }
+
+            // 3) Manga Reader & OCR Translation Defaults
+            if selectedSection == .all || selectedSection == .manga {
+                Section {
+                    Picker("Kiểu đọc mặc định", selection: $app.mangaReaderDefaults.readingMode) {
+                        ForEach(ReadingMode.allCases, id: \.self) { mode in
+                            Text(mode.accessibilityName).tag(mode)
+                        }
+                    }
+
+                    Picker("Vùng chạm chuyển trang", selection: $app.mangaReaderDefaults.tapZonePreset) {
+                        ForEach(TapZonePreset.allCases, id: \.self) { zone in
+                            Text(zone.accessibilityName).tag(zone)
+                        }
+                    }
+
+                    Picker("Màu nền đọc truyện", selection: $app.mangaReaderDefaults.backgroundRaw) {
+                        ForEach(MangaReaderBackground.allCases) { bg in
+                            Text(bg.label).tag(bg.rawValue)
+                        }
+                    }
+
+                    Picker("Khóa hướng màn hình", selection: $app.mangaReaderDefaults.orientationLock) {
+                        ForEach(MangaOrientationLock.allCases) { lock in
+                            Text(lock.accessibilityName).tag(lock)
+                        }
+                    }
+
+                    Stepper(value: $app.mangaReaderDefaults.preloadPagesAhead, in: 2...16) {
+                        HStack {
+                            Text("Số trang tải trước (Komikku)")
+                            Spacer()
+                            Text("\(app.mangaReaderDefaults.preloadPagesAhead) trang")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Khoảng cách trang Webtoon")
+                            Spacer()
+                            Text("\(Int(app.mangaReaderDefaults.webtoonGap)) pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.mangaReaderDefaults.webtoonGap, in: 0...24, step: 2)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Lề hai bên trang")
+                            Spacer()
+                            Text("\(Int(app.mangaReaderDefaults.horizontalPadding)) pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.mangaReaderDefaults.horizontalPadding, in: 0...48, step: 2)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    Toggle("Đảo màu thông minh ban đêm", isOn: $app.mangaReaderDefaults.smartInvert)
+                        .tint(app.theme.filledAccentColor)
+                    Toggle("Làm nét ảnh truyện (Unsharp)", isOn: $app.mangaReaderDefaults.enhanceUnsharp)
+                        .tint(app.theme.filledAccentColor)
+                    Toggle("Tự cắt viền trắng", isOn: $app.mangaReaderDefaults.autoCrop)
+                        .tint(app.theme.filledAccentColor)
+                    Toggle("Giữ màn hình luôn sáng khi đọc", isOn: $app.mangaReaderDefaults.keepScreenAwake)
+                        .tint(app.theme.filledAccentColor)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Tốc độ tự cuộn truyện tranh")
+                            Spacer()
+                            Text("\(Int(app.mangaReaderDefaults.autoScrollSpeed)) pt/s")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.mangaReaderDefaults.autoScrollSpeed, in: 20...180, step: 5)
+                            .tint(app.theme.filledAccentColor)
+                    }
+                } header: {
+                    Label("Trình đọc Truyện tranh", systemImage: "book.pages")
+                }
+
+                Section {
+                    Toggle("Tự bật dịch ảnh khi mở truyện", isOn: $app.mangaTranslationSettings.enabled)
+                        .tint(app.theme.filledAccentColor)
+
+                    Picker("Bộ dịch mặc định", selection: $app.mangaTranslationSettings.backendRaw) {
+                        Text("AI Gateway (theo bối cảnh & bảng tên)").tag("aiGateway")
+                        Text("Google Dịch miễn phí (nhanh)").tag("googleFree")
+                    }
+
+                    Picker("Tốc độ nhận diện OCR", selection: $app.mangaTranslationSettings.ocrSpeedRaw) {
+                        Text("Chuẩn xác (Khuyên dùng)").tag("accurate")
+                        Text("Siêu tốc").tag("fast")
+                    }
+
+                    Picker("Ngôn ngữ truyện gốc", selection: $app.mangaTranslationSettings.sourceLanguage) {
+                        ForEach(MangaSourceLanguage.allCases) { lang in
+                            Text(lang.label).tag(lang)
+                        }
+                    }
+
+                    Picker("Kiểu che chữ thoại", selection: $app.mangaTranslationSettings.maskStyle) {
+                        ForEach(MangaMaskStyle.allCases) { style in
+                            Text(style.label).tag(style)
+                        }
+                    }
+
+                    if app.mangaTranslationSettings.maskStyle == .tightTextFit {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Độ mở rộng viền che chữ")
+                                Spacer()
+                                Text(String(format: "+%.1f px", app.mangaTranslationSettings.maskBorderPaddingPx))
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                            Slider(value: $app.mangaTranslationSettings.maskBorderPaddingPx, in: 1.0...4.0, step: 0.5)
+                                .tint(app.theme.filledAccentColor)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Cỡ chữ bản dịch")
+                            Spacer()
+                            Text(String(format: "%.0f%%", app.mangaTranslationSettings.fontSizeScale * 100))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.mangaTranslationSettings.fontSizeScale, in: 0.75...1.30, step: 0.05)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    Toggle("AI tự chọn Font theo ngữ cảnh thoại", isOn: $app.mangaTranslationSettings.autoSelectRoleFonts)
+                        .tint(app.theme.filledAccentColor)
+                    Toggle("Dịch trước 2 trang kế tiếp", isOn: $app.mangaTranslationSettings.lookaheadEnabled)
+                        .tint(app.theme.filledAccentColor)
+                    Toggle("Hiển thị dịch hiệu ứng âm thanh (SFX)", isOn: $app.mangaTranslationSettings.showSFX)
+                        .tint(app.theme.filledAccentColor)
+
+                    Button {
+                        HapticTap.light()
+                        showFontStudio = true
+                    } label: {
+                        Label("Quản lý Font chữ & Vai trò thoại", systemImage: "textformat.abc")
+                    }
+                } header: {
+                    Label("Dịch Truyện tranh OCR & Font AI", systemImage: "character.bubble")
+                } footer: {
+                    Text("Chế độ Che sát chữ +1–2px chỉ phủ gọn đúng vùng chữ OCR mà không làm mất tranh nền. Bảng tên & Bảng sửa lỗi nhân vật lưu riêng theo từng bộ truyện ngay trong thanh công cụ dịch.")
+                }
+            }
+
+            // 4) Novel Reader & TTS Defaults
+            if selectedSection == .all || selectedSection == .novel {
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Cỡ chữ truyện chữ")
+                            Spacer()
+                            Text("\(Int(app.novelReaderDefaults.fontScale)) pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.novelReaderDefaults.fontScale, in: 14...30, step: 1)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Giãn dòng")
+                            Spacer()
+                            Text("\(Int(app.novelReaderDefaults.lineSpacing)) pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.novelReaderDefaults.lineSpacing, in: 2...22, step: 1)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Độ đậm văn bản")
+                            Spacer()
+                            Text("\(Int(app.novelReaderDefaults.textOpacity * 100))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.novelReaderDefaults.textOpacity, in: 0.55...1.0, step: 0.05)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    Toggle("Lật trang ngang (tắt = Cuộn liên tục Wattpad)", isOn: $app.novelReaderDefaults.pageMode)
+                        .tint(app.theme.filledAccentColor)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Tốc độ tự cuộn truyện chữ")
+                            Spacer()
+                            Text("\(Int(app.novelReaderDefaults.autoScrollSpeed)) pt/s")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.novelReaderDefaults.autoScrollSpeed, in: 12...160, step: 4)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    Picker("Công cụ dịch mặc định", selection: $app.novelReaderDefaults.translateEngineRaw) {
+                        Text("AI Gateway").tag("aiGateway")
+                        Text("Google Dịch").tag("googleWeb")
+                        Text("DeepL").tag("deepLFree")
+                        Text("Apple Offline").tag("appleOffline")
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Tốc độ đọc giọng nói (TTS)")
+                            Spacer()
+                            Text(String(format: "%.2fx", app.novelReaderDefaults.ttsSpeed))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.novelReaderDefaults.ttsSpeed, in: 0.5...2.2, step: 0.05)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Cao độ giọng đọc (TTS Pitch)")
+                            Spacer()
+                            Text(String(format: "%.2fx", app.novelReaderDefaults.ttsPitch))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $app.novelReaderDefaults.ttsPitch, in: 0.6...1.5, step: 0.05)
+                            .tint(app.theme.filledAccentColor)
+                    }
+
+                    Toggle("Tự biến điệu giọng khi đọc lời thoại", isOn: $app.novelReaderDefaults.ttsDialogueModulation)
+                        .tint(app.theme.filledAccentColor)
+                    Toggle("Trộn nhạc nền khi đọc TTS", isOn: $app.novelReaderDefaults.ttsMixMusic)
+                        .tint(app.theme.filledAccentColor)
+                    Toggle("Ưu tiên giọng đọc AI Cloud (TTS)", isOn: $app.novelReaderDefaults.ttsUseGateway)
+                        .tint(app.theme.filledAccentColor)
+
+                    Picker("Âm thanh môi trường khi đọc", selection: $app.novelAmbientSound) {
+                        ForEach(NovelAmbientSound.allCases) { amb in
+                            Text(amb.title).tag(amb)
+                        }
+                    }
+                } header: {
+                    Label("Trình đọc Truyện chữ & Giọng đọc TTS", systemImage: "text.book.closed")
+                }
+            }
+
+            // 5) Explicit Save & Reset Controls
+            Section {
+                Button {
+                    HapticTap.success()
+                    app.persistSoon(immediate: true)
+                    app.showHUD("Đã lưu toàn bộ cài đặt trình phát & trình đọc")
+                } label: {
+                    Label("Lưu ngay cài đặt trình phát & trình đọc", systemImage: "checkmark.seal.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+
+                Button(role: .destructive) {
+                    confirmReset = true
+                } label: {
+                    Label("Khôi phục mặc định tất cả trình phát", systemImage: "arrow.counterclockwise")
+                }
+            } footer: {
+                Text("Mọi thay đổi đều tự động lưu vào bộ nhớ thiết bị và đồng bộ ngay cho lần mở trình phát/trình đọc tiếp theo.")
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(MetallicCanvasBackground(animated: false))
+        .navigationTitle("Trình phát & Trình đọc")
+        .navigationBarTitleDisplayMode(.inline)
+        .hidesMeineTabBar()
+        .onChange(of: persistSnapshot) { _, _ in
+            app.persistSoon()
+        }
+        .sheet(isPresented: $showFontStudio) {
+            MangaFontRoleStudioSheet()
+        }
+        .confirmationDialog("Khôi phục mặc định tất cả cài đặt trình phát & trình đọc?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Khôi phục mặc định", role: .destructive) {
+                app.cinemaDefaults = CinemaPlayerDefaults()
+                app.mangaReaderDefaults = MangaReaderDefaults()
+                app.novelReaderDefaults = NovelReaderDefaults()
+                app.shortsDefaults = ShortsPlayerDefaults()
+                app.mangaTranslationSettings = MangaTranslationSettings()
+                app.cinemaAudioMode = .standard
+                app.cinemaVolumeBoost = 1.0
+                app.cinemaHLSAdBlockEnabled = true
+                app.audioPlayerTemplate = .appleMusic
+                app.audioLandscapeTemplate = .splitStudio
+                app.audioSpatialMode = .normal
+                app.audioSpeedPreset = .normal
+                app.audioCrossfade = 3
+                app.audioGaplessEnabled = true
+                app.audioReplayGainEnabled = true
+                app.audioAutomixEnabled = false
+                app.audioLyricDisplayStyle = .standard
+                app.audioLyricFontScale = 1.0
+                app.lyricTranslationLanguage = .vi
+                app.novelAmbientSound = .off
+                app.persistSoon(immediate: true)
+                app.showHUD("Đã khôi phục mặc định trình phát & trình đọc")
+            }
+            Button("Hủy", role: .cancel) {}
+        }
+    }
+
+    private struct PersistSnapshot: Equatable {
+        var cinema: CinemaPlayerDefaults
+        var manga: MangaReaderDefaults
+        var mangaTrans: MangaTranslationSettings
+        var novel: NovelReaderDefaults
+        var shorts: ShortsPlayerDefaults
+        var cinemaAudioMode: CinemaAudioMode
+        var cinemaVolumeBoost: Double
+        var cinemaHLSAdBlock: Bool
+        var audioTemplate: AudioPlayerTemplate
+        var audioLandscape: AudioLandscapeTemplate
+        var audioSpatial: SpatialAudioMode
+        var audioSpeed: AudioSpeedPreset
+        var audioCrossfade: Double
+        var audioGapless: Bool
+        var audioReplayGain: Bool
+        var audioAutomix: Bool
+        var lyricStyle: LyricDisplayStyle
+        var lyricScale: Double
+        var lyricLang: LyricTranslationLanguage
+        var novelAmbient: NovelAmbientSound
+    }
+
+    private var persistSnapshot: PersistSnapshot {
+        PersistSnapshot(
+            cinema: app.cinemaDefaults,
+            manga: app.mangaReaderDefaults,
+            mangaTrans: app.mangaTranslationSettings,
+            novel: app.novelReaderDefaults,
+            shorts: app.shortsDefaults,
+            cinemaAudioMode: app.cinemaAudioMode,
+            cinemaVolumeBoost: app.cinemaVolumeBoost,
+            cinemaHLSAdBlock: app.cinemaHLSAdBlockEnabled,
+            audioTemplate: app.audioPlayerTemplate,
+            audioLandscape: app.audioLandscapeTemplate,
+            audioSpatial: app.audioSpatialMode,
+            audioSpeed: app.audioSpeedPreset,
+            audioCrossfade: app.audioCrossfade,
+            audioGapless: app.audioGaplessEnabled,
+            audioReplayGain: app.audioReplayGainEnabled,
+            audioAutomix: app.audioAutomixEnabled,
+            lyricStyle: app.audioLyricDisplayStyle,
+            lyricScale: app.audioLyricFontScale,
+            lyricLang: app.lyricTranslationLanguage,
+            novelAmbient: app.novelAmbientSound
+        )
     }
 }
 

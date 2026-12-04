@@ -205,8 +205,22 @@ struct NovelReaderView: View {
             anchorID = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: newValue).domID
             persist()
         }
-        .onChange(of: fontScale) { _, _ in rebuildTextKitPages(anchorParagraph: paragraphIndex) }
-        .onChange(of: lineSpacing) { _, _ in rebuildTextKitPages(anchorParagraph: paragraphIndex) }
+        .onChange(of: fontScale) { _, _ in
+            rebuildTextKitPages(anchorParagraph: paragraphIndex)
+            saveNovelReaderDefaults()
+        }
+        .onChange(of: lineSpacing) { _, _ in
+            rebuildTextKitPages(anchorParagraph: paragraphIndex)
+            saveNovelReaderDefaults()
+        }
+        .onChange(of: textOpacity) { _, _ in saveNovelReaderDefaults() }
+        .onChange(of: autoScrollSpeed) { _, _ in saveNovelReaderDefaults() }
+        .onChange(of: translateMode) { _, _ in saveNovelReaderDefaults() }
+        .onChange(of: ttsSpeed) { _, _ in saveNovelReaderDefaults() }
+        .onChange(of: ttsPitch) { _, _ in saveNovelReaderDefaults() }
+        .onChange(of: ttsDialogueModulation) { _, _ in saveNovelReaderDefaults() }
+        .onChange(of: ttsMixMusic) { _, _ in saveNovelReaderDefaults() }
+        .onChange(of: ttsUseGateway) { _, _ in saveNovelReaderDefaults() }
         .onChange(of: pageMode) { _, enabled in
             if enabled {
                 rebuildTextKitPages(anchorParagraph: paragraphIndex)
@@ -214,6 +228,7 @@ struct NovelReaderView: View {
                 loadedChapterIndices = chapters.indices.contains(chapterIndex) ? [chapterIndex] : []
                 pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: paragraphIndex)
             }
+            saveNovelReaderDefaults()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
@@ -1612,6 +1627,66 @@ struct NovelReaderView: View {
         app.enqueueBackgroundTranslations(jobs)
     }
 
+    private func applyNovelReaderDefaults() {
+        let d = app.novelReaderDefaults
+        fontScale = d.fontScale
+        lineSpacing = d.lineSpacing
+        textOpacity = d.textOpacity
+        pageMode = d.pageMode
+        autoScrollSpeed = d.autoScrollSpeed
+        translateMode = NovelTranslateEngine(rawValue: d.translateEngineRaw) ?? .aiGateway
+        ttsSpeed = d.ttsSpeed
+        ttsPitch = d.ttsPitch
+        ttsDialogueModulation = d.ttsDialogueModulation
+        ttsMixMusic = d.ttsMixMusic
+        ttsUseGateway = d.ttsUseGateway
+    }
+
+    private func saveNovelReaderDefaults() {
+        guard didRestore else { return }
+        var d = app.novelReaderDefaults
+        d.fontScale = fontScale
+        d.lineSpacing = lineSpacing
+        d.textOpacity = textOpacity
+        d.pageMode = pageMode
+        d.autoScrollSpeed = autoScrollSpeed
+        d.translateEngineRaw = translateMode.rawValue
+        d.ttsSpeed = ttsSpeed
+        d.ttsPitch = ttsPitch
+        d.ttsDialogueModulation = ttsDialogueModulation
+        d.ttsMixMusic = ttsMixMusic
+        d.ttsUseGateway = ttsUseGateway
+        if app.novelReaderDefaults != d {
+            app.novelReaderDefaults = d
+            app.persistSoon()
+        }
+    }
+
+    private func fetchDynamicChapterText(ref: String) async -> String? {
+        let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("vbook://chap|") {
+            if let resolved = await VBookUpstreamEngine.resolveNovelChapter(detailSchemeURL: trimmed),
+               !resolved.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return resolved.body
+            }
+            return nil
+        }
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" else {
+            return nil
+        }
+        let scraperConfig = app.source(byID: sourceID)?.upstreams.first(where: { $0.kind == .scraper })?.config
+        if let cfg = scraperConfig,
+           let scraped = await CSSWebScraperEngine.fetchWebChapterText(url: url, config: cfg),
+           !scraped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return scraped
+        }
+        let fetched = await RemoteNovelTextLoader.load(from: url, fallbackTitle: item.title)
+        let combined = fetched.chapters.map(\.body).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        return combined.isEmpty ? nil : combined
+    }
+
     private func restore() {
         if cachedSystemVoices.isEmpty {
             cachedSystemVoices = AVSpeechSynthesisVoice.speechVoices().sorted { lhs, rhs in
@@ -1629,7 +1704,8 @@ struct NovelReaderView: View {
             ambientEngine.configure(sound: app.novelAmbientSound, volume: app.novelAmbientVolume)
         }
         guard !didRestore else { return }
-        var filePath = resolvedNovelFilePath()
+        applyNovelReaderDefaults()
+        let filePath = resolvedNovelFilePath()
         if let path = filePath, path.lowercased().hasSuffix(".epub") {
             epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: path))
         }
@@ -1644,37 +1720,66 @@ struct NovelReaderView: View {
             } else {
                 loaded = DocumentTextExtractor.extractChapters(from: fileURL)
             }
-        } else if let remoteStr = (item.streamURL ?? item.detailURL),
-                  let remoteURL = MediaLocator.url(for: remoteStr),
-                  !remoteURL.isFileURL {
-            didRestore = true
-            loadingRemoteNovel = true
-            let fallbackTitle = item.title
-            let fallbackSubtitle = item.subtitle
-            Task {
-                let fetched = await RemoteNovelTextLoader.load(from: remoteURL, fallbackTitle: fallbackTitle)
-                loadingRemoteNovel = false
-                if let epubPath = fetched.cachedEPUBPath {
-                    remoteCachedEPUBPath = epubPath
-                    epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: epubPath))
-                }
-                var remoteLoaded = fetched.chapters
-                if remoteLoaded.isEmpty && !fallbackSubtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    remoteLoaded = HeuristicChapterSplitter.split(fallbackSubtitle)
-                }
-                applyRestoredChapters(remoteLoaded)
-            }
-            return
-        } else if !item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            loaded = HeuristicChapterSplitter.split(item.subtitle)
         } else {
-            loaded = []
+            // Check multi-chapter vBook / Web Scraper hydrated episodes for seamless Wattpad continuous scrolling!
+            let seriesEpisodes = app.hydratedEpisodes(forSeriesID: item.seriesID, sourceID: sourceID)
+            let remoteEpisodes = seriesEpisodes.filter { ep in
+                let d = ep.detailURL ?? ""
+                return d.hasPrefix("vbook://chap|") || d.hasPrefix("http://") || d.hasPrefix("https://")
+            }
+            if !remoteEpisodes.isEmpty {
+                let mapped = remoteEpisodes.map { ep in
+                    TextChapter(id: ep.id, title: ep.title, body: "", archiveEntryPath: ep.detailURL)
+                }
+                let startIdx = remoteEpisodes.firstIndex(where: { $0.id == item.id }) ?? 0
+                applyRestoredChapters(mapped, overrideStartChapterIndex: startIdx)
+                return
+            }
+            if let detail = item.detailURL, detail.hasPrefix("vbook://chap|") {
+                let single = [TextChapter(id: item.id, title: item.title, body: "", archiveEntryPath: detail)]
+                applyRestoredChapters(single, overrideStartChapterIndex: 0)
+                return
+            }
+            if let remoteStr = (item.streamURL ?? item.detailURL),
+               let remoteURL = MediaLocator.url(for: remoteStr),
+               !remoteURL.isFileURL {
+                didRestore = true
+                loadingRemoteNovel = true
+                let fallbackTitle = item.title
+                let fallbackSubtitle = item.subtitle
+                let scraperConfig = app.source(byID: sourceID)?.upstreams.first(where: { $0.kind == .scraper })?.config
+                Task {
+                    if let cfg = scraperConfig,
+                       let scraped = await CSSWebScraperEngine.fetchWebChapterText(url: remoteURL, config: cfg),
+                       !scraped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        loadingRemoteNovel = false
+                        applyRestoredChapters([TextChapter(id: item.id, title: fallbackTitle, body: scraped)])
+                        return
+                    }
+                    let fetched = await RemoteNovelTextLoader.load(from: remoteURL, fallbackTitle: fallbackTitle)
+                    loadingRemoteNovel = false
+                    if let epubPath = fetched.cachedEPUBPath {
+                        remoteCachedEPUBPath = epubPath
+                        epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: epubPath))
+                    }
+                    var remoteLoaded = fetched.chapters
+                    if remoteLoaded.isEmpty && !fallbackSubtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        remoteLoaded = HeuristicChapterSplitter.split(fallbackSubtitle)
+                    }
+                    applyRestoredChapters(remoteLoaded)
+                }
+                return
+            } else if !item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                loaded = HeuristicChapterSplitter.split(item.subtitle)
+            } else {
+                loaded = []
+            }
         }
 
         applyRestoredChapters(loaded)
     }
 
-    private func applyRestoredChapters(_ loaded: [TextChapter]) {
+    private func applyRestoredChapters(_ loaded: [TextChapter], overrideStartChapterIndex: Int? = nil) {
         // Apply any previously cached offline translations (lazy-loaded on first novel open)
         app.ensureTranslatedChaptersLoaded()
         chapters = loaded
@@ -1689,7 +1794,7 @@ struct NovelReaderView: View {
         }
 
         let ref = app.mediaRef(sourceID: sourceID, item: item)
-        if let requested = initialChapterIndex, loaded.indices.contains(requested) {
+        if let requested = (overrideStartChapterIndex ?? initialChapterIndex), loaded.indices.contains(requested) {
             chapterIndex = requested
             paragraphIndex = 0
         } else if let snap = app.progress(for: ref), case .novel(let chapterID, let savedParagraph, _) = snap.payload {
@@ -1719,28 +1824,53 @@ struct NovelReaderView: View {
 
     private func inflateLazyChapterIfNeeded(index: Int) {
         guard chapters.indices.contains(index), bodies.indices.contains(index) else { return }
-        if bodies[index].isEmpty,
-           let archivePath = resolvedNovelFilePath(),
-           let entryPath = chapters[index].archiveEntryPath {
-            let archiveURL = URL(fileURLWithPath: archivePath)
-            if epubEntries == nil {
-                epubEntries = try? ZIPStreamArchive.indexEntries(at: archiveURL)
+        if bodies[index].isEmpty, let entryPath = chapters[index].archiveEntryPath {
+            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
+                let targetChapID = chapters[index].id
+                loadingRemoteNovel = true
+                Task {
+                    let fetched = await fetchDynamicChapterText(ref: entryPath)
+                    loadingRemoteNovel = false
+                    guard let body = fetched, !body.isEmpty,
+                          chapters.indices.contains(index),
+                          bodies.indices.contains(index),
+                          chapters[index].id == targetChapID else { return }
+                    chapters[index].body = body
+                    let key = TranslationContinue.cacheKey(chapterID: targetChapID, original: body)
+                    if let hit = app.translatedChapterText(for: key) {
+                        app.translatedChapterIDs.insert(targetChapID)
+                        bodies[index] = hit
+                    } else {
+                        bodies[index] = body
+                    }
+                    updateMemoizedParagraphs(for: index)
+                    if pageMode && index == chapterIndex {
+                        rebuildTextKitPages(anchorParagraph: paragraphIndex)
+                    }
+                }
+                return
             }
-            if let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: archiveURL, cachedEntries: epubEntries) {
-                chapters[index].body = body
-                let key = TranslationContinue.cacheKey(chapterID: chapters[index].id, original: body)
-                if let hit = app.translatedChapterText(for: key) {
-                    app.translatedChapterIDs.insert(chapters[index].id)
-                    bodies[index] = hit
-                } else {
-                    bodies[index] = body
+            if let archivePath = resolvedNovelFilePath() {
+                let archiveURL = URL(fileURLWithPath: archivePath)
+                if epubEntries == nil {
+                    epubEntries = try? ZIPStreamArchive.indexEntries(at: archiveURL)
+                }
+                if let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: archiveURL, cachedEntries: epubEntries) {
+                    chapters[index].body = body
+                    let key = TranslationContinue.cacheKey(chapterID: chapters[index].id, original: body)
+                    if let hit = app.translatedChapterText(for: key) {
+                        app.translatedChapterIDs.insert(chapters[index].id)
+                        bodies[index] = hit
+                    } else {
+                        bodies[index] = body
+                    }
                 }
             }
         }
         updateMemoizedParagraphs(for: index)
     }
 
-    /// Off-MainActor EPUB/chapter inflation for zero-stutter Wattpad continuous scrolling into Chapter N+1.
+    /// Off-MainActor EPUB / vBook / Web chapter inflation for zero-stutter Wattpad continuous scrolling into Chapter N+1.
     private func appendNextChapterIfNeeded() async {
         guard !appendingNextChapter, let lastIdx = loadedChapterIndices.last else { return }
         let nextIdx = lastIdx + 1
@@ -1749,24 +1879,37 @@ struct NovelReaderView: View {
         defer { appendingNextChapter = false }
 
         if bodies.indices.contains(nextIdx), bodies[nextIdx].isEmpty,
-           let archivePath = resolvedNovelFilePath(),
            let entryPath = chapters[nextIdx].archiveEntryPath {
-            let cachedEntries = epubEntries
-            let inflated = await Task.detached(priority: .userInitiated) { () -> (String?, [ZIPEntry]?) in
-                let archiveURL = URL(fileURLWithPath: archivePath)
-                let entries = cachedEntries ?? (try? ZIPStreamArchive.indexEntries(at: archiveURL))
-                let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: archiveURL, cachedEntries: entries)
-                return (body, entries)
-            }.value
-            if epubEntries == nil { epubEntries = inflated.1 }
-            if let body = inflated.0, chapters.indices.contains(nextIdx), bodies.indices.contains(nextIdx) {
-                chapters[nextIdx].body = body
-                let key = TranslationContinue.cacheKey(chapterID: chapters[nextIdx].id, original: body)
-                if let hit = app.translatedChapterText(for: key) {
-                    app.translatedChapterIDs.insert(chapters[nextIdx].id)
-                    bodies[nextIdx] = hit
-                } else {
-                    bodies[nextIdx] = body
+            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
+                if let body = await fetchDynamicChapterText(ref: entryPath),
+                   chapters.indices.contains(nextIdx), bodies.indices.contains(nextIdx) {
+                    chapters[nextIdx].body = body
+                    let key = TranslationContinue.cacheKey(chapterID: chapters[nextIdx].id, original: body)
+                    if let hit = app.translatedChapterText(for: key) {
+                        app.translatedChapterIDs.insert(chapters[nextIdx].id)
+                        bodies[nextIdx] = hit
+                    } else {
+                        bodies[nextIdx] = body
+                    }
+                }
+            } else if let archivePath = resolvedNovelFilePath() {
+                let cachedEntries = epubEntries
+                let inflated = await Task.detached(priority: .userInitiated) { () -> (String?, [ZIPEntry]?) in
+                    let archiveURL = URL(fileURLWithPath: archivePath)
+                    let entries = cachedEntries ?? (try? ZIPStreamArchive.indexEntries(at: archiveURL))
+                    let body = EPUBTOCParser.loadChapterBody(entryPath: entryPath, from: archiveURL, cachedEntries: entries)
+                    return (body, entries)
+                }.value
+                if epubEntries == nil { epubEntries = inflated.1 }
+                if let body = inflated.0, chapters.indices.contains(nextIdx), bodies.indices.contains(nextIdx) {
+                    chapters[nextIdx].body = body
+                    let key = TranslationContinue.cacheKey(chapterID: chapters[nextIdx].id, original: body)
+                    if let hit = app.translatedChapterText(for: key) {
+                        app.translatedChapterIDs.insert(chapters[nextIdx].id)
+                        bodies[nextIdx] = hit
+                    } else {
+                        bodies[nextIdx] = body
+                    }
                 }
             }
         }

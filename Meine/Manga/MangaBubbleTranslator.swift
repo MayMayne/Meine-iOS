@@ -606,8 +606,8 @@ enum MangaBubbleColorSampler {
         cgImage: CGImage,
         cluster: MangaClusteredBubble
     ) -> MangaBubbleAppearance {
-        let baseColor = sampleBackgroundColor(in: cgImage, normalizedRect: cluster.rect)
         guard let buffer else {
+            let baseColor = sampleBackgroundColor(in: cgImage, normalizedRect: cluster.rect)
             return MangaBubbleAppearance(
                 maskRect: cluster.rect,
                 textRect: cluster.rect,
@@ -940,6 +940,88 @@ enum MangaBubbleStyleClassifier {
             skipOverlay: false
         )
     }
+
+    /// Guardrails an AI-chosen comic role against unmistakable visual/textual signals so smaller LLMs never lazily
+    /// label RPG system windows, floating katakana SFX, spiky screams, square narration boxes, or dark horror bubbles as plain `.dialogue`.
+    static func reconcileAIRole(
+        aiRole: MangaFontRole,
+        aiEmphasis: MangaTextEmphasis,
+        aiOutline: MangaOutlineStyle,
+        aiAlignment: MangaTextAlign,
+        originalText: String,
+        translatedText: String,
+        shape: MangaBubbleShape,
+        bgLuminance: Double,
+        bgConfidence: Double,
+        relativeScale: Double
+    ) -> ClassifiedStyle {
+        let local = classify(
+            originalText: originalText,
+            translatedText: translatedText,
+            shape: shape,
+            bgLuminance: bgLuminance,
+            bgConfidence: bgConfidence,
+            relativeScale: relativeScale
+        )
+        if aiRole != .dialogue {
+            let outline: MangaOutlineStyle = (shape == .floating && aiOutline == .none) ? .comicStroke : aiOutline
+            return ClassifiedStyle(
+                role: aiRole,
+                emphasis: aiEmphasis,
+                alignment: aiAlignment,
+                outline: outline,
+                skipOverlay: false
+            )
+        }
+
+        // Only override a default `.dialogue` pick when deterministic signals are strong
+        switch local.role {
+        case .system, .sfx:
+            return local
+        case .shout where shape == .spiky || relativeScale >= 1.38 || translatedText.contains("!!") || translatedText.contains("?!") || translatedText.contains("!?"):
+            return local
+        case .horror where bgLuminance < 0.16 && shape != .rectBox:
+            return local
+        case .narration where shape == .rectBox:
+            return local
+        case .thought where (originalText.hasPrefix("(") && originalText.hasSuffix(")")) || (originalText.hasPrefix("（") && originalText.hasSuffix("）")) || relativeScale <= 0.78:
+            return local
+        case .cute where local.role == .cute:
+            return local
+        default:
+            let outline: MangaOutlineStyle = (shape == .floating && aiOutline == .none) ? .comicStroke : aiOutline
+            return ClassifiedStyle(
+                role: aiRole,
+                emphasis: aiEmphasis,
+                alignment: aiAlignment,
+                outline: outline,
+                skipOverlay: false
+            )
+        }
+    }
+
+    /// Deterministically enforces character-fix replacement rules (`Sai => Đúng`, `Sai -> Đúng`, `Sai = Đúng`)
+    /// from `StoryAIContext.negative` on translated manga bubbles (works for both AI Gateway and Google Free!).
+    static func applyCharacterFixRules(_ text: String, context: StoryAIContext?) -> String {
+        guard let ctx = context, !ctx.negative.isEmpty, !text.isEmpty else { return text }
+        var out = text
+        let separators = ["=>", "->", "→", "="]
+        for rawRule in ctx.negative {
+            let trimmed = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            for sep in separators {
+                if let range = trimmed.range(of: sep) {
+                    let wrong = trimmed[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let right = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !wrong.isEmpty, !right.isEmpty, wrong != right {
+                        out = out.replacingOccurrences(of: wrong, with: right, options: [.caseInsensitive])
+                    }
+                    break
+                }
+            }
+        }
+        return out
+    }
 }
 
 /// CoreText binary-search speech-bubble typesetter (exact Vietnamese diacritic height, zero mid-word splitting, cached at 120fps).
@@ -1054,31 +1136,75 @@ actor MangaBubbleTranslationEngine {
     private var memoryCache: [String: [TranslatedBubble]] = [:]
     private var lruOrder: [String] = []
     private var inFlight: [String: Task<[TranslatedBubble], Error>] = [:]
-    private var recentSeriesLines: [String: [String]] = [:]
+    private var recentSeriesPairs: [String: [(original: String, translated: String)]] = [:]
     private var diskWriteCount: Int = 0
 
-    // Bounded concurrency prevents fast scrolling from spawning dozens of Vision/AI jobs
-    private let maxConcurrentJobs = 2
-    private var activeJobs = 0
-    private var jobWaiters: [CheckedContinuation<Void, Never>] = []
+    // Decoupled concurrency pools: on-device Neural Engine OCR never waits behind slow remote AI HTTP replies!
+    private let maxOCRJobs = 2
+    private var activeOCRJobs = 0
+    private var ocrWaiters: [CheckedContinuation<Void, Never>] = []
 
-    private func acquireJobSlot() async {
-        if activeJobs < maxConcurrentJobs {
-            activeJobs += 1
+    private let maxAIJobs = 3
+    private var activeAIJobs = 0
+    private var aiWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquireOCRSlot() async {
+        if activeOCRJobs < maxOCRJobs {
+            activeOCRJobs += 1
             return
         }
         await withCheckedContinuation { cont in
-            jobWaiters.append(cont)
+            ocrWaiters.append(cont)
         }
     }
 
-    private func releaseJobSlot() {
-        if !jobWaiters.isEmpty {
-            let next = jobWaiters.removeLast() // LIFO so current visible page wins
+    private func releaseOCRSlot() {
+        if !ocrWaiters.isEmpty {
+            let next = ocrWaiters.removeLast() // LIFO so visible page wins
             next.resume()
         } else {
-            activeJobs = max(0, activeJobs - 1)
+            activeOCRJobs = max(0, activeOCRJobs - 1)
         }
+    }
+
+    private func acquireAISlot() async {
+        if activeAIJobs < maxAIJobs {
+            activeAIJobs += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            aiWaiters.append(cont)
+        }
+    }
+
+    private func releaseAISlot() {
+        if !aiWaiters.isEmpty {
+            let next = aiWaiters.removeLast()
+            next.resume()
+        } else {
+            activeAIJobs = max(0, activeAIJobs - 1)
+        }
+    }
+
+    static func contextDigest(for context: StoryAIContext?) -> String {
+        guard let ctx = context else { return "none" }
+        var parts: [String] = []
+        let syn = ctx.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gen = ctx.genrePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pro = ctx.pronounRules.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cus = ctx.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !syn.isEmpty { parts.append("s:\(syn)") }
+        if !gen.isEmpty { parts.append("g:\(gen)") }
+        if !pro.isEmpty { parts.append("p:\(pro)") }
+        if !cus.isEmpty { parts.append("c:\(cus)") }
+        for e in ctx.glossaryEntries {
+            parts.append("gl:\(e.original)=\(e.translated)|\(e.pronoun)")
+        }
+        for n in ctx.negative {
+            parts.append("neg:\(n)")
+        }
+        guard !parts.isEmpty else { return "none" }
+        return String(StableHash.sha256Hex(of: parts.joined(separator: "\n")).prefix(12))
     }
 
     func cachedBubbles(
@@ -1088,7 +1214,8 @@ actor MangaBubbleTranslationEngine {
         ocrSpeed: MangaOCRSpeed = .accurate,
         sourceLanguage: MangaSourceLanguage = .auto,
         autoCrop: Bool = false,
-        modelID: String = ""
+        modelID: String = "",
+        storyContext: StoryAIContext? = nil
     ) -> [TranslatedBubble]? {
         let key = Self.cacheKey(
             pageKey: pageKey,
@@ -1097,7 +1224,8 @@ actor MangaBubbleTranslationEngine {
             ocrSpeed: ocrSpeed,
             sourceLanguage: sourceLanguage,
             autoCrop: autoCrop,
-            modelID: modelID
+            modelID: modelID,
+            contextDigest: Self.contextDigest(for: storyContext)
         )
         if let hit = memoryCache[key] { return hit }
         let file = cacheRoot.appendingPathComponent("\(key).json")
@@ -1116,7 +1244,8 @@ actor MangaBubbleTranslationEngine {
         ocrSpeed: MangaOCRSpeed = .accurate,
         sourceLanguage: MangaSourceLanguage = .auto,
         autoCrop: Bool = false,
-        modelID: String = ""
+        modelID: String = "",
+        storyContext: StoryAIContext? = nil
     ) {
         let key = Self.cacheKey(
             pageKey: pageKey,
@@ -1125,7 +1254,8 @@ actor MangaBubbleTranslationEngine {
             ocrSpeed: ocrSpeed,
             sourceLanguage: sourceLanguage,
             autoCrop: autoCrop,
-            modelID: modelID
+            modelID: modelID,
+            contextDigest: Self.contextDigest(for: storyContext)
         )
         memoryCache.removeValue(forKey: key)
         lruOrder.removeAll { $0 == key }
@@ -1134,10 +1264,14 @@ actor MangaBubbleTranslationEngine {
         try? FileManager.default.removeItem(at: cacheRoot.appendingPathComponent("\(key).json"))
     }
 
+    func clearSeriesHistory(seriesKey: String) {
+        recentSeriesPairs.removeValue(forKey: seriesKey)
+    }
+
     func clearAllCache() {
         memoryCache.removeAll()
         lruOrder.removeAll()
-        recentSeriesLines.removeAll()
+        recentSeriesPairs.removeAll()
         for t in inFlight.values { t.cancel() }
         inFlight.removeAll()
         guard let files = try? FileManager.default.contentsOfDirectory(at: cacheRoot, includingPropertiesForKeys: nil) else { return }
@@ -1166,10 +1300,12 @@ actor MangaBubbleTranslationEngine {
         sourceLanguage: MangaSourceLanguage = .auto,
         autoCrop: Bool = false,
         isRTLPage: Bool = false,
+        storyContext: StoryAIContext? = nil,
         customFontHints: [(id: String, role: String, name: String)] = [],
         aiConfig: AIGatewayConfig?
     ) async throws -> [TranslatedBubble] {
         let modelID = (backend == .aiGateway) ? (aiConfig?.model ?? "") : ""
+        let ctxDigest = Self.contextDigest(for: storyContext)
         let key = Self.cacheKey(
             pageKey: pageKey,
             targetLang: targetLanguage.code,
@@ -1177,7 +1313,8 @@ actor MangaBubbleTranslationEngine {
             ocrSpeed: ocrSpeed,
             sourceLanguage: sourceLanguage,
             autoCrop: autoCrop,
-            modelID: modelID
+            modelID: modelID,
+            contextDigest: ctxDigest
         )
         if let hit = cachedBubbles(
             pageKey: pageKey,
@@ -1186,7 +1323,8 @@ actor MangaBubbleTranslationEngine {
             ocrSpeed: ocrSpeed,
             sourceLanguage: sourceLanguage,
             autoCrop: autoCrop,
-            modelID: modelID
+            modelID: modelID,
+            storyContext: storyContext
         ) {
             return hit
         }
@@ -1194,55 +1332,72 @@ actor MangaBubbleTranslationEngine {
             return try await existing.value
         }
 
-        let prevLines = recentSeriesLines[seriesTitle] ?? []
+        let seriesKey = storyContext?.storyID ?? seriesTitle
+        let prevPairs = recentSeriesPairs[seriesKey] ?? []
         let task = Task<[TranslatedBubble], Error> {
-            await self.acquireJobSlot()
-            defer { Task { await self.releaseJobSlot() } }
-            try Task.checkCancellation()
-
-            // 1) Tiled upright Vision OCR + pixel-space barrier-aware clustering + bounded bubble segmentation
-            let detected: [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)] = try await Task.detached(priority: .userInitiated) {
-                guard let cgImage = Self.uprightCGImage(from: image) else { return [] }
-                let pageSize = CGSize(width: cgImage.width, height: cgImage.height)
-                let rawBlocks = try Self.runTiledVisionOCR(cgImage: cgImage, speed: ocrSpeed, sourceLanguage: sourceLanguage)
-                guard !rawBlocks.isEmpty else { return [] }
-                let analysisBuf = MangaPageAnalysisBuffer(cgImage: cgImage, maxWidth: 512)
-                let clusters = MangaBubbleClusterer.clusterDetailed(
-                    rawBlocks,
-                    imageSize: pageSize,
-                    isRTLPage: isRTLPage,
-                    buffer: analysisBuf
-                )
-                return clusters.map { cluster in
-                    let appearance = MangaBubbleColorSampler.analyzeBubble(in: analysisBuf, cgImage: cgImage, cluster: cluster)
-                    return (cluster, appearance)
-                }
-            }.value
+            // Stage 1: On-device Vision OCR + Bubble Segmentation (bounded by OCR pool, released BEFORE network!)
+            await self.acquireOCRSlot()
+            let detected: [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)]
+            do {
+                try Task.checkCancellation()
+                detected = try await Task.detached(priority: .userInitiated) {
+                    guard let cgImage = Self.uprightCGImage(from: image) else { return [] }
+                    let pageSize = CGSize(width: cgImage.width, height: cgImage.height)
+                    let rawBlocks = try Self.runTiledVisionOCR(cgImage: cgImage, speed: ocrSpeed, sourceLanguage: sourceLanguage)
+                    guard !rawBlocks.isEmpty else { return [] }
+                    let analysisBuf = MangaPageAnalysisBuffer(cgImage: cgImage, maxWidth: 480)
+                    let clusters = MangaBubbleClusterer.clusterDetailed(
+                        rawBlocks,
+                        imageSize: pageSize,
+                        isRTLPage: isRTLPage,
+                        buffer: analysisBuf
+                    )
+                    return clusters.map { cluster in
+                        let appearance = MangaBubbleColorSampler.analyzeBubble(in: analysisBuf, cgImage: cgImage, cluster: cluster)
+                        return (cluster, appearance)
+                    }
+                }.value
+            } catch {
+                await self.releaseOCRSlot()
+                throw error
+            }
+            await self.releaseOCRSlot()
 
             guard !detected.isEmpty else { return [] }
             try Task.checkCancellation()
 
-            // 2) Single compact text-only translation batch (with AI comic font-role selection or batched Google Free!)
+            // Stage 2: Translation batch (bounded by AI pool so OCR can already process the next page!)
+            await self.acquireAISlot()
+            defer { Task { await self.releaseAISlot() } }
+            try Task.checkCancellation()
+
             var bubbles: [TranslatedBubble] = []
             bubbles.reserveCapacity(detected.count)
 
             switch backend {
             case .aiGateway:
-                let inputs = detected.enumerated().map { idx, item in
-                    MangaBubblePromptInput(
+                let inputs = detected.enumerated().map { idx, item -> MangaBubblePromptInput in
+                    let midY = item.cluster.rect.midY
+                    let posBand = midY < 0.30 ? "top" : (midY > 0.70 ? "bot" : "mid")
+                    let bgKind = (item.appearance.shape == .floating) ? "art" : (item.appearance.fgDark ? "light" : "dark")
+                    return MangaBubblePromptInput(
                         index: idx,
                         text: item.cluster.text,
                         shape: item.appearance.shape,
                         isDarkBg: !item.appearance.fgDark,
                         isVertical: item.cluster.isVertical,
-                        relativeScale: item.cluster.relativeScale
+                        relativeScale: item.cluster.relativeScale,
+                        bgKind: bgKind,
+                        posBand: posBand,
+                        charCount: item.cluster.text.count
                     )
                 }
                 let structured = try await AIGatewayClient.shared.translateMangaBubblesStructured(
                     bubbles: inputs,
                     seriesTitle: seriesTitle,
                     targetLanguage: targetLanguage.aiName,
-                    previousLines: prevLines,
+                    storyContext: storyContext,
+                    previousPairs: prevPairs,
                     customFontHints: customFontHints,
                     using: aiConfig
                 )
@@ -1251,18 +1406,30 @@ actor MangaBubbleTranslationEngine {
                     let bgLum = RelativeLuminance.value(r: item.appearance.bgR, g: item.appearance.bgG, b: item.appearance.bgB)
                     if let aiItem = byIdx[idx] {
                         if aiItem.skipOverlay { continue }
-                        let trans = aiItem.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let finalTrans = trans.isEmpty ? item.cluster.text : trans
-                        let effectiveOutline: MangaOutlineStyle = (item.appearance.shape == .floating && aiItem.outline == .none)
-                            ? .comicStroke
-                            : aiItem.outline
+                        let rawTrans = aiItem.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let fixedTrans = MangaBubbleStyleClassifier.applyCharacterFixRules(
+                            rawTrans.isEmpty ? item.cluster.text : rawTrans,
+                            context: storyContext
+                        )
+                        let reconciled = MangaBubbleStyleClassifier.reconcileAIRole(
+                            aiRole: aiItem.role,
+                            aiEmphasis: aiItem.emphasis,
+                            aiOutline: aiItem.outline,
+                            aiAlignment: aiItem.alignment,
+                            originalText: item.cluster.text,
+                            translatedText: fixedTrans,
+                            shape: item.appearance.shape,
+                            bgLuminance: bgLum,
+                            bgConfidence: item.appearance.confidence,
+                            relativeScale: item.cluster.relativeScale
+                        )
                         bubbles.append(TranslatedBubble(
                             id: "\(key)-\(idx)",
                             rect: item.appearance.maskRect,
                             textRect: item.appearance.textRect,
                             lineRects: item.cluster.lineRects,
                             originalText: item.cluster.text,
-                            translatedText: finalTrans,
+                            translatedText: fixedTrans,
                             shape: item.appearance.shape,
                             bgR: item.appearance.bgR,
                             bgG: item.appearance.bgG,
@@ -1273,16 +1440,17 @@ actor MangaBubbleTranslationEngine {
                             bgConfidence: item.appearance.confidence,
                             fgDark: item.appearance.fgDark,
                             isVerticalSource: item.cluster.isVertical,
-                            role: aiItem.role,
+                            role: reconciled.role,
                             customFontID: aiItem.fontID,
-                            emphasis: aiItem.emphasis,
-                            alignment: aiItem.alignment,
-                            outline: effectiveOutline
+                            emphasis: reconciled.emphasis,
+                            alignment: reconciled.alignment,
+                            outline: reconciled.outline
                         ))
                     } else {
+                        let fixedOrig = MangaBubbleStyleClassifier.applyCharacterFixRules(item.cluster.text, context: storyContext)
                         let fallback = MangaBubbleStyleClassifier.classify(
                             originalText: item.cluster.text,
-                            translatedText: item.cluster.text,
+                            translatedText: fixedOrig,
                             shape: item.appearance.shape,
                             bgLuminance: bgLum,
                             bgConfidence: item.appearance.confidence,
@@ -1295,7 +1463,7 @@ actor MangaBubbleTranslationEngine {
                             textRect: item.appearance.textRect,
                             lineRects: item.cluster.lineRects,
                             originalText: item.cluster.text,
-                            translatedText: item.cluster.text,
+                            translatedText: fixedOrig,
                             shape: item.appearance.shape,
                             bgR: item.appearance.bgR,
                             bgG: item.appearance.bgG,
@@ -1324,7 +1492,10 @@ actor MangaBubbleTranslationEngine {
                     let rawTrans = idx < translatedTexts.count
                         ? translatedTexts[idx].trimmingCharacters(in: .whitespacesAndNewlines)
                         : item.cluster.text
-                    let finalTrans = rawTrans.isEmpty ? item.cluster.text : rawTrans
+                    let finalTrans = MangaBubbleStyleClassifier.applyCharacterFixRules(
+                        rawTrans.isEmpty ? item.cluster.text : rawTrans,
+                        context: storyContext
+                    )
                     let bgLum = RelativeLuminance.value(r: item.appearance.bgR, g: item.appearance.bgG, b: item.appearance.bgB)
                     let styled = MangaBubbleStyleClassifier.classify(
                         originalText: item.cluster.text,
@@ -1368,9 +1539,14 @@ actor MangaBubbleTranslationEngine {
             let result = try await task.value
             inFlight.removeValue(forKey: key)
             storeMemory(result, for: key)
-            let tail = Array(result.suffix(3).map(\.translatedText))
-            if !tail.isEmpty {
-                recentSeriesLines[seriesTitle] = tail
+            let newPairs = result.filter { $0.role != .sfx }.map { ($0.originalText, $0.translatedText) }
+            if !newPairs.isEmpty {
+                var history = recentSeriesPairs[seriesKey] ?? []
+                history.append(contentsOf: newPairs)
+                if history.count > 8 {
+                    history.removeFirst(history.count - 8)
+                }
+                recentSeriesPairs[seriesKey] = history
             }
             if let encoded = try? JSONEncoder().encode(result) {
                 let file = cacheRoot.appendingPathComponent("\(key).json")
@@ -1430,9 +1606,10 @@ actor MangaBubbleTranslationEngine {
         ocrSpeed: MangaOCRSpeed,
         sourceLanguage: MangaSourceLanguage,
         autoCrop: Bool,
-        modelID: String
+        modelID: String,
+        contextDigest: String = "none"
     ) -> String {
-        StableHash.sha256Hex(of: "mb4|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)")
+        StableHash.sha256Hex(of: "mb5|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
     }
 
     /// Normalizes EXIF-rotated `UIImage` into an upright `CGImage` so Vision rects match SwiftUI display 1:1.
@@ -1450,53 +1627,106 @@ actor MangaBubbleTranslationEngine {
         return rendered.cgImage ?? image.cgImage
     }
 
-    /// Runs Vision OCR across overlapping horizontal bands on tall Webtoon strips (`imgH > imgW * 1.8`)
-    /// so dialogue glyphs are never silently dropped by relative `minimumTextHeight` or extreme aspect downscaling.
+    /// Adaptive downscale before Vision OCR (preserves normalized 0...1 coordinates while running 3–4× faster on Neural Engine!).
+    private nonisolated static func downsampleForOCR(_ cgImage: CGImage, maxWidth: Int) -> CGImage {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > maxWidth, maxWidth >= 600 else { return cgImage }
+        let scale = Double(maxWidth) / Double(srcW)
+        let dstW = max(32, Int((Double(srcW) * scale).rounded()))
+        let dstH = max(32, Int((Double(srcH) * scale).rounded()))
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return cgImage }
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        return ctx.makeImage() ?? cgImage
+    }
+
+    /// Runs Vision OCR with adaptive downscaling + parallel tiling ONLY on true tall Webtoon strips (`imgH > imgW * 2.25`).
     private nonisolated static func runTiledVisionOCR(
         cgImage: CGImage,
         speed: MangaOCRSpeed,
         sourceLanguage: MangaSourceLanguage
     ) throws -> [MangaBubbleOCRBlock] {
-        let imgW = cgImage.width
-        let imgH = cgImage.height
-        guard imgW > 16, imgH > 16 else { return [] }
+        let rawW = cgImage.width
+        let rawH = cgImage.height
+        guard rawW > 16, rawH > 16 else { return [] }
 
-        // Standard single-page manga: single full-frame pass
-        if Double(imgH) <= Double(imgW) * 1.85 && imgH <= 2200 {
-            return try runSingleVisionPass(cgImage: cgImage, speed: speed, sourceLanguage: sourceLanguage)
+        let isTallWebtoon = Double(rawH) > Double(rawW) * 2.25
+        let ocrImage = downsampleForOCR(cgImage, maxWidth: isTallWebtoon ? 1200 : 1360)
+        let imgW = ocrImage.width
+        let imgH = ocrImage.height
+
+        // Standard single-page manga: single full-frame pass (3-4× faster than raw 3000px scans)
+        if !isTallWebtoon {
+            return try runSingleVisionPass(cgImage: ocrImage, speed: speed, sourceLanguage: sourceLanguage)
         }
 
-        // Tall Webtoon strip: tile into overlapping horizontal strips (~1.35x width tall, 20% overlap)
-        let tileH = max(imgW, min(2000, Int(Double(imgW) * 1.38)))
-        let overlap = max(120, Int(Double(tileH) * 0.22))
-        let step = max(200, tileH - overlap)
+        // Tall Webtoon strip: build horizontal tile descriptors (~1.55x width tall, 18% overlap) and run concurrently!
+        let tileH = max(imgW, min(2000, Int(Double(imgW) * 1.55)))
+        let overlap = max(110, Int(Double(tileH) * 0.18))
+        let step = max(220, tileH - overlap)
 
-        var allBlocks: [(block: MangaBubbleOCRBlock, edgeMargin: CGFloat)] = []
+        var slices: [(y: Int, h: Int)] = []
         var y = 0
         while y < imgH {
             let h = min(tileH, imgH - y)
             if h < 48 { break }
-            let cropRect = CGRect(x: 0, y: y, width: imgW, height: h)
-            if let tile = cgImage.cropping(to: cropRect) {
-                let tileBlocks = try runSingleVisionPass(cgImage: tile, speed: speed, sourceLanguage: sourceLanguage)
-                for tb in tileBlocks {
-                    // Edge distance inside the tile (blocks near seams lose to centered duplicates in neighbor tile)
-                    let edgeMargin = min(tb.rect.minY, 1.0 - tb.rect.maxY)
-                    let fullRect = CGRect(
-                        x: tb.rect.minX,
-                        y: (CGFloat(y) + tb.rect.minY * CGFloat(h)) / CGFloat(imgH),
-                        width: tb.rect.width,
-                        height: (tb.rect.height * CGFloat(h)) / CGFloat(imgH)
-                    )
-                    allBlocks.append((MangaBubbleOCRBlock(rect: fullRect, text: tb.text, confidence: tb.confidence), edgeMargin))
-                }
-            }
+            slices.append((y, h))
             if y + h >= imgH { break }
             y += step
         }
 
+        let tileSlices = slices
+        final class TileCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var blocks: [(block: MangaBubbleOCRBlock, edgeMargin: CGFloat)] = []
+            var firstError: Error?
+        }
+        let collector = TileCollector()
+
+        DispatchQueue.concurrentPerform(iterations: tileSlices.count) { idx in
+            let slice = tileSlices[idx]
+            let cropRect = CGRect(x: 0, y: slice.y, width: imgW, height: slice.h)
+            guard let tile = ocrImage.cropping(to: cropRect) else { return }
+            do {
+                let tileBlocks = try runSingleVisionPass(cgImage: tile, speed: speed, sourceLanguage: sourceLanguage)
+                var mapped: [(block: MangaBubbleOCRBlock, edgeMargin: CGFloat)] = []
+                mapped.reserveCapacity(tileBlocks.count)
+                for tb in tileBlocks {
+                    let edgeMargin = min(tb.rect.minY, 1.0 - tb.rect.maxY)
+                    let fullRect = CGRect(
+                        x: tb.rect.minX,
+                        y: (CGFloat(slice.y) + tb.rect.minY * CGFloat(slice.h)) / CGFloat(imgH),
+                        width: tb.rect.width,
+                        height: (tb.rect.height * CGFloat(slice.h)) / CGFloat(imgH)
+                    )
+                    mapped.append((MangaBubbleOCRBlock(rect: fullRect, text: tb.text, confidence: tb.confidence), edgeMargin))
+                }
+                collector.lock.lock()
+                collector.blocks.append(contentsOf: mapped)
+                collector.lock.unlock()
+            } catch {
+                collector.lock.lock()
+                if collector.firstError == nil { collector.firstError = error }
+                collector.lock.unlock()
+            }
+        }
+
+        if let err = collector.firstError, collector.blocks.isEmpty {
+            throw err
+        }
+
         // Deduplicate seam overlaps via IoU NMS (prefer block farthest from tile seam, then higher confidence)
-        let sorted = allBlocks.sorted { lhs, rhs in
+        let sorted = collector.blocks.sorted { lhs, rhs in
             if abs(lhs.edgeMargin - rhs.edgeMargin) > 0.04 {
                 return lhs.edgeMargin > rhs.edgeMargin
             }
@@ -1624,7 +1854,27 @@ struct MangaBubbleOverlayView: View {
 
         Group {
             // 1) Erasure Mask Layer
-            if bubble.shape == .floating && !bubble.lineRects.isEmpty {
+            if settings.maskStyle == .tightTextFit {
+                let pad = CGFloat(min(max(settings.maskBorderPaddingPx, 1.0), 4.0))
+                if !bubble.lineRects.isEmpty {
+                    // Paint crisp opaque white (or dark fill on dark bubbles) strictly over each OCR glyph line + 1-2px border!
+                    ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { _, lr in
+                        let lrx = lr.minX * w
+                        let lry = lr.minY * h
+                        let lrw = max(8, lr.width * w + pad * 2)
+                        let lrh = max(8, lr.height * h + pad * 2)
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(colors.fillTop)
+                            .frame(width: lrw, height: lrh)
+                            .position(x: lrx + (lr.width * w) / 2, y: lry + (lr.height * h) / 2)
+                    }
+                } else {
+                    RoundedRectangle(cornerRadius: 3.0, style: .continuous)
+                        .fill(colors.fillTop)
+                        .frame(width: maskW + pad * 2, height: maskH + pad * 2)
+                        .position(x: maskX + maskW / 2, y: maskY + maskH / 2)
+                }
+            } else if bubble.shape == .floating && !bubble.lineRects.isEmpty {
                 // Floating SFX over artwork: paint ONLY tight feathered glyph masks so surrounding art stays intact!
                 ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { _, lr in
                     let lrx = lr.minX * w
@@ -1654,13 +1904,16 @@ struct MangaBubbleOverlayView: View {
                     .position(x: maskX + maskW / 2, y: maskY + maskH / 2)
             }
 
-            // 2) Comic Lettering Typography Layer (with 2-pass comic stroke when needed)
+            // 2) Comic Lettering Typography Layer (with 2-pass comic stroke or subtle halo on tightTextFit when needed)
+            let effectiveOutline: MangaOutlineStyle = (settings.maskStyle == .tightTextFit && bubble.outline == .none)
+                ? .subtleHalo
+                : bubble.outline
             comicTextLayer(
                 text: fit.displayText,
                 font: font,
                 ink: colors.ink,
                 outlineColor: colors.outline,
-                outlineStyle: bubble.outline,
+                outlineStyle: effectiveOutline,
                 alignment: textAlign
             )
             .padding(.horizontal, bubble.shape == .oval ? max(4, textW * 0.10) : max(3, textW * 0.05))
@@ -1692,7 +1945,7 @@ struct MangaBubbleOverlayView: View {
                 .foregroundStyle(ink)
                 .multilineTextAlignment(alignment)
                 .lineSpacing(1.6)
-                .shadow(color: outlineColor.opacity(0.85), radius: 1.6, x: 0, y: 0)
+                .shadow(color: outlineColor.opacity(0.88), radius: 1.4, x: 0, y: 0)
         case .comicStroke:
             ZStack {
                 ForEach(0..<4, id: \.self) { dir in
@@ -1749,7 +2002,18 @@ struct MangaBubbleOverlayView: View {
         var r2 = bubble.bg2R, g2 = bubble.bg2G, b2 = bubble.bg2B
         var darkInk = bubble.fgDark
 
-        if settings.maskStyle == .cleanWhite && bubble.shape != .floating {
+        if settings.maskStyle == .tightTextFit {
+            if bubble.fgDark {
+                // Crisp pure white over light bubbles / standard manga speech
+                r1 = 0.995; g1 = 0.995; b1 = 0.995
+                r2 = nil; g2 = nil; b2 = nil
+                darkInk = true
+            } else {
+                // Preserve dark background fill on dark/horror bubbles so text stays natural
+                r2 = nil; g2 = nil; b2 = nil
+                darkInk = false
+            }
+        } else if settings.maskStyle == .cleanWhite && bubble.shape != .floating {
             r1 = 0.99; g1 = 0.99; b1 = 0.985
             r2 = nil; g2 = nil; b2 = nil
             darkInk = true

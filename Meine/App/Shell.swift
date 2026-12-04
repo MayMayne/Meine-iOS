@@ -730,7 +730,6 @@ struct HomeView: View {
                             mergedHubBody(viewportWidth: viewportWidth)
                         } else if let activeSource = app.selectedHomeSource {
                             isolatedSourceBody(activeSource, viewportWidth: viewportWidth)
-                                .id(activeSource.id.rawValue)
                         } else {
                             emptyHomeState
                         }
@@ -834,6 +833,9 @@ struct HomeView: View {
             .task(id: app.selectedHomeSource?.id) {
                 if let active = app.selectedHomeSource {
                     app.prefetchLeadingCovers(for: active, limit: 12)
+                    if UpstreamRunner.supportsBrowseTabs(for: active) {
+                        app.loadGenresIfNeeded(sourceID: active.id)
+                    }
                     if active.catalog.isEmpty,
                        active.hasDynamicUpstream,
                        !app.loadingSplitCatalogIDs.contains(active.id.rawValue),
@@ -902,15 +904,15 @@ struct HomeView: View {
                     let sym = src.design?.iconSymbol ?? (src.catalog.first?.symbol ?? "antenna.radiowaves.left.and.right")
                     Button {
                         HapticTap.selection()
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                            app.isMergedHome = false
-                            app.activeHomeSourceID = src.id.rawValue
-                            selectedCategory = "Tất cả"
-                            activeFilterTags.removeAll()
-                            browseGenreExpanded = false
-                        }
-                        app.persistSoon()
+                        app.isMergedHome = false
+                        app.setActiveHomeSource(src.id.rawValue)
+                        selectedCategory = "Tất cả"
+                        activeFilterTags.removeAll()
+                        browseGenreExpanded = false
                         app.prefetchLeadingCovers(for: src, limit: 12)
+                        if UpstreamRunner.supportsBrowseTabs(for: src) {
+                            app.loadGenresIfNeeded(sourceID: src.id)
+                        }
                         if src.catalog.contains(where: { $0.kind == .music }) {
                             app.harvestMetadataForSource(src.id)
                         }
@@ -1797,7 +1799,7 @@ struct HomeView: View {
                             CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
                         }
                     }
-                    if let onNearEnd, works.count >= 4, idx >= works.count - 4 {
+                    if let onNearEnd, works.count >= 4, idx >= max(0, works.count - 8) {
                         onNearEnd()
                     }
                 }
@@ -2959,6 +2961,7 @@ private struct SourceSearchOverlayView: View {
     }
 
     var body: some View {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let sourceNameByID = Dictionary(app.sources.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         let filteredLocal = selectedKind == nil ? localResults : localResults.filter { $0.1.kind == selectedKind }
         let localWorkKeys = Set(filteredLocal.flatMap { pair in
@@ -2971,7 +2974,7 @@ private struct SourceSearchOverlayView: View {
         let scopedSourceID: SourceID? = (!isMergedHome && scopeSourceIDs?.count == 1)
             ? scopeSourceIDs?.first.map(SourceID.init(rawValue:))
             : nil
-        let quickGenres = Array(app.availableGenres(for: selectedKind, sourceID: scopedSourceID).prefix(18))
+        let quickGenres = trimmed.isEmpty ? Array(app.availableGenres(for: selectedKind, sourceID: scopedSourceID).prefix(18)) : []
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
@@ -3054,7 +3057,6 @@ private struct SourceSearchOverlayView: View {
                 .background(app.theme.warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 if !quickGenres.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -3222,7 +3224,7 @@ private struct SourceSearchOverlayView: View {
 
         localTask = Task {
             if !immediate {
-                try? await Task.sleep(nanoseconds: 130_000_000)
+                try? await Task.sleep(nanoseconds: 20_000_000)
             }
             guard !Task.isCancelled, gen == searchGen else { return }
             localSearching = true
@@ -3241,12 +3243,16 @@ private struct SourceSearchOverlayView: View {
 
         apiTask = Task {
             if !immediate {
-                try? await Task.sleep(nanoseconds: 350_000_000)
+                try? await Task.sleep(nanoseconds: 240_000_000)
             }
             guard !Task.isCancelled, gen == searchGen else { return }
             apiSearching = true
             apiErrors = []
-            let result = await app.liveSearchAPI(trimmed, scopeSourceIDs: scope)
+            remoteResults = []
+            let result = await app.liveSearchAPI(trimmed, scopeSourceIDs: scope) { batch in
+                guard gen == searchGen else { return }
+                remoteResults.append(contentsOf: batch)
+            }
             guard !Task.isCancelled, gen == searchGen else { return }
             remoteResults = result.hits
             apiErrors = result.errors
@@ -3904,7 +3910,7 @@ private struct SDUIBlock: View {
     var body: some View {
         switch node {
         case .vStack(let children, let spacing):
-            VStack(alignment: .leading, spacing: spacing ?? 14) {
+            LazyVStack(alignment: .leading, spacing: spacing ?? 14) {
                 ForEach(Array(children.enumerated()), id: \.offset) { idx, child in
                     if shouldRenderChild(at: idx, in: children) {
                         SDUIBlock(

@@ -1066,6 +1066,7 @@ enum MangaSourceLanguage: String, CaseIterable, Identifiable, Codable, Hashable,
 }
 
 enum MangaMaskStyle: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case tightTextFit
     case adaptive
     case cleanWhite
     case translucent
@@ -1074,8 +1075,9 @@ enum MangaMaskStyle: String, CaseIterable, Identifiable, Codable, Hashable, Send
 
     var label: String {
         switch self {
-        case .adaptive: return "Tự khớp màu nền (Khuyên dùng)"
-        case .cleanWhite: return "Che trắng sắc nét"
+        case .tightTextFit: return "Che sát chữ +1–2px (Khuyên dùng)"
+        case .adaptive: return "Tự khớp màu cả khung thoại"
+        case .cleanWhite: return "Che trắng cả khung thoại"
         case .translucent: return "Bán trong suốt dịu mắt"
         }
     }
@@ -1089,12 +1091,67 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
     var targetLanguageCode: String = "vi"
     var lookaheadEnabled: Bool = true
     var showSFX: Bool = true
-    var maskStyle: MangaMaskStyle = .adaptive
+    var maskStyle: MangaMaskStyle = .tightTextFit
+    /// Pixel/point margin added around exact OCR text lines in `.tightTextFit` mode (1.0...4.0, default 1.5).
+    var maskBorderPaddingPx: Double = 1.5
     var autoSelectRoleFonts: Bool = true
     /// Maps `MangaFontRole.rawValue` -> PostScript font name (bundled or user-imported).
     var roleFontMap: [String: String] = [:]
     var singleOverrideFontPSName: String? = nil
     var fontSizeScale: Double = 1.0
+
+    init(
+        enabled: Bool = false,
+        backendRaw: String = "aiGateway",
+        ocrSpeedRaw: String = "accurate",
+        sourceLanguage: MangaSourceLanguage = .auto,
+        targetLanguageCode: String = "vi",
+        lookaheadEnabled: Bool = true,
+        showSFX: Bool = true,
+        maskStyle: MangaMaskStyle = .tightTextFit,
+        maskBorderPaddingPx: Double = 1.5,
+        autoSelectRoleFonts: Bool = true,
+        roleFontMap: [String: String] = [:],
+        singleOverrideFontPSName: String? = nil,
+        fontSizeScale: Double = 1.0
+    ) {
+        self.enabled = enabled
+        self.backendRaw = backendRaw
+        self.ocrSpeedRaw = ocrSpeedRaw
+        self.sourceLanguage = sourceLanguage
+        self.targetLanguageCode = targetLanguageCode
+        self.lookaheadEnabled = lookaheadEnabled
+        self.showSFX = showSFX
+        self.maskStyle = maskStyle
+        self.maskBorderPaddingPx = min(max(maskBorderPaddingPx, 1.0), 4.0)
+        self.autoSelectRoleFonts = autoSelectRoleFonts
+        self.roleFontMap = roleFontMap
+        self.singleOverrideFontPSName = singleOverrideFontPSName
+        self.fontSizeScale = fontSizeScale
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, backendRaw, ocrSpeedRaw, sourceLanguage, targetLanguageCode
+        case lookaheadEnabled, showSFX, maskStyle, maskBorderPaddingPx
+        case autoSelectRoleFonts, roleFontMap, singleOverrideFontPSName, fontSizeScale
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        backendRaw = try c.decodeIfPresent(String.self, forKey: .backendRaw) ?? "aiGateway"
+        ocrSpeedRaw = try c.decodeIfPresent(String.self, forKey: .ocrSpeedRaw) ?? "accurate"
+        sourceLanguage = try c.decodeIfPresent(MangaSourceLanguage.self, forKey: .sourceLanguage) ?? .auto
+        targetLanguageCode = try c.decodeIfPresent(String.self, forKey: .targetLanguageCode) ?? "vi"
+        lookaheadEnabled = try c.decodeIfPresent(Bool.self, forKey: .lookaheadEnabled) ?? true
+        showSFX = try c.decodeIfPresent(Bool.self, forKey: .showSFX) ?? true
+        maskStyle = try c.decodeIfPresent(MangaMaskStyle.self, forKey: .maskStyle) ?? .tightTextFit
+        maskBorderPaddingPx = min(max(try c.decodeIfPresent(Double.self, forKey: .maskBorderPaddingPx) ?? 1.5, 1.0), 4.0)
+        autoSelectRoleFonts = try c.decodeIfPresent(Bool.self, forKey: .autoSelectRoleFonts) ?? true
+        roleFontMap = try c.decodeIfPresent([String: String].self, forKey: .roleFontMap) ?? [:]
+        singleOverrideFontPSName = try c.decodeIfPresent(String.self, forKey: .singleOverrideFontPSName)
+        fontSizeScale = try c.decodeIfPresent(Double.self, forKey: .fontSizeScale) ?? 1.0
+    }
 
     func assignedFontPSName(for role: MangaFontRole) -> String? {
         roleFontMap[role.rawValue]
@@ -1336,4 +1393,226 @@ enum MeineError: Error, Equatable {
     case locked
     case notFound
     case transport(String)
+}
+
+// MARK: - Persisted Global Player & Reader Defaults (Settings -> Trình phát & Trình đọc)
+
+struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
+    var engineMode: CinemaEngineMode = .auto
+    var aspectMode: CinemaAspectMode = .fit
+    var playbackRate: Float = 1.0
+    var smartSkipEnabled: Bool = true
+    var iptvAutoReconnect: Bool = true
+    var iptvPreferVLCForLive: Bool = false
+    var subtitleFontSize: Double = 18.0
+    var subtitleBoxOpacity: Double = 0.56
+    var subtitleDisplayModeRaw: String = "bilingual"
+
+    init(
+        engineMode: CinemaEngineMode = .auto,
+        aspectMode: CinemaAspectMode = .fit,
+        playbackRate: Float = 1.0,
+        smartSkipEnabled: Bool = true,
+        iptvAutoReconnect: Bool = true,
+        iptvPreferVLCForLive: Bool = false,
+        subtitleFontSize: Double = 18.0,
+        subtitleBoxOpacity: Double = 0.56,
+        subtitleDisplayModeRaw: String = "bilingual"
+    ) {
+        self.engineMode = engineMode
+        self.aspectMode = aspectMode
+        self.playbackRate = min(max(playbackRate, 0.5), 2.5)
+        self.smartSkipEnabled = smartSkipEnabled
+        self.iptvAutoReconnect = iptvAutoReconnect
+        self.iptvPreferVLCForLive = iptvPreferVLCForLive
+        self.subtitleFontSize = min(max(subtitleFontSize, 12.0), 34.0)
+        self.subtitleBoxOpacity = min(max(subtitleBoxOpacity, 0.0), 0.95)
+        self.subtitleDisplayModeRaw = subtitleDisplayModeRaw
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case engineMode, aspectMode, playbackRate, smartSkipEnabled
+        case iptvAutoReconnect, iptvPreferVLCForLive
+        case subtitleFontSize, subtitleBoxOpacity, subtitleDisplayModeRaw
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        engineMode = try c.decodeIfPresent(CinemaEngineMode.self, forKey: .engineMode) ?? .auto
+        aspectMode = try c.decodeIfPresent(CinemaAspectMode.self, forKey: .aspectMode) ?? .fit
+        playbackRate = min(max(try c.decodeIfPresent(Float.self, forKey: .playbackRate) ?? 1.0, 0.5), 2.5)
+        smartSkipEnabled = try c.decodeIfPresent(Bool.self, forKey: .smartSkipEnabled) ?? true
+        iptvAutoReconnect = try c.decodeIfPresent(Bool.self, forKey: .iptvAutoReconnect) ?? true
+        iptvPreferVLCForLive = try c.decodeIfPresent(Bool.self, forKey: .iptvPreferVLCForLive) ?? false
+        subtitleFontSize = min(max(try c.decodeIfPresent(Double.self, forKey: .subtitleFontSize) ?? 18.0, 12.0), 34.0)
+        subtitleBoxOpacity = min(max(try c.decodeIfPresent(Double.self, forKey: .subtitleBoxOpacity) ?? 0.56, 0.0), 0.95)
+        subtitleDisplayModeRaw = try c.decodeIfPresent(String.self, forKey: .subtitleDisplayModeRaw) ?? "bilingual"
+    }
+}
+
+struct MangaReaderDefaults: Codable, Equatable, Sendable {
+    var readingMode: ReadingMode = .webtoon
+    var tapZonePreset: TapZonePreset = .leftRight
+    var backgroundRaw: String = "black"
+    var orientationLock: MangaOrientationLock = .portrait
+    var webtoonGap: Double = 0.0
+    var horizontalPadding: Double = 0.0
+    var smartInvert: Bool = false
+    var enhanceUnsharp: Bool = false
+    var autoCrop: Bool = false
+    var keepScreenAwake: Bool = true
+    var autoScrollSpeed: Double = 55.0
+    /// Komikku-inspired configurable preload window (2...16 pages ahead, default 8).
+    var preloadPagesAhead: Int = 8
+
+    init(
+        readingMode: ReadingMode = .webtoon,
+        tapZonePreset: TapZonePreset = .leftRight,
+        backgroundRaw: String = "black",
+        orientationLock: MangaOrientationLock = .portrait,
+        webtoonGap: Double = 0.0,
+        horizontalPadding: Double = 0.0,
+        smartInvert: Bool = false,
+        enhanceUnsharp: Bool = false,
+        autoCrop: Bool = false,
+        keepScreenAwake: Bool = true,
+        autoScrollSpeed: Double = 55.0,
+        preloadPagesAhead: Int = 8
+    ) {
+        self.readingMode = readingMode
+        self.tapZonePreset = tapZonePreset
+        self.backgroundRaw = backgroundRaw
+        self.orientationLock = orientationLock
+        self.webtoonGap = min(max(webtoonGap, 0.0), 24.0)
+        self.horizontalPadding = min(max(horizontalPadding, 0.0), 48.0)
+        self.smartInvert = smartInvert
+        self.enhanceUnsharp = enhanceUnsharp
+        self.autoCrop = autoCrop
+        self.keepScreenAwake = keepScreenAwake
+        self.autoScrollSpeed = min(max(autoScrollSpeed, 20.0), 180.0)
+        self.preloadPagesAhead = min(max(preloadPagesAhead, 2), 16)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case readingMode, tapZonePreset, backgroundRaw, orientationLock
+        case webtoonGap, horizontalPadding, smartInvert, enhanceUnsharp
+        case autoCrop, keepScreenAwake, autoScrollSpeed, preloadPagesAhead
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        readingMode = try c.decodeIfPresent(ReadingMode.self, forKey: .readingMode) ?? .webtoon
+        tapZonePreset = try c.decodeIfPresent(TapZonePreset.self, forKey: .tapZonePreset) ?? .leftRight
+        backgroundRaw = try c.decodeIfPresent(String.self, forKey: .backgroundRaw) ?? "black"
+        orientationLock = try c.decodeIfPresent(MangaOrientationLock.self, forKey: .orientationLock) ?? .portrait
+        webtoonGap = min(max(try c.decodeIfPresent(Double.self, forKey: .webtoonGap) ?? 0.0, 0.0), 24.0)
+        horizontalPadding = min(max(try c.decodeIfPresent(Double.self, forKey: .horizontalPadding) ?? 0.0, 0.0), 48.0)
+        smartInvert = try c.decodeIfPresent(Bool.self, forKey: .smartInvert) ?? false
+        enhanceUnsharp = try c.decodeIfPresent(Bool.self, forKey: .enhanceUnsharp) ?? false
+        autoCrop = try c.decodeIfPresent(Bool.self, forKey: .autoCrop) ?? false
+        keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
+        autoScrollSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? 55.0, 20.0), 180.0)
+        preloadPagesAhead = min(max(try c.decodeIfPresent(Int.self, forKey: .preloadPagesAhead) ?? 8, 2), 16)
+    }
+}
+
+struct NovelReaderDefaults: Codable, Equatable, Sendable {
+    /// Reading font size in points (`14...30 pt`, default `19 pt`) matching `NovelReaderView`.
+    var fontScale: Double = 19.0
+    var lineSpacing: Double = 8.0
+    var textOpacity: Double = 1.0
+    var pageMode: Bool = false
+    var autoScrollSpeed: Double = 42.0
+    var translateEngineRaw: String = "aiGateway"
+    var ttsSpeed: Double = 1.0
+    var ttsPitch: Double = 1.0
+    var ttsDialogueModulation: Bool = true
+    var ttsMixMusic: Bool = false
+    var ttsUseGateway: Bool = false
+
+    init(
+        fontScale: Double = 19.0,
+        lineSpacing: Double = 8.0,
+        textOpacity: Double = 1.0,
+        pageMode: Bool = false,
+        autoScrollSpeed: Double = 42.0,
+        translateEngineRaw: String = "aiGateway",
+        ttsSpeed: Double = 1.0,
+        ttsPitch: Double = 1.0,
+        ttsDialogueModulation: Bool = true,
+        ttsMixMusic: Bool = false,
+        ttsUseGateway: Bool = false
+    ) {
+        let normalizedFont = fontScale <= 3.0 ? fontScale * 19.0 : fontScale
+        self.fontScale = min(max(normalizedFont, 14.0), 30.0)
+        self.lineSpacing = min(max(lineSpacing, 2.0), 22.0)
+        self.textOpacity = min(max(textOpacity, 0.55), 1.0)
+        self.pageMode = pageMode
+        self.autoScrollSpeed = min(max(autoScrollSpeed, 12.0), 160.0)
+        self.translateEngineRaw = translateEngineRaw
+        self.ttsSpeed = min(max(ttsSpeed, 0.5), 2.2)
+        self.ttsPitch = min(max(ttsPitch, 0.6), 1.5)
+        self.ttsDialogueModulation = ttsDialogueModulation
+        self.ttsMixMusic = ttsMixMusic
+        self.ttsUseGateway = ttsUseGateway
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case fontScale, lineSpacing, textOpacity, pageMode, autoScrollSpeed
+        case translateEngineRaw, translateModeRaw, ttsSpeed, ttsPitch, ttsDialogueModulation, ttsMixMusic, ttsUseGateway
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawFont = try c.decodeIfPresent(Double.self, forKey: .fontScale) ?? 19.0
+        let normalizedFont = rawFont <= 3.0 ? rawFont * 19.0 : rawFont
+        fontScale = min(max(normalizedFont, 14.0), 30.0)
+        lineSpacing = min(max(try c.decodeIfPresent(Double.self, forKey: .lineSpacing) ?? 8.0, 2.0), 22.0)
+        textOpacity = min(max(try c.decodeIfPresent(Double.self, forKey: .textOpacity) ?? 1.0, 0.55), 1.0)
+        pageMode = try c.decodeIfPresent(Bool.self, forKey: .pageMode) ?? false
+        autoScrollSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? 42.0, 12.0), 160.0)
+        translateEngineRaw = try c.decodeIfPresent(String.self, forKey: .translateEngineRaw)
+            ?? (try c.decodeIfPresent(String.self, forKey: .translateModeRaw))
+            ?? "aiGateway"
+        ttsSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .ttsSpeed) ?? 1.0, 0.5), 2.2)
+        ttsPitch = min(max(try c.decodeIfPresent(Double.self, forKey: .ttsPitch) ?? 1.0, 0.6), 1.5)
+        ttsDialogueModulation = try c.decodeIfPresent(Bool.self, forKey: .ttsDialogueModulation) ?? true
+        ttsMixMusic = try c.decodeIfPresent(Bool.self, forKey: .ttsMixMusic) ?? false
+        ttsUseGateway = try c.decodeIfPresent(Bool.self, forKey: .ttsUseGateway) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(fontScale, forKey: .fontScale)
+        try c.encode(lineSpacing, forKey: .lineSpacing)
+        try c.encode(textOpacity, forKey: .textOpacity)
+        try c.encode(pageMode, forKey: .pageMode)
+        try c.encode(autoScrollSpeed, forKey: .autoScrollSpeed)
+        try c.encode(translateEngineRaw, forKey: .translateEngineRaw)
+        try c.encode(ttsSpeed, forKey: .ttsSpeed)
+        try c.encode(ttsPitch, forKey: .ttsPitch)
+        try c.encode(ttsDialogueModulation, forKey: .ttsDialogueModulation)
+        try c.encode(ttsMixMusic, forKey: .ttsMixMusic)
+        try c.encode(ttsUseGateway, forKey: .ttsUseGateway)
+    }
+}
+
+struct ShortsPlayerDefaults: Codable, Equatable, Sendable {
+    var autoScrollNext: Bool = true
+    var cleanMode: Bool = false
+
+    init(autoScrollNext: Bool = true, cleanMode: Bool = false) {
+        self.autoScrollNext = autoScrollNext
+        self.cleanMode = cleanMode
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case autoScrollNext, cleanMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        autoScrollNext = try c.decodeIfPresent(Bool.self, forKey: .autoScrollNext) ?? true
+        cleanMode = try c.decodeIfPresent(Bool.self, forKey: .cleanMode) ?? false
+    }
 }

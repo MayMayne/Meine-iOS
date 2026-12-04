@@ -6680,7 +6680,20 @@ struct AudioPlayerView: View {
             var playableItem = track
             if let cachedLocal {
                 playableItem.streamURL = cachedLocal.absoluteString
+            } else if (playableItem.streamURL?.isEmpty ?? true),
+                      let detail = playableItem.detailURL,
+                      detail.hasPrefix("vbook://chap|"),
+                      let resolved = await VBookUpstreamEngine.resolvePlayableTrack(detailSchemeURL: detail) {
+                if !resolved.headers.isEmpty {
+                    CloudHTTPAuthRegistry.shared.register(
+                        urlPrefix: resolved.streamURL,
+                        headers: resolved.headers,
+                        sourceID: sid.rawValue
+                    )
+                }
+                playableItem.streamURL = resolved.streamURL
             }
+            guard !Task.isCancelled, current.id == trackID else { return }
             engine.apply(bands: bands, bass: bassBoost)
             engine.applyAudioMode(
                 spatial: spatialMode,
