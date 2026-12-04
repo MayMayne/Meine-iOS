@@ -6472,7 +6472,7 @@ enum DynamicAPIMapper {
                     return "inline-lyrics:\(rawLyrics)"
                 }
                 if let customLyricsPath = config.lyricsPath, !customLyricsPath.isEmpty,
-                   let customVal = JSONPathResolver.extractString(from: row, compiled: JSONPathResolver.compile(customLyricsPath))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let customVal = JSONPathResolver.extractString(from: row, compiled: JSONPathResolver.CompiledPath(customLyricsPath))?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !customVal.isEmpty {
                     let lower = customVal.lowercased()
                     if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("/") {
@@ -8453,8 +8453,15 @@ enum MihonRepoParser {
                 guard let sName = s["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !sName.isEmpty,
                       let sid = s["id"]?.stringified ?? Optional(StableHash.sha256Hex(of: sName).prefix(10).description),
                       !sid.isEmpty else { continue }
-                let rawBase = (s["baseURL"]?.string ?? s["baseUrl"]?.string ?? s["url"]?.string ?? s["urls"]?.array?.first?.string ?? "")
-                    .split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+                let baseCandidate: String = s["baseURL"]?.string
+                    ?? s["baseUrl"]?.string
+                    ?? s["url"]?.string
+                    ?? s["urls"]?.array?.first?.string
+                    ?? ""
+                let rawBase: String = baseCandidate
+                    .split(separator: ",")
+                    .first
+                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
                 let extraMirrors = (s["urls"]?.array?.compactMap(\.string) ?? []).filter { $0 != rawBase }
                 let lang = s["lang"]?.string ?? (s["languages"]?.array?.first?.string) ?? "all"
                 let nsfwInt = s["nsfw"]?.int ?? s["contentRating"]?.int ?? ((s["nsfw"]?.bool == true) ? 2 : 0)
