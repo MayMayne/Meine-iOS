@@ -35,6 +35,9 @@ struct CinemaPlayerView: View {
     @State private var outroCountdownRemaining: Double?
     @State private var skipUndoContext: (label: String, returnTo: Double, expiresAt: Date)?
     @State private var isPerformingSmoothSkip = false
+    @State private var autoDetectedSkipMarkers: SeriesSkipMarkers? = nil
+    @State private var skipDetectTask: Task<Void, Never>? = nil
+    @State private var skipDetectAttemptedItemID: String? = nil
 
     // 2-Tier In-Stream Ad Blocker (HLS Proxy stats + Safe Anti-Loop Burn-In OCR)
     @State private var burnInAdDetector = CinemaBurnInAdDetector()
@@ -64,6 +67,7 @@ struct CinemaPlayerView: View {
     @State private var subtitleTranslator = MovieSubtitleTranslator()
     @State private var subtitleTTS = SubtitleTTSDriver()
     @State private var subtitleDisplayMode: SubtitleDisplayMode = .bilingual
+    @State private var liveSTT = LiveAudioSubtitleEngine()
     @State private var exportSRTItem: ExportedSubtitleFile?
     @State private var newGlossaryOrig = ""
     @State private var newGlossaryTrans = ""
@@ -261,12 +265,15 @@ struct CinemaPlayerView: View {
         }
         .onDisappear {
             bootTask?.cancel()
+            skipDetectTask?.cancel()
+            skipDetectTask = nil
             torrStatsTask?.cancel()
             torrStatsTask = nil
             hideWork?.cancel()
             persist()
             subtitleTranslator.pause()
             subtitleTTS.stop()
+            liveSTT.stop(dsp: host.audioDSP)
             host.stopAll()
             if landscapeLocked { unlockOrientation() }
         }
@@ -399,7 +406,27 @@ struct CinemaPlayerView: View {
     private func captionOverlay(insets: EdgeInsets) -> some View {
         VStack {
             Spacer()
-            if let cue = currentCue(at: seconds) {
+            if let live = liveSTT.displayCaption, (liveSTT.isRunning || currentCue(at: seconds) == nil) {
+                VStack(spacing: 4) {
+                    Text(live.primary)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .shadow(color: .black.opacity(0.9), radius: 3, y: 1)
+                    if let secondary = live.secondary, !secondary.isEmpty {
+                        Text(secondary)
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.84))
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 24)
+                .padding(.bottom, max(insets.bottom, 16) + 64)
+                .accessibilityLabel(live.secondary.map { "\(live.primary). \($0)" } ?? live.primary)
+            } else if let cue = currentCue(at: seconds) {
                 let rendered = subtitleTranslator.displayLines(for: cue, mode: subtitleDisplayMode)
                 VStack(spacing: 4) {
                     Text(rendered.primary)
@@ -1218,6 +1245,123 @@ struct CinemaPlayerView: View {
                     .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
             )
 
+            // Live Audio-to-Subtitle Speech-to-Text Card (Internal AVPlayer Audio Tap + Mic VLC Fallback + Whisper)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "ear.and.waveform")
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Nghe âm thanh → Phụ đề")
+                            .font(.subheadline.weight(.semibold))
+                        if let st = liveSTT.statusMessage, !st.isEmpty {
+                            Text(st)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { liveSTT.isRunning },
+                        set: { enabled in
+                            if enabled {
+                                let dsp = host.audioDSP
+                                let useMic = host.usingVLC
+                                Task {
+                                    if useMic {
+                                        await liveSTT.startMicrophoneFallback(dsp: dsp) { host.currentSeconds() }
+                                    } else {
+                                        await liveSTT.startInternalAudioTap(dsp: dsp) { host.currentSeconds() }
+                                    }
+                                }
+                            } else {
+                                if !liveSTT.generatedCues.isEmpty && importedCues.isEmpty && cues.isEmpty {
+                                    importedCues = liveSTT.generatedCues
+                                    syncSubtitleTranslator()
+                                }
+                                liveSTT.stop(dsp: host.audioDSP)
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(app.theme.filledAccentColor)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(LiveSTTLanguage.allCases) { lang in
+                            let picked = liveSTT.language == lang
+                            Button {
+                                HapticTap.selection()
+                                let wasRunning = liveSTT.isRunning
+                                liveSTT.language = lang
+                                if wasRunning {
+                                    let dsp = host.audioDSP
+                                    let useMic = host.usingVLC
+                                    Task {
+                                        if useMic {
+                                            await liveSTT.startMicrophoneFallback(dsp: dsp) { host.currentSeconds() }
+                                        } else {
+                                            await liveSTT.startInternalAudioTap(dsp: dsp) { host.currentSeconds() }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Text(lang.title)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(picked ? app.theme.filledAccentColor : app.theme.surfaceCardFill, in: app.theme.pillShape())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if liveSTT.language != .vietnamese {
+                    Toggle("Dịch sang Tiếng Việt", isOn: Binding(
+                        get: { liveSTT.autoTranslateToVietnamese },
+                        set: { liveSTT.autoTranslateToVietnamese = $0 }
+                    ))
+                        .font(.subheadline)
+                        .tint(app.theme.filledAccentColor)
+                }
+
+                if let fileURL = playURL, fileURL.isFileURL,
+                   (!app.aiConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !app.aiProviders.isEmpty) {
+                    Button {
+                        HapticTap.light()
+                        Task {
+                            let cfg = app.aiConfig
+                            let cuesOut = await liveSTT.transcribeLocalFileWithWhisper(url: fileURL, config: cfg)
+                            if !cuesOut.isEmpty {
+                                importedCues = cuesOut
+                                syncSubtitleTranslator()
+                                app.showHUD("Đã tạo \(cuesOut.count) câu phụ đề")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if liveSTT.isExtractingWhisper {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "waveform.badge.mic")
+                            }
+                            Text(liveSTT.isExtractingWhisper ? "Đang tạo phụ đề Whisper…" : "Tạo phụ đề Whisper")
+                        }
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    .disabled(liveSTT.isExtractingWhisper)
+                }
+            }
+            .padding(14)
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
+
             // Subtitle TTS Dubbing Card (Offline iOS + AI Gateway TTS with Movie Ducking)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -1718,7 +1862,7 @@ struct CinemaPlayerView: View {
                 }
 
                 Toggle("Tự bỏ qua Intro", isOn: Binding(
-                    get: { activeSkipMarkers?.autoSkipIntro ?? true },
+                    get: { activeSkipMarkers?.autoSkipIntro ?? false },
                     set: { enabled in
                         var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
                         m.autoSkipIntro = enabled
@@ -1728,7 +1872,7 @@ struct CinemaPlayerView: View {
                 .tint(app.theme.filledAccentColor)
 
                 Toggle("Tự chuyển tập khi hết phim", isOn: Binding(
-                    get: { activeSkipMarkers?.autoNextOnOutro ?? true },
+                    get: { activeSkipMarkers?.autoNextOnOutro ?? false },
                     set: { enabled in
                         var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
                         m.autoNextOnOutro = enabled
@@ -1741,6 +1885,7 @@ struct CinemaPlayerView: View {
                     Button(role: .destructive) {
                         HapticTap.light()
                         app.clearSkipMarkers(for: seriesSkipKey)
+                        autoDetectedSkipMarkers = nil
                         introCountdownRemaining = nil
                         outroCountdownRemaining = nil
                         app.showHUD("Đã xóa mốc Intro / Outro")
@@ -3006,7 +3151,60 @@ struct CinemaPlayerView: View {
     private var activeSeriesKey: String { seriesSkipKey }
 
     private var activeSkipMarkers: SeriesSkipMarkers? {
-        app.skipMarkers(for: seriesSkipKey)
+        let manual = app.skipMarkers(for: seriesSkipKey)
+        let auto = autoDetectedSkipMarkers
+        guard manual != nil || auto != nil else { return nil }
+        var combined = manual ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+        if combined.introEnd == nil, let a = auto, a.hasIntroRange {
+            combined.introStart = a.introStart
+            combined.introEnd = a.introEnd
+        }
+        if combined.outroOffsetFromEnd == nil, let a = auto, a.hasOutroMarker {
+            combined.outroOffsetFromEnd = a.outroOffsetFromEnd
+        }
+        return combined
+    }
+
+    private func triggerRealSkipDetectionIfNeeded(for target: CatalogItem, duration: Double) {
+        guard duration > 30 else { return }
+        skipDetectAttemptedItemID = target.id
+        skipDetectTask?.cancel()
+        let key = seriesSkipKey
+        let manual = app.skipMarkers(for: key)
+        if let manual, manual.hasIntroRange, manual.hasOutroMarker {
+            return
+        }
+        let targetID = target.id
+        let epNum = RealSkipDetector.extractEpisodeNumber(from: target)
+        let searchTitle = target.seriesTitle ?? target.title
+        skipDetectTask = Task { @MainActor in
+            let chapters = await host.loadChapterSpans()
+            guard !Task.isCancelled, activeItem.id == targetID else { return }
+            var found = RealSkipDetector.markersFromChapters(chapters, duration: duration, seriesKey: key)
+
+            let needIntro = (found?.hasIntroRange != true) && (manual?.hasIntroRange != true)
+            let needOutro = (found?.hasOutroMarker != true) && (manual?.hasOutroMarker != true)
+            if (needIntro || needOutro), let ep = epNum {
+                if let ani = await RealSkipDetector.fetchAniSkip(title: searchTitle, episode: ep, duration: duration, seriesKey: key) {
+                    guard !Task.isCancelled, activeItem.id == targetID else { return }
+                    if var existing = found {
+                        if !existing.hasIntroRange && ani.hasIntroRange {
+                            existing.introStart = ani.introStart
+                            existing.introEnd = ani.introEnd
+                        }
+                        if !existing.hasOutroMarker && ani.hasOutroMarker {
+                            existing.outroOffsetFromEnd = ani.outroOffsetFromEnd
+                        }
+                        found = existing
+                    } else {
+                        found = ani
+                    }
+                }
+            }
+            if let found, !Task.isCancelled, activeItem.id == targetID {
+                autoDetectedSkipMarkers = found
+            }
+        }
     }
 
     private var nextEpisode: CatalogItem? {
@@ -3306,6 +3504,11 @@ struct CinemaPlayerView: View {
     private func boot(for target: CatalogItem) {
         applyCinemaDefaultsIfNeeded()
         bootTask?.cancel()
+        skipDetectTask?.cancel()
+        skipDetectTask = nil
+        skipDetectAttemptedItemID = nil
+        autoDetectedSkipMarkers = nil
+        liveSTT.stop(dsp: host.audioDSP)
         subtitleTTS.handleSeek()
         torrStatsTask?.cancel()
         torrStatsTask = nil
@@ -3570,6 +3773,9 @@ struct CinemaPlayerView: View {
             }
             let total = host.durationSeconds()
             if total.isFinite && total > 0 { length = total }
+            if !isLiveChannel && length > 30 && skipDetectAttemptedItemID != activeItem.id {
+                triggerRealSkipDetectionIfNeeded(for: activeItem, duration: length)
+            }
 
             // Sync Tier 1 HLS ad-block stats
             let stats = LocalHLSProxyServer.shared.currentStats()
@@ -3671,15 +3877,17 @@ struct CinemaPlayerView: View {
                 introCountdownRemaining = nil
             }
 
-            // Smooth Outro Auto-Next Episode Countdown (5s countdown ring)
+            // Smooth Outro Auto-Next Episode Countdown (strictly requires real detected or manual outro markers)
             if smartSkipEnabled,
                !outroSkipCancelledForEpisode,
                !sleepEndOfEpisode,
                !isPerformingSmoothSkip,
                host.isPlaying,
                let next = nextEpisode,
-               (activeSkipMarkers?.autoNextOnOutro ?? true),
-               IntroOutroHint.isInOutro(current: seconds, duration: length, markers: activeSkipMarkers) {
+               let markers = activeSkipMarkers,
+               markers.hasOutroMarker,
+               markers.autoNextOnOutro,
+               IntroOutroHint.isInOutro(current: seconds, duration: length, markers: markers) {
                 if let rem = outroCountdownRemaining {
                     let nextRem = rem - tickSeconds
                     if nextRem <= 0 {
@@ -4329,6 +4537,28 @@ final class CinemaPlaybackHost {
         #endif
         let d = player.currentItem?.duration.seconds ?? 0
         return d.isFinite && d > 0 ? d : 0
+    }
+
+    func loadChapterSpans() async -> [RealSkipDetector.ChapterSpan] {
+        guard !usingVLC, let asset = player.currentItem?.asset else { return [] }
+        guard let locales = try? await asset.load(.availableChapterLocales), !locales.isEmpty else { return [] }
+        let groups = (try? await asset.loadChapterMetadataGroups(withTitleLocale: locales[0], containingItemsWithCommonKeys: [.commonKeyTitle])) ?? []
+        var spans: [RealSkipDetector.ChapterSpan] = []
+        spans.reserveCapacity(groups.count)
+        for group in groups {
+            let start = group.timeRange.start.seconds
+            let dur = group.timeRange.duration.seconds
+            guard start.isFinite, dur.isFinite, dur > 0 else { continue }
+            var title = ""
+            for meta in group.items {
+                if let str = try? await meta.load(.stringValue), !str.isEmpty {
+                    title = str
+                    break
+                }
+            }
+            spans.append(RealSkipDetector.ChapterSpan(title: title, start: start, end: start + dur))
+        }
+        return spans
     }
 
     func generateThumbnail(at seconds: Double) async -> UIImage? {

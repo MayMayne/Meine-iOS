@@ -5416,4 +5416,257 @@ final class MeineLogicTests: XCTestCase {
         let traversal = LazyZIPArchiveEngine.buildURL(archivePath: archivePath, entryName: "../../etc/passwd")
         XCTAssertNil(LazyZIPArchiveEngine.parseURL(traversal))
     }
+
+    func testV58AnikkuAnimeRepoAndVBookPolyfills() throws {
+        // 1) Anikku/Aniyomi anime extension + boolean nsfw + comma mirrors -> .cinema manifest
+        let anikkuJSON = """
+        {
+          "name": "Anikku Community",
+          "extensions": [
+            {
+              "name": "Aniyomi: AniTest",
+              "pkg": "eu.kanade.tachiyomi.animeextension.en.anitest",
+              "lang": "en",
+              "nsfw": true,
+              "sources": [
+                {
+                  "id": "1001",
+                  "name": "AniTest",
+                  "lang": "en",
+                  "baseUrl": "https://anitest.example.com, https://mirror.anitest.example.com"
+                }
+              ]
+            },
+            {
+              "name": "Flat Comic",
+              "id": "2002",
+              "lang": "vi",
+              "baseUrl": "https://nettruyen.example.org"
+            }
+          ]
+        }
+        """
+        let parsed = try XCTUnwrap(MihonRepoParser.parse(data: Data(anikkuJSON.utf8), repoURL: "https://repo.example.com/index.json"))
+        XCTAssertEqual(parsed.extensions.count, 2)
+        let aniSrc = try XCTUnwrap(parsed.extensions.first?.sources.first)
+        XCTAssertTrue(aniSrc.isAnime)
+        XCTAssertEqual(aniSrc.baseURL, "https://anitest.example.com")
+        XCTAssertEqual(aniSrc.mirrorURLs, ["https://mirror.anitest.example.com"])
+
+        let animeManifest = MihonRepoParser.buildMeineManifest(for: aniSrc, ext: parsed.extensions.first)
+        XCTAssertEqual(animeManifest.defaultKind, .cinema)
+
+        // 2) vBook top-level JSON array preserving movie / tv types
+        let vbookArrayJSON = """
+        [
+          { "name": "PhimVBook", "author": "Community", "path": "zips/phim.zip", "type": "movie", "locale": "vi_VN" },
+          { "name": "LiveVBook", "author": "Community", "path": "https://cdn.example.com/tv.zip", "type": "tv", "locale": "vi_VN" }
+        ]
+        """
+        let vbook = try XCTUnwrap(VBookRepoParser.parseRepoIndex(data: Data(vbookArrayJSON.utf8), repoURL: "https://vbook.example.com/repo/plugin.json"))
+        XCTAssertEqual(vbook.entries.count, 2)
+        XCTAssertEqual(vbook.entries[0].mediaKind, .cinema)
+        XCTAssertEqual(vbook.entries[0].path, "https://vbook.example.com/repo/zips/phim.zip")
+
+        // 3) vBook JS Base64 + Html.clean + bracket element indexing
+        let jsCode = """
+        function execute(url) {
+            let doc = Html.parse('<div><a href="/x1">First</a><a href="/x2">Second</a><p>Clean &amp; Simple</p></div>');
+            let first = doc.select("a")[0];
+            let encoded = Base64.encode("meine-v58");
+            let decoded = Base64.decode(encoded);
+            return Response.success({
+                href: first.attr("href"),
+                text: first.text(),
+                cleaned: Html.clean(doc.select("p").html()),
+                b64: decoded
+            });
+        }
+        """
+        let jsRes = VBookJSRuntime.runSynchronously(
+            code: jsCode,
+            pluginID: "test.v58.js",
+            baseHost: "https://example.com",
+            arguments: ["https://example.com"]
+        )
+        XCTAssertTrue(jsRes.ok, "Expected JS polyfill test to succeed: \(jsRes.error ?? "")")
+        XCTAssertEqual(jsRes.dataJSON["href"]?.string, "/x1")
+        XCTAssertEqual(jsRes.dataJSON["text"]?.string, "First")
+        XCTAssertEqual(jsRes.dataJSON["cleaned"]?.string, "Clean & Simple")
+        XCTAssertEqual(jsRes.dataJSON["b64"]?.string, "meine-v58")
+    }
+
+    func testV58BrowsePageCacheUpstreamScoping() async {
+        let cache = BrowsePageCache.shared
+        let sid = "test.multiste.\(UUID().uuidString)"
+        let itemA = CatalogItem(id: "a1", title: "Site A Item", subtitle: "", kind: .manga, symbol: "book")
+        let itemB = CatalogItem(id: "b1", title: "Site B Item", subtitle: "", kind: .manga, symbol: "book")
+
+        await cache.set(sourceID: sid, upstreamID: "site-a", sort: .popular, genreSlug: nil, items: [itemA], works: [], hasNextPage: true)
+        await cache.set(sourceID: sid, upstreamID: "site-b", sort: .popular, genreSlug: nil, items: [itemB], works: [], hasNextPage: false)
+
+        let hitA = await cache.get(sourceID: sid, upstreamID: "site-a", sort: .popular, genreSlug: nil)
+        let hitB = await cache.get(sourceID: sid, upstreamID: "site-b", sort: .popular, genreSlug: nil)
+        let hitNil = await cache.get(sourceID: sid, upstreamID: nil, sort: .popular, genreSlug: nil)
+
+        XCTAssertEqual(hitA?.page.items.first?.title, "Site A Item")
+        XCTAssertEqual(hitB?.page.items.first?.title, "Site B Item")
+        XCTAssertNil(hitNil)
+
+        await cache.clear(sourceID: sid)
+    }
+
+    func testV58RealSkipDetectorAndZeroGuessIntroOutro() {
+        // Strictly never guess intro or outro without real markers
+        XCTAssertNil(IntroOutroHint.introSkipTarget(current: 20, duration: 1400, markers: nil))
+        XCTAssertFalse(IntroOutroHint.isInOutro(current: 1360, duration: 1400, markers: nil))
+
+        // Chapter spans detect Opening & Ending cleanly while ignoring unrelated chapters
+        let chapters: [RealSkipDetector.ChapterSpan] = [
+            RealSkipDetector.ChapterSpan(title: "Prologue", start: 0, end: 40),
+            RealSkipDetector.ChapterSpan(title: "Opening Theme", start: 40, end: 130),
+            RealSkipDetector.ChapterSpan(title: "Main Story", start: 130, end: 1290),
+            RealSkipDetector.ChapterSpan(title: "Ending Credits", start: 1290, end: 1380)
+        ]
+        let chapterMarkers = RealSkipDetector.markersFromChapters(chapters, duration: 1400, seriesKey: "anime-ch")
+        XCTAssertEqual(chapterMarkers?.introStart, 40)
+        XCTAssertEqual(chapterMarkers?.introEnd, 130)
+        XCTAssertNotNil(chapterMarkers?.outroOffsetFromEnd)
+        XCTAssertEqual(IntroOutroHint.introSkipTarget(current: 55, duration: 1400, markers: chapterMarkers), 130)
+        XCTAssertTrue(IntroOutroHint.isInOutro(current: 1300, duration: 1400, markers: chapterMarkers))
+
+        // AniSkip v2 JSON parser
+        let aniJSON = """
+        {
+          "found": true,
+          "results": [
+            { "skipType": "op", "interval": { "startTime": 12.0, "endTime": 102.0 }, "episodeLength": 1440.0 },
+            { "skipType": "ed", "interval": { "startTime": 1330.0, "endTime": 1420.0 }, "episodeLength": 1440.0 }
+          ]
+        }
+        """
+        let aniMarkers = RealSkipDetector.parseAniSkipResponse(Data(aniJSON.utf8), duration: 1440, seriesKey: "anime-ani")
+        XCTAssertEqual(aniMarkers?.introStart, 12)
+        XCTAssertEqual(aniMarkers?.introEnd, 102)
+        XCTAssertEqual(aniMarkers?.outroOffsetFromEnd, 110)
+
+        let notFoundJSON = #"{"found":false,"results":[]}"#
+        XCTAssertNil(RealSkipDetector.parseAniSkipResponse(Data(notFoundJSON.utf8), duration: 1440, seriesKey: "none"))
+    }
+
+    @MainActor
+    func testV58LiveAudioSubtitleWAVAndCueMerge() async {
+        let wav = LiveAudioSubtitleEngine.buildWAVData(monoSamples: [0, 0.5, -0.5], sampleRate: 16_000)
+        XCTAssertEqual(wav.count, 50)
+        XCTAssertEqual(String(data: wav.prefix(4), encoding: .ascii), "RIFF")
+        XCTAssertEqual(String(data: wav.subdata(in: 8..<12), encoding: .ascii), "WAVE")
+
+        var cues = LiveAudioSubtitleEngine.mergeLiveCue(existing: [], text: "Hello  world", at: 10.0)
+        XCTAssertEqual(cues.count, 1)
+        XCTAssertEqual(cues[0].text, "Hello world")
+
+        cues = LiveAudioSubtitleEngine.mergeLiveCue(existing: cues, text: "Hello world", at: 10.8)
+        XCTAssertEqual(cues.count, 1)
+
+        cues = LiveAudioSubtitleEngine.mergeLiveCue(existing: cues, text: "Next line", at: 12.0)
+        XCTAssertEqual(cues.count, 2)
+        XCTAssertLessThanOrEqual(cues[0].end, 12.001)
+    }
+
+    func testV58MangaTranslationClusteringTypesetterAndStringIndex() {
+        // 1) Stringified "i": "0" and numeric "i": 1 accepted
+        let inputs = [
+            MangaBubblePromptInput(index: 0, text: "待て!", shape: .oval, isDarkBg: false, isVertical: true, relativeScale: 1.0),
+            MangaBubblePromptInput(index: 1, text: "逃げるぞ", shape: .oval, isDarkBg: false, isVertical: true, relativeScale: 1.0)
+        ]
+        let aiReply = """
+        [
+          {"i": "0", "t": "Đứng lại!", "r": "dlg"},
+          {"i": 1, "t": "Chạy thôi!", "r": "shout"}
+        ]
+        """
+        let parsedAI = AIGatewayClient.parseStructuredMangaResponse(aiReply, inputs: inputs)
+        XCTAssertEqual(parsedAI.count, 2)
+        XCTAssertEqual(parsedAI[0].index, 0)
+        XCTAssertEqual(parsedAI[0].translatedText, "Đứng lại!")
+        XCTAssertEqual(parsedAI[1].index, 1)
+        XCTAssertEqual(parsedAI[1].role, .shout)
+
+        // 2) Vertical orphan bridge merges adjacent "!" and keeps deterministic RTL tier reading order
+        let pageSize = CGSize(width: 1000, height: 1420)
+        let blocks = [
+            // Right-side bubble with vertical column + 1-char orphan "!" right below
+            MangaBubbleOCRBlock(rect: CGRect(x: 0.72, y: 0.16, width: 0.04, height: 0.22), text: "待てよ"),
+            MangaBubbleOCRBlock(rect: CGRect(x: 0.725, y: 0.39, width: 0.03, height: 0.025), text: "!"),
+            // Left-side bubble at similar Y tier
+            MangaBubbleOCRBlock(rect: CGRect(x: 0.18, y: 0.18, width: 0.04, height: 0.20), text: "なんだと")
+        ]
+        let clustered = MangaBubbleClusterer.clusterDetailed(blocks, imageSize: pageSize, isRTLPage: true, buffer: nil)
+        XCTAssertEqual(clustered.count, 2, "Adjacent orphan '!' must merge into its vertical column")
+        XCTAssertEqual(clustered[0].text, "待てよ!")
+        XCTAssertEqual(clustered[1].text, "なんだと")
+
+        // 3) 3-line balanced wrapping stays within maxWidth
+        let font = UIFont.systemFont(ofSize: 13)
+        let maxW: CGFloat = 115
+        let longVN = "Chúng ta phải rời khỏi đây ngay lập tức trước khi trời tối"
+        let balanced = MangaBubbleTypesetter.balanceLines(longVN, maxWidth: maxW, font: font)
+        let lines = balanced.components(separatedBy: "\n")
+        XCTAssertGreaterThanOrEqual(lines.count, 2)
+        for line in lines {
+            let w = (line as NSString).size(withAttributes: [.font: font]).width
+            XCTAssertLessThanOrEqual(w, maxW)
+        }
+    }
+
+    func testV58MusicLyricsAPIResolverAndTemplateExpansion() throws {
+        // 1) LRCLIB prefers syncedLyrics over plainLyrics
+        let lrclibJSON = """
+        {
+          "plainLyrics": "Line one\\nLine two",
+          "syncedLyrics": "[00:05.00]Line one\\n[00:10.00]Line two"
+        }
+        """
+        let extractedLrc = LyricsAPIResolver.extractLyrics(from: Data(lrclibJSON.utf8))
+        XCTAssertTrue(extractedLrc?.contains("[00:05.00]Line one") == true)
+
+        // 2) NetEase & Subsonic JSON unwrapping
+        let neteaseJSON = #"{"lrc":{"lyric":"[00:01.00]NetEase Song"}}"#
+        XCTAssertEqual(LyricsAPIResolver.extractLyrics(from: Data(neteaseJSON.utf8)), "[00:01.00]NetEase Song")
+
+        let subsonicJSON = #"{"subsonic-response":{"status":"ok","lyrics":{"value":"Subsonic Verse"}}}"#
+        XCTAssertEqual(LyricsAPIResolver.extractLyrics(from: Data(subsonicJSON.utf8)), "Subsonic Verse")
+
+        // 3) Raw LRC plain text passthrough
+        let plainLRC = "[00:12.34]Plain LRC line"
+        XCTAssertEqual(LyricsAPIResolver.extractLyrics(from: Data(plainLRC.utf8)), plainLRC)
+
+        // 4) DynamicAPIMapper expands config.lyricsURL template with {title} & {artist}
+        let cfg = DynamicAPIConfig.parse(from: .object([
+            "itemsPath": .string("results"),
+            "defaultKind": .string("music"),
+            "lyricsURL": .string("https://lrclib.net/api/get?track_name={title}&artist_name={artist}"),
+            "mapping": .object([
+                "id": .string("id"),
+                "title": .string("title"),
+                "artist": .string("artist"),
+                "streamURL": .string("audio")
+            ])
+        ]))
+        let payload = JSONValue.object([
+            "results": .array([
+                .object([
+                    "id": .string("tr-1"),
+                    "title": .string("Lạc Trôi"),
+                    "artist": .string("Sơn Tùng"),
+                    "audio": .string("https://cdn.example.com/song.mp3")
+                ])
+            ])
+        ])
+        let mapped = DynamicAPIMapper.mapResponse(payload, config: cfg, sourceIDPrefix: "api.test")
+        XCTAssertEqual(mapped.count, 1)
+        let lrcURL = try XCTUnwrap(mapped.first?.lyricsURL)
+        XCTAssertTrue(lrcURL.hasPrefix("https://lrclib.net/api/get?track_name="))
+        XCTAssertTrue(lrcURL.contains("artist_name="))
+    }
 }

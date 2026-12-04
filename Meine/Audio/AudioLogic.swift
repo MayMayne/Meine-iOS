@@ -2591,5 +2591,174 @@ enum PlayerCustomArtStore {
     }
 }
 
+// MARK: - Universal Music Lyrics API Resolver (LRCLIB · NetEase · Subsonic/Navidrome · Plain LRC)
+
+actor LRCLIBCache {
+    static let shared = LRCLIBCache()
+    private var cache: [String: String] = [:] // key -> lyrics text (empty string = negative cache)
+
+    func get(_ key: String) -> String? { cache[key] }
+    func set(_ key: String, lyrics: String) {
+        if cache.count > 200 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = lyrics
+    }
+}
+
+enum LyricsAPIResolver {
+    static func extractLyrics(from data: Data, lyricsPath: String? = nil) -> String? {
+        guard !data.isEmpty else { return nil }
+        guard let rawText = TextEncodingDecoder.decode(data)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawText.isEmpty else {
+            return nil
+        }
+
+        if rawText.hasPrefix("inline-lyrics:") {
+            let trimmed = String(rawText.dropFirst("inline-lyrics:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        if !rawText.hasPrefix("{") && !rawText.hasPrefix("[") {
+            return rawText
+        }
+
+        guard let jsonObj = try? JSONSerialization.jsonObject(with: data) else {
+            return rawText
+        }
+
+        func cleanNonEmpty(_ value: Any?) -> String? {
+            guard let s = value as? String else { return nil }
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+
+        func value(atKeyPath path: String, in obj: Any) -> Any? {
+            var cur: Any? = obj
+            for part in path.split(separator: ".").map(String.init) {
+                if let dict = cur as? [String: Any] {
+                    cur = dict[part]
+                } else if let arr = cur as? [Any], let idx = Int(part), arr.indices.contains(idx) {
+                    cur = arr[idx]
+                } else {
+                    return nil
+                }
+            }
+            return cur
+        }
+
+        if let lyricsPath, !lyricsPath.isEmpty, let custom = cleanNonEmpty(value(atKeyPath: lyricsPath, in: jsonObj)) {
+            return custom
+        }
+
+        if let dict = jsonObj as? [String: Any] {
+            // 1) LRCLIB single-track object or `data` wrapper
+            if let synced = cleanNonEmpty(dict["syncedLyrics"]) ?? cleanNonEmpty(value(atKeyPath: "data.syncedLyrics", in: dict)) {
+                return synced
+            }
+            if let plain = cleanNonEmpty(dict["plainLyrics"]) ?? cleanNonEmpty(value(atKeyPath: "data.plainLyrics", in: dict)) {
+                return plain
+            }
+            // 2) NetEase `/api/song/lyric`
+            if let netease = cleanNonEmpty(value(atKeyPath: "lrc.lyric", in: dict)) {
+                return netease
+            }
+            // 3) Subsonic / Navidrome OpenSubsonic
+            if let sub = cleanNonEmpty(value(atKeyPath: "subsonic-response.lyrics.value", in: dict)) {
+                return sub
+            }
+            if let structured = value(atKeyPath: "subsonic-response.lyricsList.structuredLyrics", in: dict) as? [[String: Any]],
+               let first = structured.first,
+               let lines = first["line"] as? [[String: Any]] {
+                let formatted = lines.compactMap { row -> String? in
+                    guard let val = cleanNonEmpty(row["value"]) else { return nil }
+                    if let startMs = row["start"] as? Double {
+                        let totalSec = max(0, startMs / 1000.0)
+                        let m = Int(totalSec) / 60
+                        let s = totalSec - Double(m * 60)
+                        return String(format: "[%02d:%05.2f]%@", m, s, val)
+                    }
+                    return val
+                }.joined(separator: "\n")
+                if !formatted.isEmpty { return formatted }
+            }
+            // 4) Generic JSON fields
+            for key in ["syncedLyrics", "lrc", "lyrics", "lyric", "plainLyrics", "text", "data.lyrics", "data.lyric", "data.lrc"] {
+                if let hit = cleanNonEmpty(value(atKeyPath: key, in: dict)) {
+                    return hit
+                }
+            }
+        } else if let arr = jsonObj as? [[String: Any]] {
+            // LRCLIB `/api/search` returns an array — prefer first entry with `syncedLyrics`
+            for row in arr {
+                if let synced = cleanNonEmpty(row["syncedLyrics"]) { return synced }
+            }
+            for row in arr {
+                if let plain = cleanNonEmpty(row["plainLyrics"]) { return plain }
+            }
+        }
+
+        return nil
+    }
+
+    static func fetchFromLRCLIB(
+        title: String,
+        artist: String?,
+        album: String? = nil,
+        duration: Double? = nil
+    ) async -> String? {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return nil }
+        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = "\(cleanTitle.lowercased())|\(cleanArtist.lowercased())"
+        if let cached = await LRCLIBCache.shared.get(key) {
+            return cached.isEmpty ? nil : cached
+        }
+
+        func request(_ comps: URLComponents?) async -> String? {
+            guard let url = comps?.url else { return nil }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 8
+            req.setValue("MeineiOS/5.8 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
+                return nil
+            }
+            return extractLyrics(from: data)
+        }
+
+        // 1) Exact match via /api/get when artist exists
+        if !cleanArtist.isEmpty {
+            var comps = URLComponents(string: "https://lrclib.net/api/get")
+            var q: [URLQueryItem] = [
+                URLQueryItem(name: "track_name", value: cleanTitle),
+                URLQueryItem(name: "artist_name", value: cleanArtist)
+            ]
+            if let album, !album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                q.append(URLQueryItem(name: "album_name", value: album))
+            }
+            if let duration, duration > 10 {
+                q.append(URLQueryItem(name: "duration", value: "\(Int(duration.rounded()))"))
+            }
+            comps?.queryItems = q
+            if let found = await request(comps) {
+                await LRCLIBCache.shared.set(key, lyrics: found)
+                return found
+            }
+        }
+
+        // 2) Fallback search via /api/search
+        var searchComps = URLComponents(string: "https://lrclib.net/api/search")
+        let qStr = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+        searchComps?.queryItems = [URLQueryItem(name: "q", value: qStr)]
+        if let found = await request(searchComps) {
+            await LRCLIBCache.shared.set(key, lyrics: found)
+            return found
+        }
+
+        await LRCLIBCache.shared.set(key, lyrics: "")
+        return nil
+    }
+}
+
 
 

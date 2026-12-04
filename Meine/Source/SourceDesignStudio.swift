@@ -663,7 +663,7 @@ struct MergedHubConfigSheet: View {
                     Text("Nguồn tham gia (\(draftSelectedIDs.count)/\(app.visibleSources.count))")
                 } footer: {
                     if draftSelectedIDs.isEmpty {
-                        Text("Hãy chọn ít nhất 1 nguồn để áp dụng hoặc lưu thành nhóm gộp.")
+                        Text("Chọn ít nhất 1 nguồn.")
                     }
                 }
 

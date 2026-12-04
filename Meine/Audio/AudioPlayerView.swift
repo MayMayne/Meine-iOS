@@ -6099,8 +6099,9 @@ struct AudioPlayerView: View {
         let hint = LyricFormat(rawValue: opt.formatRaw)
         let trackID = current.id
 
-        if let text = opt.inlineText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let parsed = LyricParser.parseWithMode(text, formatHint: hint)
+        if let rawInline = opt.inlineText, !rawInline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let decodedInline = LyricsAPIResolver.extractLyrics(from: Data(rawInline.utf8)) ?? rawInline
+            let parsed = LyricParser.parseWithMode(decodedInline, formatHint: hint)
             parsedLines = parsed.lines
             lyricSyncMode = parsed.syncMode
             lyricFormat = parsed.format
@@ -6113,35 +6114,58 @@ struct AudioPlayerView: View {
             )
             return
         }
-        if let rawURL = opt.url, let url = MediaLocator.url(for: rawURL) {
-            loadingLyrics = true
-            lyricOptionLoadTask = Task {
-                var resolved = false
-                if let rawData = await Self.fetchLyricData(from: url) {
-                    let hintName = url.lastPathComponent.isEmpty ? rawURL : url.lastPathComponent
-                    let parsed = await Task.detached(priority: .userInitiated) {
-                        LyricParser.parseData(rawData, filenameHint: hintName, formatHint: hint)
-                    }.value
-                    if !Task.isCancelled, current.id == trackID, activeLyricLoadToken == loadToken, !parsed.lines.isEmpty {
-                        parsedLines = parsed.lines
-                        lyricSyncMode = parsed.syncMode
-                        lyricFormat = parsed.format
-                        resolved = true
-                        restoreCachedAITranslationIfAvailable(
-                            for: trackID,
-                            optionKey: opt.id,
-                            expectedLyricToken: loadToken,
-                            lines: parsed.lines
-                        )
+        if let rawURL = opt.url {
+            if rawURL.hasPrefix("inline-lyrics:") {
+                let text = String(rawURL.dropFirst("inline-lyrics:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let parsed = LyricParser.parseWithMode(text, formatHint: hint)
+                parsedLines = parsed.lines
+                lyricSyncMode = parsed.syncMode
+                lyricFormat = parsed.format
+                loadingLyrics = false
+                restoreCachedAITranslationIfAvailable(
+                    for: trackID,
+                    optionKey: opt.id,
+                    expectedLyricToken: loadToken,
+                    lines: parsed.lines
+                )
+                return
+            }
+            if let url = MediaLocator.url(for: rawURL) {
+                let sourceLyricsPath: String? = app.source(byID: currentSourceID)?
+                    .activeUpstreams(includeNSFW: true)
+                    .compactMap { DynamicAPIConfig.parse(from: $0.config).lyricsPath }
+                    .first(where: { !$0.isEmpty })
+                loadingLyrics = true
+                lyricOptionLoadTask = Task {
+                    var resolved = false
+                    if let rawData = await Self.fetchLyricData(from: url) {
+                        let unwrappedText = LyricsAPIResolver.extractLyrics(from: rawData, lyricsPath: sourceLyricsPath)
+                        let effectiveData = unwrappedText.map { Data($0.utf8) } ?? rawData
+                        let hintName = url.lastPathComponent.isEmpty ? rawURL : url.lastPathComponent
+                        let parsed = await Task.detached(priority: .userInitiated) {
+                            LyricParser.parseData(effectiveData, filenameHint: hintName, formatHint: hint)
+                        }.value
+                        if !Task.isCancelled, current.id == trackID, activeLyricLoadToken == loadToken, !parsed.lines.isEmpty {
+                            parsedLines = parsed.lines
+                            lyricSyncMode = parsed.syncMode
+                            lyricFormat = parsed.format
+                            resolved = true
+                            restoreCachedAITranslationIfAvailable(
+                                for: trackID,
+                                optionKey: opt.id,
+                                expectedLyricToken: loadToken,
+                                lines: parsed.lines
+                            )
+                        }
                     }
-                }
-                if !Task.isCancelled, current.id == trackID, activeLyricLoadToken == loadToken {
-                    if !resolved,
-                       let fallback = availableLyricOptions.first(where: { !nextTried.contains($0.id) && ($0.inlineText != nil || $0.url != nil) }) {
-                        selectLyricOption(fallback, triedIDs: nextTried)
-                        return
+                    if !Task.isCancelled, current.id == trackID, activeLyricLoadToken == loadToken {
+                        if !resolved,
+                           let fallback = availableLyricOptions.first(where: { !nextTried.contains($0.id) && ($0.inlineText != nil || $0.url != nil) }) {
+                            selectLyricOption(fallback, triedIDs: nextTried)
+                            return
+                        }
+                        loadingLyrics = false
                     }
-                    loadingLyrics = false
                 }
             }
         }
@@ -6507,50 +6531,118 @@ struct AudioPlayerView: View {
 
             // Phase 4 (Background fallback): Only query AVURLAsset when we still need artwork, tags, or missed embedded lyrics
             let needsAssetProbe = !foundEmbeddedLyrics || artworkImage == nil || track.artist == nil
-            guard needsAssetProbe else { return }
-
-            let asset: AVURLAsset?
-            if let activeAsset {
-                asset = activeAsset
-            } else if let localOrCachedURL {
-                asset = AVURLAsset(url: localOrCachedURL)
-            } else if let remoteURL = rawStreamURL {
-                var baseOpts: [String: Any] = [:]
-                if let mime = AudioFormatSupport.mimeType(forBadge: track.badge, url: remoteURL) {
-                    baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
+            if needsAssetProbe {
+                let asset: AVURLAsset?
+                if let activeAsset {
+                    asset = activeAsset
+                } else if let localOrCachedURL {
+                    asset = AVURLAsset(url: localOrCachedURL)
+                } else if let remoteURL = rawStreamURL {
+                    var baseOpts: [String: Any] = [:]
+                    if let mime = AudioFormatSupport.mimeType(forBadge: track.badge, url: remoteURL) {
+                        baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
+                    }
+                    let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: remoteURL, base: baseOpts)
+                    asset = AVURLAsset(url: remoteURL, options: opts.isEmpty ? nil : opts)
+                } else {
+                    asset = nil
                 }
-                let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: remoteURL, base: baseOpts)
-                asset = AVURLAsset(url: remoteURL, options: opts.isEmpty ? nil : opts)
-            } else {
-                asset = nil
-            }
-            guard let asset, !Task.isCancelled else { return }
+                if let asset, !Task.isCancelled {
+                    let extracted = await Self.extractEmbeddedMetadata(from: asset)
+                    guard !Task.isCancelled, current.id == trackID else { return }
 
-            let extracted = await Self.extractEmbeddedMetadata(from: asset)
+                    if !foundEmbeddedLyrics,
+                       let rawEmbedded = extracted.lyrics,
+                       !rawEmbedded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        try? await LRUDiskCache.shared.put(key: "embedded-lyrics:\(track.id)", data: Data(rawEmbedded.utf8))
+                        registerEmbeddedLyrics(rawEmbedded)
+                    }
+                    if artworkImage == nil, let art = extracted.artwork {
+                        artworkImage = art
+                        if customCoverImage == nil {
+                            app.activeAudioArtwork = art
+                            if customBackdropImage == nil {
+                                meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: track.title)
+                            }
+                        }
+                    }
+                    if let artist = extracted.artist, !artist.isEmpty, track.artist == nil {
+                        embeddedArtist = MediaFolderGrouper.decodeHTMLEntities(artist)
+                    }
+                    if let title = extracted.title, !title.isEmpty {
+                        embeddedTitle = MediaFolderGrouper.decodeHTMLEntities(title)
+                    }
+                    updateNowPlaying()
+                }
+            }
+
+            // Phase 5: Source Lyrics API template + built-in LRCLIB fallback when no synced lyrics found
             guard !Task.isCancelled, current.id == trackID else { return }
+            if parsedLines.isEmpty || !lyricsAreSynced {
+                let resolvedTitle = embeddedTitle ?? track.title
+                let resolvedArtist = embeddedArtist ?? track.artist
+                let trackDuration = track.duration
 
-            if !foundEmbeddedLyrics,
-               let rawEmbedded = extracted.lyrics,
-               !rawEmbedded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                try? await LRUDiskCache.shared.put(key: "embedded-lyrics:\(track.id)", data: Data(rawEmbedded.utf8))
-                registerEmbeddedLyrics(rawEmbedded)
-            }
-            if artworkImage == nil, let art = extracted.artwork {
-                artworkImage = art
-                if customCoverImage == nil {
-                    app.activeAudioArtwork = art
-                    if customBackdropImage == nil {
-                        meshColors = ArtworkColorExtractor.palette(from: art, fallbackSeed: track.title)
+                func registerAPILyrics(_ rawText: String, idPrefix: String, sourceLabel: String) -> Bool {
+                    let parsed = LyricParser.parseWithMode(rawText)
+                    guard !parsed.lines.isEmpty, !Task.isCancelled, current.id == trackID else { return false }
+                    let opt = LyricTrackOption(
+                        id: "\(idPrefix):\(track.id)",
+                        label: "\(parsed.format.badge) · \(sourceLabel)",
+                        formatRaw: parsed.format.rawValue,
+                        url: nil,
+                        inlineText: rawText,
+                        isEmbedded: false
+                    )
+                    if !availableLyricOptions.contains(where: { $0.id == opt.id }) {
+                        availableLyricOptions.append(opt)
+                        availableLyricOptions.sort { optionSyncRank($0) > optionSyncRank($1) }
+                    }
+                    let shouldUse = parsedLines.isEmpty || (!lyricsAreSynced && parsed.isSynced)
+                    if shouldUse {
+                        selectLyricOption(opt)
+                    }
+                    return parsed.isSynced || !parsedLines.isEmpty
+                }
+
+                var resolvedSynced = false
+                if track.lyricsURL == nil,
+                   let upstreams = app.source(byID: sid)?.activeUpstreams(includeNSFW: true) {
+                    for up in upstreams {
+                        let cfg = DynamicAPIConfig.parse(from: up.config)
+                        guard let tpl = cfg.lyricsURL, !tpl.isEmpty,
+                              let url = DynamicAPIConfig.expandURLTemplate(
+                                  tpl,
+                                  id: track.id,
+                                  slug: track.id,
+                                  title: resolvedTitle,
+                                  artist: resolvedArtist,
+                                  album: track.album,
+                                  duration: trackDuration.map { Int($0.rounded()) }
+                              ) else { continue }
+                        if let rawData = await Self.fetchLyricData(from: url),
+                           let unwrapped = LyricsAPIResolver.extractLyrics(from: rawData, lyricsPath: cfg.lyricsPath) {
+                            guard !Task.isCancelled, current.id == trackID else { return }
+                            if registerAPILyrics(unwrapped, idPrefix: "api-lyrics", sourceLabel: "Lyrics API") {
+                                resolvedSynced = lyricsAreSynced
+                                if resolvedSynced { break }
+                            }
+                        }
+                    }
+                }
+
+                if !resolvedSynced && (parsedLines.isEmpty || !lyricsAreSynced) {
+                    if let lrclibText = await LyricsAPIResolver.fetchFromLRCLIB(
+                        title: resolvedTitle,
+                        artist: resolvedArtist,
+                        album: track.album,
+                        duration: trackDuration
+                    ) {
+                        guard !Task.isCancelled, current.id == trackID else { return }
+                        _ = registerAPILyrics(lrclibText, idPrefix: "lrclib", sourceLabel: "LRCLIB")
                     }
                 }
             }
-            if let artist = extracted.artist, !artist.isEmpty, track.artist == nil {
-                embeddedArtist = MediaFolderGrouper.decodeHTMLEntities(artist)
-            }
-            if let title = extracted.title, !title.isEmpty {
-                embeddedTitle = MediaFolderGrouper.decodeHTMLEntities(title)
-            }
-            updateNowPlaying()
         }
     }
 

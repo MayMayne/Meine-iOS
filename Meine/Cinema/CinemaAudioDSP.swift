@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import MediaToolbox
+import os
 
 // MARK: - Real-Time Multi-Channel Cinema Audio EQ, Dialogue Clarity, Night Compressor & Volume Boost Limiter
 
@@ -140,6 +141,52 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
     private var tap2Gain: Double = 0.0
     private var tap3Gain: Double = 0.0
     private var surroundChannelGain: Double = 1.0
+
+    typealias SpeechPCMSink = @Sendable (_ monoSamples: [Float], _ sampleRate: Double) -> Void
+    private let speechSinkLock = OSAllocatedUnfairLock<SpeechPCMSink?>(initialState: nil)
+
+    func setSpeechPCMSink(_ sink: SpeechPCMSink?) {
+        speechSinkLock.withLock { $0 = sink }
+    }
+
+    func emitSpeechIfNeeded(
+        bufferList: UnsafeMutableAudioBufferListPointer,
+        frameCount: Int,
+        isInterleaved: Bool,
+        channels: Int,
+        sampleRate: Double
+    ) {
+        guard frameCount > 0, channels >= 1,
+              let sink = speechSinkLock.withLock({ $0 }) else { return }
+        var mono = [Float](repeating: 0, count: frameCount)
+        if isInterleaved {
+            guard let ptr = bufferList.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
+            if channels == 1 {
+                for i in 0..<frameCount { mono[i] = ptr[i] }
+            } else {
+                let inv = 1.0 / Float(channels)
+                for i in 0..<frameCount {
+                    var sum: Float = 0
+                    let base = i * channels
+                    for c in 0..<channels { sum += ptr[base + c] }
+                    mono[i] = sum * inv
+                }
+            }
+        } else {
+            let chCount = min(bufferList.count, channels)
+            guard chCount >= 1 else { return }
+            if chCount == 1, let ptr = bufferList[0].mData?.assumingMemoryBound(to: Float.self) {
+                for i in 0..<frameCount { mono[i] = ptr[i] }
+            } else {
+                let inv = 1.0 / Float(chCount)
+                for c in 0..<chCount {
+                    guard let ptr = bufferList[c].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                    for i in 0..<frameCount { mono[i] += ptr[i] * inv }
+                }
+            }
+        }
+        sink(mono, sampleRate)
+    }
 
     func update(mode: CinemaAudioMode, volumeBoost: Double) {
         lock.lock()
@@ -550,6 +597,13 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
                 } else {
                     box.processor.processPlanar(bufferList: abl, frameCount: count, sampleRate: box.sampleRate)
                 }
+                box.processor.emitSpeechIfNeeded(
+                    bufferList: abl,
+                    frameCount: count,
+                    isInterleaved: box.isInterleaved,
+                    channels: box.channelCount,
+                    sampleRate: box.sampleRate
+                )
             }
         )
 

@@ -237,7 +237,7 @@ struct SourceManagerView: View {
                 Button {
                     activeSheet = .creator
                 } label: {
-                    Label("Tạo hoặc nạp nguồn (API · Web · vBook · IPTV · TorrServer)", systemImage: "sparkles.rectangle.stack.badge.plus")
+                    Label("Thêm nguồn", systemImage: "sparkles.rectangle.stack.badge.plus")
                 }
 
                 Button {
@@ -518,7 +518,7 @@ struct SourceManagerView: View {
             } header: {
                 Text("Quản lý tất cả nguồn (\(app.sources.count))")
             } footer: {
-                Text("Bật/tắt 18+, đổi nhanh tên miền trang web/API khi link cũ hỏng hoặc xoá bớt trang không dùng mà không cần chờ chủ nguồn.")
+                Text("Bật/tắt 18+, đổi link hoặc xoá trang không dùng.")
             }
 
             if !app.localBookmarks.isEmpty {
@@ -1404,28 +1404,25 @@ struct SourceDetailManagementView: View {
 
                     Menu {
                         Button { addUpstream(kind: .rest) } label: {
-                            Label("Thêm phương pháp API (REST/JSON)", systemImage: "bolt.horizontal.circle")
-                        }
-                        Button { addUpstream(kind: .scraper) } label: {
-                            Label("Thêm phương pháp Trang Web (CSS Selector)", systemImage: "globe")
+                            Label("Thêm API (REST/JSON)", systemImage: "bolt.horizontal.circle")
                         }
                         Button { addUpstream(kind: .vbookJS) } label: {
                             Label("Thêm tiện ích vBook (.zip)", systemImage: "puzzlepiece.extension")
                         }
                         Button { addUpstream(kind: .iptvM3U) } label: {
-                            Label("Thêm danh sách IPTV M3U/M3U8", systemImage: "tv.and.mediabox")
+                            Label("Thêm IPTV M3U/M3U8", systemImage: "tv.and.mediabox")
                         }
                         Button { addUpstream(kind: .xtreamCodes) } label: {
-                            Label("Thêm tài khoản Xtream Codes", systemImage: "antenna.radiowaves.left.and.right")
+                            Label("Thêm Xtream Codes", systemImage: "antenna.radiowaves.left.and.right")
                         }
                         Button { addUpstream(kind: .torrServer) } label: {
-                            Label("Thêm máy chủ TorrServer", systemImage: "externaldrive.connected.to.line.below")
+                            Label("Thêm TorrServer", systemImage: "externaldrive.connected.to.line.below")
                         }
                         Button { addUpstream(kind: .directMedia) } label: {
                             Label("Thêm Link Phát trực tiếp", systemImage: "play.circle")
                         }
                     } label: {
-                        Label("Thêm trang web / API khác vào nguồn này", systemImage: "plus.circle")
+                        Label("Thêm API / luồng khác", systemImage: "plus.circle")
                     }
 
                     Button {
@@ -1753,15 +1750,6 @@ struct SourceDetailManagementView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.system(.caption, design: .monospaced))
-        }
-    }
-
-    private func methodFooterNote(for group: UpstreamMethodGroup) -> String {
-        switch group {
-        case .api: return "Cấu hình endpoint JSON/GraphQL, đường dẫn mảng itemsPath và tên miền dự phòng cho phương pháp API."
-        case .web: return "Cấu hình CSS Selector tách nội dung HTML hoặc gói tiện ích vBook JavaScriptCore."
-        case .streamIPTV: return "Cấu hình danh sách kênh M3U/EPG, tài khoản Xtream Codes (mã hóa Keychain) hoặc liên kết trình phát trực tiếp."
-        case .cloudLocal: return "Cấu hình kết nối Cloud/NAS hoặc quét lại thư mục cục bộ."
         }
     }
 

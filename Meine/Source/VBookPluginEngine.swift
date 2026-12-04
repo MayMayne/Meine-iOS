@@ -18,17 +18,23 @@ struct VBookRepoEntry: Codable, Identifiable, Hashable, Sendable {
     var tag: String?
 
     var mediaKind: MediaKind {
-        switch type.lowercased() {
-        case "comic", "manga": return .manga
-        case "video", "movie", "anime": return .cinema
-        case "audio", "music": return .music
-        default: return .novel
+        let lower = type.lowercased()
+        switch lower {
+        case "comic", "manga", "manhua", "manhwa", "webtoon": return .manga
+        case "video", "movie", "anime", "film", "cinema", "short", "drama", "tv": return .cinema
+        case "audio", "music", "podcast", "radio": return .music
+        default:
+            if lower.contains("comic") || lower.contains("manga") { return .manga }
+            if lower.contains("video") || lower.contains("movie") || lower.contains("anime") { return .cinema }
+            if lower.contains("audio") || lower.contains("music") { return .music }
+            return .novel
         }
     }
 
     var isSupportedContentType: Bool {
-        let t = type.lowercased()
-        return t == "novel" || t == "comic" || t == "video" || t == "audio" || t == "chinese_novel" || t == "manga" || t.isEmpty
+        // Keep all valid repo types so Meine does not drop 40+ extensions from mixed vBook repositories.
+        let t = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !t.isEmpty || t.isEmpty
     }
 
     var isNSFW: Bool {
@@ -83,26 +89,56 @@ enum VBookRepoParser {
     }
 
     static func parseRepoIndex(data: Data, repoURL: String) -> VBookRepoIndex? {
-        guard let root = JSONValue.decodeFast(from: data),
-              let dataArr = root["data"]?.array, !dataArr.isEmpty else { return nil }
+        guard let root = JSONValue.decodeFast(from: data) else { return nil }
+        let dataArr: [JSONValue]
+        if let wrapped = root["data"]?.array, !wrapped.isEmpty {
+            dataArr = wrapped
+        } else if let direct = root.array, !direct.isEmpty {
+            dataArr = direct
+        } else if let plugins = root["plugins"]?.array, !plugins.isEmpty {
+            dataArr = plugins
+        } else {
+            return nil
+        }
 
         var entries: [VBookRepoEntry] = []
         entries.reserveCapacity(dataArr.count)
         let origin = URL(string: repoURL)
+        let originStr: String = {
+            guard let u = origin, let scheme = u.scheme, let host = u.host else { return "" }
+            if let port = u.port { return "\(scheme)://\(host):\(port)" }
+            return "\(scheme)://\(host)"
+        }()
+        let baseDir: String = {
+            guard let u = origin else { return originStr }
+            let dir = u.deletingLastPathComponent().absoluteString
+            return dir.hasSuffix("/") ? String(dir.dropLast()) : dir
+        }()
 
         for row in dataArr {
             guard let name = row["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
-                  let rawPath = row["path"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty,
-                  rawPath.lowercased().contains(".zip") || row["source"]?.string != nil else {
+                  let rawPath = (row["path"]?.string ?? row["url"]?.string ?? row["zip"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawPath.isEmpty else {
                 continue
             }
-            let resolvedPath = DynamicAPIMapper.resolveAssetURL(rawPath, baseURL: nil, fallbackOrigin: origin) ?? rawPath
+            let resolvedPath: String = {
+                if rawPath.hasPrefix("http://") || rawPath.hasPrefix("https://") {
+                    return rawPath
+                }
+                if rawPath.hasPrefix("/") {
+                    return originStr.isEmpty ? rawPath : (originStr + rawPath)
+                }
+                if !baseDir.isEmpty {
+                    return "\(baseDir)/\(rawPath)"
+                }
+                return DynamicAPIMapper.resolveAssetURL(rawPath, baseURL: nil, fallbackOrigin: origin) ?? rawPath
+            }()
             let entry = VBookRepoEntry(
                 name: name,
                 author: row["author"]?.string ?? "vBook",
                 path: resolvedPath,
-                version: row["version"]?.int ?? 1,
-                source: row["source"]?.string ?? "",
+                version: row["version"]?.int ?? Int(row["version"]?.string ?? "") ?? 1,
+                source: row["source"]?.string ?? row["baseUrl"]?.string ?? row["baseURL"]?.string ?? "",
                 icon: DynamicAPIMapper.resolveAssetURL(row["icon"]?.string, baseURL: nil, fallbackOrigin: origin),
                 description: row["description"]?.string ?? "",
                 type: row["type"]?.string ?? "novel",
@@ -140,7 +176,7 @@ enum VBookRepoParser {
     }
 
     static func makeManifest(from entry: VBookRepoEntry, repoURL: String? = nil) -> SourceManifest {
-        let slug = String(StableHash.sha256Hex(of: "\(entry.path)|\(entry.source)").prefix(10))
+        let slug = String(StableHash.sha256Hex(of: "\(entry.path)|\(entry.source)|\(entry.name)").prefix(10))
         let kind = entry.mediaKind
         let accent: String = {
             switch kind {
@@ -222,11 +258,16 @@ struct LoadedVBookPackage: Sendable {
     }
 
     var mediaKind: MediaKind {
-        switch (manifest.metadata.type ?? "novel").lowercased() {
-        case "comic", "manga": return .manga
-        case "video", "movie": return .cinema
-        case "audio", "music": return .music
-        default: return .novel
+        let lower = (manifest.metadata.type ?? "novel").lowercased()
+        switch lower {
+        case "comic", "manga", "manhua", "manhwa", "webtoon": return .manga
+        case "video", "movie", "anime", "film", "cinema", "short", "drama", "tv": return .cinema
+        case "audio", "music", "podcast", "radio": return .music
+        default:
+            if lower.contains("comic") || lower.contains("manga") { return .manga }
+            if lower.contains("video") || lower.contains("movie") || lower.contains("anime") { return .cinema }
+            if lower.contains("audio") || lower.contains("music") { return .music }
+            return .novel
         }
     }
 }
@@ -579,6 +620,35 @@ enum VBookJSRuntime {
         let nativeRemove: @convention(block) (Int) -> Void = { nodeID in
             domRegistry.node(for: nodeID)?.remove()
         }
+        let nativeOwnText: @convention(block) (Int) -> String = { nodeID in
+            guard let node = domRegistry.node(for: nodeID), !node.isRemoved else { return "" }
+            var direct = ""
+            for child in node.children where !child.isRemoved {
+                if case .text(let s) = child.kind {
+                    direct += s
+                }
+            }
+            return HTMLParser.collapseWhitespace(direct)
+        }
+        let nativeTagName: @convention(block) (Int) -> String = { nodeID in
+            domRegistry.node(for: nodeID)?.tagName ?? ""
+        }
+        let nativeHasAttr: @convention(block) (Int, String) -> Bool = { nodeID, key in
+            guard let node = domRegistry.node(for: nodeID) else { return false }
+            let lower = key.lowercased()
+            return node.attributes.keys.contains { $0.lowercased() == lower }
+        }
+        let nativeSleep: @convention(block) (Int) -> Void = { ms in
+            let clamped = max(0, min(ms, 4000))
+            Thread.sleep(forTimeInterval: Double(clamped) / 1000.0)
+        }
+        let nativeHTMLClean: @convention(block) (String) -> String = { raw in
+            let parsed = HTMLParser.parse(raw)
+            for script in parsed.select("script, style, noscript, iframe") {
+                script.remove()
+            }
+            return parsed.innerHTML()
+        }
 
         ctx.setObject(nativeParseHTML, forKeyedSubscript: "__htmlParse" as NSString)
         ctx.setObject(nativeSelect, forKeyedSubscript: "__htmlSelect" as NSString)
@@ -588,6 +658,11 @@ enum VBookJSRuntime {
         ctx.setObject(nativeAttr, forKeyedSubscript: "__htmlAttr" as NSString)
         ctx.setObject(nativeAttrs, forKeyedSubscript: "__htmlAttrs" as NSString)
         ctx.setObject(nativeRemove, forKeyedSubscript: "__htmlRemove" as NSString)
+        ctx.setObject(nativeOwnText, forKeyedSubscript: "__htmlOwnText" as NSString)
+        ctx.setObject(nativeTagName, forKeyedSubscript: "__htmlTagName" as NSString)
+        ctx.setObject(nativeHasAttr, forKeyedSubscript: "__htmlHasAttr" as NSString)
+        ctx.setObject(nativeSleep, forKeyedSubscript: "__sleep" as NSString)
+        ctx.setObject(nativeHTMLClean, forKeyedSubscript: "__htmlClean" as NSString)
 
         // 4) Persistent per-plugin storage backed by UserDefaults prefix
         let storagePrefix = "meine.vbook.store.\(pluginID)."
@@ -606,7 +681,7 @@ enum VBookJSRuntime {
         ctx.setObject(LiveMangaSourceEngine.browserUA, forKeyedSubscript: "__defaultUA" as NSString)
         ctx.setObject(baseHost, forKeyedSubscript: "__baseHost" as NSString)
 
-        // 5) Inject vBook JS Standard Library Prelude (`Response`, `Html`, `fetch`, `Http`, `UserAgent`, `Console`, `Log`, `localStorage`, `atob`/`btoa`)
+        // 5) Inject vBook JS Standard Library Prelude (`Response`, `Html`, `fetch`, `Http`, `UserAgent`, `Console`, `Log`, `localStorage`, `Base64`, `sleep`, `Engine`)
         ctx.evaluateScript(Self.vbookPreludeJS)
 
         // 6) Evaluate plugin script and invoke `execute(...arguments)`
@@ -680,14 +755,22 @@ enum VBookJSRuntime {
     };
     function atob(s) { return __decodeB64(String(s || ""), "utf-8"); }
     function btoa(s) { return __encodeB64(String(s || "")); }
+    var Base64 = {
+        encode: function(s) { return btoa(s); },
+        decode: function(s, charset) { return __decodeB64(String(s || ""), charset || "utf-8"); }
+    };
+    function sleep(ms) { __sleep(Number(ms || 0) | 0); }
 
     function __VElement(id) {
         this._id = id;
     }
     __VElement.prototype.text = function() { return this._id ? __htmlText(this._id) : ""; };
+    __VElement.prototype.ownText = function() { return this._id ? __htmlOwnText(this._id) : ""; };
+    __VElement.prototype.tagName = function() { return this._id ? __htmlTagName(this._id) : ""; };
     __VElement.prototype.html = function() { return this._id ? __htmlInner(this._id) : ""; };
     __VElement.prototype.outerHtml = function() { return this._id ? __htmlOuter(this._id) : ""; };
     __VElement.prototype.attr = function(name) { return this._id ? __htmlAttr(this._id, String(name || "")) : ""; };
+    __VElement.prototype.hasAttr = function(name) { return this._id ? !!__htmlHasAttr(this._id, String(name || "")) : false; };
     __VElement.prototype.attributes = function() { return this._id ? __htmlAttrs(this._id) : {}; };
     __VElement.prototype.remove = function() { if (this._id) __htmlRemove(this._id); return this; };
     __VElement.prototype.select = function(sel) {
@@ -699,18 +782,37 @@ enum VBookJSRuntime {
     };
     __VElement.prototype.first = function() { return this; };
     __VElement.prototype.last = function() { return this; };
+    __VElement.prototype.eq = function(i) { return (i === 0) ? this : new __VElement(0); };
     __VElement.prototype.toString = function() { return this.html(); };
 
     function __VElements(list) {
         this._list = list || [];
         this.length = this._list.length;
+        for (var i = 0; i < this._list.length; i++) {
+            this[i] = this._list[i];
+        }
     }
     __VElements.prototype.size = function() { return this._list.length; };
     __VElements.prototype.isEmpty = function() { return this._list.length === 0; };
     __VElements.prototype.get = function(i) { return (i >= 0 && i < this._list.length) ? this._list[i] : new __VElement(0); };
+    __VElements.prototype.eq = function(i) { return this.get(i); };
     __VElements.prototype.first = function() { return this._list.length > 0 ? this._list[0] : new __VElement(0); };
     __VElements.prototype.last = function() { return this._list.length > 0 ? this._list[this._list.length - 1] : new __VElement(0); };
     __VElements.prototype.forEach = function(cb) { for (var i = 0; i < this._list.length; i++) cb(this._list[i], i); };
+    __VElements.prototype.each = function(cb) { this.forEach(cb); return this; };
+    __VElements.prototype.filter = function(pred) {
+        var out = [];
+        if (typeof pred === "function") {
+            for (var i = 0; i < this._list.length; i++) {
+                if (pred(this._list[i], i)) out.push(this._list[i]);
+            }
+        } else if (typeof pred === "string") {
+            for (var j = 0; j < this._list.length; j++) {
+                if (this._list[j].select(pred).size() > 0) out.push(this._list[j]);
+            }
+        }
+        return new __VElements(out);
+    };
     __VElements.prototype.map = function(cb) {
         var out = [];
         for (var i = 0; i < this._list.length; i++) out.push(cb(this._list[i], i));
@@ -753,7 +855,33 @@ enum VBookJSRuntime {
         parse: function(str) {
             return new __VElement(__htmlParse(String(str || "")));
         },
-        clean: function(str) { return String(str || ""); }
+        clean: function(str, tags) {
+            var cleaned = __htmlClean(String(str || ""));
+            return cleaned;
+        }
+    };
+
+    var Engine = {
+        newBrowser: function() {
+            var _doc = new __VElement(0);
+            var _html = "";
+            var _url = "";
+            return {
+                launch: function(url, timeout) {
+                    _url = String(url || "");
+                    var res = fetch(_url, { method: "GET", timeout: timeout || 10000 });
+                    _html = res.text("utf-8") || "";
+                    _doc = Html.parse(_html);
+                    return this;
+                },
+                launchAsync: function(url) { return this.launch(url, 10000); },
+                callJs: function() { return ""; },
+                waitUrl: function() { return _url; },
+                html: function() { return _doc; },
+                text: function() { return _html; },
+                close: function() {}
+            };
+        }
     };
 
     function fetch(url, options) {

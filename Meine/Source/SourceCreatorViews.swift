@@ -460,7 +460,7 @@ struct SourceImportSheet: View {
 
     enum CreatorTab: String, CaseIterable, Identifiable {
         case api = "API"
-        case web = "Trang Web"
+        case web = "Kho tiện ích"
         case iptvAndLinks = "IPTV & Link"
         case filesCloud = "Tệp & Cloud"
         var id: String { rawValue }
@@ -527,6 +527,7 @@ struct SourceImportSheet: View {
     @State private var apiSearchItemsPath: String = ""
     @State private var apiCoverBaseURL: String = ""
     @State private var apiStreamBaseURL: String = ""
+    @State private var apiLyricsURL: String = ""
     @State private var apiMapID: String = ""
     @State private var apiMapSlug: String = ""
     @State private var apiMapTitle: String = ""
@@ -546,23 +547,7 @@ struct SourceImportSheet: View {
     @State private var apiTesting: Bool = false
     @State private var apiTestResult: DynamicAPITestResult?
 
-    // Tab 2: Website CSS Scraper & vBook / Mihon Extension Repos
-    @State private var webSourceName: String = ""
-    @State private var webTargetURL: String = ""
-    @State private var webSearchURL: String = ""
-    @State private var webDefaultKind: MediaKind = .manga
-    @State private var webItemSelector: String = ""
-    @State private var webTitleSelector: String = ""
-    @State private var webLinkSelector: String = ""
-    @State private var webCoverSelector: String = ""
-    @State private var webChapterSelector: String = ""
-    @State private var webChapterImageSelector: String = ""
-    @State private var webChapterTextSelector: String = ""
-    @State private var webHeadersText: String = ""
-    @State private var showWebSelectors: Bool = false
-    @State private var webInspecting: Bool = false
-    @State private var webInspectSummary: String? = nil
-    @State private var webPreviewItems: [CatalogItem] = []
+    // Tab 2: vBook / Mihon / Anikku Extension Repos
     @State private var vbookRepoURL: String = ""
     @State private var vbookLoading: Bool = false
     @State private var mihonRepoURL: String = ""
@@ -1494,13 +1479,13 @@ struct SourceImportSheet: View {
     private var dynamicAPIBuilderBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Nguồn API trực tuyến")
+                Text("API")
                     .font(.system(.title3, design: .serif).weight(.semibold))
                     .foregroundStyle(app.theme.inkColor)
 
                 // Quick Verified Live Presets
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Mẫu API thật (đã kiểm chứng HTTP 200)")
+                    Text("Mẫu API sẵn")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(app.theme.secondaryInkColor)
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
@@ -1607,6 +1592,15 @@ struct SourceImportSheet: View {
                             .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                         TextField("streamBaseURL ({id} hoặc prefix)", text: $apiStreamBaseURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.caption, design: .monospaced))
+                            .padding(10)
+                            .background(app.theme.elevatedSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    if apiDefaultKind == .music {
+                        TextField("lyricsURL (tuỳ chọn, hỗ trợ {title}, {artist})", text: $apiLyricsURL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.system(.caption, design: .monospaced))
@@ -1791,7 +1785,7 @@ struct SourceImportSheet: View {
                            let out = try? JSONSerialization.data(withJSONObject: pretty, options: [.prettyPrinted, .sortedKeys]),
                            let str = String(data: out, encoding: .utf8) {
                             UIPasteboard.general.string = str
-                            app.showHUD("Đã sao chép JSON nguồn API Động")
+                            app.showHUD("Đã sao chép JSON API")
                         }
                     } label: {
                         Label("Chép JSON", systemImage: "doc.on.doc")
@@ -1842,6 +1836,7 @@ struct SourceImportSheet: View {
         apiMapGenres = ""
         apiMapEpisodes = ""
         apiMapPageURLs = ""
+        apiLyricsURL = ""
         apiHeadersText = ""
         apiTestResult = nil
     }
@@ -1895,6 +1890,7 @@ struct SourceImportSheet: View {
         apiMapGenres = "genre"
         apiMapSynopsis = "description"
         apiMapSubtitleURL = ""
+        apiLyricsURL = "https://lrclib.net/api/get?track_name={title}&artist_name={artist}"
         apiTestQuery = ""
     }
 
@@ -1924,7 +1920,7 @@ struct SourceImportSheet: View {
 
     private func applyITunesLivePreset() {
         clearOptionalAPIFields()
-        apiSourceName = "iTunes Music (API Động)"
+        apiSourceName = "iTunes Music (API)"
         apiDefaultKind = .music
         apiListURL = "https://itunes.apple.com/search?term=vpop&entity=song&limit=25"
         apiSearchURL = "https://itunes.apple.com/search?term={query}&entity=song&limit=30"
@@ -1940,6 +1936,7 @@ struct SourceImportSheet: View {
         apiMapBadge = "primaryGenreName"
         apiMapArtist = "artistName"
         apiMapSubtitleURL = ""
+        apiLyricsURL = "https://lrclib.net/api/get?track_name={title}&artist_name={artist}"
         apiTestQuery = "Son Tung"
     }
 
@@ -2000,7 +1997,8 @@ struct SourceImportSheet: View {
             latestURL: nonEmpty(apiLatestURL),
             genreURL: nonEmpty(apiGenreURL),
             genresURL: nonEmpty(apiGenresURL),
-            webURL: nil
+            webURL: nil,
+            lyricsURL: nonEmpty(apiLyricsURL)
         )
     }
 
@@ -2082,7 +2080,7 @@ struct SourceImportSheet: View {
         return VStack(spacing: 0) {
             Picker("Chế độ API", selection: $apiSubMode) {
                 Text("Nhập URL / JSON / QR").tag(0)
-                Text("Tạo API động").tag(1)
+                Text("API").tag(1)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 16)
@@ -2093,20 +2091,20 @@ struct SourceImportSheet: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        // Universal Multi-App URL Import (auto-routes API, Website, vBook, Mihon, Stremio, OPDS, IPTV, Direct Player Link, Cloud!)
+                        // Universal Multi-App URL Import (auto-routes API, vBook, Mihon, Stremio, OPDS, IPTV, Direct Player Link, Cloud!)
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Image(systemName: "link.circle.fill")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(app.theme.filledAccentColor)
-                                Text("Nhập nhanh từ liên kết (Đa chuẩn)")
+                                Text("Nhập từ liên kết")
                                     .font(.subheadline.weight(.semibold))
                             }
-                            Text("Tự nhận diện: Meine (.json/.yaml), Stremio (manifest.json), OPDS Sách, vBook (plugin.json / .zip), Mihon / Aidoku (index.pb), IPTV M3U, Podcast RSS, Link phát trực tiếp (.m3u8/.mp4/.mp3) hoặc Trang Web bất kỳ.")
+                            Text("Hỗ trợ JSON/YAML, API, vBook, Mihon/Anikku, Stremio, OPDS, M3U, RSS, Cloud.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            TextField("Dán bất kỳ liên kết nguồn, kho tiện ích, API hoặc trang web…", text: $urlText)
+                            TextField("Dán liên kết nguồn, kho tiện ích hoặc API…", text: $urlText)
                                 .padding(11)
                                 .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                                 .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
@@ -2207,172 +2205,26 @@ struct SourceImportSheet: View {
         }
     }
 
-    // MARK: - Tab 2: Website CSS Scraper Auto-Inspector + vBook JS Extension Engine + Mihon/Aidoku Repos
+    // MARK: - Tab 2: vBook JS Extension Engine + Mihon / Anikku / Aidoku Repos
 
     private var webAndVBookBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // 1) Live Website HTML Auto-Inspector & CSS Selector Builder (Works on ANY Website!)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "safari.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        Text("Tạo nguồn từ Trang Web (HTML & CSS)")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    Text("Dán địa chỉ bất kỳ trang web phim, truyện tranh, truyện chữ hoặc nhạc rồi bấm \"Quét tự động\" để Meine tự phân tích DOM & điền bộ chọn CSS.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    TextField("Tên nguồn Web (tuỳ chọn)", text: $webSourceName)
-                        .padding(11)
-                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
-
-                    TextField("URL trang danh sách (VD: https://example.com/truyen)", text: $webTargetURL)
-                        .padding(11)
-                        .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                        .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach([MediaKind.manga, .novel, .cinema, .music], id: \.self) { kind in
-                                MeineChoiceChip(title: kind.accessibilityName, isSelected: webDefaultKind == kind) {
-                                    webDefaultKind = kind
-                                }
-                            }
-                        }
-                    }
-
-                    DisclosureGroup(isExpanded: $showWebSelectors) {
-                        VStack(spacing: 8) {
-                            TextField("Search URL (tuỳ chọn, VD: https://site.com/search?q={query})", text: $webSearchURL)
-                                .padding(10)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption.monospaced())
-                            TextField("itemSelector (VD: .item, article, .story-card)", text: $webItemSelector)
-                                .padding(10)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption.monospaced())
-                            TextField("titleSelector (VD: h3 a, .title)", text: $webTitleSelector)
-                                .padding(10)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption.monospaced())
-                            TextField("linkSelector (VD: a[href], h3 a)", text: $webLinkSelector)
-                                .padding(10)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption.monospaced())
-                            TextField("coverSelector (VD: img, .thumb img)", text: $webCoverSelector)
-                                .padding(10)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption.monospaced())
-                            TextField("chapterSelector (VD: .chapter-list a)", text: $webChapterSelector)
-                                .padding(10)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption.monospaced())
-                            if webDefaultKind == .manga {
-                                TextField("chapterImageSelector (VD: .reading-detail img)", text: $webChapterImageSelector)
-                                    .padding(10)
-                                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .font(.caption.monospaced())
-                            } else if webDefaultKind == .novel {
-                                TextField("chapterTextSelector (VD: #chapter-c, .chapter-content)", text: $webChapterTextSelector)
-                                    .padding(10)
-                                    .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .font(.caption.monospaced())
-                            }
-                            TextField("Headers tuỳ chỉnh (Key: Value mỗi dòng)", text: $webHeadersText, axis: .vertical)
-                                .lineLimit(2...4)
-                                .padding(10)
-                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption.monospaced())
-                        }
-                        .padding(.top, 6)
-                    } label: {
-                        Label("Tuỳ chỉnh CSS Selectors & Headers", systemImage: "curlybraces.square")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                    }
-
-                    if let summary = webInspectSummary {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: webPreviewItems.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                .foregroundStyle(webPreviewItems.isEmpty ? app.theme.warningColor : app.theme.successColor)
-                            Text(summary)
-                                .font(.caption)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer()
-                        }
-                        .padding(10)
-                        .background(
-                            (webPreviewItems.isEmpty ? app.theme.warningColor : app.theme.successColor).opacity(0.12),
-                            in: app.theme.controlShape()
-                        )
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            Task { await inspectWebSite() }
-                        } label: {
-                            if webInspecting {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Label("Quét tự động", systemImage: "wand.and.stars")
-                            }
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                        .disabled(webInspecting || webTargetURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                        Button {
-                            saveWebScraperSource()
-                        } label: {
-                            Label("Tạo nguồn Web", systemImage: "globe.badge.chevron.backward")
-                        }
-                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                        .disabled(webTargetURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-                .padding(14)
-                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-
-                // 2) vBook Extension Ecosystem (Native JavaScriptCore Runtime + plugin.json / video_plugin.json / audio.json / plugin.zip!)
+                // 1) vBook Extension Ecosystem (Native JavaScriptCore Runtime + plugin.json / video_plugin.json / audio.json / plugin.zip!)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "puzzlepiece.extension.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
-                        Text("Tiện ích mở rộng vBook (JS · plugin.zip)")
+                        Text("Tiện ích vBook (.json / .zip)")
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text("Hỗ trợ chạy trực tiếp extension JavaScript của vBook (Truyện chữ, Truyện tranh, Video, Audio) bằng JavaScriptCore ngay trên iPhone. Dán link kho `plugin.json` / `video_plugin.json` / `audio.json` hoặc link `plugin.zip`.")
+                    Text("Chạy plugin vBook (Truyện, Video, Audio) trực tiếp trên iOS.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    TextField("Dán link kho plugin.json hoặc link plugin.zip…", text: $vbookRepoURL)
+                    TextField("Link plugin.json hoặc plugin.zip…", text: $vbookRepoURL)
                         .padding(11)
                         .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                         .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
@@ -2404,16 +2256,16 @@ struct SourceImportSheet: View {
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
-                // 3) Mihon / Komikku / Tachimanga / Aidoku Repo Browser
+                // 2) Mihon / Komikku / Anikku / Aidoku Repo Browser
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "books.vertical.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
-                        Text("Kho nguồn Truyện tranh (Mihon / Komikku / Aidoku)")
+                        Text("Kho nguồn (Mihon / Anikku / Aidoku)")
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text("Dán liên kết `index.pb` hoặc `index.min.json` để duyệt và chọn từng nguồn truyện tranh tương thích chạy mượt trên iOS.")
+                    Text("Dán URL index.pb hoặc index.min.json.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2479,13 +2331,9 @@ struct SourceImportSheet: View {
                 Image(systemName: "externaldrive.connected.to.line.below")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(app.theme.filledAccentColor)
-                Text("TorrServer MatriX (P2P & Stremio Torrent)")
+                Text("TorrServer MatriX")
                     .font(.subheadline.weight(.semibold))
             }
-            Text("Kết nối máy chủ TorrServer nội bộ/VPS để phát trực tiếp phim torrent từ Stremio Addon (infoHash) hoặc thêm link magnet vào thư viện.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
 
             TextField("Tên nguồn (tuỳ chọn, VD: TorrServer Nhà)", text: $torrName)
                 .padding(11)
@@ -2552,7 +2400,7 @@ struct SourceImportSheet: View {
 
             Divider().padding(.vertical, 2)
 
-            Text("Thêm nhanh Magnet Link vào TorrServer:")
+            Text("Thêm Magnet Link:")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
             HStack(spacing: 8) {
@@ -2584,7 +2432,7 @@ struct SourceImportSheet: View {
                 Text("Danh sách kênh IPTV (.m3u / .m3u8)")
                     .font(.subheadline.weight(.semibold))
             }
-            Text("Hỗ trợ đầy đủ #EXTVLCOPT, #EXTHTTP, tham số |User-Agent=...&Referer=..., phân nhóm group-title, lịch phát sóng EPG (XMLTV) và chuyển kênh trực tiếp trong trình phát.")
+            Text("Hỗ trợ link .m3u/.m3u8 và lịch phát sóng EPG (XMLTV).")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2679,13 +2527,9 @@ struct SourceImportSheet: View {
                 Image(systemName: "play.tv.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(app.theme.filledAccentColor)
-                Text("Tài khoản IPTV Xtream Codes API")
+                Text("Xtream Codes API")
                     .font(.subheadline.weight(.semibold))
             }
-            Text("Kết nối máy chủ Xtream Codes (Live TV + Kho phim VOD + Phim bộ Series). Mật khẩu được lưu bảo mật trong Apple Keychain.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
 
             TextField("Tên nguồn (VD: IPTV Nhà)", text: $xtreamName)
                 .padding(11)
@@ -2766,10 +2610,10 @@ struct SourceImportSheet: View {
                 Image(systemName: "play.circle.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(app.theme.filledAccentColor)
-                Text("Link Trình Phát Trực Tiếp (Stream / Audio / Live)")
+                Text("Link phát trực tiếp")
                     .font(.subheadline.weight(.semibold))
             }
-            Text("Dán 1 hoặc nhiều liên kết phát trực tiếp (.m3u8, .mp4, .mkv, .mp3, .flac, rtmp://, rtsp://). Hỗ trợ mỗi dòng dạng \"Tên hiển thị | https://...\" hoặc chỉ dán thẳng URL.")
+            Text("Dán .m3u8, .mp4, .mkv, .mp3, .flac hoặc \"Tên | URL\".")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3033,101 +2877,6 @@ struct SourceImportSheet: View {
             if !k.isEmpty && !v.isEmpty { out[k] = v }
         }
         return out
-    }
-
-    private func inspectWebSite() async {
-        inlineError = nil
-        webInspectSummary = nil
-        webPreviewItems = []
-        let raw = webTargetURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
-        webInspecting = true
-        defer { webInspecting = false }
-
-        let hdrs = parseHeadersLines(webHeadersText)
-        let res = await CSSWebScraperEngine.inspectAndTest(
-            urlString: raw,
-            kind: webDefaultKind,
-            itemSelector: webItemSelector,
-            titleSelector: webTitleSelector,
-            linkSelector: webLinkSelector,
-            coverSelector: webCoverSelector,
-            headers: hdrs
-        )
-        if let err = res.errorMessage {
-            webInspectSummary = err
-            return
-        }
-        if webSourceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !res.pageTitle.isEmpty {
-            webSourceName = String(res.pageTitle.prefix(42))
-        }
-        if webItemSelector.isEmpty, let s = res.suggestedItemSelector { webItemSelector = s }
-        if webTitleSelector.isEmpty, let s = res.suggestedTitleSelector { webTitleSelector = s }
-        if webLinkSelector.isEmpty, let s = res.suggestedLinkSelector { webLinkSelector = s }
-        if webCoverSelector.isEmpty, let s = res.suggestedCoverSelector { webCoverSelector = s }
-        webPreviewItems = res.items
-        if !res.items.isEmpty {
-            let sample = res.items.prefix(3).map(\.title).joined(separator: ", ")
-            webInspectSummary = "Tìm thấy \(res.items.count) mục trên trang (\(sample)). Nhấn \"Tạo nguồn Web\" để dùng ngay!"
-            showWebSelectors = true
-        } else if !res.detectedStreams.isEmpty {
-            webInspectSummary = "Phát hiện \(res.detectedStreams.count) luồng video/âm thanh nhúng trực tiếp! Nhấn \"Tạo nguồn Web\" để mở xem ngay."
-        } else {
-            webInspectSummary = "Trang web tải được (HTTP \(res.statusCode)) nhưng chưa tự nhận thẻ nội dung — hãy điền CSS Selector thủ công ở mục Tuỳ chỉnh hoặc mở WebView."
-            showWebSelectors = true
-        }
-    }
-
-    private func saveWebScraperSource() {
-        inlineError = nil
-        let raw = webTargetURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
-            inlineError = "URL trang web không hợp lệ."
-            return
-        }
-        let cleanName = webSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = cleanName.isEmpty ? (url.host ?? "Nguồn Web") : cleanName
-        let slug = String(StableHash.sha256Hex(of: url.absoluteString).prefix(10))
-
-        var cfg: [String: JSONValue] = [
-            "url": .string(url.absoluteString),
-            "defaultKind": .string(webDefaultKind.rawValue)
-        ]
-        let trimmedSearch = webSearchURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSearch.isEmpty { cfg["searchURL"] = .string(trimmedSearch) }
-        if !webItemSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["itemSelector"] = .string(webItemSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if !webTitleSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["titleSelector"] = .string(webTitleSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if !webLinkSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["linkSelector"] = .string(webLinkSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if !webCoverSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["coverSelector"] = .string(webCoverSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if !webChapterSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["chapterSelector"] = .string(webChapterSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if !webChapterImageSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["chapterImageSelector"] = .string(webChapterImageSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if !webChapterTextSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cfg["chapterTextSelector"] = .string(webChapterTextSelector.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        let hdrs = parseHeadersLines(webHeadersText)
-        if !hdrs.isEmpty {
-            cfg["headers"] = .object(hdrs.mapValues { .string($0) })
-        }
-
-        let manifest = SourceManifest(
-            id: SourceID(rawValue: "web.\(slug)"),
-            name: finalName,
-            version: "1.0",
-            design: SourceDesignTheme(
-                eyebrow: nil,
-                tagline: "Nguồn Trang Web (\(url.host ?? "HTML"))",
-                iconSymbol: webDefaultKind.symbol,
-                accentHex: "#0EA5E9",
-                fontStyle: webDefaultKind == .novel ? "editorialSerif" : "cleanSans",
-                cardStyle: "glass",
-                defaultLayout: webDefaultKind == .manga ? "grid3" : "grid2",
-                cornerRadius: 20
-            ),
-            upstreams: [
-                UpstreamDescriptor(id: "web-scraper", kind: .scraper, config: .object(cfg))
-            ],
-            catalog: webPreviewItems
-        )
-        app.importManifest(manifest)
-        dismiss()
     }
 
     private func openVBookRepo() async {
@@ -3539,7 +3288,7 @@ struct SourceImportSheet: View {
                 if let rssManifest = PodcastRSSEngine.parseManifestIfPodcastRSS(data: data, feedURL: url) {
                     return .manifest(rssManifest)
                 }
-                // 9) HTML Website page -> offer automatic Web Scraper inspection
+                // 9) HTML Website page (surface scraper removed — still probe Alist/Autoindex directories below)
                 if contentType.contains("text/html") || contentType.contains("application/xhtml") {
                     return .htmlWebsite
                 }
@@ -3568,13 +3317,7 @@ struct SourceImportSheet: View {
                     dismiss()
                     return
                 }
-                // Route seamlessly into the Website Auto-Inspector tab!
-                selectedTab = .web
-                webTargetURL = url.absoluteString
-                if webSourceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    webSourceName = url.host ?? ""
-                }
-                await inspectWebSite()
+                inlineError = "Không hỗ trợ cào HTML trang web thường. Hãy dùng API, kho vBook hoặc Mihon / Anikku."
                 return
             case .unknown:
                 if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
@@ -3583,7 +3326,7 @@ struct SourceImportSheet: View {
                     dismiss()
                     return
                 }
-                inlineError = "URL không khớp định dạng hỗ trợ (Meine JSON/YAML, vBook, Stremio, OPDS, IPTV M3U, Podcast RSS, Trang Web HTML hoặc Cloud Drive)."
+                inlineError = "URL không khớp định dạng (API JSON/YAML, vBook, Mihon, Stremio, OPDS, IPTV M3U, RSS, Cloud)."
             }
         } catch {
             inlineError = "Không tải được nguồn từ URL: \(error.localizedDescription)"
@@ -3899,9 +3642,9 @@ struct KeiyoushiRepoBrowserSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var searchText = ""
-    @State private var selectedLang = "vi"
+    @State private var selectedLang = "all"
     @State private var includeNSFW = false
-    @State private var compatibleOnly = true
+    @State private var compatibleOnly = false
     @State private var importedKeys: Set<String> = []
     @State private var selectedKeys: Set<String> = []
     @State private var combineIntoSingleSource = true
@@ -3915,17 +3658,41 @@ struct KeiyoushiRepoBrowserSheet: View {
     }
 
     private var availableLanguages: [String] {
-        ["all"] + Array(repo.allLanguages.prefix(16))
+        var seen: Set<String> = ["all"]
+        var out = ["all"]
+        for lang in repo.allLanguages {
+            let norm = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if norm.isEmpty || seen.contains(norm) { continue }
+            seen.insert(norm)
+            out.append(norm)
+            if out.count >= 24 { break }
+        }
+        return out
+    }
+
+    private var hiddenNSFWCount: Int {
+        guard !includeNSFW else { return 0 }
+        return repo.extensions.reduce(0) { acc, ext in
+            acc + (ext.isNSFW ? max(1, ext.sources.count) : 0)
+        }
+    }
+
+    private func languageMatches(_ srcLang: String, selected: String) -> Bool {
+        if selected == "all" { return true }
+        let s = srcLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sel = selected.lowercased()
+        if s == sel || s == "all" || s == "multi" || s.isEmpty { return true }
+        return s.hasPrefix(sel + "-") || s.hasPrefix(sel + "_")
     }
 
     private var filteredEntries: [FlattenedEntry] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var out: [FlattenedEntry] = []
-        out.reserveCapacity(128)
+        out.reserveCapacity(max(64, repo.extensions.count))
         for ext in repo.extensions {
             if !includeNSFW && ext.isNSFW { continue }
-            for src in ext.sources {
-                if selectedLang != "all" && src.lang.lowercased() != selectedLang.lowercased() {
+            for (srcIdx, src) in ext.sources.enumerated() {
+                if !languageMatches(src.lang, selected: selectedLang) {
                     continue
                 }
                 let tier = MihonRepoParser.compatibilityTier(for: src)
@@ -3937,8 +3704,9 @@ struct KeiyoushiRepoBrowserSheet: View {
                     if !hay.contains(query) { continue }
                 }
                 let engine = MihonRepoParser.resolvedEngineKind(for: src)
+                let slug = String(StableHash.sha256Hex(of: "\(ext.pkg)|\(src.id)|\(src.lang)|\(src.baseURL)|\(srcIdx)").prefix(10))
                 out.append(FlattenedEntry(
-                    id: "\(ext.pkg)::\(src.id)::\(src.lang)",
+                    id: "\(ext.pkg)::\(src.id)::\(src.lang)::\(slug)",
                     ext: ext,
                     src: src,
                     engine: engine,
@@ -3973,9 +3741,10 @@ struct KeiyoushiRepoBrowserSheet: View {
             for row in picked {
                 let single = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
                 if var up = single.upstreams.first {
-                    up.id = "mihon-\(row.src.id)-\(row.src.lang)"
+                    let uniq = String(StableHash.sha256Hex(of: "\(row.id)|\(row.src.baseURL)").prefix(10))
+                    up.id = "mihon-\(uniq)"
                     up.name = row.src.name
-                    up.category = row.ext.isNSFW ? "18+ (NSFW)" : row.tier.badgeLabel
+                    up.category = row.ext.isNSFW ? "18+ (NSFW)" : (row.src.isAnime ? "Anime" : row.tier.badgeLabel)
                     up.isNSFW = row.ext.isNSFW
                     up.enabled = true
                     upstreams.append(up)
@@ -3987,8 +3756,8 @@ struct KeiyoushiRepoBrowserSheet: View {
                 name: "\(repo.name) (\(picked.count) trang)",
                 version: "1.0",
                 design: SourceDesignTheme(
-                    eyebrow: "TRUYỆN TRANH ĐA TRANG",
-                    tagline: "\(picked.count) nguồn đã chọn",
+                    eyebrow: "ĐA TRANG",
+                    tagline: "\(picked.count) trang đã chọn",
                     iconSymbol: "books.vertical.fill",
                     accentHex: "#E11D48",
                     fontStyle: "modernSans",
@@ -4008,7 +3777,7 @@ struct KeiyoushiRepoBrowserSheet: View {
     }
 
     var body: some View {
-        let rows = Array(filteredEntries.prefix(250))
+        let rows = filteredEntries
         let allVisibleSelected = !rows.isEmpty && rows.allSatisfy { selectedKeys.contains($0.id) }
         NavigationStack {
             List {
@@ -4038,16 +3807,16 @@ struct KeiyoushiRepoBrowserSheet: View {
                         .padding(.vertical, 2)
                     }
 
-                    Toggle("Chỉ hiện nguồn chạy mượt trên iOS", isOn: $compatibleOnly)
+                    Toggle("Chỉ nguồn CMS / API hỗ trợ sẵn", isOn: $compatibleOnly)
                         .font(.subheadline)
                         .tint(app.theme.filledAccentColor)
 
-                    Toggle("Hiện nguồn 18+ (NSFW)", isOn: $includeNSFW)
+                    Toggle(hiddenNSFWCount > 0 ? "Hiện nguồn 18+ (đang ẩn +\(hiddenNSFWCount))" : "Hiện nguồn 18+ (NSFW)", isOn: $includeNSFW)
                         .font(.subheadline)
                         .tint(app.theme.filledAccentColor)
 
                     if !rows.isEmpty {
-                        Toggle("Gộp các trang đã chọn vào 1 nguồn chung", isOn: $combineIntoSingleSource)
+                        Toggle("Gộp các trang đã chọn vào 1 nguồn", isOn: $combineIntoSingleSource)
                             .font(.subheadline)
                             .tint(app.theme.filledAccentColor)
 
@@ -4060,7 +3829,7 @@ struct KeiyoushiRepoBrowserSheet: View {
                                     for r in rows { selectedKeys.insert(r.id) }
                                 }
                             } label: {
-                                Label(allVisibleSelected ? "Bỏ chọn tất cả" : "Chọn tất cả (\(rows.count))", systemImage: allVisibleSelected ? "checklist.unchecked" : "checklist.checked")
+                                Label(allVisibleSelected ? "Bỏ chọn" : "Chọn tất cả (\(rows.count))", systemImage: allVisibleSelected ? "checklist.unchecked" : "checklist.checked")
                             }
                             .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
 
@@ -4078,15 +3847,13 @@ struct KeiyoushiRepoBrowserSheet: View {
                         }
                     }
                 } header: {
-                    Text("Đã giải mã \(repo.extensions.count) tiện ích")
-                } footer: {
-                    Text("Các tiện ích Android chạy mã Kotlin riêng không thể chạy trực tiếp trên iOS — hãy giữ bật bộ lọc tương thích hoặc kết nối máy chủ Suwayomi để dùng 100% tiện ích.")
+                    Text("\(repo.extensions.count) tiện ích · \(rows.count) trang hiển thị")
                 }
 
                 // Extension list
                 Section("Danh sách nguồn (\(rows.count))") {
                     if rows.isEmpty {
-                        Text("Không có nguồn tương thích iOS ở bộ lọc ngôn ngữ này. Hãy chọn \"Tất cả\" hoặc tắt bộ lọc tương thích để xem thêm.")
+                        Text("Không có nguồn phù hợp bộ lọc.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
@@ -4121,6 +3888,14 @@ struct KeiyoushiRepoBrowserSheet: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(app.theme.chipUnselectedFill, in: Capsule())
+                                        if row.src.isAnime {
+                                            Text("ANIME")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.blue)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.blue.opacity(0.14), in: Capsule())
+                                        }
                                         if row.ext.isNSFW {
                                             Text("18+")
                                                 .font(.caption2.weight(.bold))
@@ -4164,7 +3939,7 @@ struct KeiyoushiRepoBrowserSheet: View {
             .searchable(
                 text: $searchText,
                 placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Tìm nguồn truyện theo tên hoặc tên miền…"
+                prompt: "Tìm theo tên hoặc tên miền…"
             )
             .navigationTitle(repo.name)
             .navigationBarTitleDisplayMode(.inline)
@@ -4174,9 +3949,6 @@ struct KeiyoushiRepoBrowserSheet: View {
                 }
             }
             .onAppear {
-                if !repo.allLanguages.contains("vi") {
-                    selectedLang = "all"
-                }
                 includeNSFW = app.showNSFWContent
             }
         }
@@ -4255,6 +4027,11 @@ struct VBookRepoBrowserSheet: View {
         }
     }
 
+    private var hiddenNSFWCount: Int {
+        guard !includeNSFW else { return 0 }
+        return repo.entries.reduce(0) { $0 + ($1.isNSFW ? 1 : 0) }
+    }
+
     private func batchInstallSelected(from visibleRows: [VBookRepoEntry]) {
         let picked = visibleRows.filter { selectedIDs.contains($0.id) }
         guard !picked.isEmpty else { return }
@@ -4266,7 +4043,8 @@ struct VBookRepoBrowserSheet: View {
             for entry in picked {
                 let single = VBookRepoParser.makeManifest(from: entry, repoURL: repo.repoURL)
                 if var up = single.upstreams.first {
-                    up.id = "vbook-\(entry.id)"
+                    let uniq = String(StableHash.sha256Hex(of: "\(entry.id)|\(entry.name)|\(entry.path)|\(entry.source)").prefix(10))
+                    up.id = "vbook-\(uniq)"
                     up.name = entry.name
                     up.category = entry.isNSFW ? "18+ (NSFW)" : kindLabel(entry.mediaKind)
                     up.isNSFW = entry.isNSFW
@@ -4301,7 +4079,7 @@ struct VBookRepoBrowserSheet: View {
     }
 
     var body: some View {
-        let rows = Array(filteredEntries.prefix(300))
+        let rows = filteredEntries
         let allVisibleSelected = !rows.isEmpty && rows.allSatisfy { selectedIDs.contains($0.id) }
         NavigationStack {
             List {
@@ -4330,12 +4108,12 @@ struct VBookRepoBrowserSheet: View {
                         .padding(.vertical, 2)
                     }
 
-                    Toggle("Hiện tiện ích 18+ (NSFW)", isOn: $includeNSFW)
+                    Toggle(hiddenNSFWCount > 0 ? "Hiện 18+ (đang ẩn +\(hiddenNSFWCount))" : "Hiện 18+ (NSFW)", isOn: $includeNSFW)
                         .font(.subheadline)
                         .tint(app.theme.filledAccentColor)
 
                     if !rows.isEmpty {
-                        Toggle("Gộp các trang đã chọn vào 1 nguồn chung", isOn: $combineIntoSingleSource)
+                        Toggle("Gộp các trang đã chọn vào 1 nguồn", isOn: $combineIntoSingleSource)
                             .font(.subheadline)
                             .tint(app.theme.filledAccentColor)
 
@@ -4348,7 +4126,7 @@ struct VBookRepoBrowserSheet: View {
                                     for e in rows { selectedIDs.insert(e.id) }
                                 }
                             } label: {
-                                Label(allVisibleSelected ? "Bỏ chọn tất cả" : "Chọn tất cả (\(rows.count))", systemImage: allVisibleSelected ? "checklist.unchecked" : "checklist.checked")
+                                Label(allVisibleSelected ? "Bỏ chọn" : "Chọn tất cả (\(rows.count))", systemImage: allVisibleSelected ? "checklist.unchecked" : "checklist.checked")
                             }
                             .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
 
@@ -4366,9 +4144,7 @@ struct VBookRepoBrowserSheet: View {
                         }
                     }
                 } header: {
-                    Text("vBook JavaScriptCore · \(repo.entries.count) tiện ích")
-                } footer: {
-                    Text("Các tiện ích vBook (.zip) chạy trực tiếp trên JavaScriptCore gốc của iOS. Chọn nhiều trang để gộp vào 1 nguồn hoặc chạm Thêm để cài riêng.")
+                    Text("\(repo.entries.count) tiện ích · \(rows.count) hiển thị")
                 }
 
                 Section("Danh sách tiện ích (\(rows.count))") {

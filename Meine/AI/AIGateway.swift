@@ -869,7 +869,11 @@ actor AIGatewayClient {
         }
 
         func decodeObject(_ obj: JSONValue, fallbackIndex: Int) -> MangaBubbleStructuredTranslation? {
-            let idx = obj["i"]?.int ?? obj["index"]?.int ?? fallbackIndex
+            let idx = obj["i"]?.int
+                ?? obj["i"]?.string.flatMap(Int.init)
+                ?? obj["index"]?.int
+                ?? obj["index"]?.string.flatMap(Int.init)
+                ?? fallbackIndex
             let text = (obj["t"]?.string ?? obj["text"]?.string ?? obj["translatedText"]?.string ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let skip = obj["skip"]?.bool ?? obj["skipOverlay"]?.bool ?? false
@@ -1309,6 +1313,75 @@ actor AIGatewayClient {
             idx = end
         }
         return output
+    }
+
+    /// Transcribes a WAV clip using OpenAI/Groq/Whisper-compatible `/audio/transcriptions` multipart upload and returns SRT text.
+    func transcribeAudio(
+        wavData: Data,
+        language: String? = nil,
+        using overrideConfig: AIGatewayConfig? = nil
+    ) async throws -> String {
+        let cfg = overrideConfig ?? config
+        guard !wavData.isEmpty else { return "" }
+        let trimmedBase = cfg.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !trimmedBase.isEmpty else {
+            throw AIGatewayError.transport("Chưa cấu hình AI Base URL.")
+        }
+        let lowerBase = trimmedBase.lowercased()
+        let urlString: String
+        if lowerBase.hasSuffix("/audio/transcriptions") {
+            urlString = trimmedBase
+        } else if lowerBase.contains("/v1") || !cfg.appendV1Suffix {
+            urlString = "\(trimmedBase)/audio/transcriptions"
+        } else {
+            urlString = "\(trimmedBase)/v1/audio/transcriptions"
+        }
+        guard let url = URL(string: urlString) else {
+            throw AIGatewayError.invalidBaseURL
+        }
+        hostsCalled.append(url.host ?? url.absoluteString)
+
+        let boundary = "Boundary-\(UUID().uuidString)"
+        let hostLower = (url.host ?? "").lowercased()
+        let chosenModel: String = {
+            let m = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if m.lowercased().contains("whisper") { return m }
+            if hostLower.contains("groq.com") { return "whisper-large-v3-turbo" }
+            return "whisper-1"
+        }()
+
+        var body = Data()
+        func appendField(_ name: String, _ value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+        appendField("model", chosenModel)
+        appendField("response_format", "srt")
+        if let language, !language.isEmpty {
+            let shortCode = String(language.split(separator: "-").first ?? Substring(language))
+            appendField("language", shortCode)
+        }
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".utf8))
+        body.append(Data("Content-Type: audio/wav\r\n\r\n".utf8))
+        body.append(wavData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 90
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        if !cfg.apiKey.isEmpty {
+            req.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        if let ua = cfg.customUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        req.httpBody = body
+
+        let (_, data) = try await perform(request: req, url: url, config: cfg)
+        return String(data: data, encoding: .utf8) ?? ""
     }
 
     private func perform(request: URLRequest, url: URL, config cfg: AIGatewayConfig) async throws -> (Int, Data) {

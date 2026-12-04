@@ -403,22 +403,235 @@ enum IntroOutroHint {
             if current >= start && current < safeEnd - 0.8 {
                 return safeEnd
             }
-            return nil
         }
-        // Fallback default hint (only on episodes >= 3 minutes long)
-        if duration >= 180, current > 1.5, current < 88.0 {
-            return 90.0
-        }
+        // Strictly never guess a fake 90s intro when neither real chapters/AniSkip nor manual markers exist.
         return nil
     }
 
-    /// Evaluates whether playback has entered the series' custom (or default) Outro zone.
+    /// Evaluates whether playback has entered the series' real or custom Outro zone.
     static func isInOutro(current: Double, duration: Double, markers: SeriesSkipMarkers?) -> Bool {
         guard duration > 10, current >= 0, current < duration else { return false }
         if let markers, markers.hasOutroMarker, let offsetFromEnd = markers.outroOffsetFromEnd {
             let outroStart = max(0, duration - offsetFromEnd)
             return current >= outroStart
         }
-        return inCredits(current: current, duration: duration)
+        // Strictly never guess outro/credits without real chapter/AniSkip or user markers.
+        return false
+    }
+}
+
+// MARK: - Real Chapter & AniSkip v2 Intro/Outro Detector (Anikku Pattern, Zero Guessing)
+
+actor AniSkipLookupCache {
+    static let shared = AniSkipLookupCache()
+    private var malIDCache: [String: Int] = [:] // normalized title -> mal_id (0 = negative cache)
+    private var skipCache: [String: SeriesSkipMarkers?] = [:] // "malId|ep|dur" -> markers
+
+    func cachedMALID(for key: String) -> Int? { malIDCache[key] }
+    func setMALID(_ id: Int, for key: String) {
+        if malIDCache.count > 150 { malIDCache.removeAll(keepingCapacity: true) }
+        malIDCache[key] = id
+    }
+
+    func cachedSkip(for key: String) -> SeriesSkipMarkers?? { skipCache[key] }
+    func setSkip(_ value: SeriesSkipMarkers?, for key: String) {
+        if skipCache.count > 200 { skipCache.removeAll(keepingCapacity: true) }
+        skipCache[key] = value
+    }
+}
+
+enum RealSkipDetector {
+    struct ChapterSpan: Sendable, Equatable {
+        let title: String
+        let start: Double
+        let end: Double
+    }
+
+    static func markersFromChapters(
+        _ chapters: [ChapterSpan],
+        duration: Double,
+        seriesKey: String
+    ) -> SeriesSkipMarkers? {
+        guard duration > 60, !chapters.isEmpty else { return nil }
+        var introStart: Double?
+        var introEnd: Double?
+        var outroOffset: Double?
+
+        let introTokens = ["opening", "intro", "mở đầu", "giới thiệu", "title sequence", "theme song", "op"]
+        let outroTokens = ["ending", "outro", "credits", "end credits", "kết thúc", "preview", "ed"]
+
+        func matchesToken(_ title: String, tokens: [String]) -> Bool {
+            let words = title.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            let joined = title.lowercased()
+            for tok in tokens {
+                if tok.count <= 2 {
+                    if words.contains(tok) { return true }
+                } else if joined.contains(tok) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        for ch in chapters {
+            let len = ch.end - ch.start
+            guard len >= 10, ch.end <= duration + 2 else { continue }
+            if introEnd == nil,
+               ch.start < duration * 0.45,
+               (12...240).contains(len),
+               matchesToken(ch.title, tokens: introTokens) {
+                introStart = max(0, ch.start)
+                introEnd = min(duration - 3, ch.end)
+            } else if outroOffset == nil,
+                      ch.start >= duration * 0.55,
+                      (15...300).contains(len),
+                      matchesToken(ch.title, tokens: outroTokens) {
+                outroOffset = max(5, duration - ch.start)
+            }
+        }
+
+        guard introEnd != nil || outroOffset != nil else { return nil }
+        return SeriesSkipMarkers(
+            seriesKey: seriesKey,
+            introStart: introStart,
+            introEnd: introEnd,
+            outroOffsetFromEnd: outroOffset,
+            autoSkipIntro: false,
+            autoNextOnOutro: false
+        )
+    }
+
+    static func parseAniSkipResponse(
+        _ data: Data,
+        duration: Double,
+        seriesKey: String
+    ) -> SeriesSkipMarkers? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ok = root["found"] as? Bool, ok,
+              let results = root["results"] as? [[String: Any]], !results.isEmpty else {
+            return nil
+        }
+
+        var introStart: Double?
+        var introEnd: Double?
+        var outroOffset: Double?
+
+        for row in results {
+            let skipType = (row["skipType"] as? String ?? "").lowercased()
+            guard let interval = row["interval"] as? [String: Any],
+                  let s = interval["startTime"] as? Double,
+                  let e = interval["endTime"] as? Double,
+                  e > s + 5 else { continue }
+            let epLen = (row["episodeLength"] as? Double) ?? duration
+            let effectiveDur = max(epLen, duration, e + 2)
+            if (skipType == "op" || skipType == "mixed-op") && introEnd == nil {
+                introStart = max(0, s)
+                introEnd = min(effectiveDur - 2, e)
+            } else if (skipType == "ed" || skipType == "mixed-ed") && outroOffset == nil {
+                outroOffset = max(5, effectiveDur - s)
+            }
+        }
+
+        guard introEnd != nil || outroOffset != nil else { return nil }
+        return SeriesSkipMarkers(
+            seriesKey: seriesKey,
+            introStart: introStart,
+            introEnd: introEnd,
+            outroOffsetFromEnd: outroOffset,
+            autoSkipIntro: false,
+            autoNextOnOutro: false
+        )
+    }
+
+    static func extractEpisodeNumber(from item: CatalogItem) -> Int? {
+        if let ep = item.episode, ep > 0 { return ep }
+        let hay = "\(item.title) \(item.subtitle)"
+        let patterns = [
+            #"(?i)\b(?:tập|tap|ep\.?|episode)\s*0*(\d{1,4})\b"#,
+            #"(?i)\bS\d{1,2}E0*(\d{1,4})\b"#,
+            #"\s[-–]\s*0*(\d{1,4})\b"#
+        ]
+        for pat in patterns {
+            if let rx = try? NSRegularExpression(pattern: pat),
+               let m = rx.firstMatch(in: hay, range: NSRange(hay.startIndex..., in: hay)),
+               let r = Range(m.range(at: 1), in: hay),
+               let n = Int(hay[r]), n > 0, n < 3000 {
+                return n
+            }
+        }
+        return nil
+    }
+
+    static func cleanAnimeQuery(from title: String) -> String {
+        var clean = title
+        let stripPatterns = [
+            #"(?i)\b(?:tập|tap|ep\.?|episode)\s*\d+\b.*"#,
+            #"(?i)\[(?:vietsub|engsub|thuyết minh|fhd|hd|1080p|720p)[^\]]*\]"#,
+            #"(?i)\((?:vietsub|engsub|thuyết minh|fhd|hd|1080p|720p)[^\)]*\)"#
+        ]
+        for pat in stripPatterns {
+            if let rx = try? NSRegularExpression(pattern: pat) {
+                clean = rx.stringByReplacingMatches(in: clean, range: NSRange(clean.startIndex..., in: clean), withTemplate: "")
+            }
+        }
+        return clean.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–|:·")))
+    }
+
+    static func fetchAniSkip(
+        title: String,
+        episode: Int,
+        duration: Double,
+        seriesKey: String
+    ) async -> SeriesSkipMarkers? {
+        guard episode > 0, duration > 60 else { return nil }
+        let query = cleanAnimeQuery(from: title)
+        guard query.count >= 2 else { return nil }
+
+        let normKey = query.lowercased()
+        let malID: Int
+        if let cached = await AniSkipLookupCache.shared.cachedMALID(for: normKey) {
+            malID = cached
+        } else {
+            let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+            guard let searchURL = URL(string: "https://api.jikan.moe/v4/anime?q=\(encoded)&limit=1") else { return nil }
+            var req = URLRequest(url: searchURL)
+            req.timeoutInterval = 6
+            let foundID: Int = await {
+                guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                      (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let list = root["data"] as? [[String: Any]],
+                      let first = list.first,
+                      let mid = first["mal_id"] as? Int else {
+                    return 0
+                }
+                return mid
+            }()
+            await AniSkipLookupCache.shared.setMALID(foundID, for: normKey)
+            malID = foundID
+        }
+
+        guard malID > 0 else { return nil }
+        let epKey = "\(malID)|\(episode)|\(Int(duration))"
+        if let cached = await AniSkipLookupCache.shared.cachedSkip(for: epKey) {
+            return cached
+        }
+
+        guard let skipURL = URL(string: "https://api.aniskip.com/v2/skip-times/\(malID)/\(episode)?types=op&types=ed&episodeLength=\(Int(duration))") else {
+            return nil
+        }
+        var sReq = URLRequest(url: skipURL)
+        sReq.timeoutInterval = 6
+        let parsed: SeriesSkipMarkers? = await {
+            guard let (data, resp) = try? await URLSession.shared.data(for: sReq),
+                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
+                return nil
+            }
+            return parseAniSkipResponse(data, duration: duration, seriesKey: seriesKey)
+        }()
+        await AniSkipLookupCache.shared.setSkip(parsed, for: epKey)
+        return parsed
     }
 }

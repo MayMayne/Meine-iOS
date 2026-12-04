@@ -675,12 +675,19 @@ private enum HomeSheet: Identifiable {
     }
 }
 
+enum HomeSearchScopeMode: String, Equatable {
+    case currentSite
+    case allSources
+}
+
 struct HomeView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var homePillNS
     @State private var searchExpanded = false
+    @State private var searchScopeMode: HomeSearchScopeMode = .currentSite
+    @State private var selectedUpstreamID: String? = nil
     @State private var activeSheet: HomeSheet?
     @State private var selectedCategory = "Tất cả"
     @State private var activeFilterTags: Set<String> = []
@@ -706,6 +713,11 @@ struct HomeView: View {
 
     var body: some View {
         let resolvedScheme = app.effectiveColorScheme
+        let activeSource = app.selectedHomeSource
+        let activeSiteName: String? = {
+            guard !app.isMergedHome, let src = activeSource, let uid = selectedUpstreamID else { return nil }
+            return src.upstreams.first(where: { $0.id == uid })?.displayTitle
+        }()
         NavigationStack(path: $homePath) {
             GeometryReader { geo in
                 let viewportWidth = geo.size.width
@@ -719,7 +731,12 @@ struct HomeView: View {
 
                         if searchExpanded {
                             SourceSearchOverlayView(
-                                scopeSourceIDs: currentSearchScope,
+                                scopeMode: $searchScopeMode,
+                                currentSourceID: activeSource?.id,
+                                currentSourceName: activeSource?.name,
+                                mergedSourceIDs: app.isMergedHome ? Set(app.effectiveMergedSources.map(\.id.rawValue)) : nil,
+                                currentUpstreamID: app.isMergedHome ? nil : selectedUpstreamID,
+                                currentUpstreamName: activeSiteName,
                                 isMergedHome: app.isMergedHome,
                                 onClose: {
                                     withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
@@ -730,7 +747,7 @@ struct HomeView: View {
                             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                         } else if app.isMergedHome {
                             mergedHubBody(viewportWidth: viewportWidth)
-                        } else if let activeSource = app.selectedHomeSource {
+                        } else if let activeSource {
                             isolatedSourceBody(activeSource, viewportWidth: viewportWidth)
                         } else {
                             emptyHomeState
@@ -745,9 +762,9 @@ struct HomeView: View {
                 .refreshable {
                     await app.syncDocumentsLibrarySources(force: false)
                     if let active = app.selectedHomeSource {
-                        if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id)),
-                           !app.browseState(for: active.id).items.isEmpty {
-                            app.loadBrowseTab(sourceID: active.id, reset: true)
+                        if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id), upstreamID: selectedUpstreamID),
+                           !app.browseState(for: active.id, upstreamID: selectedUpstreamID).items.isEmpty {
+                            app.loadBrowseTab(sourceID: active.id, upstreamID: selectedUpstreamID, reset: true)
                         } else if active.hasDynamicUpstream {
                             await app.rehydrateSource(active.id, force: true)
                         } else if app.localBookmarks.contains(where: { $0.sourceIDRaw == active.id.rawValue }) {
@@ -774,18 +791,37 @@ struct HomeView: View {
                         sourceOptionsMenu(source: activeSource, accent: accent, compactToolbar: true)
                     }
                     IconButton(
-                        systemName: searchExpanded ? "xmark" : "magnifyingglass",
-                        tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm kiếm",
-                        isActive: searchExpanded
+                        systemName: (searchExpanded && searchScopeMode == .currentSite) ? "xmark" : "magnifyingglass",
+                        tooltip: "Tìm trang này",
+                        isActive: searchExpanded && searchScopeMode == .currentSite
                     ) {
                         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-                            searchExpanded.toggle()
+                            if searchExpanded && searchScopeMode == .currentSite {
+                                searchExpanded = false
+                            } else {
+                                searchScopeMode = .currentSite
+                                searchExpanded = true
+                            }
                         }
                     }
-                    IconButton(systemName: "paintpalette", tooltip: "Giao diện & Phong cách UI") {
+                    IconButton(
+                        systemName: (searchExpanded && searchScopeMode == .allSources) ? "xmark.circle" : "rectangle.stack.badge.magnifyingglass",
+                        tooltip: "Tìm toàn nguồn",
+                        isActive: searchExpanded && searchScopeMode == .allSources
+                    ) {
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                            if searchExpanded && searchScopeMode == .allSources {
+                                searchExpanded = false
+                            } else {
+                                searchScopeMode = .allSources
+                                searchExpanded = true
+                            }
+                        }
+                    }
+                    IconButton(systemName: "paintpalette", tooltip: "Giao diện") {
                         activeSheet = .theme
                     }
-                    IconButton(systemName: "plus", tooltip: "Thêm nguồn mới") {
+                    IconButton(systemName: "plus", tooltip: "Thêm nguồn") {
                         activeSheet = .addSource
                     }
                 }
@@ -824,8 +860,8 @@ struct HomeView: View {
                     SourceWebViewSheet(url: url, title: title) {
                         Task {
                             await app.rehydrateSource(sid, force: true)
-                            if let src = app.source(byID: sid), UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id)) {
-                                app.loadBrowseTab(sourceID: sid, reset: true)
+                            if let src = app.source(byID: sid), UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id), upstreamID: selectedUpstreamID) {
+                                app.loadBrowseTab(sourceID: sid, upstreamID: selectedUpstreamID, reset: true)
                             }
                         }
                     }
@@ -841,6 +877,8 @@ struct HomeView: View {
             }
             .task { await app.refreshSourceETags() }
             .task(id: app.selectedHomeSource?.id) {
+                selectedUpstreamID = nil
+                browseGenreExpanded = false
                 if let active = app.selectedHomeSource {
                     app.prefetchLeadingCovers(for: active, limit: 12)
                     if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id)) {
@@ -1100,22 +1138,42 @@ struct HomeView: View {
 
     @ViewBuilder
     private func isolatedSourceBody(_ source: SourceManifest, viewportWidth: CGFloat) -> some View {
+        let includeNSFW = app.effectiveShowNSFW(for: source.id)
+        let activeUps = source.activeUpstreams(includeNSFW: includeNSFW)
+        let activeUpstreamID: String? = (activeUps.count > 1) ? selectedUpstreamID : nil
+        let activeSiteName: String? = activeUpstreamID.flatMap { uid in activeUps.first(where: { $0.id == uid })?.displayTitle }
         let accent = source.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
         let preferredLayout = source.design?.defaultLayout ?? "auto"
         let headerStyle = source.design?.headerStyle ?? "floating"
-        let allWorks = app.groupedWorks(for: source)
+
+        let scopedAllWorks: [CatalogWork] = {
+            let base = app.groupedWorks(for: source)
+            guard let uid = activeUpstreamID else { return base }
+            return base.filter { work in
+                AppModel.itemMatchesUpstream(work.primaryItem, upstreamID: uid)
+                    || work.episodes.contains { AppModel.itemMatchesUpstream($0, upstreamID: uid) }
+            }
+        }()
+        let scopedCatalogCount: Int = {
+            guard let uid = activeUpstreamID else { return source.catalog.count }
+            return source.catalog.filter { AppModel.itemMatchesUpstream($0, upstreamID: uid) }.count
+        }()
+
         let metrics = app.homeMetrics(for: source)
-        let musicItems = metrics.musicItems
-        let isMusicFocused = !musicItems.isEmpty && Double(musicItems.count) / Double(max(source.catalog.count, 1)) >= 0.6
-        let usesSDUI = source.home != nil && (preferredLayout == "auto" || preferredLayout == "sdui")
+        let musicItems: [CatalogItem] = {
+            guard let uid = activeUpstreamID else { return metrics.musicItems }
+            return metrics.musicItems.filter { AppModel.itemMatchesUpstream($0, upstreamID: uid) }
+        }()
+        let isMusicFocused = !musicItems.isEmpty && Double(musicItems.count) / Double(max(scopedCatalogCount, 1)) >= 0.6
+        let usesSDUI = (activeUpstreamID == nil) && source.home != nil && (preferredLayout == "auto" || preferredLayout == "sdui")
         let hasHeroBanner = (source.design?.heroBannerURL?.isEmpty == false) && headerStyle == "heroBanner"
-        // Suppress redundant outer hero banner whenever SDUI already renders its own spotlightHero / hero / bannerCard.
-        let showExternalHeroBanner = hasHeroBanner && !(usesSDUI && metrics.sduiHasHero)
+        let showExternalHeroBanner = hasHeroBanner && !(usesSDUI && metrics.sduiHasHero) && activeUpstreamID == nil
         let showExternalContinue = !(usesSDUI && metrics.sduiHasContinueRail)
         let heroBannerURL = showExternalHeroBanner ? source.design?.heroBannerURL : nil
         let workByItemID = app.workByItemID(for: source)
         let foldedFilterTags = Set(activeFilterTags.map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) })
         let shortsItems: [CatalogItem] = metrics.shortsItems.filter { item in
+            if let uid = activeUpstreamID, !AppModel.itemMatchesUpstream(item, upstreamID: uid) { return false }
             if let w = workByItemID[item.id], metrics.featuredWorkIDs.contains(w.id) { return false }
             if let heroBannerURL, !heroBannerURL.isEmpty, item.coverURL == heroBannerURL { return false }
             if !foldedFilterTags.isEmpty {
@@ -1126,9 +1184,17 @@ struct HomeView: View {
         }
         let showExternalShorts = !shortsItems.isEmpty && !(usesSDUI && metrics.sduiHasShorts) && (selectedCategory == "Tất cả" || selectedCategory == "Shorts")
 
+        let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamID: activeUpstreamID)
+        let browseState = supportsBrowse ? app.browseState(for: source.id, upstreamID: activeUpstreamID) : SourceBrowseState()
+        let siteWebURL = UpstreamRunner.webURL(forSource: source, upstreamID: activeUpstreamID)
+
         VStack(alignment: .leading, spacing: 18) {
+            if activeUps.count > 1 {
+                siteSwitcherStrip(source: source, upstreams: activeUps, accent: accent)
+            }
+
             if showExternalHeroBanner, let bannerURL = source.design?.heroBannerURL {
-                sourceHeroBanner(source: source, urlString: bannerURL, workCount: allWorks.count, accent: accent)
+                sourceHeroBanner(source: source, urlString: bannerURL, workCount: scopedAllWorks.count, accent: accent)
             }
 
             if showExternalContinue {
@@ -1141,15 +1207,13 @@ struct HomeView: View {
 
             SourceHydratingBanner(
                 sourceID: source.id.rawValue,
-                isCatalogEmpty: source.catalog.isEmpty && app.browseState(for: source.id).items.isEmpty,
+                isCatalogEmpty: scopedCatalogCount == 0 && browseState.items.isEmpty,
                 accent: accent,
-                onOpenWebView: UpstreamRunner.webURL(forSource: source).map { url in
-                    { activeSheet = .webView(url, source.name, source.id) }
+                onOpenWebView: siteWebURL.map { url in
+                    { activeSheet = .webView(url, activeSiteName ?? source.name, source.id) }
                 }
             )
 
-            let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: app.effectiveShowNSFW(for: source.id))
-            let browseState = supportsBrowse ? app.browseState(for: source.id) : SourceBrowseState()
             let usingLiveBrowse = supportsBrowse && (
                 !browseState.items.isEmpty
                     || browseState.isLoading
@@ -1158,7 +1222,7 @@ struct HomeView: View {
             )
 
             if supportsBrowse {
-                tachimangaBrowseBar(source: source, state: browseState, accent: accent)
+                tachimangaBrowseBar(source: source, state: browseState, upstreamID: activeUpstreamID, siteName: activeSiteName, webURL: siteWebURL, accent: accent)
             }
 
             if usingLiveBrowse {
@@ -1173,11 +1237,11 @@ struct HomeView: View {
                             .multilineTextAlignment(.center)
                         HStack(spacing: 10) {
                             MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
-                                app.loadBrowseTab(sourceID: source.id, reset: true)
+                                app.loadBrowseTab(sourceID: source.id, upstreamID: activeUpstreamID, reset: true)
                             }
-                            if let webURL = UpstreamRunner.webURL(forSource: source) {
+                            if let siteWebURL {
                                 MeineActionButton(title: "Mở WebView", systemImage: "globe", prominent: false) {
-                                    activeSheet = .webView(webURL, source.name, source.id)
+                                    activeSheet = .webView(siteWebURL, activeSiteName ?? source.name, source.id)
                                 }
                             }
                         }
@@ -1195,7 +1259,7 @@ struct HomeView: View {
                             works: browseWorks,
                             columns: adaptiveColumns(for: viewportWidth, base: baseCols),
                             onNearEnd: browseState.hasNextPage ? {
-                                app.loadNextBrowsePage(sourceID: source.id)
+                                app.loadNextBrowsePage(sourceID: source.id, upstreamID: activeUpstreamID)
                             } : nil
                         )
                     }
@@ -1210,7 +1274,7 @@ struct HomeView: View {
                         .padding(.vertical, 16)
                     } else if browseState.hasNextPage {
                         Button {
-                            app.loadNextBrowsePage(sourceID: source.id)
+                            app.loadNextBrowsePage(sourceID: source.id, upstreamID: activeUpstreamID)
                         } label: {
                             Label("Tải thêm trang \(browseState.currentPage + 1)", systemImage: "arrow.down.circle")
                                 .font(.caption.weight(.semibold))
@@ -1241,9 +1305,9 @@ struct HomeView: View {
                         }
                     )
                 }
-            } else if !source.catalog.isEmpty {
-                if !showExternalHeroBanner && headerStyle != "minimal" {
-                    isolatedSourceHeader(source, metrics: metrics, accent: accent, groupedCount: allWorks.count, headerStyle: headerStyle)
+            } else if !scopedAllWorks.isEmpty {
+                if activeUpstreamID == nil && !showExternalHeroBanner && headerStyle != "minimal" {
+                    isolatedSourceHeader(source, metrics: metrics, accent: accent, groupedCount: scopedAllWorks.count, headerStyle: headerStyle)
                 } else if let firstSong = musicItems.first {
                     musicPlaybackActionRow(source: source, musicItems: musicItems, firstSong: firstSong, accent: accent)
                 }
@@ -1253,10 +1317,9 @@ struct HomeView: View {
                     localGenreFilterStrip(genres: Array(localGenres.prefix(16)), source: source, accent: accent)
                 }
 
-                // Exclude `.shorts` from the grid below if `shortsPosterStrip` already displayed them above.
                 let baseWorks = (showExternalShorts && selectedCategory == "Tất cả")
-                    ? allWorks.filter { $0.kind != .shorts }
-                    : allWorks
+                    ? scopedAllWorks.filter { $0.kind != .shorts }
+                    : scopedAllWorks
                 let groupedWorks = filteredWorks(from: baseWorks)
                 let customCols = source.design?.gridColumns
 
@@ -1272,7 +1335,93 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 36)
                 } else if !groupedWorks.isEmpty {
-                    if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
+                    // When viewing "Tất cả" on a multi-site source, group items into clear per-site sections with one-tap drill-in!
+                    if activeUps.count > 1 && activeUpstreamID == nil {
+                        let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
+                        let activeIDs = Set(activeUps.map(\.id))
+                        ForEach(activeUps, id: \.id) { up in
+                            let siteWorks = groupedWorks.filter { w in
+                                AppModel.itemMatchesUpstream(w.primaryItem, upstreamID: up.id)
+                                    || w.episodes.contains { AppModel.itemMatchesUpstream($0, upstreamID: up.id) }
+                            }
+                            if !siteWorks.isEmpty {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack(spacing: 8) {
+                                        Text(up.displayTitle)
+                                            .font(.headline.weight(.bold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if up.isNSFW {
+                                            Text("18+")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.red)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.red.opacity(0.14), in: Capsule())
+                                        }
+                                        Text("\(siteWorks.count)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Button {
+                                            HapticTap.selection()
+                                            browseGenreExpanded = false
+                                            selectedUpstreamID = up.id
+                                            app.loadGenresIfNeeded(sourceID: source.id, upstreamID: up.id)
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Text("Xem riêng")
+                                                Image(systemName: "chevron.right")
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(accent)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+
+                                    if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
+                                        LazyVStack(spacing: 9) {
+                                            ForEach(Array(siteWorks.prefix(10))) { work in
+                                                NavigationLink(value: Route.entry(for: work)) {
+                                                    TrackRowView(
+                                                        sourceID: source.id,
+                                                        item: work.primaryItem,
+                                                        accent: accent,
+                                                        sourceNameBadge: nil,
+                                                        workOverride: work
+                                                    )
+                                                }
+                                                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                                                .contextMenu {
+                                                    trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        sourceWorkGrid(
+                                            source: source,
+                                            works: Array(siteWorks.prefix(12)),
+                                            columns: adaptiveColumns(for: viewportWidth, base: baseCols)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        let untaggedWorks = groupedWorks.filter { w in
+                            !activeIDs.contains { uid in
+                                AppModel.itemMatchesUpstream(w.primaryItem, upstreamID: uid)
+                                    || w.episodes.contains { AppModel.itemMatchesUpstream($0, upstreamID: uid) }
+                            }
+                        }
+                        if !untaggedWorks.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Mục khác")
+                                    .font(.headline.weight(.bold))
+                                sourceWorkGrid(source: source, works: untaggedWorks, columns: adaptiveColumns(for: viewportWidth, base: baseCols))
+                            }
+                        }
+                    } else if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
                         LazyVStack(spacing: 9) {
                             ForEach(groupedWorks) { work in
                                 NavigationLink(value: Route.entry(for: work)) {
@@ -1318,9 +1467,73 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Tachimanga-Inspired Per-Source Browse Bar & Inline Genre Strips
+    @ViewBuilder
+    private func siteSwitcherStrip(source: SourceManifest, upstreams: [UpstreamDescriptor], accent: Color) -> some View {
+        let pillShape = app.theme.pillShape()
+        let selectedInk = source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                browsePill(
+                    title: "Tất cả (\(upstreams.count) trang)",
+                    symbol: "square.grid.2x2",
+                    isSelected: selectedUpstreamID == nil,
+                    accent: accent,
+                    selectedInk: selectedInk,
+                    shape: pillShape
+                ) {
+                    HapticTap.selection()
+                    browseGenreExpanded = false
+                    selectedUpstreamID = nil
+                }
 
-    private func tachimangaBrowseBar(source: SourceManifest, state: SourceBrowseState, accent: Color) -> some View {
+                ForEach(upstreams, id: \.id) { up in
+                    let isPicked = selectedUpstreamID == up.id
+                    Button {
+                        HapticTap.selection()
+                        browseGenreExpanded = false
+                        selectedUpstreamID = up.id
+                        if UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: app.effectiveShowNSFW(for: source.id), upstreamID: up.id) {
+                            app.loadGenresIfNeeded(sourceID: source.id, upstreamID: up.id)
+                            if app.browseState(for: source.id, upstreamID: up.id).items.isEmpty
+                                && source.catalog.allSatisfy({ !AppModel.itemMatchesUpstream($0, upstreamID: up.id) }) {
+                                app.loadBrowseTab(sourceID: source.id, upstreamID: up.id, reset: true)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(up.displayTitle)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            if up.isNSFW {
+                                Text("18+")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background((isPicked ? selectedInk : Color.red).opacity(0.18), in: Capsule())
+                            }
+                        }
+                        .foregroundStyle(isPicked ? selectedInk : .primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(isPicked ? accent : app.theme.chipUnselectedFill, in: pillShape)
+                        .overlay(pillShape.strokeBorder(isPicked ? accent.opacity(0.6) : app.theme.chipBorderColor, lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: - Tachimanga-Inspired Per-Source & Per-Site Browse Bar & Inline Genre Strips
+
+    private func tachimangaBrowseBar(
+        source: SourceManifest,
+        state: SourceBrowseState,
+        upstreamID: String?,
+        siteName: String?,
+        webURL: URL?,
+        accent: Color
+    ) -> some View {
         let pillShape = app.theme.pillShape()
         let selectedInk = source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
         let hasLiveBrowse = !state.items.isEmpty || state.isLoading || state.selectedGenre != nil
@@ -1338,7 +1551,7 @@ struct HomeView: View {
                     ) {
                         HapticTap.selection()
                         browseGenreExpanded = false
-                        app.loadBrowseTab(sourceID: source.id, sort: .popular, clearGenre: true, reset: true)
+                        app.loadBrowseTab(sourceID: source.id, upstreamID: upstreamID, sort: .popular, clearGenre: true, reset: true)
                     }
 
                     browsePill(
@@ -1351,7 +1564,7 @@ struct HomeView: View {
                     ) {
                         HapticTap.selection()
                         browseGenreExpanded = false
-                        app.loadBrowseTab(sourceID: source.id, sort: .latest, clearGenre: true, reset: true)
+                        app.loadBrowseTab(sourceID: source.id, upstreamID: upstreamID, sort: .latest, clearGenre: true, reset: true)
                     }
 
                     browsePill(
@@ -1366,13 +1579,13 @@ struct HomeView: View {
                         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                             browseGenreExpanded.toggle()
                         }
-                        app.loadGenresIfNeeded(sourceID: source.id)
+                        app.loadGenresIfNeeded(sourceID: source.id, upstreamID: upstreamID)
                     }
 
-                    if let webURL = UpstreamRunner.webURL(forSource: source) {
+                    if let webURL {
                         Button {
                             HapticTap.light()
-                            activeSheet = .webView(webURL, source.name, source.id)
+                            activeSheet = .webView(webURL, siteName ?? source.name, source.id)
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "globe")
@@ -1407,7 +1620,7 @@ struct HomeView: View {
                             if state.selectedGenre != nil {
                                 Button {
                                     HapticTap.selection()
-                                    app.loadBrowseTab(sourceID: source.id, clearGenre: true, reset: true)
+                                    app.loadBrowseTab(sourceID: source.id, upstreamID: upstreamID, clearGenre: true, reset: true)
                                 } label: {
                                     Label("Xoá lọc", systemImage: "xmark.circle.fill")
                                         .font(.caption2.weight(.semibold))
@@ -1422,7 +1635,7 @@ struct HomeView: View {
                                 let picked = state.selectedGenre?.id == genre.id
                                 Button {
                                     HapticTap.selection()
-                                    app.loadBrowseTab(sourceID: source.id, genre: genre, reset: true)
+                                    app.loadBrowseTab(sourceID: source.id, upstreamID: upstreamID, genre: genre, reset: true)
                                 } label: {
                                     Text(genre.name)
                                         .font(.caption.weight(picked ? .bold : .medium))
@@ -2928,14 +3141,9 @@ private struct SourceHydratingBanner: View {
             HStack(spacing: 12) {
                 ProgressView()
                     .tint(accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Đang tải danh mục nguồn…")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text("Các mục sẽ tự hiện ngay khi nhận dữ liệu đầu tiên")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text("Đang tải…")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
                 Spacer()
             }
             .padding(16)
@@ -2947,7 +3155,7 @@ private struct SourceHydratingBanner: View {
                 Image(systemName: isLocalBookmarked ? "folder.badge.plus" : (hydrationError != nil ? "exclamationmark.icloud" : "tray"))
                     .font(.system(size: 32, weight: .ultraLight))
                     .foregroundStyle(hydrationError != nil ? Color.orange : .secondary)
-                Text(isLocalBookmarked ? "Thư mục chưa có tệp media" : (hydrationError != nil ? "Không thể tải dữ liệu nguồn" : "Nguồn chưa có dữ liệu"))
+                Text(isLocalBookmarked ? "Thư mục trống" : (hydrationError != nil ? "Không tải được dữ liệu" : "Chưa có dữ liệu"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
                 if let hydrationError, !hydrationError.isEmpty {
@@ -2956,12 +3164,12 @@ private struct SourceHydratingBanner: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 } else if isLocalBookmarked {
-                    Text("Mở ứng dụng Tệp › Trên iPhone của tôi › Meine để chép phim, nhạc, truyện vào thư mục này hoặc nhập tệp .ZIP rồi bấm Quét lại.")
+                    Text("Thêm tệp vào thư mục Tệp › Meine rồi Quét lại.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 } else if isDynamic {
-                    Text("Kiểm tra quyền chia sẻ công khai, mật khẩu hoặc mở WebView xác thực rồi bấm Thử tải lại.")
+                    Text("Kiểm tra link/quyền truy cập rồi Thử tải lại.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -3042,7 +3250,12 @@ private struct CardTopRightBadge: View {
 
 private struct SourceSearchOverlayView: View {
     @Environment(AppModel.self) private var app
-    let scopeSourceIDs: Set<String>?
+    @Binding var scopeMode: HomeSearchScopeMode
+    let currentSourceID: SourceID?
+    let currentSourceName: String?
+    let mergedSourceIDs: Set<String>?
+    let currentUpstreamID: String?
+    let currentUpstreamName: String?
     let isMergedHome: Bool
     var onClose: () -> Void
 
@@ -3066,8 +3279,38 @@ private struct SourceSearchOverlayView: View {
         ("Nhạc", .music)
     ]
 
+    private var effectiveScopeSourceIDs: Set<String>? {
+        switch scopeMode {
+        case .allSources:
+            return nil
+        case .currentSite:
+            if isMergedHome {
+                return mergedSourceIDs
+            }
+            return currentSourceID.map { Set([$0.rawValue]) }
+        }
+    }
+
+    private var effectiveScopeUpstreamID: String? {
+        guard scopeMode == .currentSite, !isMergedHome else { return nil }
+        return currentUpstreamID
+    }
+
     private var hasLiveAPISearchInScope: Bool {
-        !app.liveSearchableSources(scopeSourceIDs: scopeSourceIDs).isEmpty
+        !app.liveSearchableSources(scopeSourceIDs: effectiveScopeSourceIDs).isEmpty
+    }
+
+    private var currentScopeTitle: String {
+        if let currentUpstreamName, !currentUpstreamName.isEmpty, !isMergedHome {
+            return "Trang: \(currentUpstreamName)"
+        }
+        if isMergedHome {
+            return "Nhóm nguồn này"
+        }
+        if let currentSourceName, !currentSourceName.isEmpty {
+            return "Nguồn: \(currentSourceName)"
+        }
+        return "Trang này"
     }
 
     var body: some View {
@@ -3081,8 +3324,8 @@ private struct SourceSearchOverlayView: View {
             !localWorkKeys.contains("\($0.0.rawValue)::\($0.1.id)")
                 && (selectedKind == nil || $0.1.kind == selectedKind)
         }
-        let scopedSourceID: SourceID? = (!isMergedHome && scopeSourceIDs?.count == 1)
-            ? scopeSourceIDs?.first.map(SourceID.init(rawValue:))
+        let scopedSourceID: SourceID? = (scopeMode == .currentSite && !isMergedHome)
+            ? currentSourceID
             : nil
         let quickGenres = trimmed.isEmpty ? Array(app.availableGenres(for: selectedKind, sourceID: scopedSourceID).prefix(18)) : []
 
@@ -3096,7 +3339,7 @@ private struct SourceSearchOverlayView: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(app.theme.secondaryInkColor)
                 }
-                TextField("Tìm tên phim, truyện, thể loại hoặc nghệ sĩ…", text: $query)
+                TextField(scopeMode == .allSources ? "Tìm trên tất cả nguồn…" : "Tìm trong \(currentUpstreamName ?? currentSourceName ?? "trang này")…", text: $query)
                     .focused($fieldFocused)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -3127,6 +3370,41 @@ private struct SourceSearchOverlayView: View {
             .padding(.vertical, query.isEmpty ? 12 : 4)
             .background(app.theme.surfaceCardFill, in: app.theme.cardShape())
             .overlay(app.theme.cardShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
+
+            // 2-Button Search Scope Toggle: Tìm trang này vs Tìm toàn nguồn
+            HStack(spacing: 8) {
+                Button {
+                    HapticTap.selection()
+                    scopeMode = .currentSite
+                } label: {
+                    Label(currentScopeTitle, systemImage: "doc.text.magnifyingglass")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        .foregroundStyle(scopeMode == .currentSite ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(scopeMode == .currentSite ? app.theme.filledAccentColor : app.theme.chipUnselectedFill, in: app.theme.pillShape())
+                        .overlay(app.theme.pillShape().strokeBorder(scopeMode == .currentSite ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    HapticTap.selection()
+                    scopeMode = .allSources
+                } label: {
+                    Label("Toàn nguồn (\(app.visibleSources.count))", systemImage: "rectangle.stack.badge.magnifyingglass")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        .foregroundStyle(scopeMode == .allSources ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(scopeMode == .allSources ? app.theme.filledAccentColor : app.theme.chipUnselectedFill, in: app.theme.pillShape())
+                        .overlay(app.theme.pillShape().strokeBorder(scopeMode == .allSources ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
@@ -3204,7 +3482,7 @@ private struct SourceSearchOverlayView: View {
                         }
                     }
                 } else {
-                    Text("Nhập tên phim, truyện, thể loại hoặc nghệ sĩ…")
+                    Text("Nhập từ khoá cần tìm…")
                         .font(.caption)
                         .foregroundStyle(app.theme.secondaryInkColor)
                         .padding(.horizontal, 4)
@@ -3250,126 +3528,137 @@ private struct SourceSearchOverlayView: View {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(stableLocal, id: \.id) { entry in
                         NavigationLink(value: Route.entry(for: entry.work)) {
-                            SearchResultRowView(
-                                sourceID: entry.sourceID,
-                                item: entry.work.primaryItem,
-                                work: entry.work,
-                                sourceNameBadge: isMergedHome ? sourceNameByID[entry.sourceID] : nil
-                            )
-                        }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                    }
-
-                    if !stableRemote.isEmpty {
-                        Text("Kết quả trực tuyến")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(app.theme.secondaryInkColor)
-                            .padding(.top, stableLocal.isEmpty ? 0 : 8)
-                            .padding(.horizontal, 4)
-
-                        ForEach(stableRemote, id: \.id) { entry in
-                            NavigationLink(value: Route.entry(for: entry.work)) {
-                                SearchResultRowView(
-                                    sourceID: entry.sourceID,
-                                    item: entry.item,
-                                    work: entry.work,
-                                    sourceNameBadge: sourceNameByID[entry.sourceID]
-                                )
+                                    SearchResultRowView(
+                                        sourceID: entry.sourceID,
+                                        item: entry.work.primaryItem,
+                                        work: entry.work,
+                                        sourceNameBadge: (isMergedHome || scopeMode == .allSources) ? sourceNameByID[entry.sourceID] : nil
+                                    )
+                                }
+                                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
                             }
-                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+
+                            if !stableRemote.isEmpty {
+                                Text("Kết quả trực tuyến")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(app.theme.secondaryInkColor)
+                                    .padding(.top, stableLocal.isEmpty ? 0 : 8)
+                                    .padding(.horizontal, 4)
+
+                                ForEach(stableRemote, id: \.id) { entry in
+                                    NavigationLink(value: Route.entry(for: entry.work)) {
+                                        SearchResultRowView(
+                                            sourceID: entry.sourceID,
+                                            item: entry.item,
+                                            work: entry.work,
+                                            sourceNameBadge: sourceNameByID[entry.sourceID]
+                                        )
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                                }
+                            }
                         }
                     }
                 }
+                .onAppear {
+                    app.isSearchingSource = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                        fieldFocused = true
+                    }
+                }
+                .onDisappear {
+                    app.isSearchingSource = false
+                    localTask?.cancel()
+                    apiTask?.cancel()
+                }
+                .onChange(of: scopeMode) { _, _ in
+                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        triggerSearch(immediate: true)
+                    }
+                }
+                .onChange(of: currentSourceID) { _, _ in
+                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        triggerSearch(immediate: true)
+                    }
+                }
+                .onChange(of: currentUpstreamID) { _, _ in
+                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        triggerSearch(immediate: true)
+                    }
+                }
+                .task(id: apiErrors) {
+                    guard !apiErrors.isEmpty else { return }
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        apiErrors = []
+                    }
+                }
             }
-        }
-        .onAppear {
-            app.isSearchingSource = true
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 80_000_000)
-                fieldFocused = true
-            }
-        }
-        .onDisappear {
-            app.isSearchingSource = false
-            localTask?.cancel()
-            apiTask?.cancel()
-        }
-        .onChange(of: scopeSourceIDs) { _, _ in
-            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                triggerSearch(immediate: true)
-            }
-        }
-        .task(id: apiErrors) {
-            guard !apiErrors.isEmpty else { return }
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.22)) {
+
+            private func cancelAndResetResults() {
+                localTask?.cancel()
+                apiTask?.cancel()
+                searchGen &+= 1
+                localResults = []
+                remoteResults = []
                 apiErrors = []
+                localSearching = false
+                apiSearching = false
+            }
+
+            private func triggerSearch(immediate: Bool) {
+                localTask?.cancel()
+                apiTask?.cancel()
+                searchGen &+= 1
+                let gen = searchGen
+                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    cancelAndResetResults()
+                    return
+                }
+                let scope = effectiveScopeSourceIDs
+                let upScope = effectiveScopeUpstreamID
+
+                localTask = Task {
+                    if !immediate {
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                    }
+                    guard !Task.isCancelled, gen == searchGen else { return }
+                    localSearching = true
+                    let hits = await app.fastSearchWorks(query: trimmed, scopeSourceIDs: scope, scopeUpstreamID: upScope, limit: 80)
+                    guard !Task.isCancelled, gen == searchGen else { return }
+                    localResults = hits
+                    localSearching = false
+                }
+
+                guard hasLiveAPISearchInScope else {
+                    remoteResults = []
+                    apiErrors = []
+                    apiSearching = false
+                    return
+                }
+
+                apiTask = Task {
+                    if !immediate {
+                        try? await Task.sleep(nanoseconds: 240_000_000)
+                    }
+                    guard !Task.isCancelled, gen == searchGen else { return }
+                    apiSearching = true
+                    apiErrors = []
+                    remoteResults = []
+                    let result = await app.liveSearchAPI(trimmed, scopeSourceIDs: scope, scopeUpstreamID: upScope) { batch in
+                        guard gen == searchGen else { return }
+                        remoteResults.append(contentsOf: batch)
+                    }
+                    guard !Task.isCancelled, gen == searchGen else { return }
+                    remoteResults = result.hits
+                    apiErrors = result.errors
+                    apiSearching = false
+                }
             }
         }
-    }
-
-    private func cancelAndResetResults() {
-        localTask?.cancel()
-        apiTask?.cancel()
-        searchGen &+= 1
-        localResults = []
-        remoteResults = []
-        apiErrors = []
-        localSearching = false
-        apiSearching = false
-    }
-
-    private func triggerSearch(immediate: Bool) {
-        localTask?.cancel()
-        apiTask?.cancel()
-        searchGen &+= 1
-        let gen = searchGen
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            cancelAndResetResults()
-            return
-        }
-        let scope = scopeSourceIDs
-
-        localTask = Task {
-            if !immediate {
-                try? await Task.sleep(nanoseconds: 20_000_000)
-            }
-            guard !Task.isCancelled, gen == searchGen else { return }
-            localSearching = true
-            let hits = await app.fastSearchWorks(query: trimmed, scopeSourceIDs: scope, limit: 80)
-            guard !Task.isCancelled, gen == searchGen else { return }
-            localResults = hits
-            localSearching = false
-        }
-
-        guard hasLiveAPISearchInScope else {
-            remoteResults = []
-            apiErrors = []
-            apiSearching = false
-            return
-        }
-
-        apiTask = Task {
-            if !immediate {
-                try? await Task.sleep(nanoseconds: 240_000_000)
-            }
-            guard !Task.isCancelled, gen == searchGen else { return }
-            apiSearching = true
-            apiErrors = []
-            remoteResults = []
-            let result = await app.liveSearchAPI(trimmed, scopeSourceIDs: scope) { batch in
-                guard gen == searchGen else { return }
-                remoteResults.append(contentsOf: batch)
-            }
-            guard !Task.isCancelled, gen == searchGen else { return }
-            remoteResults = result.hits
-            apiErrors = result.errors
-            apiSearching = false
-        }
-    }
-}
 
 private struct SearchResultRowView: View {
     @Environment(AppModel.self) private var app
