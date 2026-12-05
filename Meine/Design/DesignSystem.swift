@@ -2990,7 +2990,7 @@ enum MeineSafeArea {
 
         var top = max(geoInsets.top, win.top)
         var leading = max(geoInsets.leading, win.leading)
-        var bottom = max(geoInsets.bottom, win.bottom)
+        let bottom = max(geoInsets.bottom, win.bottom)
         var trailing = max(geoInsets.trailing, win.trailing)
 
         if isPhone {

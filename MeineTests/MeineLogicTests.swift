@@ -6089,7 +6089,7 @@ final class MeineLogicTests: XCTestCase {
         let russianBlocks = [
             MangaBubbleOCRBlock(rect: CGRect(x: 0.2, y: 0.2, width: 0.3, height: 0.1), text: "Привет, как дела?", confidence: 0.94)
         ]
-        XCTAssertEqual(MangaBubbleTranslator.detectDominantScript(from: russianBlocks), .ru)
+        XCTAssertEqual(MangaBubbleTranslationEngine.detectDominantScript(from: russianBlocks), .ru)
 
         // Two-Pass model separates ocrRect from textRect across Codable round-trip
         let maskRect = CGRect(x: 0.10, y: 0.10, width: 0.20, height: 0.10)
