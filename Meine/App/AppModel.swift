@@ -368,6 +368,7 @@ final class AppModel {
     @ObservationIgnored private var sourceIndexByID: [SourceID: Int] = [:]
     @ObservationIgnored private var sourceCatalogVersions: [String: UInt64] = [:]
     @ObservationIgnored private var workGroupCache: [String: (stamp: CatalogVersionStamp, works: [CatalogWork], byID: [String: CatalogWork])] = [:]
+    @ObservationIgnored private var worksByUpstreamCache: [String: (stamp: CatalogVersionStamp, byUpstream: [String: [CatalogWork]], untagged: [CatalogWork])] = [:]
     @ObservationIgnored private var itemLookupCache: [String: (stamp: CatalogVersionStamp, byID: [String: CatalogItem])] = [:]
     @ObservationIgnored private var searchIndexCache: [String: (stamp: CatalogVersionStamp, entries: [SourceSearchEntry])] = [:]
     @ObservationIgnored private var homeMetricsCache: [String: (stamp: CatalogVersionStamp, metrics: SourceHomeMetrics)] = [:]
@@ -411,6 +412,7 @@ final class AppModel {
         let nextVer = (sourceCatalogVersions[key] ?? 0) &+ 1
         sourceCatalogVersions[key] = nextVer
         workGroupCache.removeValue(forKey: key)
+        worksByUpstreamCache.removeValue(forKey: key)
         itemLookupCache.removeValue(forKey: key)
         searchIndexCache.removeValue(forKey: key)
         homeMetricsCache.removeValue(forKey: key)
@@ -441,6 +443,47 @@ final class AppModel {
         }
         workGroupCache[key] = (stamp, works, lookup)
         return works
+    }
+
+    func worksByUpstream(for source: SourceManifest) -> (byUpstream: [String: [CatalogWork]], untagged: [CatalogWork]) {
+        let key = source.id.rawValue
+        let stamp = catalogStamp(for: source)
+        if let hit = worksByUpstreamCache[key], hit.stamp == stamp {
+            return (hit.byUpstream, hit.untagged)
+        }
+        let upstreamIDs = source.upstreams.map(\.id)
+        let upstreamSet = Set(upstreamIDs)
+        var buckets: [String: [CatalogWork]] = Dictionary(minimumCapacity: upstreamIDs.count)
+        for uid in upstreamIDs {
+            buckets[uid] = []
+        }
+        var untagged: [CatalogWork] = []
+        for work in groupedWorks(for: source) {
+            var matchedUIDs: Set<String> = []
+            for ep in work.episodes {
+                for tag in ep.tags where tag.hasPrefix("up:") {
+                    let uid = String(tag.dropFirst(3))
+                    if upstreamSet.contains(uid) {
+                        matchedUIDs.insert(uid)
+                    }
+                }
+                for idx in ep.id.indices where ep.id[idx] == "-" || ep.id[idx] == ":" {
+                    let prefix = String(ep.id[..<idx])
+                    if upstreamSet.contains(prefix) {
+                        matchedUIDs.insert(prefix)
+                    }
+                }
+            }
+            if matchedUIDs.isEmpty {
+                untagged.append(work)
+            } else {
+                for uid in matchedUIDs {
+                    buckets[uid, default: []].append(work)
+                }
+            }
+        }
+        worksByUpstreamCache[key] = (stamp, buckets, untagged)
+        return (buckets, untagged)
     }
 
     func work(forWorkID workID: String, in source: SourceManifest) -> CatalogWork? {

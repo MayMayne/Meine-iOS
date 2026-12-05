@@ -139,27 +139,13 @@ struct SettingsRootView: View {
 
 private enum SourceManagerSheet: Identifiable {
     case creator
-    case qr
-    case keiyoushiBrowser(MihonRepoIndex)
-    case vbookBrowser(VBookRepoIndex)
-    case installPicker(SourceManifest)
 
-    var id: String {
-        switch self {
-        case .creator: return "creator"
-        case .qr: return "qr"
-        case .keiyoushiBrowser(let repo): return "keiyoushi:\(repo.repoURL)"
-        case .vbookBrowser(let repo): return "vbook:\(repo.repoURL)"
-        case .installPicker(let m): return "install:\(m.id.rawValue)"
-        }
-    }
+    var id: String { "creator" }
 }
 
 struct SourceManagerView: View {
     @Environment(AppModel.self) private var app
     @State private var activeSheet: SourceManagerSheet?
-    @State private var zipProgress: ZIPExtractionProgress? = nil
-    @State private var scanningDocs = false
     @State private var updatingAll = false
     @State private var updatingSourceIDs: Set<String> = []
     @State private var expandedSubSites: Set<String> = []
@@ -181,128 +167,19 @@ struct SourceManagerView: View {
     var body: some View {
         @Bindable var app = app
         List {
-            if let progress = zipProgress {
-                Section("Đang giải nén thư mục ZIP") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("\(progress.completedFiles)/\(max(1, progress.totalFiles)) tệp")
-                                .font(.caption.weight(.semibold))
-                            Spacer()
-                            Text("\(Int(progress.fraction * 100))%")
-                                .font(.caption.monospacedDigit().weight(.bold))
-                                .foregroundStyle(app.theme.filledAccentColor)
-                        }
-                        ProgressView(value: progress.fraction)
-                            .tint(app.theme.filledAccentColor)
-                        if !progress.currentFileName.isEmpty {
-                            Text(progress.currentFileName)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-
-            Section("Nội dung & Kết nối") {
+            Section("Nội dung") {
                 Toggle(isOn: $app.showNSFWContent) {
                     Label("Hiện nội dung 18+ (NSFW)", systemImage: "eye.trianglebadge.exclamationmark")
                 }
                 .tint(app.theme.filledAccentColor)
-
-                NavigationLink(value: SettingsRoute.liveTV) {
-                    HStack {
-                        Label("Truyền hình Trực tuyến (Live TV)", systemImage: "tv")
-                        Spacer()
-                        Text(app.allLiveTVChannels.isEmpty ? "Mở Hub" : "\(app.allLiveTVChannels.count) kênh")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                NavigationLink(value: SettingsRoute.playerReader) {
-                    HStack {
-                        Label("TorrServer P2P", systemImage: "externaldrive.connected.to.line.below")
-                        Spacer()
-                        Text(app.torrServerConfig.isConfigured ? (URL(string: app.torrServerConfig.normalizedBaseURL)?.host ?? "Đã kết nối") : "Chưa đặt")
-                            .font(.caption)
-                            .foregroundStyle(app.torrServerConfig.isConfigured ? .green : .secondary)
-                    }
-                }
             }
 
-            Section("Thêm & Cập nhật nhanh") {
+            Section("Nguồn") {
                 Button {
                     activeSheet = .creator
                 } label: {
                     Label("Thêm nguồn", systemImage: "sparkles.rectangle.stack.badge.plus")
                 }
-
-                Button {
-                    activeSheet = .qr
-                } label: {
-                    Label("Quét mã QR nguồn", systemImage: "qrcode.viewfinder")
-                }
-
-                Button {
-                    scanningDocs = true
-                    Task {
-                        _ = await app.syncDocumentsLibrarySources(force: true)
-                        scanningDocs = false
-                    }
-                } label: {
-                    HStack {
-                        Label("Quét lại Thư viện Meine (Tệp › Meine)", systemImage: "folder.badge.gearshape")
-                        Spacer()
-                        if scanningDocs { ProgressView().controlSize(.small) }
-                    }
-                }
-                .disabled(scanningDocs)
-
-                Button {
-                    activeSheet = nil
-                    app.isPresentingSystemPicker = true
-                    UIKitFolderPickerPresenter.shared.presentFolderPicker(
-                        onPick: { picked in
-                            app.isPresentingSystemPicker = false
-                            app.importLocalFolder(
-                                picked.url,
-                                preAccessed: picked.accessed,
-                                preBookmarkData: picked.bookmarkData
-                            )
-                        },
-                        onCancel: {
-                            app.isPresentingSystemPicker = false
-                        }
-                    )
-                } label: {
-                    Label("Thêm thư mục từ máy", systemImage: "folder.badge.plus")
-                }
-
-                Button {
-                    activeSheet = nil
-                    app.isPresentingSystemPicker = true
-                    UIKitFolderPickerPresenter.shared.presentZIPPicker(
-                        onPick: { zipURL in
-                            app.isPresentingSystemPicker = false
-                            zipProgress = nil
-                            app.importZIPFolderSource(
-                                zipURL: zipURL,
-                                deleteSourceZIPAfterExtract: true,
-                                onProgress: { prog in zipProgress = prog },
-                                completion: { _, _ in zipProgress = nil }
-                            )
-                        },
-                        onCancel: {
-                            app.isPresentingSystemPicker = false
-                        }
-                    )
-                } label: {
-                    Label("Nhập thư mục nén (.ZIP)", systemImage: "doc.zipper")
-                }
-                .disabled(zipProgress != nil)
 
                 Button {
                     guard !updatingAll else { return }
@@ -563,6 +440,9 @@ struct SourceManagerView: View {
         .background(MetallicCanvasBackground(animated: false))
         .navigationTitle("Nguồn")
         .hidesMeineTabBar()
+        .refreshable {
+            _ = await app.syncDocumentsLibrarySources(force: true)
+        }
         .alert("Đổi link trang web / API", isPresented: $showQuickSwapAlert) {
             TextField("https://tenmienmoi.com", text: $swapURLDraft)
                 .textInputAutocapitalization(.never)
@@ -580,136 +460,7 @@ struct SourceManagerView: View {
             switch sheet {
             case .creator:
                 SourceImportSheet()
-            case .qr:
-                QRScannerSheet { code in
-                    activeSheet = nil
-                    handleQRCode(code)
-                }
-            case .keiyoushiBrowser(let repo):
-                KeiyoushiRepoBrowserSheet(repo: repo) { manifest, closeAll in
-                    app.importManifest(manifest)
-                    if closeAll { activeSheet = nil }
-                }
-            case .vbookBrowser(let repo):
-                VBookRepoBrowserSheet(repo: repo) { manifest, closeAll in
-                    app.importManifest(manifest)
-                    if closeAll { activeSheet = nil }
-                }
-            case .installPicker(let manifest):
-                SourceInstallPickerSheet(manifest: manifest) { filteredManifest in
-                    app.importManifest(filteredManifest)
-                    activeSheet = nil
-                }
             }
-        }
-    }
-
-    private func handleQRCode(_ code: String) {
-        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let unsupported = CloudDriveDetector.unsupportedHostReason(for: trimmed) {
-            app.showError(unsupported)
-            return
-        }
-        func routeManifest(_ manifest: SourceManifest) {
-            if manifest.upstreams.count > 1 {
-                activeSheet = .installPicker(manifest)
-            } else {
-                app.importManifest(manifest)
-            }
-        }
-        if IPTVExtendedParser.isDirectPlayerLinkURL(trimmed) {
-            let lower = trimmed.lowercased()
-            let kind: MediaKind = (lower.contains(".mp3") || lower.contains(".flac") || lower.contains(".m4a")) ? .music : .cinema
-            if let manifest = IPTVExtendedParser.makeDirectMediaManifest(
-                name: URL(string: trimmed)?.host ?? "Link phát trực tiếp",
-                rawLinksText: trimmed,
-                defaultKind: kind
-            ) {
-                app.importManifest(manifest)
-                return
-            }
-        }
-        if MihonRepoParser.isMihonRepoURL(trimmed) {
-            Task {
-                if let repo = try? await MihonRepoParser.fetchAndParse(from: trimmed) {
-                    activeSheet = .keiyoushiBrowser(repo)
-                } else {
-                    app.showError("Không đọc được kho tiện ích từ mã QR.")
-                }
-            }
-            return
-        }
-        if VBookRepoParser.isLikelyVBookRepoURL(trimmed) {
-            Task {
-                if let repo = try? await VBookRepoParser.fetchRepoIndex(from: trimmed) {
-                    activeSheet = .vbookBrowser(repo)
-                } else {
-                    app.showError("Không đọc được kho tiện ích vBook từ mã QR.")
-                }
-            }
-            return
-        }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"), let url = URL(string: trimmed) {
-            if trimmed.lowercased().hasSuffix(".zip") && (trimmed.lowercased().contains("plugin") || trimmed.lowercased().contains("vbook")) {
-                app.importManifest(VBookRepoParser.makeManifestFromPluginZipURL(url))
-                return
-            }
-            if let detected = CloudDriveDetector.detect(trimmed) {
-                let manifest = CloudDriveDetector.makeManifest(detection: detected, customName: nil)
-                app.importManifest(manifest)
-                return
-            }
-            Task {
-                if let (data, _) = try? await MeineNetwork.apiSession.data(from: url) {
-                    if let vRepo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
-                        activeSheet = .vbookBrowser(vRepo)
-                        return
-                    }
-                    if let repo = MihonRepoParser.parse(data: data, repoURL: url.absoluteString), !repo.extensions.isEmpty {
-                        activeSheet = .keiyoushiBrowser(repo)
-                        return
-                    }
-                    if let nuvio = NuvioPluginRepoParser.parseManifestIfNuvioRepo(data: data, manifestURL: url) {
-                        routeManifest(nuvio)
-                        return
-                    }
-                    if let manifest = try? SourceImporter.decode(data: data) {
-                        routeManifest(manifest)
-                        return
-                    }
-                    if let stremio = StremioAddonEngine.parseManifestIfStremio(data: data, manifestURL: url) {
-                        routeManifest(stremio)
-                        return
-                    }
-                    if let opds = OPDSEngine.parseManifestIfOPDS(data: data, feedURL: url) {
-                        routeManifest(opds)
-                        return
-                    }
-                    if let m3u = IPTVM3UEngine.parseManifestIfM3U(data: data, playlistURL: url) {
-                        routeManifest(m3u)
-                        return
-                    }
-                    if let rss = PodcastRSSEngine.parseManifestIfPodcastRSS(data: data, feedURL: url) {
-                        routeManifest(rss)
-                        return
-                    }
-                }
-                if let probed = await CloudDriveDetector.probeUnknownURL(trimmed) {
-                    let manifest = CloudDriveDetector.makeManifest(detection: probed, customName: nil)
-                    app.importManifest(manifest)
-                } else {
-                    app.showError("Không tải được nguồn từ mã QR.")
-                }
-            }
-            return
-        }
-        if let manifest = try? SourceImporter.importQRPayload(trimmed) {
-            routeManifest(manifest)
-        } else if app.importPublicPlaylistPayload(trimmed) {
-            app.showHUD("Đã nhập danh sách phát từ mã QR")
-        } else {
-            app.showError("Mã QR không đúng định dạng nguồn Meine.")
         }
     }
 }
@@ -1422,7 +1173,7 @@ struct SourceDetailManagementView: View {
                             Label("Thêm Link Phát trực tiếp", systemImage: "play.circle")
                         }
                     } label: {
-                        Label("Thêm API / luồng khác", systemImage: "plus.circle")
+                        Label("Thêm luồng", systemImage: "plus.circle")
                     }
 
                     Button {

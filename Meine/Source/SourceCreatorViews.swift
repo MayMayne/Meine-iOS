@@ -459,7 +459,7 @@ struct SourceImportSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum CreatorTab: String, CaseIterable, Identifiable {
-        case api = "API"
+        case api = "Nhập nhanh"
         case web = "Kho tiện ích"
         case iptvAndLinks = "IPTV & Link"
         case filesCloud = "Tệp & Cloud"
@@ -468,7 +468,7 @@ struct SourceImportSheet: View {
 
     enum IPTVSubMode: String, CaseIterable, Identifiable {
         case m3u = "IPTV M3U"
-        case xtream = "Xtream API"
+        case xtream = "Xtream"
         case directLinks = "Link Phát"
         case torrServer = "TorrServer"
         var id: String { rawValue }

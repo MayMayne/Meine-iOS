@@ -65,7 +65,9 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
     var id: String
     /// Outer normalized `(0...1)` erasure/mask rect in top-left SwiftUI coordinate space.
     var rect: CGRect
-    /// Safe inner normalized `(0...1)` rect for typesetting translated text.
+    /// Exact normalized `(0...1)` bounding box of original OCR glyphs erased in Pass 1.
+    var ocrRect: CGRect
+    /// Safe inner normalized `(0...1)` rect for typesetting translated text in Pass 2.
     var textRect: CGRect
     /// Individual OCR line rects for tight glyph-only erasure on floating SFX over artwork.
     var lineRects: [CGRect]
@@ -92,6 +94,7 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
     init(
         id: String,
         rect: CGRect,
+        ocrRect: CGRect? = nil,
         textRect: CGRect? = nil,
         lineRects: [CGRect] = [],
         originalText: String,
@@ -116,6 +119,7 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
     ) {
         self.id = id
         self.rect = rect
+        self.ocrRect = ocrRect ?? rect
         self.textRect = textRect ?? rect
         self.lineRects = lineRects
         self.originalText = originalText
@@ -140,7 +144,7 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, rect, textRect, lineRects, originalText, translatedText, shape
+        case id, rect, ocrRect, textRect, lineRects, originalText, translatedText, shape
         case bgR, bgG, bgB, bg2R, bg2G, bg2B, bgConfidence, fgDark, isVerticalSource
         case role, customFontID, emphasis, alignment, outline, originalFontProfile, lineBgHexes
     }
@@ -149,6 +153,7 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         rect = try c.decode(CGRect.self, forKey: .rect)
+        ocrRect = try c.decodeIfPresent(CGRect.self, forKey: .ocrRect) ?? rect
         textRect = try c.decodeIfPresent(CGRect.self, forKey: .textRect) ?? rect
         lineRects = try c.decodeIfPresent([CGRect].self, forKey: .lineRects) ?? []
         originalText = try c.decode(String.self, forKey: .originalText)
@@ -409,8 +414,8 @@ enum MangaBubbleClusterer {
 
                 // Horizontal lines stacked inside a speech bubble (in pixel coordinates!)
                 let stackMatch = (!aVert && !bVert)
-                    && vGap <= lineH * 1.25
-                    && (xOverlap > 0 || hGap <= min(a.width, b.width) * 0.35)
+                    && ((xOverlap > 0 && vGap <= lineH * 1.65)
+                        || (vGap <= lineH * 1.25 && hGap <= min(a.width, b.width) * 0.35))
                     && abs(a.midX - b.midX) <= max(a.width, b.width) * 0.78
 
                 // Side-by-side fragments on the same horizontal line
@@ -601,6 +606,7 @@ enum MangaBubbleClusterer {
 
 struct MangaBubbleAppearance: Sendable {
     var maskRect: CGRect
+    var ocrRect: CGRect
     var textRect: CGRect
     var shape: MangaBubbleShape
     var bgR: Double
@@ -927,6 +933,7 @@ enum MangaBubbleColorSampler {
             let baseColor = sampleBackgroundColor(in: cgImage, normalizedRect: cluster.rect)
             return MangaBubbleAppearance(
                 maskRect: cluster.rect,
+                ocrRect: cluster.rect,
                 textRect: cluster.rect,
                 shape: .oval,
                 bgR: baseColor.r,
@@ -1163,9 +1170,9 @@ enum MangaBubbleColorSampler {
                 expanded = segRect.insetBy(dx: segRect.width * 0.07, dy: segRect.height * 0.06)
             }
 
-            // Clamp center drift to <= 20% of original OCR rect so translated text never shifts off the balloon center
-            let maxDriftX = max(r.width * 0.20, 0.015)
-            let maxDriftY = max(r.height * 0.20, 0.012)
+            // Clamp center drift to <= 10% of original OCR rect so translated text stays tightly anchored over the balloon center
+            let maxDriftX = max(r.width * 0.10, 0.008)
+            let maxDriftY = max(r.height * 0.10, 0.008)
             let dx = expanded.midX - r.midX
             let dy = expanded.midY - r.midY
             if abs(dx) > maxDriftX || abs(dy) > maxDriftY {
@@ -1182,15 +1189,8 @@ enum MangaBubbleColorSampler {
 
             if expanded.width >= r.width * 0.90 && expanded.width <= r.width * 2.8 && expanded.height >= r.height * 0.80 {
                 textRect = (shape == .oval) ? expanded : expanded.union(r)
-                // Keep 100% opaque mask safely inside segmented interior while covering both original text & translated textRect
-                let safeInterior = segRect.insetBy(dx: segRect.width * 0.03, dy: segRect.height * 0.03)
-                let combined = textRect.union(r)
-                let boundedMask = combined.intersection(safeInterior)
-                if boundedMask.width >= r.width * 0.95 && boundedMask.height >= r.height * 0.95 {
-                    maskRect = boundedMask
-                } else {
-                    maskRect = combined
-                }
+                // Always keep erasure maskRect strictly anchored to original OCR footprint `r` so surrounding balloon art/borders are never clipped
+                maskRect = r
             }
         }
 
@@ -1229,6 +1229,7 @@ enum MangaBubbleColorSampler {
 
         return MangaBubbleAppearance(
             maskRect: maskRect,
+            ocrRect: r,
             textRect: textRect,
             shape: shape,
             bgR: useGrad ? topDom.r : finalR,
@@ -1605,8 +1606,8 @@ enum MangaBubbleTypesetter {
 
         // Oval balloons narrow horizontally near top/bottom — CoreText uses slightly tighter inset than SwiftUI overlay
         // so rendered SwiftUI text ALWAYS has >= room than measured!
-        let insetXFactor: CGFloat = (shape == .oval) ? 0.11 : 0.05
-        let insetYFactor: CGFloat = (shape == .oval) ? 0.08 : 0.05
+        let insetXFactor: CGFloat = (shape == .oval) ? 0.07 : 0.05
+        let insetYFactor: CGFloat = (shape == .oval) ? 0.06 : 0.05
         let innerW = max(16, boxSize.width * (1.0 - insetXFactor * 2))
         let innerH = max(12, boxSize.height * (1.0 - insetYFactor * 2))
 
@@ -2211,6 +2212,7 @@ actor MangaBubbleTranslationEngine {
                         bubbles.append(TranslatedBubble(
                             id: "\(key)-\(idx)",
                             rect: item.appearance.maskRect,
+                            ocrRect: item.appearance.ocrRect,
                             textRect: item.appearance.textRect,
                             lineRects: item.cluster.lineRects,
                             originalText: item.cluster.text,
@@ -2268,6 +2270,7 @@ actor MangaBubbleTranslationEngine {
                         bubbles.append(TranslatedBubble(
                             id: "\(key)-\(idx)",
                             rect: item.appearance.maskRect,
+                            ocrRect: item.appearance.ocrRect,
                             textRect: item.appearance.textRect,
                             lineRects: item.cluster.lineRects,
                             originalText: item.cluster.text,
@@ -2305,6 +2308,7 @@ actor MangaBubbleTranslationEngine {
                         bubbles.append(TranslatedBubble(
                             id: "\(key)-\(idx)",
                             rect: item.appearance.maskRect,
+                            ocrRect: item.appearance.ocrRect,
                             textRect: item.appearance.textRect,
                             lineRects: item.cluster.lineRects,
                             originalText: item.cluster.text,
@@ -2359,6 +2363,7 @@ actor MangaBubbleTranslationEngine {
                     bubbles.append(TranslatedBubble(
                         id: "\(key)-\(idx)",
                         rect: item.appearance.maskRect,
+                        ocrRect: item.appearance.ocrRect,
                         textRect: item.appearance.textRect,
                         lineRects: item.cluster.lineRects,
                         originalText: item.cluster.text,
@@ -2886,6 +2891,7 @@ actor MangaBubbleTranslationEngine {
                     finalBubbles.append(TranslatedBubble(
                         id: "\(pending.cacheKey)-\(bIdx)",
                         rect: item.appearance.maskRect,
+                        ocrRect: item.appearance.ocrRect,
                         textRect: item.appearance.textRect,
                         lineRects: item.cluster.lineRects,
                         originalText: item.cluster.text,
@@ -2923,6 +2929,7 @@ actor MangaBubbleTranslationEngine {
                     finalBubbles.append(TranslatedBubble(
                         id: "\(pending.cacheKey)-\(bIdx)",
                         rect: item.appearance.maskRect,
+                        ocrRect: item.appearance.ocrRect,
                         textRect: item.appearance.textRect,
                         lineRects: item.cluster.lineRects,
                         originalText: item.cluster.text,
@@ -3032,14 +3039,15 @@ actor MangaBubbleTranslationEngine {
         modelID: String,
         contextDigest: String = "none"
     ) -> String {
-        StableHash.sha256Hex(of: "mb6|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
+        StableHash.sha256Hex(of: "mb7|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
     }
 
-    /// Detects the dominant manga script (Japanese/Korean/Chinese/English) from OCR blocks to lock single-script fast Vision OCR on subsequent pages of the same series.
-    private nonisolated static func detectDominantScript(from blocks: [MangaBubbleOCRBlock]) -> MangaSourceLanguage? {
+    /// Detects the dominant manga script (Japanese/Korean/Chinese/English/Russian) from OCR blocks to lock single-script Vision OCR on subsequent pages.
+    nonisolated static func detectDominantScript(from blocks: [MangaBubbleOCRBlock]) -> MangaSourceLanguage? {
         var jpKana = 0
         var koHangul = 0
         var han = 0
+        var cyrillic = 0
         var latin = 0
         for b in blocks {
             for s in b.text.unicodeScalars {
@@ -3047,13 +3055,15 @@ actor MangaBubbleTranslationEngine {
                 if (0x3040...0x30FF).contains(v) { jpKana += 1 }
                 else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) { koHangul += 1 }
                 else if (0x4E00...0x9FFF).contains(v) { han += 1 }
+                else if (0x0400...0x04FF).contains(v) { cyrillic += 1 }
                 else if (0x0041...0x007A).contains(v) { latin += 1 }
             }
         }
         if jpKana >= 4 { return .ja }
         if koHangul >= 4 { return .ko }
         if han >= 6 && jpKana == 0 && koHangul == 0 { return .zh }
-        if latin >= 16 && jpKana == 0 && koHangul == 0 && han == 0 { return .en }
+        if cyrillic >= 6 && jpKana == 0 && koHangul == 0 && han == 0 { return .ru }
+        if latin >= 16 && jpKana == 0 && koHangul == 0 && han == 0 && cyrillic == 0 { return .en }
         return nil
     }
 
@@ -3216,7 +3226,7 @@ actor MangaBubbleTranslationEngine {
         sourceLanguage: MangaSourceLanguage
     ) throws -> [MangaBubbleOCRBlock] {
         let request = VNRecognizeTextRequest()
-        // CRITICAL: Apple Vision `.fast` does NOT support Japanese/Korean/Chinese! Auto-upgrade to `.accurate` for Auto/CJK.
+        // CRITICAL: Apple Vision `.fast` does NOT support Japanese/Korean/Chinese! Auto-upgrade to `.accurate` for Auto/CJK/Russian.
         let useAccurate = (speed == .accurate) || sourceLanguage.isCJK
         request.recognitionLevel = useAccurate ? .accurate : .fast
         request.revision = VNRecognizeTextRequestRevision3
@@ -3226,7 +3236,7 @@ actor MangaBubbleTranslationEngine {
         if useAccurate {
             request.recognitionLanguages = sourceLanguage.visionLanguages
         }
-        request.minimumTextHeight = 0.012
+        request.minimumTextHeight = 0.010
 
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         try handler.perform([request])
@@ -3237,7 +3247,8 @@ actor MangaBubbleTranslationEngine {
         for obs in observations {
             guard let top = obs.topCandidates(1).first else { continue }
             let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty, top.confidence >= 0.28 else { continue }
+            let minConfidence: Float = text.count >= 3 ? 0.20 : 0.28
+            guard !text.isEmpty, top.confidence >= minConfidence else { continue }
             let b = obs.boundingBox
             let topLeftRect = CGRect(
                 x: max(0, min(1, b.origin.x)),
@@ -3251,7 +3262,7 @@ actor MangaBubbleTranslationEngine {
     }
 }
 
-/// Renders adaptive color-matched / gradient / glyph-only SFX speech-bubble masks + CoreText-fitted comic typography.
+/// Renders adaptive color-matched / gradient / glyph-only speech-bubble masks in Pass 1 + CoreText-fitted comic typography in Pass 2.
 struct MangaBubbleOverlayView: View {
     let bubbles: [TranslatedBubble]
     var peekOriginal: Bool = false
@@ -3263,11 +3274,16 @@ struct MangaBubbleOverlayView: View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
+            let visibleBubbles = bubbles.filter { $0.role != .sfx || settings.showSFX }
             ZStack(alignment: .topLeading) {
-                ForEach(bubbles) { bubble in
-                    if bubble.role != .sfx || settings.showSFX {
-                        bubbleView(bubble, pageWidth: w, pageHeight: h)
-                    }
+                // PASS 1: 100% Opaque Original-Text Erasure Masks (strictly over original OCR footprints before any translated text)
+                ForEach(visibleBubbles) { bubble in
+                    erasureMaskView(bubble, pageWidth: w, pageHeight: h)
+                }
+
+                // PASS 2: Comic Lettering Typography Layer (rendered cleanly ABOVE every erasure mask)
+                ForEach(visibleBubbles) { bubble in
+                    translatedTextView(bubble, pageWidth: w, pageHeight: h)
                 }
             }
             .opacity(peekOriginal ? 0.0 : 1.0)
@@ -3277,16 +3293,64 @@ struct MangaBubbleOverlayView: View {
     }
 
     @ViewBuilder
-    private func bubbleView(_ bubble: TranslatedBubble, pageWidth w: CGFloat, pageHeight h: CGFloat) -> some View {
+    private func erasureMaskView(_ bubble: TranslatedBubble, pageWidth w: CGFloat, pageHeight h: CGFloat) -> some View {
+        let colors = resolvedColors(for: bubble)
+        let pad = CGFloat(min(max(settings.maskBorderPaddingPx, 1.0), 4.0))
+
+        if bubble.shape == .floating && !bubble.lineRects.isEmpty {
+            // Out-of-bubble floating text over artwork: crisp 100% opaque per-line redraw matched to local art color
+            ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { lIdx, lr in
+                let lrw = max(10, lr.width * w + pad * 2)
+                let lrh = max(10, lr.height * h + pad * 2)
+                let lcx = min(max(lrw * 0.5, lr.midX * w), max(lrw * 0.5, w - lrw * 0.5))
+                let lcy = min(max(lrh * 0.5, lr.midY * h), max(lrh * 0.5, h - lrh * 0.5))
+                let lineFill = resolvedLineFill(for: bubble, lineIndex: lIdx, fallback: colors.fillTop)
+                RoundedRectangle(cornerRadius: 2.0, style: .continuous)
+                    .fill(lineFill)
+                    .frame(width: lrw, height: lrh)
+                    .position(x: lcx, y: lcy)
+            }
+        } else {
+            let fillStyle: AnyShapeStyle = {
+                if let bot = colors.fillBottom {
+                    return AnyShapeStyle(LinearGradient(colors: [colors.fillTop, bot], startPoint: .top, endPoint: .bottom))
+                }
+                return AnyShapeStyle(colors.fillTop)
+            }()
+            let ocr = bubble.ocrRect
+            let coverPad = max(2.0, pad)
+            let ocrW = max(16, ocr.width * w + coverPad * 2)
+            let ocrH = max(14, ocr.height * h + coverPad * 2)
+            let ocrCX = min(max(ocrW * 0.5, ocr.midX * w), max(ocrW * 0.5, w - ocrW * 0.5))
+            let ocrCY = min(max(ocrH * 0.5, ocr.midY * h), max(ocrH * 0.5, h - ocrH * 0.5))
+            let corner: CGFloat = (bubble.shape == .rectBox) ? 2.5 : min(min(ocrW, ocrH) * 0.20, 12.0)
+
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(fillStyle)
+                .frame(width: ocrW, height: ocrH)
+                .position(x: ocrCX, y: ocrCY)
+
+            if !bubble.lineRects.isEmpty {
+                ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { _, lr in
+                    let lrw = max(8, lr.width * w + coverPad * 2)
+                    let lrh = max(8, lr.height * h + coverPad * 2)
+                    let lcx = min(max(lrw * 0.5, lr.midX * w), max(lrw * 0.5, w - lrw * 0.5))
+                    let lcy = min(max(lrh * 0.5, lr.midY * h), max(lrh * 0.5, h - lrh * 0.5))
+                    RoundedRectangle(cornerRadius: 2.0, style: .continuous)
+                        .fill(fillStyle)
+                        .frame(width: lrw, height: lrh)
+                        .position(x: lcx, y: lcy)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func translatedTextView(_ bubble: TranslatedBubble, pageWidth w: CGFloat, pageHeight h: CGFloat) -> some View {
         let resolvedFont = resolveFontRecord(for: bubble)
         let psName = resolvedFont?.postScriptName
         let isAllCaps = resolvedFont?.isAllCapsOnly ?? false
         let supportsUpperVN = (resolvedFont?.uppercaseCoverage ?? 1.0) >= 0.85
-
-        let maskW = max(22, bubble.rect.width * w)
-        let maskH = max(16, bubble.rect.height * h)
-        let maskCenterX = min(max(maskW * 0.5, bubble.rect.midX * w), max(maskW * 0.5, w - maskW * 0.5))
-        let maskCenterY = min(max(maskH * 0.5, bubble.rect.midY * h), max(maskH * 0.5, h - maskH * 0.5))
 
         let textW = max(24, bubble.textRect.width * w)
         let textH = max(18, bubble.textRect.height * h)
@@ -3314,79 +3378,24 @@ struct MangaBubbleOverlayView: View {
         )
         let textAlign: TextAlignment = (bubble.alignment == .leading) ? .leading : .center
         let frameAlign: Alignment = (bubble.alignment == .leading) ? .leading : .center
-        let pad = CGFloat(min(max(settings.maskBorderPaddingPx, 1.0), 4.0))
+        let effectiveOutline: MangaOutlineStyle = (bubble.shape == .floating && bubble.outline == .none)
+            ? .comicStroke
+            : bubble.outline
 
-        Group {
-            // 1) Erasure Mask Layer — ALWAYS 100% OPAQUE (zero translucent ghosting, zero blur!)
-            if bubble.shape == .floating && !bubble.lineRects.isEmpty {
-                // Out-of-bubble floating text over artwork: crisp 100% opaque +1–2px per-line redraw matched to local art color!
-                ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { lIdx, lr in
-                    let lrw = max(10, lr.width * w + pad * 2)
-                    let lrh = max(10, lr.height * h + pad * 2)
-                    let lcx = min(max(lrw * 0.5, lr.midX * w), max(lrw * 0.5, w - lrw * 0.5))
-                    let lcy = min(max(lrh * 0.5, lr.midY * h), max(lrh * 0.5, h - lrh * 0.5))
-                    let lineFill = resolvedLineFill(for: bubble, lineIndex: lIdx, fallback: colors.fillTop)
-                    RoundedRectangle(cornerRadius: 2.0, style: .continuous)
-                        .fill(lineFill)
-                        .frame(width: lrw, height: lrh)
-                        .position(x: lcx, y: lcy)
-                }
-            } else {
-                // Inside speech bubbles (oval / rectBox / spiky): 100% opaque full interior cover (zero original strokes bleeding through!)
-                let fillStyle: AnyShapeStyle = {
-                    if let bot = colors.fillBottom {
-                        return AnyShapeStyle(LinearGradient(colors: [colors.fillTop, bot], startPoint: .top, endPoint: .bottom))
-                    }
-                    return AnyShapeStyle(colors.fillTop)
-                }()
-                let coverW = maskW + 3.0
-                let coverH = maskH + 3.0
-                if bubble.shape == .oval {
-                    // Use an opaque super-ellipse/rounded cover matching bubble interior without clipping corner glyphs
-                    let corner = min(min(coverW, coverH) * 0.24, 18.0)
-                    RoundedRectangle(cornerRadius: corner, style: .continuous)
-                        .fill(fillStyle)
-                        .frame(width: coverW, height: coverH)
-                        .position(x: maskCenterX, y: maskCenterY)
-                } else {
-                    let corner: CGFloat = (bubble.shape == .rectBox) ? 2.5 : min(min(coverW, coverH) * 0.16, 12.0)
-                    RoundedRectangle(cornerRadius: corner, style: .continuous)
-                        .fill(fillStyle)
-                        .frame(width: coverW, height: coverH)
-                        .position(x: maskCenterX, y: maskCenterY)
-                }
-                // Also ensure every OCR line rect inside the bubble is 100% covered even near tight corners
-                if !bubble.lineRects.isEmpty {
-                    ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { _, lr in
-                        let lrw = max(8, lr.width * w + 3.0)
-                        let lrh = max(8, lr.height * h + 3.0)
-                        Rectangle()
-                            .fill(colors.fillTop)
-                            .frame(width: lrw, height: lrh)
-                            .position(x: lr.midX * w, y: lr.midY * h)
-                    }
-                }
-            }
-
-            // 2) Comic Lettering Typography Layer (faithful original ink hue + crisp stroke on floating art)
-            let effectiveOutline: MangaOutlineStyle = (bubble.shape == .floating && bubble.outline == .none)
-                ? .comicStroke
-                : bubble.outline
-            comicTextLayer(
-                text: fit.displayText,
-                font: font,
-                ink: colors.ink,
-                outlineColor: colors.outline,
-                outlineStyle: effectiveOutline,
-                alignment: textAlign
-            )
-            .minimumScaleFactor(0.78)
-            .padding(.horizontal, bubble.shape == .oval ? max(1, textW * 0.05) : max(1, textW * 0.025))
-            .padding(.vertical, max(1, textH * 0.025))
-            .frame(width: textW, height: textH, alignment: frameAlign)
-            .clipped()
-            .position(x: textCenterX, y: textCenterY)
-        }
+        comicTextLayer(
+            text: fit.displayText,
+            font: font,
+            ink: colors.ink,
+            outlineColor: colors.outline,
+            outlineStyle: effectiveOutline,
+            alignment: textAlign
+        )
+        .minimumScaleFactor(0.75)
+        .padding(.horizontal, bubble.shape == .oval ? max(1, textW * 0.03) : max(1, textW * 0.02))
+        .padding(.vertical, max(1, textH * 0.02))
+        .frame(width: textW, height: textH, alignment: frameAlign)
+        .clipped()
+        .position(x: textCenterX, y: textCenterY)
     }
 
     @ViewBuilder

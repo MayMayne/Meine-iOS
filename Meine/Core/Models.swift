@@ -1027,16 +1027,18 @@ enum MangaSourceLanguage: String, CaseIterable, Identifiable, Codable, Hashable,
     case ko
     case zh
     case en
+    case ru
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .auto: return "Tự động (Nhật/Hàn/Trung/Anh)"
+        case .auto: return "Tự động (Nhật/Hàn/Trung/Anh/Nga)"
         case .ja: return "Tiếng Nhật (Manga)"
         case .ko: return "Tiếng Hàn (Manhwa)"
         case .zh: return "Tiếng Trung (Manhua)"
         case .en: return "Tiếng Anh (Comic)"
+        case .ru: return "Tiếng Nga (Cyrillic)"
         }
     }
 
@@ -1047,16 +1049,18 @@ enum MangaSourceLanguage: String, CaseIterable, Identifiable, Codable, Hashable,
         case .ko: return "Hàn"
         case .zh: return "Trung"
         case .en: return "Anh"
+        case .ru: return "Nga"
         }
     }
 
     var visionLanguages: [String] {
         switch self {
-        case .auto: return ["ja-JP", "ko-KR", "zh-Hans", "zh-Hant", "en-US"]
+        case .auto: return ["ja-JP", "ko-KR", "zh-Hans", "zh-Hant", "en-US", "ru-RU", "fr-FR", "es-ES", "de-DE", "pt-BR"]
         case .ja: return ["ja-JP", "en-US"]
         case .ko: return ["ko-KR", "en-US"]
         case .zh: return ["zh-Hans", "zh-Hant", "en-US"]
         case .en: return ["en-US"]
+        case .ru: return ["ru-RU", "en-US"]
         }
     }
 

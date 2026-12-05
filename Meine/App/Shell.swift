@@ -64,13 +64,12 @@ struct MeineApp: App {
 @Observable
 final class TabBarChromeState {
     private(set) var hiddenTokens: Set<UUID> = []
-    var isCompactOnScroll: Bool = false
+    var scrollHideProgress: CGFloat = 0
 
     @ObservationIgnored private var lastScrollOffset: CGFloat = 0
-    @ObservationIgnored private var directionAnchorOffset: CGFloat = 0
-    @ObservationIgnored private var lastDirectionDown: Bool = true
 
     var isHidden: Bool { !hiddenTokens.isEmpty }
+    var isHiddenOnScroll: Bool { scrollHideProgress >= 0.85 }
 
     func pushHidden(_ token: UUID) {
         hiddenTokens.insert(token)
@@ -85,32 +84,28 @@ final class TabBarChromeState {
         let step = clamped - lastScrollOffset
         lastScrollOffset = clamped
 
-        if clamped <= 24 {
-            directionAnchorOffset = clamped
-            if isCompactOnScroll { isCompactOnScroll = false }
+        if clamped <= 20 {
+            if scrollHideProgress != 0 { scrollHideProgress = 0 }
             return
         }
 
         if abs(step) < 0.5 { return }
-        let movingDown = step > 0
-        if movingDown != lastDirectionDown {
-            lastDirectionDown = movingDown
-            directionAnchorOffset = clamped
-        }
-
-        let cumulative = clamped - directionAnchorOffset
-        if movingDown && cumulative > 28 && clamped > 68 {
-            if !isCompactOnScroll { isCompactOnScroll = true }
-        } else if !movingDown && cumulative < -18 {
-            if isCompactOnScroll { isCompactOnScroll = false }
+        if step > 0 && clamped > 44 {
+            let next = min(1.0, scrollHideProgress + step / 88.0)
+            if abs(next - scrollHideProgress) >= 0.01 {
+                scrollHideProgress = next
+            }
+        } else if step < 0 {
+            let next = max(0.0, scrollHideProgress + step / 52.0)
+            if abs(next - scrollHideProgress) >= 0.01 {
+                scrollHideProgress = next
+            }
         }
     }
 
     func resetScroll() {
         lastScrollOffset = 0
-        directionAnchorOffset = 0
-        lastDirectionDown = true
-        if isCompactOnScroll { isCompactOnScroll = false }
+        if scrollHideProgress != 0 { scrollHideProgress = 0 }
     }
 }
 
@@ -135,9 +130,9 @@ private struct TrackMeineTabBarScrollModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onScrollGeometryChange(for: Int.self) { geo in
-                Int(((geo.contentOffset.y + geo.contentInsets.top) / 8.0).rounded())
+                Int(((geo.contentOffset.y + geo.contentInsets.top) / 4.0).rounded())
             } action: { _, bucket in
-                tabBarChrome?.updateScroll(offsetY: CGFloat(bucket * 8))
+                tabBarChrome?.updateScroll(offsetY: CGFloat(bucket * 4))
             }
     }
 }
@@ -246,10 +241,16 @@ private struct BottomChromeOverlay: View {
 
     var body: some View {
         let shouldHide = app.isInMediaPlayer || app.presentMiniPlayer || tabBarChrome.isHidden
+        let hideP = tabBarChrome.scrollHideProgress
         VStack(spacing: 6) {
             if !shouldHide {
                 NowPlayingMiniBarSlot()
+                    .offset(y: hideP * 58)
                 MeineFloatingTabBar(selection: $selection)
+                    .offset(y: hideP * 124)
+                    .opacity(Double(max(0, 1.0 - hideP * 1.15)))
+                    .allowsHitTesting(hideP < 0.45)
+                    .accessibilityHidden(hideP > 0.6)
             }
         }
     }
@@ -386,19 +387,18 @@ private struct MeineFloatingTabBar: View {
         let inactiveInk: Color = dark ? Color.white.opacity(0.66) : Color(hex: "#1C1E26").opacity(0.62)
         let brutalStroke: Color = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141414")
         let crtAmber: Color = dark ? Color(hex: "#FFB000") : Color(hex: "#995A00")
-        let compact = tabBarChrome.isCompactOnScroll
 
-        HStack(spacing: compact ? 2 : 4) {
+        HStack(spacing: 4) {
             ForEach(items, id: \.tag) { item in
                 let isSelected = selection == item.tag
                 Button {
                     HapticTap.selection()
                     withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                        tabBarChrome.isCompactOnScroll = false
+                        tabBarChrome.resetScroll()
                         selection = item.tag
                     }
                 } label: {
-                    VStack(spacing: compact ? 0 : 3) {
+                    VStack(spacing: 3) {
                         let activeInk: Color = {
                             switch tpl {
                             case .y3kChrome: return dark ? Color(hex: "#090D16") : .white
@@ -411,33 +411,31 @@ private struct MeineFloatingTabBar: View {
                             }
                         }()
                         Image(systemName: isSelected ? item.activeSymbol : item.symbol)
-                            .font(compact ? .subheadline.weight(isSelected ? .bold : .medium) : .callout.weight(isSelected ? .bold : .medium))
+                            .font(.callout.weight(isSelected ? .bold : .medium))
                             .foregroundStyle(isSelected ? activeInk : inactiveInk)
-                        if !compact {
-                            Text(item.title)
-                                .font(.system(.caption2, design: tpl.labelFontDesign).weight(isSelected ? .bold : .medium))
-                                .foregroundStyle(isSelected ? activeInk : inactiveInk)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.80)
+                        Text(item.title)
+                            .font(.system(.caption2, design: tpl.labelFontDesign).weight(isSelected ? .bold : .medium))
+                            .foregroundStyle(isSelected ? activeInk : inactiveInk)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.80)
 
-                            if tpl == .hiFiStudio {
-                                Circle()
-                                    .fill(isSelected ? accent : Color.clear)
-                                    .frame(width: 4, height: 4)
-                                    .shadow(color: isSelected ? accent.opacity(0.85) : .clear, radius: 3)
-                            } else if tpl == .cyberpunk || tpl == .minimalInk || tpl == .retroCRT {
-                                Rectangle()
-                                    .fill(isSelected ? activeInk : Color.clear)
-                                    .frame(width: 18, height: 2)
-                            } else if tpl == .artDeco {
-                                Rectangle()
-                                    .fill(isSelected ? Color(hex: "#D4AF37") : Color.clear)
-                                    .frame(width: 5, height: 5)
-                                    .rotationEffect(.degrees(45))
-                            }
+                        if tpl == .hiFiStudio {
+                            Circle()
+                                .fill(isSelected ? accent : Color.clear)
+                                .frame(width: 4, height: 4)
+                                .shadow(color: isSelected ? accent.opacity(0.85) : .clear, radius: 3)
+                        } else if tpl == .cyberpunk || tpl == .minimalInk || tpl == .retroCRT {
+                            Rectangle()
+                                .fill(isSelected ? activeInk : Color.clear)
+                                .frame(width: 18, height: 2)
+                        } else if tpl == .artDeco {
+                            Rectangle()
+                                .fill(isSelected ? Color(hex: "#D4AF37") : Color.clear)
+                                .frame(width: 5, height: 5)
+                                .rotationEffect(.degrees(45))
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: compact ? 38 : 48)
+                    .frame(maxWidth: .infinity, minHeight: 48)
                     .background {
                         if isSelected {
                             Group {
@@ -505,12 +503,12 @@ private struct MeineFloatingTabBar: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(.horizontal, compact ? 6 : 8)
-        .padding(.vertical, compact ? 4 : 6)
-        .meineSurface(.floatingChrome, cornerRadius: compact ? 22 : 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.80)
-        .frame(maxWidth: compact ? 248 : .infinity)
-        .padding(.horizontal, compact ? 44 : 14)
-        .padding(.bottom, compact ? 4 : 6)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.80)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 6)
     }
 }
 
@@ -782,44 +780,31 @@ struct HomeView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if !app.isMergedHome, let activeSource = app.selectedHomeSource {
-                        let accent = activeSource.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
-                        sourceOptionsMenu(source: activeSource, accent: accent, compactToolbar: true)
-                    }
                     IconButton(
-                        systemName: (searchExpanded && searchScopeMode == .currentSite) ? "xmark" : "magnifyingglass",
-                        tooltip: "Tìm trang này",
-                        isActive: searchExpanded && searchScopeMode == .currentSite
-                    ) {
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-                            if searchExpanded && searchScopeMode == .currentSite {
-                                searchExpanded = false
-                            } else {
-                                searchScopeMode = .currentSite
-                                searchExpanded = true
-                            }
-                        }
-                    }
-                    IconButton(
-                        systemName: (searchExpanded && searchScopeMode == .allSources) ? "xmark.circle" : "rectangle.stack.badge.magnifyingglass",
-                        tooltip: "Tìm toàn nguồn",
-                        isActive: searchExpanded && searchScopeMode == .allSources
-                    ) {
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-                            if searchExpanded && searchScopeMode == .allSources {
-                                searchExpanded = false
-                            } else {
+                        systemName: searchExpanded ? "xmark" : "magnifyingglass",
+                        tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm nguồn này (nhấn giữ: tìm toàn nguồn)",
+                        isActive: searchExpanded,
+                        onLongPress: {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
                                 searchScopeMode = .allSources
                                 searchExpanded = true
                             }
+                            app.showHUD("Tìm toàn bộ nguồn")
                         }
-                    }
-                    IconButton(systemName: "paintpalette", tooltip: "Giao diện") {
-                        activeSheet = .theme
+                    ) {
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                            if searchExpanded {
+                                searchExpanded = false
+                            } else {
+                                searchScopeMode = app.isMergedHome ? .allSources : .currentSite
+                                searchExpanded = true
+                            }
+                        }
                     }
                     IconButton(systemName: "plus", tooltip: "Thêm nguồn") {
                         activeSheet = .addSource
                     }
+                    homeOptionsMenu(source: app.isMergedHome ? nil : activeSource)
                 }
             }
             .navigationDestination(for: Route.self) { routeDestination($0) }
@@ -877,7 +862,9 @@ struct HomeView: View {
                 browseGenreExpanded = false
                 if let active = app.selectedHomeSource {
                     app.prefetchLeadingCovers(for: active, limit: 12)
-                    if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id)) {
+                    let includeNSFW = app.effectiveShowNSFW(for: active.id)
+                    if active.activeUpstreams(includeNSFW: includeNSFW).count <= 4,
+                       UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: includeNSFW) {
                         app.loadGenresIfNeeded(sourceID: active.id)
                     }
                     if active.catalog.isEmpty,
@@ -1025,7 +1012,7 @@ struct HomeView: View {
                     let on = app.isMergedHome && !hasActiveGroup
                     Button {
                         let hasExplicitConfig = !app.mergedSourceIDs.isEmpty || !app.customMergeGroups.isEmpty
-                        if !hasExplicitConfig && !app.isMergedHome {
+                        if on || (!hasExplicitConfig && !app.isMergedHome) {
                             HapticTap.light()
                             activeSheet = .mergedConfig
                         } else {
@@ -1057,33 +1044,16 @@ struct HomeView: View {
                         }
                     }
                     .buttonStyle(TactileCardButtonStyle())
-                    .accessibilityLabel("Gộp nhiều nguồn")
-                    .accessibilityAddTraits(on ? .isSelected : [])
-                }
-
-                if app.isMergedHome {
-                    Button {
-                        HapticTap.light()
-                        activeSheet = .mergedConfig
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.caption.weight(.semibold))
-                            Text("Tuỳ chọn gộp")
-                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
-                        }
-                        .foregroundStyle(app.theme.filledAccentColor)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .frame(minHeight: 42)
-                        .background {
-                            pillShape
-                                .fill(unselectedFill)
-                                .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
+                    .contextMenu {
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .mergedConfig
+                        } label: {
+                            Label("Tuỳ chọn nhóm gộp", systemImage: "slider.horizontal.3")
                         }
                     }
-                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
-                    .accessibilityLabel("Tuỳ chọn nhóm gộp nguồn")
+                    .accessibilityLabel("Gộp nhiều nguồn")
+                    .accessibilityAddTraits(on ? .isSelected : [])
                 }
 
                 if !app.allLiveTVChannels.isEmpty {
@@ -1128,18 +1098,14 @@ struct HomeView: View {
         let preferredLayout = source.design?.defaultLayout ?? "auto"
         let headerStyle = source.design?.headerStyle ?? "floating"
 
+        let upstreamIndex = app.worksByUpstream(for: source)
         let scopedAllWorks: [CatalogWork] = {
-            let base = app.groupedWorks(for: source)
-            guard let uid = activeUpstreamID else { return base }
-            return base.filter { work in
-                AppModel.itemMatchesUpstream(work.primaryItem, upstreamID: uid)
-                    || work.episodes.contains { AppModel.itemMatchesUpstream($0, upstreamID: uid) }
+            if let uid = activeUpstreamID {
+                return upstreamIndex.byUpstream[uid] ?? []
             }
+            return app.groupedWorks(for: source)
         }()
-        let scopedCatalogCount: Int = {
-            guard let uid = activeUpstreamID else { return source.catalog.count }
-            return source.catalog.filter { AppModel.itemMatchesUpstream($0, upstreamID: uid) }.count
-        }()
+        let scopedCatalogCount: Int = (activeUpstreamID == nil) ? source.catalog.count : scopedAllWorks.count
 
         let metrics = app.homeMetrics(for: source)
         let musicItems: [CatalogItem] = {
@@ -1170,7 +1136,7 @@ struct HomeView: View {
         let browseState = supportsBrowse ? app.browseState(for: source.id, upstreamID: activeUpstreamID) : SourceBrowseState()
         let siteWebURL = UpstreamRunner.webURL(forSource: source, upstreamID: activeUpstreamID)
 
-        VStack(alignment: .leading, spacing: 18) {
+        LazyVStack(alignment: .leading, spacing: 18) {
             if activeUps.count > 1 {
                 siteSwitcherStrip(source: source, upstreams: activeUps, accent: accent)
             }
@@ -1307,10 +1273,12 @@ struct HomeView: View {
                     localGenreFilterStrip(genres: Array(localGenres.prefix(16)), source: source, accent: accent)
                 }
 
-                let baseWorks = (showExternalShorts && selectedCategory == "Tất cả")
+                let excludeInlineShorts = showExternalShorts && selectedCategory == "Tất cả"
+                let hasFilter = (selectedCategory != "Tất cả") || !activeFilterTags.isEmpty
+                let baseWorks = excludeInlineShorts
                     ? scopedAllWorks.filter { $0.kind != .shorts }
                     : scopedAllWorks
-                let groupedWorks = filteredWorks(from: baseWorks)
+                let groupedWorks = hasFilter ? filteredWorks(from: baseWorks) : baseWorks
                 let customCols = source.design?.gridColumns
 
                 if groupedWorks.isEmpty && !showExternalShorts {
@@ -1325,90 +1293,102 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 36)
                 } else if !groupedWorks.isEmpty {
-                    // When viewing "Tất cả" on a multi-site source, group items into clear per-site sections with one-tap drill-in!
+                    // When viewing "Tất cả" on a multi-site source, use O(1) upstream buckets + horizontal carousels
                     if activeUps.count > 1 && activeUpstreamID == nil {
-                        let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
-                        let activeIDs = Set(activeUps.map(\.id))
-                        ForEach(activeUps, id: \.id) { up in
-                            let siteWorks = groupedWorks.filter { w in
-                                AppModel.itemMatchesUpstream(w.primaryItem, upstreamID: up.id)
-                                    || w.episodes.contains { AppModel.itemMatchesUpstream($0, upstreamID: up.id) }
-                            }
-                            if !siteWorks.isEmpty {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    HStack(spacing: 8) {
-                                        Text(up.displayTitle)
-                                            .font(.headline.weight(.bold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        if up.isNSFW {
-                                            Text("18+")
-                                                .font(.caption2.weight(.bold))
-                                                .foregroundStyle(.red)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(Color.red.opacity(0.14), in: Capsule())
-                                        }
-                                        Text("\(siteWorks.count)")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        Button {
-                                            HapticTap.selection()
-                                            browseGenreExpanded = false
-                                            selectedUpstreamID = up.id
-                                            app.loadGenresIfNeeded(sourceID: source.id, upstreamID: up.id)
-                                        } label: {
-                                            HStack(spacing: 3) {
-                                                Text("Xem riêng")
-                                                Image(systemName: "chevron.right")
+                        LazyVStack(alignment: .leading, spacing: 16) {
+                            ForEach(activeUps, id: \.id) { up in
+                                let rawSiteWorks = upstreamIndex.byUpstream[up.id] ?? []
+                                let noShortsSite = excludeInlineShorts ? rawSiteWorks.filter { $0.kind != .shorts } : rawSiteWorks
+                                let siteWorks = hasFilter ? filteredWorks(from: noShortsSite) : noShortsSite
+                                if !siteWorks.isEmpty {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        HStack(spacing: 8) {
+                                            Text(up.displayTitle)
+                                                .font(.headline.weight(.bold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if up.isNSFW {
+                                                Text("18+")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(.red)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.red.opacity(0.14), in: Capsule())
                                             }
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(accent)
+                                            Text("\(siteWorks.count)")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                            Spacer()
+                                            Button {
+                                                HapticTap.selection()
+                                                browseGenreExpanded = false
+                                                selectedUpstreamID = up.id
+                                                app.loadGenresIfNeeded(sourceID: source.id, upstreamID: up.id)
+                                            } label: {
+                                                HStack(spacing: 3) {
+                                                    Text("Xem riêng")
+                                                    Image(systemName: "chevron.right")
+                                                }
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(accent)
+                                            }
+                                            .buttonStyle(.plain)
                                         }
-                                        .buttonStyle(.plain)
-                                    }
 
-                                    if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
-                                        LazyVStack(spacing: 9) {
-                                            ForEach(Array(siteWorks.prefix(10))) { work in
-                                                NavigationLink(value: Route.entry(for: work)) {
-                                                    TrackRowView(
-                                                        sourceID: source.id,
-                                                        item: work.primaryItem,
-                                                        accent: accent,
-                                                        sourceNameBadge: nil,
-                                                        workOverride: work
-                                                    )
-                                                }
-                                                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                                                .contextMenu {
-                                                    trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                                        if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
+                                            LazyVStack(spacing: 9) {
+                                                ForEach(Array(siteWorks.prefix(6))) { work in
+                                                    NavigationLink(value: Route.entry(for: work)) {
+                                                        TrackRowView(
+                                                            sourceID: source.id,
+                                                            item: work.primaryItem,
+                                                            accent: accent,
+                                                            sourceNameBadge: nil,
+                                                            workOverride: work
+                                                        )
+                                                    }
+                                                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                                                    .contextMenu {
+                                                        trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                                                    }
                                                 }
                                             }
+                                        } else {
+                                            ScrollView(.horizontal, showsIndicators: false) {
+                                                LazyHStack(spacing: 12) {
+                                                    ForEach(Array(siteWorks.prefix(10))) { work in
+                                                        NavigationLink(value: Route.entry(for: work)) {
+                                                            MediaCard(
+                                                                sourceID: source.id,
+                                                                item: work.primaryItem,
+                                                                design: source.design,
+                                                                sourceNameBadge: nil,
+                                                                workOverride: work
+                                                            )
+                                                            .frame(width: 146)
+                                                        }
+                                                        .buttonStyle(TactileCardButtonStyle())
+                                                        .contextMenu {
+                                                            trackContextMenu(sourceID: source.id, item: work.primaryItem)
+                                                        }
+                                                    }
+                                                }
+                                                .padding(.vertical, 2)
+                                            }
                                         }
-                                    } else {
-                                        sourceWorkGrid(
-                                            source: source,
-                                            works: Array(siteWorks.prefix(12)),
-                                            columns: adaptiveColumns(for: viewportWidth, base: baseCols)
-                                        )
                                     }
                                 }
                             }
-                        }
 
-                        let untaggedWorks = groupedWorks.filter { w in
-                            !activeIDs.contains { uid in
-                                AppModel.itemMatchesUpstream(w.primaryItem, upstreamID: uid)
-                                    || w.episodes.contains { AppModel.itemMatchesUpstream($0, upstreamID: uid) }
-                            }
-                        }
-                        if !untaggedWorks.isEmpty {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Mục khác")
-                                    .font(.headline.weight(.bold))
-                                sourceWorkGrid(source: source, works: untaggedWorks, columns: adaptiveColumns(for: viewportWidth, base: baseCols))
+                            let baseUntagged = excludeInlineShorts ? upstreamIndex.untagged.filter { $0.kind != .shorts } : upstreamIndex.untagged
+                            let untaggedWorks = hasFilter ? filteredWorks(from: baseUntagged) : baseUntagged
+                            if !untaggedWorks.isEmpty {
+                                let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text("Mục khác")
+                                        .font(.headline.weight(.bold))
+                                    sourceWorkGrid(source: source, works: untaggedWorks, columns: adaptiveColumns(for: viewportWidth, base: baseCols))
+                                }
                             }
                         }
                     } else if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
@@ -1462,7 +1442,7 @@ struct HomeView: View {
         let pillShape = app.theme.pillShape()
         let selectedInk = source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
+            LazyHStack(spacing: 7) {
                 browsePill(
                     title: "Tất cả (\(upstreams.count) trang)",
                     symbol: "square.grid.2x2",
@@ -1484,8 +1464,8 @@ struct HomeView: View {
                         selectedUpstreamID = up.id
                         if UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: app.effectiveShowNSFW(for: source.id), upstreamID: up.id) {
                             app.loadGenresIfNeeded(sourceID: source.id, upstreamID: up.id)
-                            if app.browseState(for: source.id, upstreamID: up.id).items.isEmpty
-                                && source.catalog.allSatisfy({ !AppModel.itemMatchesUpstream($0, upstreamID: up.id) }) {
+                            let upEmpty = app.worksByUpstream(for: source).byUpstream[up.id]?.isEmpty ?? true
+                            if app.browseState(for: source.id, upstreamID: up.id).items.isEmpty && upEmpty {
                                 app.loadBrowseTab(sourceID: source.id, upstreamID: up.id, reset: true)
                             }
                         }
@@ -1720,83 +1700,90 @@ struct HomeView: View {
     }
 
     @ViewBuilder
-    private func sourceOptionsMenu(source: SourceManifest, accent: Color, compactToolbar: Bool = false) -> some View {
-        let isLocalBookmarked = app.localBookmarks.contains(where: { $0.sourceIDRaw == source.id.rawValue })
+    private func homeOptionsMenu(source: SourceManifest?) -> some View {
         Menu {
-            if source.hasDynamicUpstream {
-                Button {
-                    HapticTap.light()
-                    refreshingSourceID = source.id
-                    Task {
-                        await app.rehydrateSource(source.id, force: true)
-                        refreshingSourceID = nil
-                        app.showHUD("Đã làm mới \(source.name)")
+            if let source {
+                let includeNSFW = app.effectiveShowNSFW(for: source.id)
+                let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamID: selectedUpstreamID)
+                let siteName = selectedUpstreamID.flatMap { uid in
+                    source.activeUpstreams(includeNSFW: includeNSFW).first(where: { $0.id == uid })?.displayTitle
+                } ?? source.name
+                let isLocalBookmarked = app.localBookmarks.contains(where: { $0.sourceIDRaw == source.id.rawValue })
+
+                if source.hasDynamicUpstream {
+                    Button {
+                        HapticTap.light()
+                        refreshingSourceID = source.id
+                        Task {
+                            await app.rehydrateSource(source.id, force: true)
+                            refreshingSourceID = nil
+                            app.showHUD("Đã làm mới \(source.name)")
+                        }
+                    } label: {
+                        Label("Làm mới nguồn", systemImage: "arrow.clockwise")
                     }
-                } label: {
-                    Label("Làm mới nguồn", systemImage: "arrow.clockwise")
+                } else if isLocalBookmarked {
+                    Button {
+                        HapticTap.light()
+                        refreshingSourceID = source.id
+                        Task {
+                            _ = await app.rescanLocalSource(source.id)
+                            refreshingSourceID = nil
+                        }
+                    } label: {
+                        Label("Quét lại thư mục", systemImage: "folder.badge.gearshape")
+                    }
                 }
-            } else if isLocalBookmarked {
+                if !supportsBrowse, let webURL = UpstreamRunner.webURL(forSource: source, upstreamID: selectedUpstreamID) {
+                    Button {
+                        HapticTap.light()
+                        activeSheet = .webView(webURL, siteName, source.id)
+                    } label: {
+                        Label("Mở trang nguồn (WebView)", systemImage: "globe")
+                    }
+                }
                 Button {
                     HapticTap.light()
-                    refreshingSourceID = source.id
-                    Task {
-                        _ = await app.rescanLocalSource(source.id)
-                        refreshingSourceID = nil
-                    }
+                    activeSheet = .manageSource(source.id)
                 } label: {
-                    Label("Quét lại thư mục", systemImage: "folder.badge.gearshape")
+                    Label("Quản lý & cập nhật nguồn", systemImage: "slider.horizontal.3")
+                }
+                Button {
+                    HapticTap.light()
+                    activeSheet = .designStudio(source)
+                } label: {
+                    Label("Thiết kế nguồn", systemImage: "paintbrush.pointed")
+                }
+                Divider()
+            } else if app.isMergedHome {
+                Button {
+                    HapticTap.light()
+                    activeSheet = .mergedConfig
+                } label: {
+                    Label("Tuỳ chọn nhóm gộp", systemImage: "slider.horizontal.3")
                 }
             }
-            if let webURL = UpstreamRunner.webURL(forSource: source) {
-                Button {
-                    HapticTap.light()
-                    activeSheet = .webView(webURL, source.name, source.id)
-                } label: {
-                    Label("Mở trang nguồn (WebView)", systemImage: "globe")
-                }
-            }
+
             Button {
                 HapticTap.light()
-                activeSheet = .manageSource(source.id)
+                activeSheet = .theme
             } label: {
-                Label("Quản lý & cập nhật nguồn", systemImage: "slider.horizontal.3")
-            }
-            Button {
-                HapticTap.light()
-                activeSheet = .designStudio(source)
-            } label: {
-                Label("Thiết kế nguồn", systemImage: "paintbrush.pointed")
+                Label("Giao diện", systemImage: "paintpalette")
             }
         } label: {
-            if compactToolbar {
-                Group {
-                    if refreshingSourceID == source.id {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(.title3, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
-                            .foregroundStyle(.primary)
-                    }
+            Group {
+                if let source, refreshingSourceID == source.id {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(.title3, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
+                        .foregroundStyle(.primary)
                 }
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
-            } else {
-                Group {
-                    if refreshingSourceID == source.id {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "ellipsis")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(accent)
-                    }
-                }
-                .frame(width: 34, height: 34)
-                .background(accent.opacity(0.14), in: app.theme.pillShape())
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
             }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .accessibilityLabel("Tùy chọn nguồn \(source.name)")
+        .accessibilityLabel(source.map { "Tùy chọn nguồn \($0.name)" } ?? "Tùy chọn giao diện & nguồn")
     }
 
     private func sourceHeroBanner(source: SourceManifest, urlString: String, workCount: Int, accent: Color) -> some View {

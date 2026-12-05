@@ -224,15 +224,16 @@ struct MangaReaderView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let insets = proxy.safeAreaInsets
+            let rawInsets = proxy.safeAreaInsets
             let size = CGSize(
-                width: proxy.size.width + insets.leading + insets.trailing,
-                height: proxy.size.height + insets.top + insets.bottom
+                width: proxy.size.width + rawInsets.leading + rawInsets.trailing,
+                height: proxy.size.height + rawInsets.top + rawInsets.bottom
             )
+            let insets = MeineSafeArea.resolved(rawInsets, size: size)
             ZStack {
                 resolvedCanvasColor.ignoresSafeArea()
 
-                stage(in: size)
+                stage(in: size, insets: insets)
                     .coordinateSpace(name: "mangaStage")
 
                 if fastScrollActive {
@@ -290,8 +291,8 @@ struct MangaReaderView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .padding(.leading, 14)
-                            .padding(.bottom, max(insets.bottom, 10) + 6)
+                            .padding(.leading, max(insets.leading, 14) + 6)
+                            .padding(.bottom, max(insets.bottom, 12) + 6)
                             Spacer()
                         }
                     }
@@ -380,14 +381,14 @@ struct MangaReaderView: View {
                             )
                             .allowsHitTesting(false)
                         }
-                        .padding(.trailing, 14)
-                        .padding(.bottom, max(insets.bottom, 10) + 6)
+                        .padding(.trailing, max(insets.trailing, 14) + 6)
+                        .padding(.bottom, max(insets.bottom, 12) + 6)
                     }
                     .transition(.opacity)
                 }
 
                 if let stopMinutes, autoscroll {
-                    timerBadge(minutes: stopMinutes, safeTop: insets.top)
+                    timerBadge(minutes: stopMinutes, safeInsets: insets)
                 }
             }
             .onChange(of: size.width) { _, w in viewportWidth = w }
@@ -540,10 +541,10 @@ struct MangaReaderView: View {
     // MARK: - Reading Stages (Tachimanga Continuous Multi-Chapter Webtoon + Seamless Paged Modes)
 
     @ViewBuilder
-    private func stage(in size: CGSize) -> some View {
+    private func stage(in size: CGSize, insets: EdgeInsets) -> some View {
         let dual = mode == .dualPage && size.width > 640
         if mode == .webtoon {
-            webtoonStage(size: size)
+            webtoonStage(size: size, insets: insets)
         } else if let chap = activeChapter {
             if dual {
                 dualSpreadStage(chapter: chap, size: size)
@@ -558,7 +559,7 @@ struct MangaReaderView: View {
         }
     }
 
-    private func webtoonStage(size: CGSize) -> some View {
+    private func webtoonStage(size: CGSize, insets: EdgeInsets) -> some View {
         let contentWidth = max(120, size.width - CGFloat(horizontalPadding * 2))
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
@@ -601,8 +602,8 @@ struct MangaReaderView: View {
                                             .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
                                     )
                             )
-                            .padding(.horizontal, 16)
-                            .padding(.top, 56)
+                            .padding(.horizontal, max(insets.leading, insets.trailing, 16))
+                            .padding(.top, max(insets.top, 12) + 8)
                             .padding(.bottom, 12)
                         }
                         .buttonStyle(.plain)
@@ -1113,7 +1114,7 @@ struct MangaReaderView: View {
                         .overlay(app.theme.uiTemplate.pillShape().strokeBorder(hudStroke, lineWidth: 0.9))
                 )
                 .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, max(safeInsets.leading, safeInsets.trailing, 14))
                 .padding(.top, max(safeInsets.top, 12) + 6)
 
                 Spacer()
@@ -1294,7 +1295,7 @@ struct MangaReaderView: View {
                         )
                 )
                 .shadow(color: .black.opacity(0.45), radius: 16, y: 6)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, max(safeInsets.leading, safeInsets.trailing, 14))
                 .padding(.bottom, max(safeInsets.bottom, 12) + 4)
             }
         }
@@ -1302,7 +1303,7 @@ struct MangaReaderView: View {
         .foregroundStyle(.white)
     }
 
-    private func timerBadge(minutes: Int, safeTop: CGFloat) -> some View {
+    private func timerBadge(minutes: Int, safeInsets: EdgeInsets) -> some View {
         let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
         return VStack {
             HStack {
@@ -1323,8 +1324,8 @@ struct MangaReaderView: View {
                         .background(.ultraThinMaterial, in: app.theme.uiTemplate.pillShape())
                         .overlay(app.theme.uiTemplate.pillShape().strokeBorder(activeCyan.opacity(0.55), lineWidth: 0.9))
                 )
-                .padding(.trailing, 20)
-                .padding(.top, max(safeTop, 12) + (chromeVisible ? 64 : 8))
+                .padding(.trailing, max(safeInsets.trailing, 14) + 6)
+                .padding(.top, max(safeInsets.top, 12) + (chromeVisible ? 64 : 8))
                 .accessibilityLabel("Tự dừng sau \(TimeCodes.format(Double(remainingSeconds))), hẹn \(minutes) phút")
             }
             Spacer()

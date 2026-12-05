@@ -2977,21 +2977,22 @@ enum DrivePublicResolver {
         static let shared = DriveDirectURLCache()
         private struct Entry {
             let url: URL
+            let contentType: String?
             let expiresAt: Date
         }
         private var cache: [String: Entry] = [:]
 
-        func get(for key: String) -> URL? {
+        func get(for key: String) -> (url: URL, contentType: String?)? {
             guard let hit = cache[key] else { return nil }
             if Date() >= hit.expiresAt {
                 cache.removeValue(forKey: key)
                 return nil
             }
-            return hit.url
+            return (hit.url, hit.contentType)
         }
 
-        func set(_ url: URL, for key: String, ttl: TimeInterval = 600) {
-            cache[key] = Entry(url: url, expiresAt: Date().addingTimeInterval(ttl))
+        func set(_ url: URL, contentType: String? = nil, for key: String, ttl: TimeInterval = 180) {
+            cache[key] = Entry(url: url, contentType: contentType, expiresAt: Date().addingTimeInterval(ttl))
             if cache.count > 256 {
                 let now = Date()
                 cache = cache.filter { $0.value.expiresAt > now }
@@ -3053,56 +3054,93 @@ enum DrivePublicResolver {
         return false
     }
 
-    /// Pure parser for Google Drive's >100MB virus-scan warning HTML (`<form id="download-form">` hidden inputs `id`/`export`/`confirm`/`uuid`/`at`/`resourcekey`).
+    /// Pure parser for Google Drive's >100MB virus-scan warning HTML (`<form id="download-form">` with any attribute ordering + `<a href="...confirm=...">` fallback).
     static func parseConfirmDownloadURL(fromHTML html: String, fallbackFileID: String?, resourceKey: String? = nil) -> URL? {
         let ns = html as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
 
-        // 1) Modern `drive.usercontent.google.com` form: `<form id="download-form" action="..." method="get">`
+        // 1) Attribute-order-independent `<form>` matcher looking for `id="download-form"` + `action="..."`
         if let formRegex = try? NSRegularExpression(
-            pattern: #"<form[^>]+id=["']download-form["'][^>]*action=["']([^"']+)["'][^>]*>([\s\S]*?)</form>"#,
+            pattern: #"<form([^>]*)>([\s\S]*?)</form>"#,
             options: [.caseInsensitive]
         ),
-           let formMatch = formRegex.firstMatch(in: html, range: fullRange),
-           formMatch.numberOfRanges >= 3 {
-            let actionRaw = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: formMatch.range(at: 1)))
-            let formBody = ns.substring(with: formMatch.range(at: 2))
-            if var comps = URLComponents(string: actionRaw) {
-                var queryItems: [URLQueryItem] = comps.queryItems ?? []
-                if let inputRegex = try? NSRegularExpression(
-                    pattern: #"<input[^>]+name=["']([^"']+)["'][^>]+value=["']([^"']*)["']|<input[^>]+value=["']([^"']*)["'][^>]+name=["']([^"']+)["']"#,
-                    options: [.caseInsensitive]
-                ) {
-                    let bNS = formBody as NSString
-                    for m in inputRegex.matches(in: formBody, range: NSRange(location: 0, length: bNS.length)) {
-                        let name: String
-                        let val: String
-                        if m.range(at: 1).location != NSNotFound {
-                            name = bNS.substring(with: m.range(at: 1))
-                            val = MediaFolderGrouper.decodeHTMLEntities(bNS.substring(with: m.range(at: 2)))
-                        } else if m.range(at: 4).location != NSNotFound {
-                            val = MediaFolderGrouper.decodeHTMLEntities(bNS.substring(with: m.range(at: 3)))
-                            name = bNS.substring(with: m.range(at: 4))
-                        } else {
-                            continue
-                        }
-                        if !name.isEmpty {
-                            queryItems.removeAll { $0.name == name }
-                            queryItems.append(URLQueryItem(name: name, value: val))
+           let idCheckRegex = try? NSRegularExpression(pattern: #"\bid\s*=\s*["']download-form["']"#, options: [.caseInsensitive]),
+           let actionRegex = try? NSRegularExpression(pattern: #"\baction\s*=\s*["']([^"']+)["']"#, options: [.caseInsensitive]) {
+            for formMatch in formRegex.matches(in: html, range: fullRange) where formMatch.numberOfRanges >= 3 {
+                let attrs = ns.substring(with: formMatch.range(at: 1))
+                let aNS = attrs as NSString
+                let aRange = NSRange(location: 0, length: aNS.length)
+                guard idCheckRegex.firstMatch(in: attrs, range: aRange) != nil,
+                      let actionMatch = actionRegex.firstMatch(in: attrs, range: aRange),
+                      actionMatch.numberOfRanges >= 2 else {
+                    continue
+                }
+                var actionRaw = MediaFolderGrouper.decodeHTMLEntities(aNS.substring(with: actionMatch.range(at: 1)))
+                if actionRaw.hasPrefix("/") && !actionRaw.hasPrefix("//") {
+                    actionRaw = "https://drive.usercontent.google.com" + actionRaw
+                }
+                let formBody = ns.substring(with: formMatch.range(at: 2))
+                if var comps = URLComponents(string: actionRaw) {
+                    var queryItems: [URLQueryItem] = comps.queryItems ?? []
+                    if let inputRegex = try? NSRegularExpression(
+                        pattern: #"<input[^>]+name=["']([^"']+)["'][^>]+value=["']([^"']*)["']|<input[^>]+value=["']([^"']*)["'][^>]+name=["']([^"']+)["']"#,
+                        options: [.caseInsensitive]
+                    ) {
+                        let bNS = formBody as NSString
+                        for m in inputRegex.matches(in: formBody, range: NSRange(location: 0, length: bNS.length)) {
+                            let name: String
+                            let val: String
+                            if m.range(at: 1).location != NSNotFound {
+                                name = bNS.substring(with: m.range(at: 1))
+                                val = MediaFolderGrouper.decodeHTMLEntities(bNS.substring(with: m.range(at: 2)))
+                            } else if m.range(at: 4).location != NSNotFound {
+                                val = MediaFolderGrouper.decodeHTMLEntities(bNS.substring(with: m.range(at: 3)))
+                                name = bNS.substring(with: m.range(at: 4))
+                            } else {
+                                continue
+                            }
+                            if !name.isEmpty {
+                                queryItems.removeAll { $0.name == name }
+                                queryItems.append(URLQueryItem(name: name, value: val))
+                            }
                         }
                     }
-                }
-                if let rk = resourceKey, !rk.isEmpty, !queryItems.contains(where: { $0.name.lowercased() == "resourcekey" }) {
-                    queryItems.append(URLQueryItem(name: "resourcekey", value: rk))
-                }
-                comps.queryItems = queryItems
-                if let finalURL = comps.url {
-                    return finalURL
+                    if let rk = resourceKey, !rk.isEmpty, !queryItems.contains(where: { $0.name.lowercased() == "resourcekey" }) {
+                        queryItems.append(URLQueryItem(name: "resourcekey", value: rk))
+                    }
+                    comps.queryItems = queryItems
+                    if let finalURL = comps.url {
+                        return finalURL
+                    }
                 }
             }
         }
 
-        // 2) Fallback: extract `uuid=...` or `confirm=...` token directly from HTML links
+        // 2) Fallback: direct `<a href="...confirm=...">` link in legacy/mobile warning templates
+        if let anchorRegex = try? NSRegularExpression(
+            pattern: #"<a[^>]+href=["']([^"']*[?&]confirm=[^"']+)["']"#,
+            options: [.caseInsensitive]
+        ),
+           let anchorMatch = anchorRegex.firstMatch(in: html, range: fullRange),
+           anchorMatch.numberOfRanges >= 2 {
+            var hrefRaw = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: anchorMatch.range(at: 1)))
+            if hrefRaw.hasPrefix("/") && !hrefRaw.hasPrefix("//") {
+                hrefRaw = "https://drive.google.com" + hrefRaw
+            }
+            if let anchorURL = URL(string: hrefRaw), anchorURL.scheme != nil {
+                if let rk = resourceKey, !rk.isEmpty,
+                   var comps = URLComponents(url: anchorURL, resolvingAgainstBaseURL: false),
+                   !(comps.queryItems ?? []).contains(where: { $0.name.lowercased() == "resourcekey" }) {
+                    var items = comps.queryItems ?? []
+                    items.append(URLQueryItem(name: "resourcekey", value: rk))
+                    comps.queryItems = items
+                    if let updated = comps.url { return updated }
+                }
+                return anchorURL
+            }
+        }
+
+        // 3) Fallback: extract `uuid=...` token directly from HTML inputs or links
         if let fid = fallbackFileID, !fid.isEmpty,
            let uuidRegex = try? NSRegularExpression(pattern: #"name=["']uuid["'][^>]+value=["']([A-Za-z0-9_-]{8,})["']|[?&]uuid=([A-Za-z0-9_-]{8,})"#, options: [.caseInsensitive]),
            let m = uuidRegex.firstMatch(in: html, range: fullRange) {
@@ -3114,13 +3152,72 @@ enum DrivePublicResolver {
         return nil
     }
 
-    /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a real byte-streamable URL (10-min actor cache).
-    /// Returns a clear Vietnamese `errorMessage` if Google Drive rejected the download due to quota or login restrictions.
-    static func resolveDirectPlayableURL(for url: URL) async -> (url: URL, errorMessage: String?) {
-        guard isGoogleDriveDownloadURL(url) else { return (url, nil) }
+    static func inferredMediaContentType(from http: HTTPURLResponse) -> String? {
+        let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerCT = rawCT.lowercased()
+        let isGeneric = lowerCT.isEmpty
+            || lowerCT.hasPrefix("application/octet-stream")
+            || lowerCT.hasPrefix("binary/octet-stream")
+            || lowerCT.hasPrefix("application/force-download")
+        if !isGeneric && !lowerCT.contains("text/html") {
+            return rawCT
+        }
+        let disp = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        if let m = disp.range(of: #"filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)"#, options: [.regularExpression, .caseInsensitive]) {
+            var fname = String(disp[m])
+            if let eqIdx = fname.lastIndex(of: "=") {
+                fname = String(fname[fname.index(after: eqIdx)...])
+            }
+            fname = fname
+                .replacingOccurrences(of: "UTF-8''", with: "", options: .caseInsensitive)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t\r\n"))
+            if let decoded = fname.removingPercentEncoding { fname = decoded }
+            let ext = (fname as NSString).pathExtension.lowercased()
+            switch ext {
+            case "mp4", "m4v": return "video/mp4"
+            case "mov": return "video/quicktime"
+            case "mkv": return "video/x-matroska"
+            case "webm": return "video/webm"
+            case "avi": return "video/x-msvideo"
+            case "ts", "mts", "m2ts": return "video/mp2t"
+            case "flv": return "video/x-flv"
+            case "wmv": return "video/x-ms-wmv"
+            case "3gp": return "video/3gpp"
+            case "m3u8": return "application/vnd.apple.mpegurl"
+            case "mp3": return "audio/mpeg"
+            case "m4a", "aac": return "audio/mp4"
+            case "flac": return "audio/flac"
+            case "wav": return "audio/wav"
+            case "ogg", "opus": return "audio/ogg"
+            default: break
+            }
+        }
+        return rawCT.isEmpty ? nil : rawCT
+    }
+
+    private static func probeConfirmedMediaContentType(for url: URL) async -> String? {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 8
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        guard let (_, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !(http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("text/html") else {
+            return nil
+        }
+        return inferredMediaContentType(from: http)
+    }
+
+    /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a persistent streamable URL (3-min actor cache),
+    /// returning HTTP/Content-Disposition media `contentType` when known, and never caching ephemeral `securesc` redirect targets.
+    static func resolveDirectPlayableURL(for url: URL) async -> (url: URL, contentType: String?, errorMessage: String?) {
+        guard isGoogleDriveDownloadURL(url) else { return (url, nil, nil) }
         let cacheKey = url.absoluteString
         if let cached = await DriveDirectURLCache.shared.get(for: cacheKey) {
-            return (cached, nil)
+            return (cached.url, cached.contentType, nil)
         }
 
         let fileID = extractFileID(from: url)
@@ -3137,16 +3234,17 @@ enum DrivePublicResolver {
 
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse else {
-            return (probeURL, nil)
+            return (probeURL, nil, nil)
         }
 
         let finalURL = http.url ?? probeURL
         let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
 
-        // Already a real binary/media stream (200 or 206 non-HTML)!
+        // Already a real binary/media stream (200 or 206 non-HTML)! Return persistent `probeURL` instead of ephemeral `securesc` redirect URLs.
         if (200..<300).contains(http.statusCode), !ctype.contains("text/html") {
-            await DriveDirectURLCache.shared.set(finalURL, for: cacheKey)
-            return (finalURL, nil)
+            let detectedCType = inferredMediaContentType(from: http)
+            await DriveDirectURLCache.shared.set(probeURL, contentType: detectedCType, for: cacheKey)
+            return (probeURL, detectedCType, nil)
         }
 
         // Google Drive returned an HTML page (either >100MB virus-scan confirm form, quota exceeded, or sign-in gate)
@@ -3155,15 +3253,16 @@ enum DrivePublicResolver {
         let finalHost = (finalURL.host ?? "").lowercased()
 
         if finalHost.contains("accounts.google.com") || lowerHTML.contains("servicelogin") {
-            return (probeURL, "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'.")
+            return (probeURL, nil, "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'.")
         }
         if lowerHTML.contains("quota exceeded") || lowerHTML.contains("too many users have viewed or downloaded") || lowerHTML.contains("quá nhiều người dùng") {
-            return (probeURL, "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác.")
+            return (probeURL, nil, "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác.")
         }
 
         if let confirmed = parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fileID, resourceKey: rk) {
-            await DriveDirectURLCache.shared.set(confirmed, for: cacheKey)
-            return (confirmed, nil)
+            let confirmedCType = await probeConfirmedMediaContentType(for: confirmed)
+            await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, for: cacheKey)
+            return (confirmed, confirmedCType, nil)
         }
 
         // If `Range: bytes=0-0` truncated the HTML form before `</form>`, fetch the small HTML page without Range once
@@ -3177,19 +3276,20 @@ enum DrivePublicResolver {
                let fullHTTP = fullResp as? HTTPURLResponse {
                 let fullType = (fullHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                 if !fullType.contains("text/html"), (200..<300).contains(fullHTTP.statusCode) {
-                    let resolved = fullHTTP.url ?? probeURL
-                    await DriveDirectURLCache.shared.set(resolved, for: cacheKey)
-                    return (resolved, nil)
+                    let detectedCType = inferredMediaContentType(from: fullHTTP)
+                    await DriveDirectURLCache.shared.set(probeURL, contentType: detectedCType, for: cacheKey)
+                    return (probeURL, detectedCType, nil)
                 }
                 let fullHTML = String(data: fullData.prefix(96_000), encoding: .utf8) ?? ""
                 if let confirmed = parseConfirmDownloadURL(fromHTML: fullHTML, fallbackFileID: fileID, resourceKey: rk) {
-                    await DriveDirectURLCache.shared.set(confirmed, for: cacheKey)
-                    return (confirmed, nil)
+                    let confirmedCType = await probeConfirmedMediaContentType(for: confirmed)
+                    await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, for: cacheKey)
+                    return (confirmed, confirmedCType, nil)
                 }
             }
         }
 
-        return (finalURL, nil)
+        return (probeURL, nil, nil)
     }
 
     private static func shouldAttachDriveThumbnail(filename: String) -> Bool {

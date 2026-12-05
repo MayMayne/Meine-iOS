@@ -166,7 +166,7 @@ struct AudioPlayerView: View {
         let hideSystemChrome = currentIsLandscape || (lyricsFull && isImmersiveFullScreen)
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
-            let safe = geo.safeAreaInsets
+            let safe = MeineSafeArea.resolved(geo.safeAreaInsets, size: geo.size)
             let contentWidth = max(geo.size.width - 44, 240)
             let stageHeight = max(geo.size.height - safe.top - safe.bottom - 252, 260)
 
@@ -703,8 +703,8 @@ struct AudioPlayerView: View {
     @ViewBuilder
     private func landscapeStageContainer(size: CGSize, safeInsets: EdgeInsets) -> some View {
         let sideInset = max(max(safeInsets.leading, safeInsets.trailing), 18)
-        let topInset = max(safeInsets.top, 10)
-        let bottomInset = max(safeInsets.bottom, 10)
+        let topInset = max(safeInsets.top, 14)
+        let bottomInset = max(safeInsets.bottom, 12)
         let showHUD = landscapeChromeVisible || showQueue || scrubPreview != nil
 
         ZStack {
@@ -6438,6 +6438,19 @@ struct AudioPlayerView: View {
                 }
                 playableItem.streamURL = resolved.streamURL
             }
+            if !Task.isCancelled,
+               let raw = playableItem.streamURL,
+               let url = MediaLocator.url(for: raw),
+               !url.isFileURL,
+               DrivePublicResolver.isGoogleDriveDownloadURL(url) {
+                let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(for: url)
+                guard !Task.isCancelled, current.id == trackID else { return }
+                if let err = driveRes.errorMessage {
+                    app.showHUD(err)
+                    return
+                }
+                playableItem.streamURL = driveRes.url.absoluteString
+            }
             guard !Task.isCancelled, current.id == trackID else { return }
             engine.apply(bands: bands, bass: bassBoost)
             engine.applyAudioMode(
@@ -7965,8 +7978,22 @@ final class AudioPlaybackEngine {
         if let mime = AudioFormatSupport.mimeType(forBadge: badge, url: url) {
             baseOptions[AVURLAssetOverrideMIMETypeKey] = mime
         }
-        if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
-            baseOptions[AVURLAssetHTTPCookiesKey] = cookies
+        var collectedCookies: [HTTPCookie] = HTTPCookieStorage.shared.cookies(for: url) ?? []
+        let lowerHost = (url.host ?? "").lowercased()
+        if lowerHost.contains("google") || lowerHost.contains("googleusercontent") {
+            for extraStr in ["https://drive.google.com", "https://drive.usercontent.google.com"] {
+                if let extraURL = URL(string: extraStr),
+                   let extraCookies = HTTPCookieStorage.shared.cookies(for: extraURL) {
+                    for c in extraCookies where !collectedCookies.contains(where: {
+                        $0.name == c.name && $0.domain == c.domain && $0.path == c.path
+                    }) {
+                        collectedCookies.append(c)
+                    }
+                }
+            }
+        }
+        if !collectedCookies.isEmpty {
+            baseOptions[AVURLAssetHTTPCookiesKey] = collectedCookies
         }
         let options = CloudHTTPAuthRegistry.shared.avAssetOptions(for: url, base: baseOptions)
         let asset = AVURLAsset(url: url, options: options)

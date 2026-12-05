@@ -108,8 +108,137 @@ enum HLSAdCleaner {
         return out.joined(separator: "\n")
     }
 
-    /// Strips HLS SSAI / Discontinuity / SCTE-35 in-stream ad blocks while preserving clean playback
-    /// continuity and absolute URLs for all remaining movie segments, encryption keys, and init maps.
+    /// Normalizes a segment URL into a structural template (`host|directory|filename-template`)
+    /// so main-movie segments (e.g. `seg_0001.ts`..`seg_0500.ts` or pure `<H>.ts` hashes) share one signature,
+    /// while injected ads on a different host, folder, or naming prefix stand out immediately.
+    static func segmentPatternSignature(for url: URL) -> String {
+        let host = url.host?.lowercased() ?? ""
+        let dir = url.deletingLastPathComponent().path.lowercased()
+        let file = url.lastPathComponent.lowercased()
+        let template = normalizeFilenameTemplate(file)
+        return "\(host)|\(dir)|\(template)"
+    }
+
+    static func directoryAndHostKey(for url: URL) -> String {
+        let host = url.host?.lowercased() ?? ""
+        let dir = url.deletingLastPathComponent().path.lowercased()
+        return "\(host)|\(dir)"
+    }
+
+    private static func normalizeFilenameTemplate(_ filename: String) -> String {
+        guard !filename.isEmpty else { return "" }
+        let ext: String
+        let stem: String
+        if let dot = filename.lastIndex(of: ".") {
+            stem = String(filename[..<dot])
+            ext = String(filename[dot...])
+        } else {
+            stem = filename
+            ext = ""
+        }
+
+        var out = ""
+        out.reserveCapacity(stem.count + ext.count)
+        let separators: Set<Character> = ["_", "-", "."]
+
+        func appendNormalizedToken(_ token: String) {
+            guard !token.isEmpty else { return }
+            let hasDigit = token.contains { $0 >= "0" && $0 <= "9" }
+            let isPureHexToken = token.count >= 8
+                && hasDigit
+                && token.allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }
+            if isPureHexToken {
+                out.append("<H>")
+                return
+            }
+            var inDigits = false
+            for ch in token {
+                if ch >= "0" && ch <= "9" {
+                    if !inDigits {
+                        out.append("#")
+                        inDigits = true
+                    }
+                } else {
+                    inDigits = false
+                    out.append(ch)
+                }
+            }
+        }
+
+        var currentToken = ""
+        for ch in stem {
+            if separators.contains(ch) {
+                appendNormalizedToken(currentToken)
+                currentToken.removeAll(keepingCapacity: true)
+                out.append(ch)
+            } else {
+                currentToken.append(ch)
+            }
+        }
+        appendNormalizedToken(currentToken)
+        return out + ext
+    }
+
+    private static func isAdDuration(_ seg: HLSSegment) -> Bool {
+        let lower = seg.url.absoluteString.lowercased()
+        return adURLTokens.contains { lower.contains($0) }
+    }
+
+    private static func filterOutlierSegments(
+        in segments: [HLSSegment],
+        dominantPattern: String,
+        dominantPatternDuration: Double
+    ) -> (kept: [HLSSegment], removedCount: Int, removedSeconds: Double, learnedSigs: [String]) {
+        guard !segments.isEmpty else { return ([], 0, 0, []) }
+        var kept: [HLSSegment] = []
+        kept.reserveCapacity(segments.count)
+        var removedCount = 0
+        var removedSeconds = 0.0
+        var learnedSigs: [String] = []
+
+        var i = 0
+        while i < segments.count {
+            let sig = segmentPatternSignature(for: segments[i].url)
+            if sig == dominantPattern {
+                kept.append(segments[i])
+                i += 1
+                continue
+            }
+
+            // Collect contiguous run sharing divergent pattern (or any contiguous non-dominant run)
+            var j = i + 1
+            while j < segments.count && segmentPatternSignature(for: segments[j].url) != dominantPattern {
+                j += 1
+            }
+            let run = Array(segments[i..<j])
+            let runDuration = run.reduce(0.0) { $0 + $1.duration }
+            let hasExplicitToken = run.contains(where: isAdDuration)
+            let isPlausibleOutlierAd: Bool = {
+                if hasExplicitToken && runDuration <= 120.0 { return true }
+                return runDuration >= 2.0
+                    && runDuration <= 90.0
+                    && run.count <= 28
+                    && runDuration < dominantPatternDuration * 0.30
+            }()
+
+            if isPlausibleOutlierAd {
+                removedCount += run.count
+                removedSeconds += runDuration
+                if run.count >= 2 && run.count <= 24 {
+                    let durSig = run.map { String(format: "%.2f", $0.duration) }.joined(separator: ",")
+                    learnedSigs.append(durSig)
+                }
+            } else {
+                kept.append(contentsOf: run)
+            }
+            i = j
+        }
+        return (kept, removedCount, removedSeconds, learnedSigs)
+    }
+
+    /// Strips HLS SSAI / Discontinuity / SCTE-35 AND structural URL-path pattern-outlier ad segments
+    /// while preserving clean playback continuity and absolute URLs for all remaining movie segments,
+    /// encryption keys, and init maps.
     static func cleanMediaPlaylist(
         _ raw: String,
         baseURL: URL,
@@ -216,29 +345,52 @@ enum HLSAdCleaner {
         }
         flushBlock()
 
-        // Find dominant movie host & directory (by total playback duration across all blocks)
+        // Find dominant movie host, directory, AND segment URL-path pattern across all non-cue segments
         var durationByHost: [String: Double] = [:]
         var durationByDir: [String: Double] = [:]
+        var durationByPattern: [String: (duration: Double, count: Int)] = [:]
         var totalPlaylistDuration: Double = 0
+        var totalNonCueDuration: Double = 0
         for block in blocks {
             totalPlaylistDuration += block.totalDuration
             durationByHost[block.dominantHost, default: 0] += block.totalDuration
             durationByDir[block.dominantDirectory, default: 0] += block.totalDuration
+            for seg in block.segments where !seg.insideCueOut {
+                totalNonCueDuration += seg.duration
+                let pSig = segmentPatternSignature(for: seg.url)
+                var entry = durationByPattern[pSig] ?? (0, 0)
+                entry.duration += seg.duration
+                entry.count += 1
+                durationByPattern[pSig] = entry
+            }
         }
         let dominantHost = durationByHost.max(by: { $0.value < $1.value })?.key ?? ""
         let dominantDir = durationByDir.max(by: { $0.value < $1.value })?.key ?? ""
         let dominantContentDuration = durationByDir[dominantDir] ?? totalPlaylistDuration
 
-        var keptBlocks: [DiscontinuityBlock] = []
+        let dominantPatternEntry = durationByPattern.max(by: { $0.value.duration < $1.value.duration })
+        let dominantPattern = dominantPatternEntry?.key ?? ""
+        let dominantPatternDuration = dominantPatternEntry?.value.duration ?? 0
+        let dominantPatternCount = dominantPatternEntry?.value.count ?? 0
+        let patternOutlierActive = durationByPattern.count > 1
+            && (dominantPatternCount >= 8 || dominantPatternDuration >= 45.0)
+            && dominantPatternDuration >= totalNonCueDuration * 0.65
+
+        struct EmittedBlock {
+            var block: DiscontinuityBlock
+            var originalBlockIndex: Int
+        }
+
+        var keptBlocks: [EmittedBlock] = []
         var removedSegments = 0
         var removedSeconds = 0.0
         var learnedSignatures: [String] = []
         let hasMultipleBlocks = blocks.count > 1
 
-        for block in blocks {
+        for (bIdx, block) in blocks.enumerated() {
             // Strip individual segments explicitly wrapped in #EXT-X-CUE-OUT / #EXT-X-CUE-IN
             let cueSegments = block.segments.filter { $0.insideCueOut }
-            let nonCueSegments = block.segments.filter { !$0.insideCueOut }
+            var nonCueSegments = block.segments.filter { !$0.insideCueOut }
             if !cueSegments.isEmpty {
                 removedSegments += cueSegments.count
                 removedSeconds += cueSegments.reduce(0) { $0 + $1.duration }
@@ -251,15 +403,12 @@ enum HLSAdCleaner {
                 }
             }
 
-            // Evaluate remaining block heuristics strictly against nonCueSegments!
+            // Stage 1: Whole-block ad stripping (SCTE-35, ad URL tokens, learned duration cadence, divergent host/path)
             let dur = nonCueSegments.reduce(0) { $0 + $1.duration }
             let sig: String = (nonCueSegments.count >= 2 && nonCueSegments.count <= 24)
                 ? nonCueSegments.map { String(format: "%.2f", $0.duration) }.joined(separator: ",")
                 : ""
-            let urlHasAdToken = nonCueSegments.contains { seg in
-                let lower = seg.url.absoluteString.lowercased()
-                return adURLTokens.contains { lower.contains($0) }
-            }
+            let urlHasAdToken = nonCueSegments.contains(where: isAdDuration)
             let matchesLearnedSig = !sig.isEmpty && knownAdSignatures.contains(sig)
             let blockHost = nonCueSegments.first?.url.host?.lowercased() ?? ""
             let blockDir = nonCueSegments.first?.url.deletingLastPathComponent().path.lowercased() ?? ""
@@ -268,7 +417,7 @@ enum HLSAdCleaner {
             let isAdDurationRange = dur >= 3.0 && dur <= 70.0
             let hasLongMovieContext = dominantContentDuration >= 90.0 && dur < dominantContentDuration * 0.35
 
-            let isAdBlock: Bool = {
+            let isWholeAdBlock: Bool = {
                 if block.hasExplicitAdMarker && cueSegments.isEmpty && isAdDurationRange { return true }
                 if urlHasAdToken && dur <= 90.0 { return true }
                 if hasMultipleBlocks && matchesLearnedSig && isAdDurationRange { return true }
@@ -278,20 +427,39 @@ enum HLSAdCleaner {
                 return false
             }()
 
-            if isAdBlock {
+            if isWholeAdBlock {
                 removedSegments += nonCueSegments.count
                 removedSeconds += dur
                 if !sig.isEmpty { learnedSignatures.append(sig) }
-            } else {
-                var cleanBlock = block
-                cleanBlock.segments = nonCueSegments
-                keptBlocks.append(cleanBlock)
+                continue
             }
+
+            // Stage 2: Structural URL-path pattern-outlier filtering inside single blocks (zero DISCONTINUITY markers needed!)
+            if patternOutlierActive {
+                let filtered = filterOutlierSegments(
+                    in: nonCueSegments,
+                    dominantPattern: dominantPattern,
+                    dominantPatternDuration: dominantPatternDuration
+                )
+                if filtered.removedCount > 0 {
+                    removedSegments += filtered.removedCount
+                    removedSeconds += filtered.removedSeconds
+                    learnedSignatures.append(contentsOf: filtered.learnedSigs)
+                    nonCueSegments = filtered.kept
+                }
+                if nonCueSegments.isEmpty {
+                    continue
+                }
+            }
+
+            var cleanBlock = block
+            cleanBlock.segments = nonCueSegments
+            keptBlocks.append(EmittedBlock(block: cleanBlock, originalBlockIndex: bIdx))
         }
 
-        // Safety fallback: never return an empty playlist if heuristics over-filtered
-        if keptBlocks.isEmpty {
-            keptBlocks = blocks
+        // Safety fallback: never return an empty playlist or strip >50% of a short playlist if heuristics over-filtered
+        if keptBlocks.isEmpty || (totalPlaylistDuration > 0 && removedSeconds > totalPlaylistDuration * 0.55) {
+            keptBlocks = blocks.enumerated().map { EmittedBlock(block: $1, originalBlockIndex: $0) }
             removedSegments = 0
             removedSeconds = 0
             learnedSignatures = []
@@ -302,15 +470,27 @@ enum HLSAdCleaner {
             output.insert("#EXTM3U", at: 0)
         }
 
-        for (idx, block) in keptBlocks.enumerated() {
-            if idx > 0 {
-                output.append("#EXT-X-DISCONTINUITY")
+        var prevEmitted: EmittedBlock?
+        for emitted in keptBlocks {
+            let block = emitted.block
+            if let prev = prevEmitted {
+                let adRemovedBetweenBlocks = (emitted.originalBlockIndex - prev.originalBlockIndex) > 1
+                let prevPat = prev.block.segments.last.map { segmentPatternSignature(for: $0.url) } ?? ""
+                let curPat = block.segments.first.map { segmentPatternSignature(for: $0.url) } ?? ""
+                let sameHeaders = prev.block.headerLines == block.headerLines
+                let stitchSeamlessly = adRemovedBetweenBlocks && sameHeaders && !prevPat.isEmpty && prevPat == curPat
+                if !stitchSeamlessly {
+                    output.append("#EXT-X-DISCONTINUITY")
+                    output.append(contentsOf: block.headerLines)
+                }
+            } else {
+                output.append(contentsOf: block.headerLines)
             }
-            output.append(contentsOf: block.headerLines)
             for seg in block.segments {
                 output.append(contentsOf: seg.preambleLines)
                 output.append(seg.url.absoluteString)
             }
+            prevEmitted = emitted
         }
         if hasEndList {
             output.append("#EXT-X-ENDLIST")
@@ -615,6 +795,212 @@ final class LocalHLSProxyServer: @unchecked Sendable {
 final class LocalMediaHeaderProxy: @unchecked Sendable {
     static let shared = LocalMediaHeaderProxy()
 
+    private final class ActiveRelay: @unchecked Sendable {
+        let taskID: Int
+        let method: String
+        let upstream: URL
+        let conn: NWConnection
+        weak var task: URLSessionDataTask?
+        let lock = NSLock()
+        var headersSent = false
+        var finished = false
+        var inFlightBytes = 0
+        var isSuspended = false
+
+        init(taskID: Int, method: String, upstream: URL, conn: NWConnection) {
+            self.taskID = taskID
+            self.method = method
+            self.upstream = upstream
+            self.conn = conn
+        }
+    }
+
+    private final class RelaySessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var relays: [Int: ActiveRelay] = [:]
+
+        func register(_ relay: ActiveRelay) {
+            lock.lock()
+            relays[relay.taskID] = relay
+            lock.unlock()
+        }
+
+        func cancel(taskID: Int) {
+            lock.lock()
+            let relay = relays.removeValue(forKey: taskID)
+            lock.unlock()
+            if let relay {
+                relay.lock.lock()
+                relay.finished = true
+                let t = relay.task
+                relay.lock.unlock()
+                t?.cancel()
+            }
+        }
+
+        private func lookup(_ taskID: Int) -> ActiveRelay? {
+            lock.lock()
+            let r = relays[taskID]
+            lock.unlock()
+            return r
+        }
+
+        private func remove(_ taskID: Int) -> ActiveRelay? {
+            lock.lock()
+            let r = relays.removeValue(forKey: taskID)
+            lock.unlock()
+            return r
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            SafeRedirectDelegate.shared.urlSession(
+                session,
+                task: task,
+                willPerformHTTPRedirection: response,
+                newRequest: request,
+                completionHandler: completionHandler
+            )
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let relay = lookup(dataTask.taskIdentifier) else {
+                completionHandler(.cancel)
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                _ = remove(dataTask.taskIdentifier)
+                LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                completionHandler(.cancel)
+                return
+            }
+
+            let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if ctype.contains("text/html") && (200..<300).contains(http.statusCode) {
+                // Reject Google Drive HTML error / confirm pages instead of feeding HTML text into VLC!
+                _ = remove(dataTask.taskIdentifier)
+                LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                completionHandler(.cancel)
+                return
+            }
+
+            let statusReason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            var headerLines = ["HTTP/1.1 \(http.statusCode) \(statusReason)"]
+            let forwardHeaders = ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]
+            var hasAcceptRanges = false
+            for key in forwardHeaders {
+                if let val = http.value(forHTTPHeaderField: key), !val.isEmpty {
+                    headerLines.append("\(key): \(val)")
+                    if key.lowercased() == "accept-ranges" { hasAcceptRanges = true }
+                }
+            }
+            if !hasAcceptRanges {
+                headerLines.append("Accept-Ranges: bytes")
+            }
+            headerLines.append("Connection: close")
+            let headerBlob = Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+
+            relay.lock.lock()
+            let alreadyFinished = relay.finished
+            if !alreadyFinished {
+                relay.headersSent = true
+                if relay.method == "HEAD" {
+                    relay.finished = true
+                }
+            }
+            relay.lock.unlock()
+            if alreadyFinished {
+                completionHandler(.cancel)
+                return
+            }
+
+            if relay.method == "HEAD" {
+                _ = remove(relay.taskID)
+            }
+
+            relay.conn.send(content: headerBlob, completion: .contentProcessed { [weak self, weak relay] err in
+                guard let self, let relay else { return }
+                if err != nil {
+                    self.cancel(taskID: relay.taskID)
+                    relay.conn.cancel()
+                    return
+                }
+                if relay.method == "HEAD" {
+                    relay.lock.lock()
+                    let t = relay.task
+                    relay.lock.unlock()
+                    t?.cancel()
+                    relay.conn.cancel()
+                }
+            })
+
+            completionHandler(relay.method == "HEAD" ? .cancel : .allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard !data.isEmpty, let relay = lookup(dataTask.taskIdentifier) else { return }
+            relay.lock.lock()
+            if relay.finished {
+                relay.lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            relay.inFlightBytes += data.count
+            let shouldSuspend = relay.inFlightBytes > 1_048_576 && !relay.isSuspended
+            if shouldSuspend { relay.isSuspended = true }
+            relay.lock.unlock()
+            if shouldSuspend {
+                dataTask.suspend()
+            }
+
+            relay.conn.send(content: data, completion: .contentProcessed { [weak self, weak relay] err in
+                guard let self, let relay else { return }
+                if let err {
+                    _ = err
+                    self.cancel(taskID: relay.taskID)
+                    relay.conn.cancel()
+                    return
+                }
+                relay.lock.lock()
+                relay.inFlightBytes = max(0, relay.inFlightBytes - data.count)
+                let shouldResume = relay.isSuspended && relay.inFlightBytes < 524_288 && !relay.finished
+                if shouldResume { relay.isSuspended = false }
+                let taskToResume = shouldResume ? relay.task : nil
+                relay.lock.unlock()
+                if let taskToResume {
+                    taskToResume.resume()
+                }
+            })
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            guard let relay = remove(task.taskIdentifier) else { return }
+            relay.lock.lock()
+            let sentHeaders = relay.headersSent
+            let wasFinished = relay.finished
+            relay.finished = true
+            relay.lock.unlock()
+            guard !wasFinished else { return }
+            if !sentHeaders {
+                LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+            } else {
+                relay.conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    relay.conn.cancel()
+                })
+            }
+        }
+    }
+
     private let queue = DispatchQueue(label: "app.meine.media.header.proxy", qos: .userInitiated)
     private let stateLock = NSLock()
     private var listener: NWListener?
@@ -622,6 +1008,22 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     private var isStarting = false
     private var startToken: UInt64 = 0
     private var pendingStarts: [CheckedContinuation<UInt16, Never>] = []
+    private let relayDelegate = RelaySessionDelegate()
+    private lazy var relaySession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 0
+        cfg.waitsForConnectivity = false
+        let opQueue = OperationQueue()
+        opQueue.name = "app.meine.media.header.proxy.session"
+        opQueue.maxConcurrentOperationCount = 8
+        return URLSession(configuration: cfg, delegate: relayDelegate, delegateQueue: opQueue)
+    }()
 
     private init() {}
 
@@ -644,7 +1046,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return true
             }
         }
-        // Also check shared cookie jar for Google Drive / SharePoint / Dropbox session cookies
+        // Also check shared cookie jar for Google Drive / SharePoint / Dropbox / Gofile session cookies
         if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
             let host = (url.host ?? "").lowercased()
             if host.contains("google.com") || host.contains("googleusercontent.com") || host.contains("sharepoint.com") || host.contains("dropbox") || host.contains("gofile.io") {
@@ -775,8 +1177,25 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
     private func handleConnection(_ conn: NWConnection) {
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
-            guard let self, let data, let reqText = String(data: data, encoding: .utf8) else {
+        receiveHTTPHeaders(on: conn, accumulated: Data())
+    }
+
+    private func receiveHTTPHeaders(on conn: NWConnection, accumulated: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, _ in
+            guard let self else { conn.cancel(); return }
+            var buffer = accumulated
+            if let data { buffer.append(data) }
+            if buffer.count > 32_768 {
+                Self.sendSimple(conn: conn, status: "400 Bad Request")
+                return
+            }
+            let delimiter = Data("\r\n\r\n".utf8)
+            let altDelimiter = Data("\n\n".utf8)
+            if buffer.range(of: delimiter) == nil && buffer.range(of: altDelimiter) == nil && !isComplete {
+                self.receiveHTTPHeaders(on: conn, accumulated: buffer)
+                return
+            }
+            guard !buffer.isEmpty, let reqText = String(data: buffer, encoding: .utf8) else {
                 conn.cancel()
                 return
             }
@@ -785,12 +1204,12 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 .split(separator: "\n", omittingEmptySubsequences: false)
                 .map(String.init)
             guard let firstLine = lines.first else {
-                self.sendSimple(conn: conn, status: "400 Bad Request")
+                Self.sendSimple(conn: conn, status: "400 Bad Request")
                 return
             }
             let parts = firstLine.split(separator: " ")
             guard parts.count >= 2 else {
-                self.sendSimple(conn: conn, status: "400 Bad Request")
+                Self.sendSimple(conn: conn, status: "400 Bad Request")
                 return
             }
             let method = String(parts[0]).uppercased()
@@ -798,7 +1217,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                   let comps = URLComponents(string: "http://127.0.0.1\(parts[1])"),
                   let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
                   let upstream = self.decodeBase64URL(encoded) else {
-                self.sendSimple(conn: conn, status: "400 Bad Request")
+                Self.sendSimple(conn: conn, status: "400 Bad Request")
                 return
             }
 
@@ -813,24 +1232,14 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
             }
 
-            let relayTask = Task {
-                await self.relayStream(upstream: upstream, method: method, rangeHeader: clientRange, conn: conn)
-            }
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .cancelled, .failed:
-                    relayTask.cancel()
-                default:
-                    break
-                }
-            }
+            self.startDelegateRelay(upstream: upstream, method: method, rangeHeader: clientRange, conn: conn)
         }
     }
 
-    private func relayStream(upstream: URL, method: String, rangeHeader: String?, conn: NWConnection) async {
+    private func startDelegateRelay(upstream: URL, method: String, rangeHeader: String?, conn: NWConnection) {
         var req = URLRequest(url: upstream)
         req.httpMethod = method
-        req.timeoutInterval = 25
+        req.timeoutInterval = 30
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -839,65 +1248,23 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
 
-        do {
-            let (bytes, resp) = try await MeineNetwork.apiSession.bytes(for: req)
-            guard let http = resp as? HTTPURLResponse else {
-                sendSimple(conn: conn, status: "502 Bad Gateway")
-                return
+        let task = relaySession.dataTask(with: req)
+        let taskID = task.taskIdentifier
+        let relay = ActiveRelay(taskID: taskID, method: method, upstream: upstream, conn: conn)
+        relay.task = task
+        relayDelegate.register(relay)
+        conn.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                self?.relayDelegate.cancel(taskID: taskID)
+            default:
+                break
             }
-            let statusReason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-            var headerLines = ["HTTP/1.1 \(http.statusCode) \(statusReason)"]
-            let forwardHeaders = ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]
-            var hasAcceptRanges = false
-            for key in forwardHeaders {
-                if let val = http.value(forHTTPHeaderField: key), !val.isEmpty {
-                    headerLines.append("\(key): \(val)")
-                    if key.lowercased() == "accept-ranges" { hasAcceptRanges = true }
-                }
-            }
-            if !hasAcceptRanges {
-                headerLines.append("Accept-Ranges: bytes")
-            }
-            headerLines.append("Connection: close")
-            let headerBlob = Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-            guard await sendChunk(headerBlob, on: conn) else {
-                conn.cancel()
-                return
-            }
-            if method == "HEAD" {
-                conn.cancel()
-                return
-            }
-
-            var chunk = Data()
-            chunk.reserveCapacity(65_536)
-            for try await byte in bytes {
-                if Task.isCancelled { break }
-                chunk.append(byte)
-                if chunk.count >= 65_536 {
-                    let ok = await sendChunk(chunk, on: conn)
-                    chunk.removeAll(keepingCapacity: true)
-                    if !ok { break }
-                }
-            }
-            if !chunk.isEmpty && !Task.isCancelled {
-                _ = await sendChunk(chunk, on: conn)
-            }
-            conn.cancel()
-        } catch {
-            sendSimple(conn: conn, status: "502 Bad Gateway")
         }
+        task.resume()
     }
 
-    private func sendChunk(_ data: Data, on conn: NWConnection) async -> Bool {
-        await withCheckedContinuation { cont in
-            conn.send(content: data, completion: .contentProcessed { err in
-                cont.resume(returning: err == nil)
-            })
-        }
-    }
-
-    private func sendSimple(conn: NWConnection, status: String) {
+    fileprivate static func sendSimple(conn: NWConnection, status: String) {
         let payload = Data("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
         conn.send(content: payload, completion: .contentProcessed { _ in
             conn.cancel()

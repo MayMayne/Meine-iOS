@@ -68,13 +68,20 @@ enum CinemaFormatSupport {
         return ""
     }
 
-    static func requiresExtendedDecoder(_ url: URL?, badge: String? = nil) -> Bool {
+    static func requiresExtendedDecoder(_ url: URL?, badge: String? = nil, contentType: String? = nil) -> Bool {
         let token = normalizedFormatToken(badge: badge, url: url)
-        guard !token.isEmpty else { return false }
-        return extendedVideoExtensions.contains(token)
+        if !token.isEmpty {
+            return extendedVideoExtensions.contains(token)
+        }
+        if let mime = mimeType(forBadge: badge, url: url, contentType: contentType) {
+            return mime != "video/mp4"
+                && mime != "video/quicktime"
+                && mime != "application/vnd.apple.mpegurl"
+        }
+        return false
     }
 
-    static func mimeType(forBadge badge: String?, url: URL?) -> String? {
+    static func mimeType(forBadge badge: String?, url: URL?, contentType: String? = nil) -> String? {
         let token = normalizedFormatToken(badge: badge, url: url)
         switch token {
         case "mp4", "m4v": return "video/mp4"
@@ -89,7 +96,17 @@ enum CinemaFormatSupport {
         case "mpg", "mpeg", "mpe": return "video/mpeg"
         case "3gp": return "video/3gpp"
         case "ogv": return "video/ogg"
-        default: return nil
+        default:
+            if let ct = contentType?.split(separator: ";").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+               !ct.isEmpty,
+               ct != "application/octet-stream",
+               !ct.contains("text/html"),
+               (ct.hasPrefix("video/") || ct.contains("mpegurl") || ct.contains("matroska")) {
+                return ct == "video/x-m4v" ? "video/mp4" : ct
+            }
+            return nil
         }
     }
 }

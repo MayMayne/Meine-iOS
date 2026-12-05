@@ -5953,5 +5953,223 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(srt.contains("00:00:01,500 --> 00:00:04,250"))
         XCTAssertTrue(srt.contains("Xin chào thế giới"))
     }
+
+    func testV510HLSOutlierAdFilteringAndDiscontinuityStitching() throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://cdn.movie.test/hls/master.m3u8"))
+
+        // 1) Structural URL pattern outlier detection without DISCONTINUITY or CUE-OUT markers
+        // Also verifies hex letters before digits (`episode01.ts`) normalize to `episode#.ts`
+        var noMarkerLines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            "#EXT-X-TARGETDURATION:6"
+        ]
+        for idx in 1...5 {
+            noMarkerLines.append("#EXTINF:6.0,")
+            noMarkerLines.append(String(format: "https://cdn.movie.test/hls/episode%02d.ts", idx))
+        }
+        noMarkerLines.append("#EXTINF:5.0,")
+        noMarkerLines.append("https://ad.tracker.test/spots/ad_01.ts")
+        noMarkerLines.append("#EXTINF:5.0,")
+        noMarkerLines.append("https://ad.tracker.test/spots/ad_02.ts")
+        for idx in 6...10 {
+            noMarkerLines.append("#EXTINF:6.0,")
+            noMarkerLines.append(String(format: "https://cdn.movie.test/hls/episode%02d.ts", idx))
+        }
+        noMarkerLines.append("#EXT-X-ENDLIST")
+
+        let noMarkerResult = HLSAdCleaner.cleanMediaPlaylist(noMarkerLines.joined(separator: "\n"), baseURL: baseURL)
+        XCTAssertEqual(noMarkerResult.removedSegments, 2)
+        XCTAssertEqual(noMarkerResult.removedSeconds, 10.0, accuracy: 0.05)
+        XCTAssertFalse(noMarkerResult.cleanedPlaylist.contains("ad.tracker.test"))
+        XCTAssertTrue(noMarkerResult.cleanedPlaylist.contains("episode01.ts"))
+        XCTAssertTrue(noMarkerResult.cleanedPlaylist.contains("episode10.ts"))
+
+        let ep1Sig = HLSAdCleaner.segmentPatternSignature(for: URL(string: "https://cdn.movie.test/hls/episode01.ts")!)
+        let ep9Sig = HLSAdCleaner.segmentPatternSignature(for: URL(string: "https://cdn.movie.test/hls/episode09.ts")!)
+        XCTAssertEqual(ep1Sig, ep9Sig)
+        XCTAssertTrue(ep1Sig.hasSuffix("episode#.ts"))
+
+        // 2) Zero false positives when main segments use random pure-hex hashes
+        let hexNames = [
+            "a9f4c12b0e.ts", "b8e3d01a2f.ts", "c7d2e19f04.ts", "d6c1f28e15.ts", "e5b0a37d26.ts",
+            "f4a9b46c37.ts", "03e8c55b48.ts", "12d7d64a59.ts", "21c6e73f6a.ts", "30b5f82e7b.ts"
+        ]
+        var hexLines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:6"]
+        for name in hexNames {
+            hexLines.append("#EXTINF:6.0,")
+            hexLines.append("https://cdn.movie.test/v1/\(name)")
+        }
+        hexLines.append("#EXT-X-ENDLIST")
+        let hexResult = HLSAdCleaner.cleanMediaPlaylist(hexLines.joined(separator: "\n"), baseURL: baseURL)
+        XCTAssertEqual(hexResult.removedSegments, 0, "Pure-hex segment stems must share <H>.ts and suffer zero false positives")
+
+        // 3) Seamless discontinuity stitching when an injected ad block between matching movie blocks is stripped
+        var stitchedLines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10"]
+        for idx in 1...5 {
+            stitchedLines.append("#EXTINF:10.0,")
+            stitchedLines.append(String(format: "https://cdn.movie.test/hls/seg_%02d.ts", idx))
+        }
+        stitchedLines.append("#EXT-X-DISCONTINUITY")
+        stitchedLines.append("#EXTINF:6.0,")
+        stitchedLines.append("https://ads.example.net/spot/promo_01.ts")
+        stitchedLines.append("#EXTINF:6.0,")
+        stitchedLines.append("https://ads.example.net/spot/promo_02.ts")
+        stitchedLines.append("#EXT-X-DISCONTINUITY")
+        for idx in 6...10 {
+            stitchedLines.append("#EXTINF:10.0,")
+            stitchedLines.append(String(format: "https://cdn.movie.test/hls/seg_%02d.ts", idx))
+        }
+        stitchedLines.append("#EXT-X-ENDLIST")
+
+        let stitchedResult = HLSAdCleaner.cleanMediaPlaylist(stitchedLines.joined(separator: "\n"), baseURL: baseURL)
+        XCTAssertEqual(stitchedResult.removedSegments, 2)
+        XCTAssertFalse(stitchedResult.cleanedPlaylist.contains("#EXT-X-DISCONTINUITY"))
+        XCTAssertFalse(stitchedResult.cleanedPlaylist.contains("ads.example.net"))
+        XCTAssertTrue(stitchedResult.cleanedPlaylist.contains("seg_05.ts"))
+        XCTAssertTrue(stitchedResult.cleanedPlaylist.contains("seg_06.ts"))
+    }
+
+    func testV510DriveConfirmFormAndContentTypeDecoding() throws {
+        // 1) Attribute-order-independent `<form action="..." id="download-form">`
+        let formHTML = """
+        <html><body>
+        <form method="get" action="https://drive.usercontent.google.com/download" id="download-form">
+            <input type="hidden" name="id" value="1AbCdEfGhIjKlMnOpQrStUv">
+            <input value="UUID9999AABB" type="hidden" name="uuid">
+            <input type="hidden" name="confirm" value="t">
+        </form>
+        </body></html>
+        """
+        let formURL = try XCTUnwrap(DrivePublicResolver.parseConfirmDownloadURL(
+            fromHTML: formHTML,
+            fallbackFileID: "1AbCdEfGhIjKlMnOpQrStUv",
+            resourceKey: "0-rk123"
+        ))
+        XCTAssertEqual(formURL.host, "drive.usercontent.google.com")
+        let formItems = URLComponents(url: formURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(formItems.first(where: { $0.name == "uuid" })?.value, "UUID9999AABB")
+        XCTAssertEqual(formItems.first(where: { $0.name == "resourcekey" })?.value, "0-rk123")
+
+        // 2) Fallback `<a href="...confirm=...">` link resolution
+        let anchorHTML = #"<a id="uc-download-link" href="/uc?export=download&amp;confirm=t&amp;id=1Ab">Download anyway</a>"#
+        let anchorURL = try XCTUnwrap(DrivePublicResolver.parseConfirmDownloadURL(
+            fromHTML: anchorHTML,
+            fallbackFileID: "1Ab",
+            resourceKey: "0-rk123"
+        ))
+        XCTAssertEqual(anchorURL.host, "drive.google.com")
+        XCTAssertEqual(anchorURL.path, "/uc")
+        let anchorItems = URLComponents(url: anchorURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(anchorItems.first(where: { $0.name == "confirm" })?.value, "t")
+        XCTAssertEqual(anchorItems.first(where: { $0.name == "resourcekey" })?.value, "0-rk123")
+
+        // 3) Extensionless Drive Content-Type & Content-Disposition MIME routing
+        let driveURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=1Ab&export=download&confirm=t"))
+        let mkvResp = try XCTUnwrap(HTTPURLResponse(
+            url: driveURL,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Type": "application/octet-stream",
+                "Content-Disposition": "attachment; filename=\"Episode%2001.mkv\""
+            ]
+        ))
+        let inferredMKV = DrivePublicResolver.inferredMediaContentType(from: mkvResp)
+        XCTAssertEqual(inferredMKV, "video/x-matroska")
+        XCTAssertTrue(CinemaFormatSupport.requiresExtendedDecoder(driveURL, badge: nil, contentType: inferredMKV))
+        XCTAssertFalse(CinemaFormatSupport.requiresExtendedDecoder(driveURL, badge: nil, contentType: "video/mp4"))
+        XCTAssertEqual(CinemaFormatSupport.mimeType(forBadge: nil, url: driveURL, contentType: "video/mp4"), "video/mp4")
+    }
+
+    func testV510MangaRussianOCRAndTwoPassBubbleModel() throws {
+        XCTAssertTrue(MangaSourceLanguage.auto.visionLanguages.contains("ru-RU"))
+        XCTAssertTrue(MangaSourceLanguage.ru.visionLanguages.contains("ru-RU"))
+
+        let russianBlocks = [
+            MangaBubbleOCRBlock(rect: CGRect(x: 0.2, y: 0.2, width: 0.3, height: 0.1), text: "Привет, как дела?", confidence: 0.94)
+        ]
+        XCTAssertEqual(MangaBubbleTranslator.detectDominantScript(from: russianBlocks), .ru)
+
+        // Two-Pass model separates ocrRect from textRect across Codable round-trip
+        let maskRect = CGRect(x: 0.10, y: 0.10, width: 0.20, height: 0.10)
+        let ocrRect = CGRect(x: 0.12, y: 0.11, width: 0.16, height: 0.08)
+        let textRect = CGRect(x: 0.08, y: 0.09, width: 0.24, height: 0.12)
+        let bubble = TranslatedBubble(
+            id: "b1",
+            rect: maskRect,
+            ocrRect: ocrRect,
+            textRect: textRect,
+            lineRects: [ocrRect],
+            originalText: "Привет",
+            translatedText: "Xin chào",
+            shape: .oval,
+            bgR: 1,
+            bgG: 1,
+            bgB: 1,
+            fgDark: true,
+            isVerticalSource: false
+        )
+        let encoded = try JSONEncoder().encode(bubble)
+        let decoded = try JSONDecoder().decode(TranslatedBubble.self, from: encoded)
+        XCTAssertEqual(decoded.ocrRect, ocrRect)
+        XCTAssertEqual(decoded.textRect, textRect)
+        XCTAssertNotEqual(decoded.ocrRect, decoded.textRect)
+
+        // Backward compatibility when legacy cache JSON lacks `ocrRect`
+        let rawObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var legacyObj = rawObj
+        legacyObj.removeValue(forKey: "ocrRect")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyObj)
+        let legacyDecoded = try JSONDecoder().decode(TranslatedBubble.self, from: legacyData)
+        XCTAssertEqual(legacyDecoded.ocrRect, maskRect)
+    }
+
+    @MainActor
+    func testV510TabBarPullHideAndWorksByUpstreamIndex() {
+        // 1) Continuous TabBarChromeState pull-down-on-scroll
+        let chrome = TabBarChromeState()
+        XCTAssertEqual(chrome.scrollHideProgress, 0, accuracy: 0.001)
+        for y in stride(from: CGFloat(30), through: 150, by: 30) {
+            chrome.updateScroll(offsetY: y)
+        }
+        XCTAssertGreaterThan(chrome.scrollHideProgress, 0.7)
+        XCTAssertLessThanOrEqual(chrome.scrollHideProgress, 1.0)
+        XCTAssertTrue(chrome.isHiddenOnScroll)
+
+        for y in stride(from: CGFloat(120), through: 10, by: -30) {
+            chrome.updateScroll(offsetY: y)
+        }
+        XCTAssertEqual(chrome.scrollHideProgress, 0, accuracy: 0.001)
+
+        for y in stride(from: CGFloat(30), through: 150, by: 30) {
+            chrome.updateScroll(offsetY: y)
+        }
+        chrome.resetScroll()
+        XCTAssertEqual(chrome.scrollHideProgress, 0, accuracy: 0.001)
+
+        // 2) O(1) AppModel.worksByUpstream(for:) bucketing including hyphenated upstream IDs
+        let app = AppModel()
+        let upA = UpstreamDescriptor(id: "site-a", kind: .rest, config: .object([:]))
+        let upB = UpstreamDescriptor(id: "site-b", kind: .scraper, config: .object([:]))
+
+        var itemA = CatalogItem(id: "ep1", title: "Work A", subtitle: "", kind: .cinema, symbol: "film")
+        itemA.tags = ["up:site-a"]
+        let itemB = CatalogItem(id: "site-b-item2", title: "Work B", subtitle: "", kind: .manga, symbol: "book")
+        let itemMisc = CatalogItem(id: "misc-3", title: "Work Misc", subtitle: "", kind: .novel, symbol: "text.book.closed")
+
+        var manifest = SourceManifest(
+            id: SourceID(rawValue: "v510.multi.test"),
+            name: "Multi Test",
+            version: "1.0",
+            upstreams: [upA, upB]
+        )
+        manifest.catalog = [itemA, itemB, itemMisc]
+
+        let indexed = app.worksByUpstream(for: manifest)
+        XCTAssertEqual(indexed.byUpstream["site-a"]?.map(\.primaryItem.id), ["ep1"])
+        XCTAssertEqual(indexed.byUpstream["site-b"]?.map(\.primaryItem.id), ["site-b-item2"])
+        XCTAssertEqual(indexed.untagged.map(\.primaryItem.id), ["misc-3"])
+    }
 }
 

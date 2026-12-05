@@ -100,11 +100,16 @@ struct NovelReaderView: View {
 
     var body: some View {
         GeometryReader { geo in
+            let hw = MeineSafeArea.resolved(geo.safeAreaInsets, size: geo.size)
+            let isPortrait = geo.size.height >= geo.size.width
+            let globalMinY = geo.frame(in: .global).minY
+            let extraTop = (isPortrait && globalMinY < 10) ? hw.top : 0
             ZStack(alignment: .top) {
                 app.theme.backgroundColor.ignoresSafeArea()
                 readerStage
                 if chromeVisible {
                     topBar
+                        .padding(.top, extraTop)
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
                 if let batchProgressText {

@@ -76,11 +76,12 @@ struct ShortsFeedView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let insets = geo.safeAreaInsets
+            let rawInsets = geo.safeAreaInsets
             let size = CGSize(
-                width: geo.size.width + insets.leading + insets.trailing,
-                height: geo.size.height + insets.top + insets.bottom
+                width: geo.size.width + rawInsets.leading + rawInsets.trailing,
+                height: geo.size.height + rawInsets.top + rawInsets.bottom
             )
+            let insets = MeineSafeArea.resolved(rawInsets, size: size)
             let isLandscape = size.width > size.height
 
             ZStack {

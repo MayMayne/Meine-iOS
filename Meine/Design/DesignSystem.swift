@@ -2955,6 +2955,66 @@ extension View {
     }
 }
 
+// MARK: - Hardware Safe Area Resolver (Dynamic Island & Home Indicator Protection)
+
+@MainActor
+enum MeineSafeArea {
+    private static var cachedPortraitTopInset: CGFloat = 0
+    private static var cachedLandscapeSideInset: CGFloat = 0
+
+    static func windowInsets() -> EdgeInsets {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let win = scenes.flatMap(\.windows).first(where: \.isKeyWindow)
+            ?? scenes.first?.windows.first
+        let ui = win?.safeAreaInsets ?? .zero
+        let bounds = win?.bounds ?? win?.windowScene?.screen.bounds ?? scenes.first?.screen.bounds ?? CGRect(x: 0, y: 0, width: 393, height: 852)
+        let isPortrait = bounds.height >= bounds.width
+        if isPortrait && ui.top > 0 {
+            cachedPortraitTopInset = max(cachedPortraitTopInset, ui.top)
+        }
+        let side = max(ui.left, ui.right)
+        if !isPortrait && side > 0 {
+            cachedLandscapeSideInset = max(cachedLandscapeSideInset, side)
+        }
+        return EdgeInsets(top: ui.top, leading: ui.left, bottom: ui.bottom, trailing: ui.right)
+    }
+
+    static func resolved(_ geoInsets: EdgeInsets, size: CGSize? = nil) -> EdgeInsets {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let winRef = scenes.flatMap(\.windows).first(where: \.isKeyWindow)
+            ?? scenes.first?.windows.first
+        let win = windowInsets()
+        let refSize = size ?? winRef?.bounds.size ?? winRef?.windowScene?.screen.bounds.size ?? scenes.first?.screen.bounds.size ?? CGSize(width: 393, height: 852)
+        let isPortrait = refSize.height >= refSize.width
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+
+        var top = max(geoInsets.top, win.top)
+        var leading = max(geoInsets.leading, win.leading)
+        var bottom = max(geoInsets.bottom, win.bottom)
+        var trailing = max(geoInsets.trailing, win.trailing)
+
+        if isPhone {
+            if isPortrait {
+                if top < 1 && (bottom > 0 || cachedPortraitTopInset > 0) {
+                    top = cachedPortraitTopInset > 0 ? cachedPortraitTopInset : 54
+                }
+            } else {
+                if leading < 1 && trailing < 1 && (bottom > 0 || cachedLandscapeSideInset > 0 || cachedPortraitTopInset > 0) {
+                    let fallbackSide = cachedLandscapeSideInset > 0
+                        ? cachedLandscapeSideInset
+                        : (cachedPortraitTopInset > 0 ? cachedPortraitTopInset : 54)
+                    leading = fallbackSide
+                    trailing = fallbackSide
+                }
+            }
+        } else if isPortrait && top < 1 && cachedPortraitTopInset > 0 {
+            top = cachedPortraitTopInset
+        }
+
+        return EdgeInsets(top: top, leading: leading, bottom: bottom, trailing: trailing)
+    }
+}
+
 // MARK: - Icon-First Button with Liquid Glass Tooltip (HIG 44x44pt, Theme-Cohesive Accent)
 
 struct IconButton: View {
@@ -2964,6 +3024,7 @@ struct IconButton: View {
     var hierarchical: Bool = true
     var activeColor: Color? = nil
     var foregroundColor: Color? = nil
+    var onLongPress: (() -> Void)? = nil
     var action: () -> Void
 
     @State private var showTip = false
@@ -2996,10 +3057,15 @@ struct IconButton: View {
         .accessibilityLabel(tooltip)
         .accessibilityAddTraits(isActive ? .isSelected : [])
         .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+            LongPressGesture(minimumDuration: 0.38).onEnded { _ in
                 suppressNextTap = true
-                HapticTap.selection()
-                presentTooltip()
+                if let onLongPress {
+                    HapticTap.medium()
+                    onLongPress()
+                } else {
+                    HapticTap.selection()
+                    presentTooltip()
+                }
             }
         )
         .popover(isPresented: $showTip, arrowEdge: .bottom) {

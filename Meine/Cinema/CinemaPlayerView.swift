@@ -210,11 +210,12 @@ struct CinemaPlayerView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let insets = geo.safeAreaInsets
+            let rawInsets = geo.safeAreaInsets
             let fullSize = CGSize(
-                width: geo.size.width + insets.leading + insets.trailing,
-                height: geo.size.height + insets.top + insets.bottom
+                width: geo.size.width + rawInsets.leading + rawInsets.trailing,
+                height: geo.size.height + rawInsets.top + rawInsets.bottom
             )
+            let insets = MeineSafeArea.resolved(rawInsets, size: fullSize)
             ZStack {
                 Color.black.ignoresSafeArea()
                 CinemaVolumeHostView()
@@ -235,7 +236,9 @@ struct CinemaPlayerView: View {
                         speed: danmakuSpeed,
                         opacity: danmakuOpacity,
                         isPlaying: host.isPlaying,
-                        reduceMotion: reduceMotion
+                        reduceMotion: reduceMotion,
+                        topInset: insets.top,
+                        trailingInset: insets.trailing
                     )
                 }
 
@@ -3801,6 +3804,7 @@ struct CinemaPlayerView: View {
             guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
 
             // Resolve Google Drive >100MB virus-scan HTML confirm pages and surface explicit quota/auth errors
+            var driveContentType: String?
             if !playable.isFileURL && DrivePublicResolver.isGoogleDriveDownloadURL(playable) {
                 let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(for: playable)
                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
@@ -3810,6 +3814,7 @@ struct CinemaPlayerView: View {
                     return
                 }
                 playable = driveRes.url
+                driveContentType = driveRes.contentType
             }
             cachedResolvedPlayURLItemID = target.id
             cachedResolvedPlayURL = playable
@@ -3829,7 +3834,7 @@ struct CinemaPlayerView: View {
                     || (isTorrStream && app.torrServerConfig.preferVLC) {
                     preferVLC = true
                 } else {
-                    preferVLC = CinemaFormatSupport.requiresExtendedDecoder(playable, badge: target.badge)
+                    preferVLC = CinemaFormatSupport.requiresExtendedDecoder(playable, badge: target.badge, contentType: driveContentType)
                 }
             }
 
@@ -3846,7 +3851,7 @@ struct CinemaPlayerView: View {
             }
             guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
 
-            host.load(url: effectiveURL, preferVLC: preferVLC, isLive: targetIsLive, badge: target.badge)
+            host.load(url: effectiveURL, preferVLC: preferVLC, isLive: targetIsLive, badge: target.badge, contentType: driveContentType)
             host.setVolume(Float(volume))
             host.setRate(targetIsLive ? 1.0 : playbackRate)
             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
@@ -4013,6 +4018,26 @@ struct CinemaPlayerView: View {
                 if engineMode == .auto && liveFailoverAttempts < 4 {
                     liveFailoverAttempts += 1
                     liveStallTicks = 0
+                    if liveFailoverAttempts == 1,
+                       let src = app.sources.first(where: { $0.id == sourceID }),
+                       src.upstreams.contains(where: { $0.kind.hasExpiringDownloadURLs }) {
+                        await app.rehydrateSource(sourceID, force: true)
+                        if let refreshed = app.sources.first(where: { $0.id == sourceID })?.catalog.first(where: { $0.id == activeItem.id || $0.title == activeItem.title }),
+                           let freshRaw = refreshed.streamURL,
+                           let freshURL = MediaLocator.url(for: freshRaw),
+                           freshURL != url {
+                            cachedResolvedPlayURLItemID = activeItem.id
+                            cachedResolvedPlayURL = freshURL
+                            let useVLC = host.usingVLC || CinemaFormatSupport.requiresExtendedDecoder(freshURL, badge: activeItem.badge)
+                            let readyURL = useVLC ? await prepareVLCURL(from: freshURL) : freshURL
+                            host.load(url: readyURL, preferVLC: useVLC, isLive: isLiveChannel, badge: activeItem.badge)
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            if !isLiveChannel && seconds > 1 { host.seek(to: seconds) }
+                            host.play()
+                            app.showHUD("Đã làm mới liên kết đám mây")
+                            continue
+                        }
+                    }
                     if avFailed {
                         let fallbackURL = await prepareVLCURL(from: url)
                         host.load(url: fallbackURL, preferVLC: true, isLive: isLiveChannel, badge: activeItem.badge)
@@ -4046,16 +4071,18 @@ struct CinemaPlayerView: View {
                             app.showHUD("Đang thử đường truyền dự phòng (\(activeMirrorIndex)/\(mirrors.count))…")
                         } else if liveFailoverAttempts <= 2 {
                             var avURL = url
+                            var avContentType: String?
                             if !avURL.isFileURL && DrivePublicResolver.isGoogleDriveDownloadURL(avURL) {
                                 let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: avURL)
                                 if let err = resolved.errorMessage {
                                     playbackErrorMessage = err
                                 } else {
                                     avURL = resolved.url
+                                    avContentType = resolved.contentType
                                 }
                             }
                             if playbackErrorMessage == nil {
-                                host.load(url: avURL, preferVLC: false, isLive: false, badge: activeItem.badge)
+                                host.load(url: avURL, preferVLC: false, isLive: false, badge: activeItem.badge, contentType: avContentType)
                                 host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                                 if seconds > 1 { host.seek(to: seconds) }
                                 host.play()
@@ -4516,6 +4543,8 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private var pendingVLCSeekSeconds: Double?
     @ObservationIgnored private var vlcHasEverPlayed = false
     @ObservationIgnored private var vlcLoadStartedAt: Date?
+    @ObservationIgnored private var vlcSessionToken: UInt64 = 0
+    @ObservationIgnored private var vlcHasSeenOpening = false
     #endif
 
     init() {
@@ -4565,6 +4594,8 @@ final class CinemaPlaybackHost {
         let st = vlcPlayer.state
         switch st {
         case .opening:
+            vlcHasSeenOpening = true
+            vlcErrorOccurred = false
             if !vlcHasEverPlayed { isOpeningStream = true }
         case .playing:
             isOpeningStream = false
@@ -4593,18 +4624,28 @@ final class CinemaPlaybackHost {
         case .stopped, .stopping:
             isOpeningStream = false
             isPlaying = false
+            let elapsed = vlcLoadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
             if !vlcHasEverPlayed && pendingVLCPlay {
-                vlcErrorOccurred = true
+                // Ignore stale asynchronous `.stopped` notifications emitted by the previous `stopAll()`
+                if vlcHasSeenOpening || elapsed > 3.0 {
+                    vlcErrorOccurred = true
+                    pendingVLCPlay = false
+                }
+            } else {
+                pendingVLCPlay = false
             }
-            pendingVLCPlay = false
         default:
             break
         }
         #endif
     }
 
-    func load(url: URL, preferVLC: Bool, isLive: Bool = false, badge: String? = nil) {
+    func load(url: URL, preferVLC: Bool, isLive: Bool = false, badge: String? = nil, contentType: String? = nil) {
         stopAll()
+        #if canImport(VLCKitSPM)
+        vlcSessionToken &+= 1
+        vlcHasSeenOpening = false
+        #endif
         hasLiveAudioTap = false
         hasLiveVideoComposition = false
         vlcErrorOccurred = false
@@ -4644,11 +4685,25 @@ final class CinemaPlaybackHost {
             var baseOpts: [String: Any] = [
                 AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
             ]
-            if let mime = CinemaFormatSupport.mimeType(forBadge: badge, url: url) {
+            if let mime = CinemaFormatSupport.mimeType(forBadge: badge, url: url, contentType: contentType) {
                 baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
             }
-            if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
-                baseOpts[AVURLAssetHTTPCookiesKey] = cookies
+            var collectedCookies: [HTTPCookie] = HTTPCookieStorage.shared.cookies(for: url) ?? []
+            let lowerHost = (url.host ?? "").lowercased()
+            if lowerHost.contains("google") || lowerHost.contains("googleusercontent") {
+                for extraStr in ["https://drive.google.com", "https://drive.usercontent.google.com"] {
+                    if let extraURL = URL(string: extraStr),
+                       let extraCookies = HTTPCookieStorage.shared.cookies(for: extraURL) {
+                        for c in extraCookies where !collectedCookies.contains(where: {
+                            $0.name == c.name && $0.domain == c.domain && $0.path == c.path
+                        }) {
+                            collectedCookies.append(c)
+                        }
+                    }
+                }
+            }
+            if !collectedCookies.isEmpty {
+                baseOpts[AVURLAssetHTTPCookiesKey] = collectedCookies
             }
             let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: url, base: baseOpts)
             asset = AVURLAsset(url: url, options: opts.isEmpty ? nil : opts)
@@ -4687,12 +4742,13 @@ final class CinemaPlaybackHost {
         let st = vlcPlayer.state
         if st == .error { return true }
         if st == .stopped || st == .stopping {
-            if !vlcHasEverPlayed && pendingVLCPlay { return true }
+            let elapsed = vlcLoadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+            if !vlcHasEverPlayed && pendingVLCPlay && (vlcHasSeenOpening || elapsed > 3.0) { return true }
             if isLive && isPlaying && currentSeconds() > 2.0 { return true }
         }
         if pendingVLCPlay && !vlcHasEverPlayed,
            let started = vlcLoadStartedAt,
-           Date().timeIntervalSince(started) > 12.0 {
+           Date().timeIntervalSince(started) > 20.0 {
             return true
         }
         return false
@@ -4838,6 +4894,8 @@ final class CinemaPlaybackHost {
         pip?.stopPictureInPicture()
         ocrBox.set(nil)
         #if canImport(VLCKitSPM)
+        vlcSessionToken &+= 1
+        vlcHasSeenOpening = false
         pendingVLCPlay = false
         pendingVLCSeekSeconds = nil
         vlcHasEverPlayed = false
@@ -5164,6 +5222,8 @@ struct CinemaDanmakuLayer: View {
     var opacity: Double
     var isPlaying: Bool = true
     var reduceMotion: Bool = false
+    var topInset: CGFloat = 0
+    var trailingInset: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
@@ -5178,8 +5238,8 @@ struct CinemaDanmakuLayer: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.top, 64)
-        .padding(.trailing, 28)
+        .padding(.top, max(topInset, 12) + 8)
+        .padding(.trailing, max(trailingInset, 14) + 14)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
