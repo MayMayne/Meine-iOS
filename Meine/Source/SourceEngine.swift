@@ -3118,25 +3118,28 @@ enum DrivePublicResolver {
 
         // 2) Fallback: direct `<a href="...confirm=...">` link in legacy/mobile warning templates
         if let anchorRegex = try? NSRegularExpression(
-            pattern: #"<a[^>]+href=["']([^"']*[?&]confirm=[^"']+)["']"#,
+            pattern: #"<a[^>]+href\s*=\s*["']([^"']+)["']"#,
             options: [.caseInsensitive]
-        ),
-           let anchorMatch = anchorRegex.firstMatch(in: html, range: fullRange),
-           anchorMatch.numberOfRanges >= 2 {
-            var hrefRaw = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: anchorMatch.range(at: 1)))
-            if hrefRaw.hasPrefix("/") && !hrefRaw.hasPrefix("//") {
-                hrefRaw = "https://drive.google.com" + hrefRaw
-            }
-            if let anchorURL = URL(string: hrefRaw), anchorURL.scheme != nil {
-                if let rk = resourceKey, !rk.isEmpty,
-                   var comps = URLComponents(url: anchorURL, resolvingAgainstBaseURL: false),
-                   !(comps.queryItems ?? []).contains(where: { $0.name.lowercased() == "resourcekey" }) {
-                    var items = comps.queryItems ?? []
-                    items.append(URLQueryItem(name: "resourcekey", value: rk))
-                    comps.queryItems = items
-                    if let updated = comps.url { return updated }
+        ) {
+            for anchorMatch in anchorRegex.matches(in: html, range: fullRange) where anchorMatch.numberOfRanges >= 2 {
+                var hrefRaw = MediaFolderGrouper.decodeHTMLEntities(ns.substring(with: anchorMatch.range(at: 1)))
+                guard hrefRaw.range(of: #"[?&]confirm="#, options: [.regularExpression, .caseInsensitive]) != nil else {
+                    continue
                 }
-                return anchorURL
+                if hrefRaw.hasPrefix("/") && !hrefRaw.hasPrefix("//") {
+                    hrefRaw = "https://drive.google.com" + hrefRaw
+                }
+                if let anchorURL = URL(string: hrefRaw), anchorURL.scheme != nil {
+                    if let rk = resourceKey, !rk.isEmpty,
+                       var comps = URLComponents(url: anchorURL, resolvingAgainstBaseURL: false),
+                       !(comps.queryItems ?? []).contains(where: { $0.name.lowercased() == "resourcekey" }) {
+                        var items = comps.queryItems ?? []
+                        items.append(URLQueryItem(name: "resourcekey", value: rk))
+                        comps.queryItems = items
+                        if let updated = comps.url { return updated }
+                    }
+                    return anchorURL
+                }
             }
         }
 
