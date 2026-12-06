@@ -309,6 +309,17 @@ struct MangaReaderView: View {
                                 .foregroundStyle(.white)
                                 .lineLimit(2)
                             Spacer(minLength: 4)
+                            Button("Thử lại") {
+                                HapticTap.light()
+                                self.translateErrorBanner = nil
+                                turboUI.revision &+= 1
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.white.opacity(0.18), in: Capsule())
+                            .buttonStyle(.plain)
                             Button {
                                 self.translateErrorBanner = nil
                             } label: {
@@ -883,6 +894,9 @@ struct MangaReaderView: View {
                     aiConfig: app.aiConfig,
                     onTranslateError: { msg in
                         translateErrorBanner = msg
+                    },
+                    refreshAIConfig: {
+                        await app.ensureFreshActiveAIConfig()
                     }
                 )
             } else {
@@ -1553,12 +1567,19 @@ struct MangaReaderView: View {
                                     totalPages: p.totalPages,
                                     cacheHits: p.cacheHits,
                                     elapsedSeconds: p.elapsedSeconds,
-                                    isDone: true
+                                    isDone: true,
+                                    lastErrorMessage: p.lastErrorMessage
                                 )
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.red)
                         }
+                    }
+                    if let err = p.lastErrorMessage, !err.isEmpty {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
                     }
                 }
 
@@ -2161,7 +2182,7 @@ struct MangaReaderView: View {
         let speed = ocrSpeed
         let srcLang = app.mangaTranslationSettings.sourceLanguage
         let isRTL = mode == .singleHorizontalRTL
-        let aiCfg = app.aiConfig
+        let appModel = app
         let crop = autoCrop
         let ctx = activeMangaContext
         let pageCount = chapter.pageCount
@@ -2170,34 +2191,38 @@ struct MangaReaderView: View {
             .prefix(12)
             .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
 
-        lookaheadTask = Task.detached(priority: .userInitiated) {
-            let targets = (0..<3).map { nextPageIndex + $0 }.filter { $0 >= 0 && $0 < pageCount }
-            guard !targets.isEmpty else { return }
-            // Prefetch & translate next 3 pages concurrently so turning pages renders instantly!
-            await withTaskGroup(of: Void.self) { group in
-                for targetIdx in targets {
-                    group.addTask {
-                        guard !Task.isCancelled else { return }
-                        guard let nextImg = await cache.image(at: targetIdx, autoCrop: crop) else { return }
-                        guard !Task.isCancelled else { return }
-                        let key = await cache.pageCacheKey(at: targetIdx)
-                        _ = try? await MangaBubbleTranslationEngine.shared.translatePage(
-                            image: nextImg,
-                            pageKey: key,
-                            seriesTitle: title,
-                            targetLanguage: lang,
-                            backend: backend,
-                            ocrSpeed: speed,
-                            sourceLanguage: srcLang,
-                            autoCrop: crop,
-                            isRTLPage: isRTL,
-                            storyContext: ctx,
-                            customFontHints: fontHints,
-                            aiConfig: aiCfg
-                        )
+        lookaheadTask = Task(priority: .userInitiated) {
+            let freshAICfg = await appModel.ensureFreshActiveAIConfig()
+            guard !Task.isCancelled else { return }
+            await Task.detached(priority: .userInitiated) {
+                let targets = (0..<3).map { nextPageIndex + $0 }.filter { $0 >= 0 && $0 < pageCount }
+                guard !targets.isEmpty else { return }
+                // Prefetch & translate next 3 pages concurrently so turning pages renders instantly!
+                await withTaskGroup(of: Void.self) { group in
+                    for targetIdx in targets {
+                        group.addTask {
+                            guard !Task.isCancelled else { return }
+                            guard let nextImg = await cache.image(at: targetIdx, autoCrop: crop) else { return }
+                            guard !Task.isCancelled else { return }
+                            let key = await cache.pageCacheKey(at: targetIdx)
+                            _ = try? await MangaBubbleTranslationEngine.shared.translatePage(
+                                image: nextImg,
+                                pageKey: key,
+                                seriesTitle: title,
+                                targetLanguage: lang,
+                                backend: backend,
+                                ocrSpeed: speed,
+                                sourceLanguage: srcLang,
+                                autoCrop: crop,
+                                isRTLPage: isRTL,
+                                storyContext: ctx,
+                                customFontHints: fontHints,
+                                aiConfig: freshAICfg
+                            )
+                        }
                     }
                 }
-            }
+            }.value
         }
     }
 
@@ -2215,7 +2240,7 @@ struct MangaReaderView: View {
         let speed = ocrSpeed
         let srcLang = app.mangaTranslationSettings.sourceLanguage
         let isRTL = mode == .singleHorizontalRTL
-        let aiCfg = app.aiConfig
+        let appModel = app
         let crop = autoCrop
         let ctx = activeMangaContext
         let startIdx = pageIndex
@@ -2241,6 +2266,7 @@ struct MangaReaderView: View {
         turboTask = Task {
             var completedSoFar = 0
             var cacheHitsSoFar = 0
+            var lastErrorMsg: String? = nil
             // First mini-wave = 4 pages for instant on-screen results, then 12-page streaming waves!
             var cursor = 0
             var isFirstWave = true
@@ -2292,8 +2318,10 @@ struct MangaReaderView: View {
                 }
 
                 if !wavePages.isEmpty {
+                    let freshAICfg = await appModel.ensureFreshActiveAIConfig()
                     let baseCompleted = completedSoFar
                     let baseHits = cacheHitsSoFar
+                    let priorError = lastErrorMsg
                     let waveResult = await MangaBubbleTranslationEngine.shared.translatePagesTurboBatch(
                         pages: wavePages,
                         startIndex: startIdx,
@@ -2306,11 +2334,12 @@ struct MangaReaderView: View {
                         isRTLPage: isRTL,
                         storyContext: ctx,
                         customFontHints: fontHints,
-                        aiConfig: aiCfg,
+                        aiConfig: freshAICfg,
                         onProgress: { waveProg in
                             let overallDone = min(totalCount, baseCompleted + waveProg.completedPages)
                             let overallHits = baseHits + waveProg.cacheHits
                             let elapsed = Date().timeIntervalSince(startedAt)
+                            let progErr = waveProg.lastErrorMessage ?? priorError
                             Task { @MainActor in
                                 guard uiState.activeRunID == runID else { return }
                                 uiState.progress = MangaTurboBatchProgress(
@@ -2318,15 +2347,27 @@ struct MangaReaderView: View {
                                     totalPages: totalCount,
                                     cacheHits: overallHits,
                                     elapsedSeconds: elapsed,
-                                    isDone: false
+                                    isDone: false,
+                                    lastErrorMessage: progErr
                                 )
                             }
                         }
                     )
                     completedSoFar = min(totalCount, baseCompleted + waveResult.completedPages)
                     cacheHitsSoFar = baseHits + waveResult.cacheHits
+                    if let err = waveResult.lastErrorMessage, !err.isEmpty {
+                        lastErrorMsg = err
+                    }
+                    let capturedErr = lastErrorMsg
                     await MainActor.run {
                         guard uiState.activeRunID == runID else { return }
+                        if let capturedErr {
+                            self.translateErrorBanner = capturedErr
+                            if var cur = uiState.progress {
+                                cur.lastErrorMessage = capturedErr
+                                uiState.progress = cur
+                            }
+                        }
                         uiState.revision &+= 1
                     }
                 }
@@ -2339,8 +2380,12 @@ struct MangaReaderView: View {
                 totalPages: totalCount,
                 cacheHits: cacheHitsSoFar,
                 elapsedSeconds: elapsedTotal,
-                isDone: true
+                isDone: true,
+                lastErrorMessage: lastErrorMsg
             )
+            if let lastErrorMsg, !lastErrorMsg.isEmpty {
+                self.translateErrorBanner = lastErrorMsg
+            }
             uiState.revision &+= 1
             self.turboTask = nil
         }
@@ -2539,6 +2584,7 @@ private struct MangaCachedPageView: View {
     var storyContext: StoryAIContext
     var aiConfig: AIGatewayConfig
     var onTranslateError: (String) -> Void
+    var refreshAIConfig: (@MainActor @Sendable () async -> AIGatewayConfig)? = nil
 
     @State private var uiImage: UIImage?
     @State private var aspectHint: CGFloat = 1.42
@@ -2546,6 +2592,7 @@ private struct MangaCachedPageView: View {
     @State private var retryNonce = 0
     @State private var bubbles: [TranslatedBubble] = []
     @State private var isTranslating = false
+    @State private var cachedPageKey: String = ""
 
     var body: some View {
         let modelID = (translateBackend == .aiGateway) ? aiConfig.model : ""
@@ -2570,7 +2617,9 @@ private struct MangaCachedPageView: View {
                                     peekOriginal: peekOriginal,
                                     smartInvert: smartInvert,
                                     settings: translationSettings,
-                                    customFonts: customFonts
+                                    customFonts: customFonts,
+                                    pageImage: displayedImage,
+                                    pageKey: cachedPageKey
                                 )
                             }
                         }
@@ -2659,6 +2708,7 @@ private struct MangaCachedPageView: View {
                 return
             }
             let pageKey = await cache.pageCacheKey(at: index)
+            self.cachedPageKey = pageKey
             let srcLang = translationSettings.sourceLanguage
             if let hit = await MangaBubbleTranslationEngine.shared.cachedBubbles(
                 pageKey: pageKey,
@@ -2680,6 +2730,12 @@ private struct MangaCachedPageView: View {
                 .filter { $0.supportsVietnamese }
                 .prefix(12)
                 .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
+            let effectiveAIConfig: AIGatewayConfig
+            if let refreshAIConfig {
+                effectiveAIConfig = await refreshAIConfig()
+            } else {
+                effectiveAIConfig = aiConfig
+            }
             do {
                 let translated = try await MangaBubbleTranslationEngine.shared.translatePage(
                     image: img,
@@ -2693,7 +2749,7 @@ private struct MangaCachedPageView: View {
                     isRTLPage: isRTLPage,
                     storyContext: storyContext,
                     customFontHints: fontHints,
-                    aiConfig: aiConfig
+                    aiConfig: effectiveAIConfig
                 )
                 guard !Task.isCancelled else { return }
                 bubbles = translated

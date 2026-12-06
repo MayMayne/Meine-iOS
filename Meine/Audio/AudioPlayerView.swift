@@ -7999,7 +7999,7 @@ final class AudioPlaybackEngine {
         let asset = AVURLAsset(url: url, options: options)
         self.activeURLAsset = asset
         let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = 2.0
+        playerItem.preferredForwardBufferDuration = 12.0
         playerItem.audioTimePitchAlgorithm = .varispeed
 
         let player = AVPlayer(playerItem: playerItem)
@@ -8156,7 +8156,10 @@ final class AudioPlaybackEngine {
         let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: url)
         let media = VLCMedia(url: vlcResolved.url)
         for opt in vlcResolved.options { media?.addOption(opt) }
-        media?.addOption(":network-caching=1800")
+        media?.addOption(":network-caching=4000")
+        media?.addOption(":file-caching=2000")
+        media?.addOption(":http-reconnect")
+        media?.addOption(":http-continuous")
         vp.media = media
         applyVLCEQ(to: vp, bands: bands, bass: bass)
         self.vlcPlayer = vp

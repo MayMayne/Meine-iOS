@@ -203,6 +203,23 @@ enum IPTVExtendedParser {
             let looksAudio = lowerStream.hasSuffix(".mp3") || lowerStream.hasSuffix(".aac") || lowerStream.hasSuffix(".flac") || lowerStream.hasSuffix(".ogg") || effectiveGroup.lowercased().contains("radio")
             let kind: MediaKind = looksAudio ? .music : .cinema
 
+            let itemGenres: [String]
+            if effectiveGroup.contains("|") || effectiveGroup.contains("/") || effectiveGroup.contains(";") || effectiveGroup.contains("•") || effectiveGroup.contains("·") {
+                var parsedGenres: [String] = []
+                var seenGenreKeys = Set<String>()
+                for tok in MovieGenreNormalizer.splitTokens(effectiveGroup) {
+                    if let clean = MovieGenreNormalizer.normalize(tok, kind: kind) {
+                        let key = GenreSlugHelper.canonicalKey(clean)
+                        if !key.isEmpty, seenGenreKeys.insert(key).inserted {
+                            parsedGenres.append(clean)
+                        }
+                    }
+                }
+                itemGenres = parsedGenres.isEmpty ? [effectiveGroup] : parsedGenres
+            } else {
+                itemGenres = [effectiveGroup]
+            }
+
             let hash = String(StableHash.sha256Hex(of: resolved).prefix(10))
             var tags = ["IPTV", effectiveGroup]
             if let tvg = pendingTvgID, !tvg.isEmpty {
@@ -220,7 +237,7 @@ enum IPTVExtendedParser {
                 symbol: kind == .music ? "radio.fill" : "tv.fill",
                 streamURL: resolved,
                 coverURL: DynamicAPIMapper.resolveAssetURL(pendingLogo, baseURL: nil, fallbackOrigin: origin),
-                genres: [effectiveGroup],
+                genres: itemGenres,
                 badge: looksVOD ? "VOD" : "LIVE",
                 tags: tags
             ))

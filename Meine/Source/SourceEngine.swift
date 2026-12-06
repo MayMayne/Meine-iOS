@@ -2775,6 +2775,10 @@ enum MediaFolderGrouper {
                 subtitle = leafFolderName ?? sourceLabel
             }
 
+            let folderGenres: [String] = (row.kind == .cinema || row.kind == .shortFilm)
+                ? MovieGenreNormalizer.extractFromFolderPath(folderKey, filename: row.entry.filename, kind: row.kind)
+                : []
+
             return CatalogItem(
                 id: row.entry.id,
                 title: cleanTitle,
@@ -2783,6 +2787,7 @@ enum MediaFolderGrouper {
                 symbol: row.kind.symbol,
                 streamURL: row.entry.url,
                 coverURL: matchedCover?.url ?? row.entry.thumbnailURL,
+                genres: folderGenres,
                 badge: row.ext.isEmpty ? "DRIVE" : row.ext.uppercased(),
                 tags: tags,
                 mirrors: row.entry.mirrorURL.map { [$0] } ?? [],
@@ -2991,7 +2996,7 @@ enum DrivePublicResolver {
             return (hit.url, hit.contentType)
         }
 
-        func set(_ url: URL, contentType: String? = nil, for key: String, ttl: TimeInterval = 180) {
+        func set(_ url: URL, contentType: String? = nil, for key: String, ttl: TimeInterval = 600) {
             cache[key] = Entry(url: url, contentType: contentType, expiresAt: Date().addingTimeInterval(ttl))
             if cache.count > 256 {
                 let now = Date()
@@ -3155,6 +3160,47 @@ enum DrivePublicResolver {
         return nil
     }
 
+    private static func mediaMimeType(forExtension ext: String) -> String? {
+        switch ext.lowercased() {
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "mkv": return "video/x-matroska"
+        case "webm": return "video/webm"
+        case "avi": return "video/x-msvideo"
+        case "ts", "mts", "m2ts": return "video/mp2t"
+        case "flv": return "video/x-flv"
+        case "wmv": return "video/x-ms-wmv"
+        case "3gp": return "video/3gpp"
+        case "m3u8": return "application/vnd.apple.mpegurl"
+        case "mp3": return "audio/mpeg"
+        case "m4a", "aac": return "audio/mp4"
+        case "flac": return "audio/flac"
+        case "wav": return "audio/wav"
+        case "ogg", "opus": return "audio/ogg"
+        default: return nil
+        }
+    }
+
+    static func inferredMediaContentType(filenameHint: String?, badgeHint: String?) -> String? {
+        if let filenameHint, !filenameHint.isEmpty {
+            let ext = (filenameHint as NSString).pathExtension.lowercased()
+            if !ext.isEmpty, let mime = mediaMimeType(forExtension: ext) {
+                return mime
+            }
+        }
+        if let badgeHint, !badgeHint.isEmpty {
+            let clean = badgeHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let mime = mediaMimeType(forExtension: clean) {
+                return mime
+            }
+            let badgeExt = (clean as NSString).pathExtension.lowercased()
+            if !badgeExt.isEmpty, let mime = mediaMimeType(forExtension: badgeExt) {
+                return mime
+            }
+        }
+        return nil
+    }
+
     static func inferredMediaContentType(from http: HTTPURLResponse) -> String? {
         let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerCT = rawCT.lowercased()
@@ -3176,23 +3222,8 @@ enum DrivePublicResolver {
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t\r\n"))
             if let decoded = fname.removingPercentEncoding { fname = decoded }
             let ext = (fname as NSString).pathExtension.lowercased()
-            switch ext {
-            case "mp4", "m4v": return "video/mp4"
-            case "mov": return "video/quicktime"
-            case "mkv": return "video/x-matroska"
-            case "webm": return "video/webm"
-            case "avi": return "video/x-msvideo"
-            case "ts", "mts", "m2ts": return "video/mp2t"
-            case "flv": return "video/x-flv"
-            case "wmv": return "video/x-ms-wmv"
-            case "3gp": return "video/3gpp"
-            case "m3u8": return "application/vnd.apple.mpegurl"
-            case "mp3": return "audio/mpeg"
-            case "m4a", "aac": return "audio/mp4"
-            case "flac": return "audio/flac"
-            case "wav": return "audio/wav"
-            case "ogg", "opus": return "audio/ogg"
-            default: break
+            if let mime = mediaMimeType(forExtension: ext) {
+                return mime
             }
         }
         return rawCT.isEmpty ? nil : rawCT
@@ -3214,19 +3245,24 @@ enum DrivePublicResolver {
         return inferredMediaContentType(from: http)
     }
 
-    /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a persistent streamable URL (3-min actor cache),
+    /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a persistent streamable URL (10-min actor cache),
     /// returning HTTP/Content-Disposition media `contentType` when known, and never caching ephemeral `securesc` redirect targets.
-    static func resolveDirectPlayableURL(for url: URL) async -> (url: URL, contentType: String?, errorMessage: String?) {
+    static func resolveDirectPlayableURL(
+        for url: URL,
+        filenameHint: String? = nil,
+        badgeHint: String? = nil
+    ) async -> (url: URL, contentType: String?, errorMessage: String?) {
         guard isGoogleDriveDownloadURL(url) else { return (url, nil, nil) }
         let cacheKey = url.absoluteString
         if let cached = await DriveDirectURLCache.shared.get(for: cacheKey) {
-            return (cached.url, cached.contentType, nil)
+            return (cached.url, cached.contentType ?? inferredMediaContentType(filenameHint: filenameHint, badgeHint: badgeHint), nil)
         }
 
         let fileID = extractFileID(from: url)
         let rk = resourceKey(from: url.absoluteString)
         let probeURL = (url.path.contains("/file/d/"), fileID)
             .0 ? (fileID.flatMap { directDownload(fileID: $0, resourceKey: rk) } ?? url) : url
+        let hintedCType = inferredMediaContentType(filenameHint: filenameHint, badgeHint: badgeHint)
 
         var req = URLRequest(url: probeURL)
         req.httpMethod = "GET"
@@ -3237,7 +3273,7 @@ enum DrivePublicResolver {
 
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse else {
-            return (probeURL, nil, nil)
+            return (probeURL, hintedCType, nil)
         }
 
         let finalURL = http.url ?? probeURL
@@ -3245,7 +3281,7 @@ enum DrivePublicResolver {
 
         // Already a real binary/media stream (200 or 206 non-HTML)! Return persistent `probeURL` instead of ephemeral `securesc` redirect URLs.
         if (200..<300).contains(http.statusCode), !ctype.contains("text/html") {
-            let detectedCType = inferredMediaContentType(from: http)
+            let detectedCType = inferredMediaContentType(from: http) ?? hintedCType
             await DriveDirectURLCache.shared.set(probeURL, contentType: detectedCType, for: cacheKey)
             return (probeURL, detectedCType, nil)
         }
@@ -3263,7 +3299,12 @@ enum DrivePublicResolver {
         }
 
         if let confirmed = parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fileID, resourceKey: rk) {
-            let confirmedCType = await probeConfirmedMediaContentType(for: confirmed)
+            let confirmedCType: String?
+            if let hintedCType {
+                confirmedCType = hintedCType
+            } else {
+                confirmedCType = await probeConfirmedMediaContentType(for: confirmed)
+            }
             await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, for: cacheKey)
             return (confirmed, confirmedCType, nil)
         }
@@ -3279,20 +3320,25 @@ enum DrivePublicResolver {
                let fullHTTP = fullResp as? HTTPURLResponse {
                 let fullType = (fullHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                 if !fullType.contains("text/html"), (200..<300).contains(fullHTTP.statusCode) {
-                    let detectedCType = inferredMediaContentType(from: fullHTTP)
+                    let detectedCType = inferredMediaContentType(from: fullHTTP) ?? hintedCType
                     await DriveDirectURLCache.shared.set(probeURL, contentType: detectedCType, for: cacheKey)
                     return (probeURL, detectedCType, nil)
                 }
                 let fullHTML = String(data: fullData.prefix(96_000), encoding: .utf8) ?? ""
                 if let confirmed = parseConfirmDownloadURL(fromHTML: fullHTML, fallbackFileID: fileID, resourceKey: rk) {
-                    let confirmedCType = await probeConfirmedMediaContentType(for: confirmed)
+                    let confirmedCType: String?
+                    if let hintedCType {
+                        confirmedCType = hintedCType
+                    } else {
+                        confirmedCType = await probeConfirmedMediaContentType(for: confirmed)
+                    }
                     await DriveDirectURLCache.shared.set(confirmed, contentType: confirmedCType, for: cacheKey)
                     return (confirmed, confirmedCType, nil)
                 }
             }
         }
 
-        return (probeURL, nil, nil)
+        return (probeURL, hintedCType, nil)
     }
 
     private static func shouldAttachDriveThumbnail(filename: String) -> Bool {
@@ -3618,7 +3664,7 @@ enum DrivePublicResolver {
         // Pass 1: Fast lightweight `embeddedfolderview` (~20 KB).
         if let embedURL = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)\(rkQuery)#list") {
             var req = URLRequest(url: embedURL)
-            req.timeoutInterval = 10
+            req.timeoutInterval = 8
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             if let (data, response) = try? await MeineNetwork.apiSession.data(for: req),
                (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
@@ -3627,15 +3673,13 @@ enum DrivePublicResolver {
             }
         }
 
-        // Pass 2: `/drive/folders/` fallback ONLY when pass 1 is empty, near the 50-item cap, or contains truncated names.
+        // Pass 2: `/drive/folders/` fallback ONLY when pass 1 is empty or near the 50-item cap.
         let totalFound = filesByID.count + subfoldersByID.count
-        let hasTruncatedName = filesByID.values.contains(where: { $0.filename.contains("...") || $0.filename.contains("…") })
-            || subfoldersByID.values.contains(where: { $0.name.contains("...") || $0.name.contains("…") })
         let pageRK = rkQuery.isEmpty ? "" : "?\(rkQuery.dropFirst())"
-        if totalFound == 0 || totalFound >= 45 || hasTruncatedName,
+        if totalFound == 0 || totalFound >= 45,
            let pageURL = URL(string: "https://drive.google.com/drive/folders/\(folderID)\(pageRK)") {
             var req = URLRequest(url: pageURL)
-            req.timeoutInterval = 12
+            req.timeoutInterval = 10
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             if let (data, response) = try? await MeineNetwork.apiSession.data(for: req),
                (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
@@ -3650,7 +3694,7 @@ enum DrivePublicResolver {
 
     /// Resolves public/authenticated Google Drive folder entries (including nested subfolders up to depth 3 / 48 folders),
     /// preserving every subfolder's exact name/path so each movie/series/album subfolder renders as its own work,
-    /// with progressive `onBatch` streaming on root AND depth-1 waves for sub-second first content.
+    /// with 8-worker sliding concurrency and throttled `onBatch` streaming for sub-second first content.
     static func fetchPublicFolderItems(
         folderID: String,
         resourceKey: String? = nil,
@@ -3676,6 +3720,10 @@ enum DrivePublicResolver {
         let maxDepth = 3
         let maxFoldersToScan = 48
         var scannedCount = 0
+        var emittedFirstBatch = false
+        var completedSinceEmit = 0
+        var dirtySinceEmit = false
+        var lastBatchEmit = Date.distantPast
 
         for depth in 0...maxDepth {
             guard !frontier.isEmpty, scannedCount < maxFoldersToScan else { break }
@@ -3684,31 +3732,32 @@ enum DrivePublicResolver {
             scannedCount += levelNodes.count
 
             var nextFrontier: [FrontierNode] = []
-            // Process in concurrent waves of 6 so depth-1 folders stream to UI as soon as the first 6 folders return!
-            let waveSize = 6
-            var waveStart = 0
-            while waveStart < levelNodes.count {
-                let wave = Array(levelNodes[waveStart..<min(waveStart + waveSize, levelNodes.count)])
-                waveStart += waveSize
+            let maxConcurrent = 8
 
-                let waveResults = await withTaskGroup(of: FolderFetchResult.self) { group in
-                    for node in wave {
-                        group.addTask {
-                            let raw = await fetchSingleFolderRaw(
-                                folderID: node.id,
-                                resourceKey: node.resourceKey,
-                                apiToken: apiToken
-                            )
-                            return FolderFetchResult(path: node.path, files: raw.files, subfolders: raw.subfolders)
-                        }
+            await withTaskGroup(of: FolderFetchResult.self) { group in
+                var nextPos = 0
+                func enqueueNext() {
+                    guard nextPos < levelNodes.count, !Task.isCancelled else { return }
+                    let node = levelNodes[nextPos]
+                    nextPos += 1
+                    group.addTask {
+                        let raw = await fetchSingleFolderRaw(
+                            folderID: node.id,
+                            resourceKey: node.resourceKey,
+                            apiToken: apiToken
+                        )
+                        return FolderFetchResult(path: node.path, files: raw.files, subfolders: raw.subfolders)
                     }
-                    var out: [FolderFetchResult] = []
-                    for await r in group { out.append(r) }
-                    return out
                 }
 
-                var waveAddedFiles = false
-                for res in waveResults {
+                for _ in 0..<min(maxConcurrent, levelNodes.count) {
+                    enqueueNext()
+                }
+
+                var completedInLevel = 0
+                for await res in group {
+                    completedInLevel += 1
+                    completedSinceEmit += 1
                     let subPathString = res.path.isEmpty ? nil : res.path.joined(separator: "/")
                     for rawFile in res.files {
                         var file = rawFile
@@ -3716,11 +3765,11 @@ enum DrivePublicResolver {
                         if let existing = allFilesByID[file.id] {
                             if file.filename.count > existing.filename.count || (existing.subfolder == nil && file.subfolder != nil) {
                                 allFilesByID[file.id] = file
-                                waveAddedFiles = true
+                                dirtySinceEmit = true
                             }
                         } else {
                             allFilesByID[file.id] = file
-                            waveAddedFiles = true
+                            dirtySinceEmit = true
                         }
                     }
                     if depth < maxDepth {
@@ -3733,17 +3782,25 @@ enum DrivePublicResolver {
                             nextFrontier.append(FrontierNode(id: sub.id, resourceKey: sub.resourceKey, path: childPath))
                         }
                     }
-                }
 
-                let hasMoreWork = (waveStart < levelNodes.count) || !nextFrontier.isEmpty
-                if waveAddedFiles, hasMoreWork, let onBatch, !allFilesByID.isEmpty {
-                    let partial = MediaFolderGrouper.group(
-                        entries: Array(allFilesByID.values),
-                        seriesID: rootSeriesID,
-                        sourceLabel: "Google Drive"
-                    )
-                    if !partial.isEmpty {
-                        await onBatch(partial)
+                    enqueueNext()
+
+                    let hasMoreWork = (completedInLevel < levelNodes.count) || !nextFrontier.isEmpty
+                    let elapsed = Date().timeIntervalSince(lastBatchEmit)
+                    let shouldEmit = !emittedFirstBatch || elapsed >= 0.50 || completedSinceEmit >= 6
+                    if dirtySinceEmit, hasMoreWork, shouldEmit, let onBatch, !allFilesByID.isEmpty {
+                        emittedFirstBatch = true
+                        completedSinceEmit = 0
+                        dirtySinceEmit = false
+                        lastBatchEmit = Date()
+                        let partial = MediaFolderGrouper.group(
+                            entries: Array(allFilesByID.values),
+                            seriesID: rootSeriesID,
+                            sourceLabel: "Google Drive"
+                        )
+                        if !partial.isEmpty {
+                            await onBatch(partial)
+                        }
                     }
                 }
             }
@@ -6651,7 +6708,7 @@ enum JSONPathResolver {
                 } else if let nested = elem.array {
                     for sub in nested { appendElem(sub) }
                 } else {
-                    for candidateKey in ["name", "title", "url", "src", "text", "value", "slug"] {
+                    for candidateKey in ["name", "title", "label", "genre", "url", "src", "text", "value", "slug"] {
                         if let raw = elem[candidateKey]?.stringified {
                             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !clean.isEmpty {
@@ -6666,7 +6723,16 @@ enum JSONPathResolver {
             return out
         }
         if let s = val.stringified {
-            return s.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+                return [trimmed]
+            }
+            return trimmed
+                .replacingOccurrences(of: "|", with: ",")
+                .replacingOccurrences(of: ";", with: ",")
+                .split(separator: ",")
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
         }
         return []
     }
@@ -7214,7 +7280,9 @@ enum DynamicAPIMapper {
         let directorPath = JSONPathResolver.CompiledPath(m["director"] ?? "director")
         let authorPath = JSONPathResolver.CompiledPath(m["author"] ?? "author|authors.0.name|writer|user.name")
         let castPath = JSONPathResolver.CompiledPath(m["cast"] ?? "cast|actor|actors|stars")
-        let genresPath = JSONPathResolver.CompiledPath(m["genres"] ?? "genres|category|bookshelves|subjects|genre")
+        let genresPath = JSONPathResolver.CompiledPath(m["genres"] ?? "genres|genre_names|category|categories|bookshelves|subjects|genre")
+        let countryPath = JSONPathResolver.CompiledPath(m["country"] ?? "country|countries|nation|region|area|origin_country")
+        let typeFacetPath = JSONPathResolver.CompiledPath(m["format"] ?? "type|format|kind_name|vod_class")
         let detailURLPath = JSONPathResolver.CompiledPath(m["detailURL"] ?? "detailURL|detail_url")
         let bodyPath = JSONPathResolver.CompiledPath(m["body"] ?? "body|text")
 
@@ -7260,8 +7328,32 @@ enum DynamicAPIMapper {
             let rating = JSONPathResolver.extractDouble(from: row, compiled: ratingPath)
             let duration = parseDurationSeconds(JSONPathResolver.extract(from: row, compiled: durationPath))
 
-            let tags = Array(JSONPathResolver.extractStringArray(from: row, compiled: tagsPath).prefix(10))
-            let genres = Array(JSONPathResolver.extractStringArray(from: row, compiled: genresPath).prefix(8))
+            let rawTags = JSONPathResolver.extractStringArray(from: row, compiled: tagsPath)
+            let tags = Array(rawTags.prefix(10))
+            let rawGenres = JSONPathResolver.extractStringArray(from: row, compiled: genresPath)
+            let genres: [String]
+            if kind == .cinema || kind == .shortFilm {
+                let countryStr = JSONPathResolver.extractStringArray(from: row, compiled: countryPath).first
+                let rawType = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: typeFacetPath))
+                let typeFacet: String? = {
+                    guard let rt = rawType?.lowercased(), !rt.isEmpty else { return nil }
+                    if rt == "series" || rt.contains("bo") { return "Phim bộ" }
+                    if rt == "single" || rt.contains("le") { return "Phim lẻ" }
+                    if rt.contains("hoathinh") || rt.contains("anime") { return "Hoạt hình" }
+                    if rt.contains("tvshow") || rt.contains("show") { return "TV Shows" }
+                    return MovieGenreNormalizer.isNoiseTag(rawType ?? "") ? nil : rawType
+                }()
+                genres = MovieGenreNormalizer.enrichCinemaGenres(
+                    baseGenres: rawGenres,
+                    rawTags: rawTags,
+                    country: countryStr,
+                    typeFacet: typeFacet,
+                    badge: badge,
+                    kind: kind
+                )
+            } else {
+                genres = Array(rawGenres.flatMap { MovieGenreNormalizer.splitTokens($0) }.prefix(8))
+            }
             let cast = Array(JSONPathResolver.extractStringArray(from: row, compiled: castPath).prefix(12))
             let synopsis = cleanHTMLText(JSONPathResolver.extractString(from: row, compiled: synopsisPath))
             let year = JSONPathResolver.extractString(from: row, compiled: yearPath)
@@ -7754,11 +7846,22 @@ enum UpstreamRunner {
 
             var collected: [UpstreamResult] = []
             collected.reserveCapacity(activeList.count)
+            var partialEmitCount = 0
+            var partialPendingCount = 0
+            var lastPartialEmit = Date.distantPast
             for await res in group {
                 collected.append(res)
                 if activeList.count > 1, !res.items.isEmpty, let onPartialUpdate {
                     let snap = await merger.merge(prefix: res.seriesPrefix, upstreamID: res.seriesPrefix == nil ? res.upstreamID : nil, items: res.items)
-                    await onPartialUpdate(snap)
+                    partialPendingCount += 1
+                    let elapsed = Date().timeIntervalSince(lastPartialEmit)
+                    let isLast = collected.count >= activeList.count
+                    if !isLast && (partialEmitCount < 2 || elapsed >= 0.65 || partialPendingCount >= 6) {
+                        partialEmitCount += 1
+                        partialPendingCount = 0
+                        lastPartialEmit = Date()
+                        await onPartialUpdate(snap)
+                    }
                 }
                 enqueueNext()
             }
@@ -7781,8 +7884,15 @@ enum UpstreamRunner {
         return (updated, updated.catalog.isEmpty ? firstError : nil)
     }
 
-    /// Executes live API / web / vBook search concurrently across enabled active upstreams (or a single selected site upstream).
-    static func search(source: SourceManifest, query: String, page: Int = 1, includeNSFW: Bool = false, upstreamID: String? = nil) async -> (items: [CatalogItem], error: String?) {
+    /// Executes live API / web / vBook search with bounded concurrency across enabled active upstreams (or selected site upstreams).
+    static func search(
+        source: SourceManifest,
+        query: String,
+        page: Int = 1,
+        includeNSFW: Bool = false,
+        upstreamID: String? = nil,
+        upstreamIDs: Set<String> = []
+    ) async -> (items: [CatalogItem], error: String?) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], nil) }
         CloudHTTPAuthRegistry.shared.registerFromManifest(source)
@@ -7793,126 +7903,153 @@ enum UpstreamRunner {
             let error: String?
         }
 
-        let activeList = source.activeUpstreams(includeNSFW: includeNSFW).filter {
-            upstreamID == nil || $0.id == upstreamID
+        let activeList = source.activeUpstreams(includeNSFW: includeNSFW).filter { up in
+            if !upstreamIDs.isEmpty { return upstreamIDs.contains(up.id) }
+            if let upstreamID, !upstreamID.isEmpty { return up.id == upstreamID }
+            return true
         }
+        guard !activeList.isEmpty else { return ([], nil) }
+
+        @Sendable
+        func runSearchUpstream(idx: Int, upstream: UpstreamDescriptor) async -> SearchBatch {
+            switch upstream.kind {
+            case .mangadex, .otruyen, .cuutruyen, .wpManga:
+                let res = await LiveMangaSourceEngine.search(kind: upstream.kind, upstreamID: upstream.id, config: upstream.config, query: trimmed)
+                return SearchBatch(index: idx, items: res.items, error: res.error)
+
+            case .vbookJS:
+                let res = await VBookUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
+                return SearchBatch(index: idx, items: res.items, error: res.error)
+
+            case .stremioAddon:
+                let res = await StremioAddonEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed)
+                return SearchBatch(index: idx, items: res.items, error: res.error)
+
+            case .opds:
+                let res = await OPDSEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed)
+                return SearchBatch(index: idx, items: res.items, error: res.error)
+
+            case .suwayomi:
+                let res = await SuwayomiEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
+                return SearchBatch(index: idx, items: res.items, error: res.error)
+
+            case .rest, .graphql:
+                let cfg = DynamicAPIConfig.parse(from: upstream.config)
+                guard let searchTpl = cfg.searchURL, !searchTpl.isEmpty,
+                      let url = DynamicAPIMapper.expandURLTemplate(searchTpl, query: trimmed, page: page) else {
+                    return SearchBatch(index: idx, items: [], error: nil)
+                }
+                let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, query: trimmed, page: page)
+                do {
+                    let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                    guard (200..<300).contains(code) else {
+                        return SearchBatch(index: idx, items: [], error: "\(source.name): HTTP \(code)")
+                    }
+                    if let json = JSONValue.decodeFast(from: data) {
+                        let mapped = DynamicAPIMapper.mapResponse(
+                            json,
+                            config: cfg,
+                            isSearch: true,
+                            sourceIDPrefix: "\(upstream.id)-s",
+                            originURL: url
+                        )
+                        return SearchBatch(index: idx, items: mapped, error: nil)
+                    } else if let direct = try? JSONDecoder().decode([CatalogItem].self, from: data) {
+                        return SearchBatch(index: idx, items: direct, error: nil)
+                    } else {
+                        return SearchBatch(index: idx, items: [], error: "\(source.name): API tìm kiếm trả về không phải JSON hợp lệ.")
+                    }
+                } catch is CancellationError {
+                    return SearchBatch(index: idx, items: [], error: nil)
+                } catch {
+                    return SearchBatch(index: idx, items: [], error: "\(source.name): \(error.localizedDescription)")
+                }
+
+            case .scraper:
+                guard let searchTpl = upstream.config["searchURL"]?.string
+                        ?? upstream.config["searchUrl"]?.string
+                        ?? upstream.config["search_url"]?.string,
+                      !searchTpl.isEmpty,
+                      let url = DynamicAPIMapper.expandURLTemplate(searchTpl, query: trimmed, page: page) else {
+                    return SearchBatch(index: idx, items: [], error: nil)
+                }
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 8
+                req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                if let hdrObj = upstream.config["headers"]?.object {
+                    for (k, v) in hdrObj {
+                        if let s = v.stringified { req.setValue(s, forHTTPHeaderField: k) }
+                    }
+                }
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
+                   let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                    let kind = (upstream.config["kind"]?.string ?? upstream.config["defaultKind"]?.string)
+                        .flatMap(MediaKind.parseFlexible) ?? .cinema
+                    let pattern = (upstream.config["searchItemPattern"]?.string
+                        ?? upstream.config["itemPattern"]?.string
+                        ?? upstream.config["pattern"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hasCSS = !(upstream.config["itemSelector"]?.string ?? upstream.config["cssItem"]?.string ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if !hasCSS, let pattern, !pattern.isEmpty {
+                        let hrefGroup = upstream.config["hrefGroup"]?.int ?? 1
+                        let titleGroup = upstream.config["titleGroup"]?.int ?? 2
+                        let coverGroup = upstream.config["coverGroup"]?.int
+                        let rule = ScrapeRule(itemPattern: pattern, titleGroup: titleGroup, hrefGroup: hrefGroup, coverGroup: coverGroup)
+                        let items = ScraperUpstream.extractDetailed(html: html, rule: rule).enumerated().map { rIdx, row in
+                            let resolvedHref = DynamicAPIMapper.resolveAssetURL(row.href, baseURL: nil, fallbackOrigin: url) ?? row.href
+                            let resolvedCover = DynamicAPIMapper.resolveAssetURL(row.cover, baseURL: nil, fallbackOrigin: url)
+                            return CatalogItem(
+                                id: "\(upstream.id)-s-\(rIdx)",
+                                title: row.title,
+                                subtitle: url.host ?? source.name,
+                                kind: kind,
+                                symbol: kind.symbol,
+                                streamURL: resolvedHref,
+                                coverURL: resolvedCover
+                            )
+                        }
+                        return SearchBatch(index: idx, items: items, error: nil)
+                    } else {
+                        let items = CSSWebScraperEngine.extractItems(html: html, originURL: url, upstreamID: "\(upstream.id)-s", config: upstream.config, defaultKind: kind)
+                        return SearchBatch(index: idx, items: items, error: nil)
+                    }
+                }
+                return SearchBatch(index: idx, items: [], error: nil)
+
+            default:
+                return SearchBatch(index: idx, items: [], error: nil)
+            }
+        }
+
+        let maxConcurrent = 8
         let batches: [SearchBatch] = await withTaskGroup(of: SearchBatch.self) { group in
-            for (idx, upstream) in activeList.enumerated() {
+            var nextIdx = 0
+            func enqueueNext() {
+                guard nextIdx < activeList.count else { return }
+                let idx = nextIdx
+                let upstream = activeList[idx]
+                nextIdx += 1
                 group.addTask {
-                    switch upstream.kind {
-                    case .mangadex, .otruyen, .cuutruyen, .wpManga:
-                        let res = await LiveMangaSourceEngine.search(kind: upstream.kind, upstreamID: upstream.id, config: upstream.config, query: trimmed)
-                        return SearchBatch(index: idx, items: res.items, error: res.error)
-
-                    case .vbookJS:
-                        let res = await VBookUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
-                        return SearchBatch(index: idx, items: res.items, error: res.error)
-
-                    case .stremioAddon:
-                        let res = await StremioAddonEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed)
-                        return SearchBatch(index: idx, items: res.items, error: res.error)
-
-                    case .opds:
-                        let res = await OPDSEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed)
-                        return SearchBatch(index: idx, items: res.items, error: res.error)
-
-                    case .suwayomi:
-                        let res = await SuwayomiEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
-                        return SearchBatch(index: idx, items: res.items, error: res.error)
-
-                    case .rest, .graphql:
-                        let cfg = DynamicAPIConfig.parse(from: upstream.config)
-                        guard let searchTpl = cfg.searchURL, !searchTpl.isEmpty,
-                              let url = DynamicAPIMapper.expandURLTemplate(searchTpl, query: trimmed, page: page) else {
-                            return SearchBatch(index: idx, items: [], error: nil)
-                        }
-                        let req = DynamicAPIMapper.buildRequest(url: url, config: cfg, query: trimmed, page: page)
-                        do {
-                            let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
-                            let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
-                            guard (200..<300).contains(code) else {
-                                return SearchBatch(index: idx, items: [], error: "\(source.name): HTTP \(code)")
-                            }
-                            if let json = JSONValue.decodeFast(from: data) {
-                                let mapped = DynamicAPIMapper.mapResponse(
-                                    json,
-                                    config: cfg,
-                                    isSearch: true,
-                                    sourceIDPrefix: "\(upstream.id)-s",
-                                    originURL: url
-                                )
-                                return SearchBatch(index: idx, items: mapped, error: nil)
-                            } else if let direct = try? JSONDecoder().decode([CatalogItem].self, from: data) {
-                                return SearchBatch(index: idx, items: direct, error: nil)
-                            } else {
-                                return SearchBatch(index: idx, items: [], error: "\(source.name): API tìm kiếm trả về không phải JSON hợp lệ.")
-                            }
-                        } catch is CancellationError {
-                            return SearchBatch(index: idx, items: [], error: nil)
-                        } catch {
-                            return SearchBatch(index: idx, items: [], error: "\(source.name): \(error.localizedDescription)")
-                        }
-
-                    case .scraper:
-                        guard let searchTpl = upstream.config["searchURL"]?.string
-                                ?? upstream.config["searchUrl"]?.string
-                                ?? upstream.config["search_url"]?.string,
-                              !searchTpl.isEmpty,
-                              let url = DynamicAPIMapper.expandURLTemplate(searchTpl, query: trimmed, page: page) else {
-                            return SearchBatch(index: idx, items: [], error: nil)
-                        }
-                        var req = URLRequest(url: url)
-                        req.timeoutInterval = 8
-                        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                        if let hdrObj = upstream.config["headers"]?.object {
-                            for (k, v) in hdrObj {
-                                if let s = v.stringified { req.setValue(s, forHTTPHeaderField: k) }
-                            }
-                        }
-                        CloudHTTPAuthRegistry.shared.apply(to: &req)
-                        if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                           (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
-                           let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-                            let kind = (upstream.config["kind"]?.string ?? upstream.config["defaultKind"]?.string)
-                                .flatMap(MediaKind.parseFlexible) ?? .cinema
-                            let pattern = (upstream.config["searchItemPattern"]?.string
-                                ?? upstream.config["itemPattern"]?.string
-                                ?? upstream.config["pattern"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let hasCSS = !(upstream.config["itemSelector"]?.string ?? upstream.config["cssItem"]?.string ?? "")
-                                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            if !hasCSS, let pattern, !pattern.isEmpty {
-                                let hrefGroup = upstream.config["hrefGroup"]?.int ?? 1
-                                let titleGroup = upstream.config["titleGroup"]?.int ?? 2
-                                let coverGroup = upstream.config["coverGroup"]?.int
-                                let rule = ScrapeRule(itemPattern: pattern, titleGroup: titleGroup, hrefGroup: hrefGroup, coverGroup: coverGroup)
-                                let items = ScraperUpstream.extractDetailed(html: html, rule: rule).enumerated().map { rIdx, row in
-                                    let resolvedHref = DynamicAPIMapper.resolveAssetURL(row.href, baseURL: nil, fallbackOrigin: url) ?? row.href
-                                    let resolvedCover = DynamicAPIMapper.resolveAssetURL(row.cover, baseURL: nil, fallbackOrigin: url)
-                                    return CatalogItem(
-                                        id: "\(upstream.id)-s-\(rIdx)",
-                                        title: row.title,
-                                        subtitle: url.host ?? source.name,
-                                        kind: kind,
-                                        symbol: kind.symbol,
-                                        streamURL: resolvedHref,
-                                        coverURL: resolvedCover
-                                    )
-                                }
-                                return SearchBatch(index: idx, items: items, error: nil)
-                            } else {
-                                let items = CSSWebScraperEngine.extractItems(html: html, originURL: url, upstreamID: "\(upstream.id)-s", config: upstream.config, defaultKind: kind)
-                                return SearchBatch(index: idx, items: items, error: nil)
-                            }
-                        }
-                        return SearchBatch(index: idx, items: [], error: nil)
-
-                    default:
-                        return SearchBatch(index: idx, items: [], error: nil)
+                    await UpstreamRunner.withHardTimeout(
+                        seconds: 12.0,
+                        fallback: SearchBatch(index: idx, items: [], error: nil)
+                    ) {
+                        await runSearchUpstream(idx: idx, upstream: upstream)
                     }
                 }
             }
+            for _ in 0..<min(maxConcurrent, activeList.count) {
+                enqueueNext()
+            }
             var out: [SearchBatch] = []
-            for await b in group { out.append(b) }
+            out.reserveCapacity(activeList.count)
+            for await b in group {
+                out.append(b)
+                enqueueNext()
+            }
             return out.sorted { $0.index < $1.index }
         }
 
@@ -8217,8 +8354,14 @@ enum UpstreamRunner {
 
     /// Returns true if the source (or selected site upstream) has a network upstream that supports Popular/Latest/Genre pagination.
     static func supportsBrowseTabs(for source: SourceManifest, includeNSFW: Bool = false, upstreamID: String? = nil) -> Bool {
+        let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
+        return supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: ids)
+    }
+
+    /// Multi-site overload returning true if any selected site upstream supports paginated browsing.
+    static func supportsBrowseTabs(for source: SourceManifest, includeNSFW: Bool = false, upstreamIDs: Set<String>) -> Bool {
         source.activeUpstreams(includeNSFW: includeNSFW).contains { up in
-            if let upstreamID, !upstreamID.isEmpty, up.id != upstreamID { return false }
+            if !upstreamIDs.isEmpty && !upstreamIDs.contains(up.id) { return false }
             switch up.kind {
             case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql, .suwayomi, .opds:
                 return true
@@ -8265,11 +8408,45 @@ enum UpstreamRunner {
         upstreamID: String? = nil,
         onPartialBatch: (@Sendable ([CatalogItem], Bool) async -> Void)? = nil
     ) async -> CatalogPageResult {
+        let genres = genre.map { [$0] } ?? []
+        let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
+        return await fetchCatalogPage(
+            source: source,
+            sort: sort,
+            page: page,
+            genres: genres,
+            genreMatchAll: false,
+            includeNSFW: includeNSFW,
+            upstreamIDs: ids,
+            onPartialBatch: onPartialBatch
+        )
+    }
+
+    /// Multi-site and multi-genre overload of `fetchCatalogPage` with bounded concurrency (`maxConcurrent = 6`) and throttled batch callbacks.
+    static func fetchCatalogPage(
+        source: SourceManifest,
+        sort: SourceBrowseSort,
+        page: Int,
+        genres: [SourceGenre],
+        genreMatchAll: Bool = false,
+        includeNSFW: Bool = false,
+        upstreamIDs: Set<String>,
+        onPartialBatch: (@Sendable ([CatalogItem], Bool) async -> Void)? = nil
+    ) async -> CatalogPageResult {
         let safePage = max(1, page)
         CloudHTTPAuthRegistry.shared.registerFromManifest(source)
 
+        var uniqueGenres: [SourceGenre] = []
+        var seenGenreSlugs = Set<String>()
+        for g in genres {
+            let key = GenreSlugHelper.canonicalKey(g.name)
+            if !key.isEmpty, seenGenreSlugs.insert(key).inserted {
+                uniqueGenres.append(g)
+            }
+        }
+
         let browseable = source.activeUpstreams(includeNSFW: includeNSFW).filter { up in
-            if let upstreamID, !upstreamID.isEmpty, up.id != upstreamID { return false }
+            if !upstreamIDs.isEmpty && !upstreamIDs.contains(up.id) { return false }
             switch up.kind {
             case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .scraper:
                 return true
@@ -8279,9 +8456,36 @@ enum UpstreamRunner {
         }
 
         if !browseable.isEmpty {
-            let deadline: Double = browseable.count > 1 ? 10.0 : 15.0
+            struct BrowseJob: Sendable {
+                let index: Int
+                let upstream: UpstreamDescriptor
+                let queryGenre: SourceGenre?
+            }
+            var jobs: [BrowseJob] = []
+            if !genreMatchAll && uniqueGenres.count > 1 {
+                // OR multi-genre: query up to 3 selected genres per upstream cleanly under bounded concurrency
+                let queryGenres = Array(uniqueGenres.prefix(3))
+                jobs.reserveCapacity(browseable.count * queryGenres.count)
+                for upstream in browseable {
+                    for qg in queryGenres {
+                        let idx = jobs.count
+                        jobs.append(BrowseJob(index: idx, upstream: upstream, queryGenre: qg))
+                    }
+                }
+            } else {
+                jobs = browseable.enumerated().map { idx, upstream in
+                    BrowseJob(index: idx, upstream: upstream, queryGenre: uniqueGenres.first)
+                }
+            }
+
+            let deadline: Double = jobs.count > 1 ? 10.0 : 15.0
+            let maxConcurrent = 6
             let pages: [(Int, CatalogPageResult)] = await withTaskGroup(of: (Int, CatalogPageResult).self) { group in
-                for (idx, upstream) in browseable.enumerated() {
+                var nextJobIdx = 0
+                func enqueueNext() {
+                    guard nextJobIdx < jobs.count else { return }
+                    let job = jobs[nextJobIdx]
+                    nextJobIdx += 1
                     group.addTask {
                         let res = await withHardTimeout(
                             seconds: deadline,
@@ -8294,56 +8498,83 @@ enum UpstreamRunner {
                         ) {
                             await fetchSingleUpstreamPage(
                                 sourceName: source.name,
-                                upstream: upstream,
+                                upstream: job.upstream,
                                 sort: sort,
                                 page: safePage,
-                                genre: genre
+                                genre: job.queryGenre
                             )
                         }
-                        return (idx, res)
+                        return (job.index, res)
                     }
                 }
+
+                for _ in 0..<min(maxConcurrent, jobs.count) {
+                    enqueueNext()
+                }
+
                 var out: [(Int, CatalogPageResult)] = []
+                out.reserveCapacity(jobs.count)
                 var streamedItems: [CatalogItem] = []
                 var streamedSeen = Set<String>()
                 var streamedNext = false
+                var partialEmitCount = 0
+                var partialSinceEmit = 0
+                var lastPartialEmit = Date.distantPast
+
                 for await pair in group {
                     out.append(pair)
-                    if browseable.count > 1, !pair.1.items.isEmpty, let onPartialBatch {
+                    if jobs.count > 1, !pair.1.items.isEmpty, let onPartialBatch {
                         if pair.1.hasNextPage { streamedNext = true }
                         for item in pair.1.items where streamedSeen.insert(item.id).inserted {
                             streamedItems.append(item)
                         }
-                        if out.count < browseable.count {
+                        partialSinceEmit += 1
+                        let elapsed = Date().timeIntervalSince(lastPartialEmit)
+                        if out.count < jobs.count && (partialEmitCount < 2 || elapsed >= 0.50 || partialSinceEmit >= 4) {
+                            partialEmitCount += 1
+                            partialSinceEmit = 0
+                            lastPartialEmit = Date()
                             await onPartialBatch(streamedItems, streamedNext)
                         }
                     }
+                    enqueueNext()
                 }
                 return out.sorted { $0.0 < $1.0 }
             }
 
-            if pages.count == 1 {
-                return pages[0].1
-            }
-
-            // Interleave results cleanly across multi-upstream bundles so every upstream shines on page 1!
             var merged: [CatalogItem] = []
             var seen = Set<String>()
             var anyNext = false
             var firstError: String?
-            let maxCount = pages.map { $0.1.items.count }.max() ?? 0
-            for (_, p) in pages {
-                if p.hasNextPage { anyNext = true }
-                if firstError == nil, let err = p.error, !err.isEmpty { firstError = err }
-            }
-            for rowIdx in 0..<maxCount {
-                for (_, p) in pages where rowIdx < p.items.count {
-                    let item = p.items[rowIdx]
-                    if seen.insert(item.id).inserted {
-                        merged.append(item)
+            if pages.count == 1 {
+                merged = pages[0].1.items
+                anyNext = pages[0].1.hasNextPage
+                firstError = pages[0].1.error
+            } else {
+                let maxCount = pages.map { $0.1.items.count }.max() ?? 0
+                for (_, p) in pages {
+                    if p.hasNextPage { anyNext = true }
+                    if firstError == nil, let err = p.error, !err.isEmpty { firstError = err }
+                }
+                for rowIdx in 0..<maxCount {
+                    for (_, p) in pages where rowIdx < p.items.count {
+                        let item = p.items[rowIdx]
+                        if seen.insert(item.id).inserted {
+                            merged.append(item)
+                        }
                     }
                 }
             }
+
+            if genreMatchAll && uniqueGenres.count > 1 {
+                merged = merged.filter { item in
+                    let candidates = item.genres + item.tags
+                    return uniqueGenres.allSatisfy { g in
+                        candidates.contains { GenreSlugHelper.matches($0, query: g.name) || GenreSlugHelper.matches($0, query: g.slug) }
+                    }
+                }
+            }
+
             return CatalogPageResult(
                 items: merged,
                 hasNextPage: anyNext,
@@ -8352,15 +8583,25 @@ enum UpstreamRunner {
             )
         }
 
-        // Local/static catalog fallback (filter by site & genre if provided)
+        // Local/static catalog fallback (filter by multi-site & multi-genre if provided)
         let scopedBase = source.catalog.filter { item in
-            guard let upstreamID, !upstreamID.isEmpty else { return true }
-            return item.tags.contains("up:\(upstreamID)") || item.id.hasPrefix("\(upstreamID)-") || item.id.hasPrefix("\(upstreamID):")
+            guard !upstreamIDs.isEmpty else { return true }
+            return upstreamIDs.contains { uid in
+                item.tags.contains("up:\(uid)") || item.id.hasPrefix("\(uid)-") || item.id.hasPrefix("\(uid):")
+            }
         }
-        if let genre {
+        if !uniqueGenres.isEmpty {
             let matching = scopedBase.filter { item in
-                item.genres.contains { GenreSlugHelper.matches($0, query: genre.name) }
-                    || item.tags.contains { GenreSlugHelper.matches($0, query: genre.name) }
+                let candidates = item.genres + item.tags
+                if genreMatchAll {
+                    return uniqueGenres.allSatisfy { g in
+                        candidates.contains { GenreSlugHelper.matches($0, query: g.name) || GenreSlugHelper.matches($0, query: g.slug) }
+                    }
+                } else {
+                    return uniqueGenres.contains { g in
+                        candidates.contains { GenreSlugHelper.matches($0, query: g.name) || GenreSlugHelper.matches($0, query: g.slug) }
+                    }
+                }
             }
             return CatalogPageResult(items: matching, hasNextPage: false, nextPage: safePage, error: nil)
         }
@@ -8502,52 +8743,81 @@ enum UpstreamRunner {
 
     /// Fetches available genres for a source concurrently with 12h cache (combining live upstream genre lists with locally cached catalog genres).
     static func fetchGenres(for source: SourceManifest, includeNSFW: Bool = false, upstreamID: String? = nil, forceRefresh: Bool = false) async -> [SourceGenre] {
-        let srcKey = "\(source.id.rawValue)|up=\(upstreamID ?? "")|nsfw=\(includeNSFW ? 1 : 0)"
+        let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
+        return await fetchGenres(for: source, includeNSFW: includeNSFW, upstreamIDs: ids, forceRefresh: forceRefresh)
+    }
+
+    /// Multi-site overload of `fetchGenres` supporting zero, one, or multiple selected websites/APIs with bounded concurrency.
+    static func fetchGenres(for source: SourceManifest, includeNSFW: Bool = false, upstreamIDs: Set<String>, forceRefresh: Bool = false) async -> [SourceGenre] {
+        let upKey = upstreamIDs.sorted().joined(separator: ",")
+        let srcKey = "\(source.id.rawValue)|up=\(upKey)|nsfw=\(includeNSFW ? 1 : 0)"
         if !forceRefresh, let cached = await SourceGenreCache.shared.get(srcKey) {
             return cached
         }
 
-        let activeList = source.activeUpstreams(includeNSFW: includeNSFW).filter {
-            upstreamID == nil || $0.id == upstreamID
+        let matchingUpstreams = source.activeUpstreams(includeNSFW: includeNSFW).filter { up in
+            upstreamIDs.isEmpty || upstreamIDs.contains(up.id)
         }
+        let liveTargets: [UpstreamDescriptor] = (upstreamIDs.isEmpty && matchingUpstreams.count > 16)
+            ? Array(matchingUpstreams.prefix(16))
+            : matchingUpstreams
+
+        let maxConcurrent = 6
         let liveBatches: [[SourceGenre]] = await withTaskGroup(of: [SourceGenre].self) { group in
-            for upstream in activeList {
+            var nextIdx = 0
+            func enqueueNext() {
+                guard nextIdx < liveTargets.count else { return }
+                let upstream = liveTargets[nextIdx]
+                nextIdx += 1
                 group.addTask {
-                    switch upstream.kind {
-                    case .mangadex, .otruyen, .cuutruyen, .wpManga:
-                        return await LiveMangaSourceEngine.fetchGenres(kind: upstream.kind, config: upstream.config)
-                    case .vbookJS:
-                        return await VBookUpstreamEngine.fetchGenres(config: upstream.config)
-                    case .stremioAddon:
-                        return StremioAddonEngine.genres(from: upstream.config)
-                    case .rest, .graphql:
-                        let cfg = DynamicAPIConfig.parse(from: upstream.config)
-                        guard let genresTpl = cfg.genresURL, !genresTpl.isEmpty,
-                              let url = DynamicAPIMapper.expandURLTemplate(genresTpl) else { return [] }
-                        let req = DynamicAPIMapper.buildRequest(url: url, config: cfg)
-                        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
-                              let json = JSONValue.decodeFast(from: data) else { return [] }
-                        let arr = json["data"]?["items"]?.array ?? json["data"]?.array ?? json["genres"]?.array ?? json.array ?? []
-                        return arr.compactMap { row -> SourceGenre? in
-                            let name = row["name"]?.string ?? row["title"]?.string ?? row.string ?? ""
-                            guard !name.isEmpty else { return nil }
-                            let slug = row["slug"]?.string ?? row["id"]?.stringified ?? GenreSlugHelper.slugify(name)
-                            return SourceGenre(id: slug, name: name, slug: slug)
+                    await UpstreamRunner.withHardTimeout(seconds: 8.0, fallback: []) {
+                        switch upstream.kind {
+                        case .mangadex, .otruyen, .cuutruyen, .wpManga:
+                            return await LiveMangaSourceEngine.fetchGenres(kind: upstream.kind, config: upstream.config)
+                        case .vbookJS:
+                            return await VBookUpstreamEngine.fetchGenres(config: upstream.config)
+                        case .stremioAddon:
+                            return StremioAddonEngine.genres(from: upstream.config)
+                        case .rest, .graphql:
+                            let cfg = DynamicAPIConfig.parse(from: upstream.config)
+                            guard let genresTpl = cfg.genresURL, !genresTpl.isEmpty,
+                                  let url = DynamicAPIMapper.expandURLTemplate(genresTpl) else { return [] }
+                            let req = DynamicAPIMapper.buildRequest(url: url, config: cfg)
+                            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                                  (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                                  let json = JSONValue.decodeFast(from: data) else { return [] }
+                            let arr = json["data"]?["items"]?.array ?? json["data"]?.array ?? json["genres"]?.array ?? json.array ?? []
+                            return arr.compactMap { row -> SourceGenre? in
+                                let rawName = row["name"]?.string ?? row["title"]?.string ?? row.string ?? ""
+                                guard !rawName.isEmpty, !MovieGenreNormalizer.isNoiseTag(rawName) else { return nil }
+                                let display = (cfg.defaultKind == .cinema || cfg.defaultKind == .shortFilm)
+                                    ? (MovieGenreNormalizer.normalize(rawName, kind: cfg.defaultKind) ?? rawName)
+                                    : rawName
+                                let slug = row["slug"]?.string ?? row["id"]?.stringified ?? GenreSlugHelper.slugify(display)
+                                return SourceGenre(id: slug, name: display, slug: slug)
+                            }
+                        default:
+                            return []
                         }
-                    default:
-                        return []
                     }
                 }
             }
+            let initialCount = min(maxConcurrent, liveTargets.count)
+            for _ in 0..<initialCount {
+                enqueueNext()
+            }
             var out: [[SourceGenre]] = []
-            for await batch in group { out.append(batch) }
+            for await batch in group {
+                out.append(batch)
+                enqueueNext()
+            }
             return out
         }
 
         var collected: [SourceGenre] = []
         var seenKeys = Set<String>()
         func add(_ genre: SourceGenre) {
+            guard !MovieGenreNormalizer.isNoiseTag(genre.name) else { return }
             let key = GenreSlugHelper.canonicalKey(genre.name)
             guard !key.isEmpty, seenKeys.insert(key).inserted else { return }
             collected.append(genre)
@@ -8557,15 +8827,25 @@ enum UpstreamRunner {
             for g in batch { add(g) }
         }
         let scopedCatalog = source.catalog.filter { item in
-            guard let upstreamID, !upstreamID.isEmpty else { return true }
-            return item.tags.contains("up:\(upstreamID)") || item.id.hasPrefix("\(upstreamID)-") || item.id.hasPrefix("\(upstreamID):")
+            guard !upstreamIDs.isEmpty else { return true }
+            return upstreamIDs.contains { uid in
+                item.tags.contains("up:\(uid)") || item.id.hasPrefix("\(uid)-") || item.id.hasPrefix("\(uid):")
+            }
         }
         for item in scopedCatalog {
             for raw in item.genres {
-                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !clean.isEmpty else { continue }
-                let slug = GenreSlugHelper.slugify(clean)
-                add(SourceGenre(id: slug, name: clean, slug: slug))
+                for tok in MovieGenreNormalizer.splitTokens(raw) {
+                    let display = MovieGenreNormalizer.normalize(tok, kind: item.kind) ?? tok.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !display.isEmpty, !MovieGenreNormalizer.isNoiseTag(display) else { continue }
+                    let slug = GenreSlugHelper.slugify(display)
+                    add(SourceGenre(id: slug, name: display, slug: slug))
+                }
+            }
+            for tag in item.tags where !MovieGenreNormalizer.isNoiseTag(tag) {
+                if let normalized = MovieGenreNormalizer.normalize(tag, kind: item.kind) {
+                    let slug = GenreSlugHelper.slugify(normalized)
+                    add(SourceGenre(id: slug, name: normalized, slug: slug))
+                }
             }
         }
 
@@ -9653,18 +9933,24 @@ enum GenreSlugHelper {
         ["slice of life", "doi thuong", "doi-thuong"],
         ["psychological", "tam ly", "tam-ly"],
         ["school life", "hoc duong", "hoc-duong"],
-        ["sports", "the thao", "the-thao"],
-        ["historical", "lich su", "co trang", "co-trang"],
+        ["sports", "sport", "the thao", "the-thao"],
+        ["historical", "history", "lich su", "co trang", "co-trang"],
         ["supernatural", "sieu nhien", "sieu-nhien"],
-        ["martial arts", "vo thuat", "vo-thuat", "kiem hiep"],
+        ["martial arts", "vo thuat", "vo-thuat", "kiem hiep", "kiem-hiep"],
         ["isekai", "xuyen khong", "xuyen-khong", "chuyen sinh"],
         ["animation", "hoat hinh", "hoat-hinh", "anime"],
-        ["thriller", "giat gan", "giat-gan", "hinh su"],
-        ["crime", "toi pham", "hinh su"],
+        ["thriller", "giat gan", "giat-gan"],
+        ["crime", "toi pham", "hinh su", "hinh-su"],
         ["family", "gia dinh", "gia-dinh"],
         ["documentary", "tai lieu", "tai-lieu"],
         ["war", "chien tranh", "chien-tranh"],
         ["music", "am nhac", "am-nhac"],
+        ["biography", "tieu su", "tieu-su"],
+        ["western", "vien tay", "vien-tay"],
+        ["mythology", "than thoai", "than-thoai"],
+        ["k-drama", "kdrama", "phim han", "han quoc", "han-quoc"],
+        ["series", "phim bo", "phim-bo", "tv series"],
+        ["movie", "phim le", "phim-le", "chieu rap", "chieu-rap"],
         ["shounen", "shonen"],
         ["shoujo", "shojo"],
         ["seinen", "seinen"],
@@ -9676,7 +9962,7 @@ enum GenreSlugHelper {
 
     private static let synonymToCanonical: [String: String] = {
         var map: [String: String] = [:]
-        map.reserveCapacity(128)
+        map.reserveCapacity(160)
         for group in synonymGroups {
             let canonical = group[0]
             for variant in group {
@@ -9751,6 +10037,259 @@ enum GenreSlugHelper {
         let cKey = synonymToCanonical[cFold.replacingOccurrences(of: "-", with: " ")] ?? cFold
         let qKey = synonymToCanonical[qFold.replacingOccurrences(of: "-", with: " ")] ?? qFold
         return cKey == qKey
+    }
+}
+
+/// Zero-regex normalizer & enricher for movie, IPTV, cloud-folder, and series genre taxonomies.
+enum MovieGenreNormalizer {
+    private static let noiseTokens: Set<String> = [
+        "1080p", "720p", "480p", "360p", "240p", "4k", "8k", "2160p", "1440p",
+        "uhd", "fhd", "hd", "sd", "full hd", "fullhd", "cam", "hdcam", "ts", "tc",
+        "web-dl", "webdl", "webrip", "web-rip", "bluray", "blu-ray", "bdrip", "brrip",
+        "hdtv", "dvdrip", "remux", "x264", "x265", "h264", "h265", "hevc", "avc", "av1",
+        "aac", "ac3", "eac3", "dts", "ddp", "dd5 1", "atmos", "flac", "mp3", "m4a",
+        "wav", "ogg", "opus", "mp4", "mkv", "avi", "mov", "webm", "wmv", "m3u8", "hls",
+        "drive", "google drive", "sub", "nosub", "raw", "vod", "live", "iptv", "rss",
+        "opds", "lrc", "elrc", "srt", "ass", "ssa", "vtt", "cbz", "cbr", "pdf", "epub",
+        "full", "tap", "part", "ep", "episode", "season", "phim", "cinema", "movie",
+        "movies", "music", "nhac", "manga", "truyen", "novel", "uncut", "extended",
+        "repack", "proper", "10bit", "8bit", "hdr", "hdr10", "dv", "dolby vision"
+    ]
+
+    private static let cinemaDisplayMap: [String: String] = [
+        "action": "Hành động",
+        "hanh dong": "Hành động",
+        "adventure": "Phiêu lưu",
+        "phieu luu": "Phiêu lưu",
+        "romance": "Tình cảm",
+        "tinh cam": "Tình cảm",
+        "lang man": "Tình cảm",
+        "comedy": "Hài hước",
+        "hai huoc": "Hài hước",
+        "hai": "Hài hước",
+        "drama": "Chính kịch",
+        "chinh kich": "Chính kịch",
+        "tam ly tinh cam": "Tình cảm",
+        "fantasy": "Giả tưởng",
+        "gia tuong": "Giả tưởng",
+        "huyen huyen": "Huyền huyễn",
+        "ky ao": "Kỳ ảo",
+        "horror": "Kinh dị",
+        "kinh di": "Kinh dị",
+        "mystery": "Bí ẩn",
+        "bi an": "Bí ẩn",
+        "trinh tham": "Trinh thám",
+        "detective": "Trinh thám",
+        "sci fi": "Khoa học viễn tưởng",
+        "science fiction": "Khoa học viễn tưởng",
+        "vien tuong": "Khoa học viễn tưởng",
+        "khoa hoc vien tuong": "Khoa học viễn tưởng",
+        "khoa huyen": "Khoa học viễn tưởng",
+        "psychological": "Tâm lý",
+        "tam ly": "Tâm lý",
+        "school life": "Học đường",
+        "hoc duong": "Học đường",
+        "sports": "Thể thao",
+        "sport": "Thể thao",
+        "the thao": "Thể thao",
+        "historical": "Lịch sử",
+        "history": "Lịch sử",
+        "lich su": "Lịch sử",
+        "co trang": "Cổ trang",
+        "costume": "Cổ trang",
+        "supernatural": "Siêu nhiên",
+        "sieu nhien": "Siêu nhiên",
+        "martial arts": "Võ thuật",
+        "vo thuat": "Võ thuật",
+        "kiem hiep": "Kiếm hiệp",
+        "isekai": "Xuyên không",
+        "xuyen khong": "Xuyên không",
+        "animation": "Hoạt hình",
+        "hoat hinh": "Hoạt hình",
+        "anime": "Anime",
+        "thriller": "Giật gân",
+        "giat gan": "Giật gân",
+        "crime": "Hình sự",
+        "hinh su": "Hình sự",
+        "toi pham": "Hình sự",
+        "family": "Gia đình",
+        "gia dinh": "Gia đình",
+        "documentary": "Tài liệu",
+        "tai lieu": "Tài liệu",
+        "war": "Chiến tranh",
+        "chien tranh": "Chiến tranh",
+        "music": "Âm nhạc",
+        "am nhac": "Âm nhạc",
+        "musical": "Âm nhạc",
+        "biography": "Tiểu sử",
+        "tieu su": "Tiểu sử",
+        "western": "Viễn tây",
+        "vien tay": "Viễn tây",
+        "mythology": "Thần thoại",
+        "than thoai": "Thần thoại",
+        "k drama": "K-Drama",
+        "kdrama": "K-Drama",
+        "han quoc": "Hàn Quốc",
+        "south korea": "Hàn Quốc",
+        "korea": "Hàn Quốc",
+        "nhat ban": "Nhật Bản",
+        "japan": "Nhật Bản",
+        "trung quoc": "Trung Quốc",
+        "china": "Trung Quốc",
+        "au my": "Âu Mỹ",
+        "us uk": "Âu Mỹ",
+        "usa": "Âu Mỹ",
+        "united states": "Âu Mỹ",
+        "viet nam": "Việt Nam",
+        "vietnam": "Việt Nam",
+        "thai lan": "Thái Lan",
+        "thailand": "Thái Lan",
+        "dai loan": "Đài Loan",
+        "taiwan": "Đài Loan",
+        "hong kong": "Hồng Kông",
+        "hong kong tvb": "Hồng Kông",
+        "phim bo": "Phim bộ",
+        "series": "Phim bộ",
+        "tv series": "Phim bộ",
+        "tv show": "TV Shows",
+        "tv shows": "TV Shows",
+        "phim le": "Phim lẻ",
+        "chieu rap": "Chiếu rạp",
+        "theatrical": "Chiếu rạp",
+        "vietsub": "Vietsub",
+        "thuyet minh": "Thuyết minh",
+        "long tieng": "Lồng tiếng",
+        "kids": "Thiếu nhi",
+        "thieu nhi": "Thiếu nhi"
+    ]
+
+    static func isNoiseTag(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return true }
+        if lower.hasPrefix("up:") || lower.hasPrefix("epg:") || lower.hasPrefix("ch:") || lower.hasPrefix("series:") {
+            return true
+        }
+        let folded = GenreSlugHelper.fold(raw).replacingOccurrences(of: "-", with: " ")
+        if folded.isEmpty || folded.count <= 1 { return true }
+        if noiseTokens.contains(folded) || noiseTokens.contains(lower) { return true }
+        // Pure digits (e.g. "2024", "12", "1080")
+        if folded.allSatisfy({ $0.isNumber || $0 == " " }) { return true }
+        // Resolution patterns like 1920x1080 or e01 / s01 / ep12
+        if folded.hasPrefix("s0") || folded.hasPrefix("e0"), folded.dropFirst(2).allSatisfy(\.isNumber) {
+            return true
+        }
+        return false
+    }
+
+    static func splitTokens(_ raw: String) -> [String] {
+        guard !raw.isEmpty else { return [] }
+        let normalizedSep = raw
+            .replacingOccurrences(of: "|", with: ",")
+            .replacingOccurrences(of: "/", with: ",")
+            .replacingOccurrences(of: ";", with: ",")
+            .replacingOccurrences(of: "·", with: ",")
+            .replacingOccurrences(of: "•", with: ",")
+            .replacingOccurrences(of: "、", with: ",")
+        return normalizedSep
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func normalize(_ raw: String, kind: MediaKind = .cinema) -> String? {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "[](){}#•·-")))
+        guard !trimmed.isEmpty, !isNoiseTag(trimmed) else { return nil }
+        let folded = GenreSlugHelper.fold(trimmed).replacingOccurrences(of: "-", with: " ")
+        if (kind == .cinema || kind == .shortFilm), let mapped = cinemaDisplayMap[folded] {
+            return mapped
+        }
+        if let mapped = cinemaDisplayMap[folded], (folded.contains("hanh") || folded.contains("tinh") || folded.contains("kinh") || folded.contains("hai") || folded.contains("phieu") || folded.contains("gia") || folded.contains("vo") || folded.contains("lich") || folded.contains("co ")) {
+            return mapped
+        }
+        if trimmed == trimmed.lowercased() || trimmed.contains("-") || trimmed.contains("_") {
+            let spaced = trimmed.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
+            return spaced.localizedCapitalized
+        }
+        return trimmed
+    }
+
+    static func enrichCinemaGenres(
+        baseGenres: [String],
+        rawTags: [String] = [],
+        country: String? = nil,
+        typeFacet: String? = nil,
+        badge: String? = nil,
+        kind: MediaKind = .cinema
+    ) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        func add(_ raw: String) {
+            for tok in splitTokens(raw) {
+                guard let clean = normalize(tok, kind: kind) else { continue }
+                let k = GenreSlugHelper.canonicalKey(clean)
+                guard !k.isEmpty, seen.insert(k).inserted else { continue }
+                result.append(clean)
+            }
+        }
+        for g in baseGenres { add(g) }
+        for t in rawTags { add(t) }
+        if result.count < 4, let country, !country.isEmpty {
+            add(country)
+        }
+        if result.count < 4, let typeFacet, !typeFacet.isEmpty {
+            add(typeFacet)
+        }
+        if result.count < 3, let badge, !badge.isEmpty, (kind == .cinema || kind == .shortFilm) {
+            let bFold = GenreSlugHelper.fold(badge).replacingOccurrences(of: "-", with: " ")
+            if bFold.contains("vietsub") || bFold.contains("thuyet minh") || bFold.contains("long tieng") || bFold.contains("chieu rap") {
+                add(badge)
+            }
+        }
+        return Array(result.prefix(10))
+    }
+
+    static func extractFromFolderPath(_ folderPath: String, filename: String = "", kind: MediaKind = .cinema) -> [String] {
+        var candidates: [String] = []
+        let segments = folderPath.split(separator: "/").map(String.init)
+        // Skip leaf if it looks like a movie title folder when deeper segments exist, or include parent category folders
+        for seg in segments {
+            for tok in splitTokens(seg) {
+                candidates.append(tok)
+            }
+        }
+        if !filename.isEmpty {
+            let stem = (filename as NSString).deletingPathExtension
+            // Extract bracketed genre/region tokens e.g. "[Kinh Dị]", "(Hành Động)"
+            var cur = ""
+            var inBracket = false
+            for ch in stem {
+                if ch == "[" || ch == "(" {
+                    inBracket = true
+                    cur = ""
+                } else if ch == "]" || ch == ")" {
+                    if inBracket && !cur.isEmpty {
+                        candidates.append(contentsOf: splitTokens(cur))
+                    }
+                    inBracket = false
+                    cur = ""
+                } else if inBracket {
+                    cur.append(ch)
+                }
+            }
+        }
+        var out: [String] = []
+        var seen = Set<String>()
+        for raw in candidates {
+            let folded = GenreSlugHelper.fold(raw).replacingOccurrences(of: "-", with: " ")
+            guard !isNoiseTag(raw), cinemaDisplayMap[folded] != nil else { continue }
+            if let clean = normalize(raw, kind: kind) {
+                let k = GenreSlugHelper.canonicalKey(clean)
+                if !k.isEmpty, seen.insert(k).inserted {
+                    out.append(clean)
+                }
+            }
+        }
+        return Array(out.prefix(6))
     }
 }
 
@@ -12205,10 +12744,24 @@ enum StremioAddonEngine {
 
     static func genres(from config: JSONValue) -> [SourceGenre] {
         let declared = config["genres"]?.array?.compactMap(\.string) ?? []
-        let list = declared.isEmpty
-            ? ["Action", "Adventure", "Animation", "Comedy", "Crime", "Drama", "Fantasy", "Horror", "Mystery", "Romance", "Sci-Fi", "Thriller"]
-            : declared
-        return list.map { SourceGenre(id: $0, name: $0, slug: GenreSlugHelper.slugify($0)) }
+        let fallback = [
+            "Action", "Adventure", "Animation", "Biography", "Comedy", "Crime",
+            "Documentary", "Drama", "Family", "Fantasy", "History", "Horror",
+            "Music", "Mystery", "Romance", "Sci-Fi", "Sport", "Thriller", "War",
+            "Western", "Anime", "K-Drama"
+        ]
+        let rawList = declared.isEmpty ? fallback : declared
+        var seen = Set<String>()
+        var out: [SourceGenre] = []
+        for raw in rawList {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !MovieGenreNormalizer.isNoiseTag(trimmed) else { continue }
+            let display = MovieGenreNormalizer.normalize(trimmed, kind: .cinema) ?? trimmed
+            let slug = GenreSlugHelper.slugify(display)
+            guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
+            out.append(SourceGenre(id: raw, name: display, slug: slug))
+        }
+        return out
     }
 
     static func fetchCatalog(upstreamID: String, config: JSONValue) async -> (items: [CatalogItem], error: String?) {

@@ -3402,6 +3402,28 @@ private final class SendableImageCache: @unchecked Sendable {
     func removeAllObjects() { raw.removeAllObjects() }
 }
 
+/// Global concurrency gate pausing background cover prefetch requests while a video/audio stream is actively streaming.
+enum PlaybackBandwidthGate {
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var active = false
+    }
+    private static let state = State()
+
+    static var isActive: Bool {
+        state.lock.lock()
+        let val = state.active
+        state.lock.unlock()
+        return val
+    }
+
+    static func setActive(_ active: Bool) {
+        state.lock.lock()
+        state.active = active
+        state.lock.unlock()
+    }
+}
+
 enum CoverImagePipeline {
     private static let memoryCache: SendableImageCache = {
         let cache = SendableImageCache(totalCostLimit: 96 * 1024 * 1024, countLimit: 600)
@@ -3474,9 +3496,9 @@ enum CoverImagePipeline {
         return await CoverImageCoordinator.shared.fetch(memKey: memKey, url: url, bucket: bucket, isPrefetch: isPrefetch)
     }
 
-    /// Warms up upcoming cover artwork into memory and `ThumbnailDiskCache` concurrently (automatically paused during scroll flings).
+    /// Warms up upcoming cover artwork into memory and `ThumbnailDiskCache` concurrently (automatically paused during scroll flings or active playback).
     static func prefetch(urls: [String], maxPixelSize: Int = 360) {
-        guard !ScrollMotionGate.isCurrentlyScrolling else { return }
+        guard !ScrollMotionGate.isCurrentlyScrolling, !PlaybackBandwidthGate.isActive else { return }
         var seen = Set<String>()
         var targets: [String] = []
         targets.reserveCapacity(min(urls.count, 12))
@@ -3493,7 +3515,7 @@ enum CoverImagePipeline {
             await withTaskGroup(of: Void.self) { group in
                 for raw in snapshot {
                     group.addTask {
-                        if ScrollMotionGate.isCurrentlyScrolling { return }
+                        if ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive { return }
                         _ = await CoverImagePipeline.load(urlString: raw, maxPixelSize: maxPixelSize, isPrefetch: true)
                     }
                 }

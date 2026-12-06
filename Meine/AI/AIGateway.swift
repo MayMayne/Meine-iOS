@@ -388,29 +388,34 @@ enum AIRequestBuilder {
         context: StoryAIContext,
         model: String,
         previousContext: String? = nil,
-        targetLanguageName: String = "tiếng Việt"
+        targetLanguageName: String = "tiếng Việt",
+        relaxedParams: Bool = false
     ) -> [String: JSONValue] {
         let system = systemPrompt(for: context, previousContext: previousContext, targetLanguageName: targetLanguageName)
         let joined = userPayload(segments: segments)
-        return [
+        var body: [String: JSONValue] = [
             "model": .string(model),
-            "temperature": .number(0.35),
             "messages": .array([
                 .object(["role": .string("system"), "content": .string(system)]),
                 .object(["role": .string("user"), "content": .string(joined)])
             ])
         ]
+        if !relaxedParams && !AIGatewayClient.isOpenAIReasoningModel(model) {
+            body["temperature"] = .number(0.35)
+        }
+        return body
     }
 
     static func geminiBody(
         segments: [String],
         context: StoryAIContext,
         previousContext: String? = nil,
-        targetLanguageName: String = "tiếng Việt"
+        targetLanguageName: String = "tiếng Việt",
+        relaxedParams: Bool = false
     ) -> [String: JSONValue] {
         let system = systemPrompt(for: context, previousContext: previousContext, targetLanguageName: targetLanguageName)
         let joined = userPayload(segments: segments)
-        return [
+        var body: [String: JSONValue] = [
             "systemInstruction": .object([
                 "parts": .array([.object(["text": .string(system)])])
             ]),
@@ -419,11 +424,14 @@ enum AIRequestBuilder {
                     "role": .string("user"),
                     "parts": .array([.object(["text": .string(joined)])])
                 ])
-            ]),
-            "generationConfig": .object([
-                "temperature": .number(0.35)
             ])
         ]
+        if !relaxedParams {
+            body["generationConfig"] = .object([
+                "temperature": .number(0.35)
+            ])
+        }
+        return body
     }
 
     static func responsesBody(
@@ -452,13 +460,15 @@ enum AIRequestBuilder {
         model: String,
         projectID: String,
         previousContext: String? = nil,
-        targetLanguageName: String = "tiếng Việt"
+        targetLanguageName: String = "tiếng Việt",
+        relaxedParams: Bool = false
     ) -> [String: JSONValue] {
         let inner = geminiBody(
             segments: segments,
             context: context,
             previousContext: previousContext,
-            targetLanguageName: targetLanguageName
+            targetLanguageName: targetLanguageName,
+            relaxedParams: relaxedParams
         )
         return [
             "project": .string(projectID.isEmpty ? "default" : projectID),
@@ -562,14 +572,35 @@ enum AIRequestBuilder {
 actor AIGatewayClient {
     static let shared = AIGatewayClient()
 
+    private static let resilientSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 120
+        cfg.waitsForConnectivity = true
+        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
+    }()
+
     var config = AIGatewayConfig.empty
     func setConfig(_ value: AIGatewayConfig) { config = value }
+    private var isCustomTransport = false
+    private var authRefreshHandler: (@Sendable () async -> AIGatewayConfig?)?
+
+    func setAuthRefreshHandler(_ handler: (@Sendable () async -> AIGatewayConfig?)?) {
+        authRefreshHandler = handler
+    }
+
     func setTransport(_ handler: @escaping @Sendable (URLRequest) async throws -> (Int, Data)) {
+        isCustomTransport = true
         transport = handler
     }
 
     var transport: (@Sendable (URLRequest) async throws -> (Int, Data)) = { request in
-        let (data, response) = try await MeineNetwork.ephemeralSession.data(for: request)
+        let (data, response) = try await AIGatewayClient.resilientSession.data(for: request)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (code, data)
     }
@@ -577,6 +608,106 @@ actor AIGatewayClient {
     private var hostsCalled: [String] = []
     func hostsTouched() -> [String] { hostsCalled }
     func resetTrace() { hostsCalled = [] }
+
+    nonisolated static func normalizedGeminiModelID(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("models/") {
+            trimmed = String(trimmed.dropFirst(7))
+        }
+        return trimmed.isEmpty ? ProviderKind.gemini.defaultModel : trimmed
+    }
+
+    nonisolated static func isOpenAIReasoningModel(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("o1")
+            || lower.hasPrefix("o3")
+            || lower.hasPrefix("o4")
+            || lower.hasPrefix("gpt-5")
+            || lower.contains("/o1")
+            || lower.contains("/o3")
+            || lower.contains("/o4")
+            || lower.contains("/gpt-5")
+    }
+
+    nonisolated static func shouldRetryHTTPStatus(_ code: Int) -> Bool {
+        code == 408 || code == 500 || code == 502 || code == 503 || code == 504 || (520...529).contains(code)
+    }
+
+    nonisolated static func extractServerErrorMessage(from data: Data, statusCode: Int) -> String {
+        let detail: String? = {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let errObj = obj["error"] as? [String: Any] {
+                    if let msg = (errObj["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+                        return msg
+                    }
+                    if let det = (errObj["details"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !det.isEmpty {
+                        return det
+                    }
+                }
+                if let errStr = (obj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !errStr.isEmpty {
+                    return errStr
+                }
+                for key in ["message", "detail", "msg"] {
+                    if let msg = (obj[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+                        return msg
+                    }
+                }
+            }
+            if let text = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty,
+               !text.lowercased().hasPrefix("<html"),
+               !text.lowercased().hasPrefix("<!doctype") {
+                return text
+            }
+            return nil
+        }()
+        if let detail {
+            let compact = detail
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !compact.isEmpty {
+                let clipped = compact.count > 220 ? String(compact.prefix(217)) + "..." : compact
+                return "Máy chủ trả HTTP \(statusCode): \(clipped)"
+            }
+        }
+        return "Máy chủ trả HTTP \(statusCode)."
+    }
+
+    nonisolated static func describeTransportError(_ error: Error, url: URL) -> String {
+        let host = url.host ?? "máy chủ"
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .timedOut:
+                return "Hết thời gian chờ phản hồi từ \(host) (URLError \(urlErr.errorCode)). Hãy thử lại hoặc thu gọn số khung."
+            case .notConnectedToInternet, .dataNotAllowed:
+                return "Thiết bị đang mất kết nối mạng khi gửi tới \(host)."
+            case .cannotFindHost, .dnsLookupFailed:
+                return "Không tìm thấy tên miền \(host). Kiểm tra lại Base URL hoặc DNS."
+            case .cannotConnectToHost:
+                return "Không kết nối được tới cổng của \(host)."
+            case .networkConnectionLost:
+                return "Kết nối tới \(host) bị ngắt giữa chừng. Hãy thử lại."
+            case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasUnknownRoot:
+                return "Lỗi chứng chỉ TLS/SSL khi kết nối tới \(host)."
+            default:
+                return "Không gửi được yêu cầu tới \(host): \(urlErr.localizedDescription)"
+            }
+        }
+        return "Không gửi được yêu cầu tới \(host): \(error.localizedDescription)"
+    }
+
+    nonisolated private static func isTransientTransportError(_ error: Error) -> Bool {
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet, .secureConnectionFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
 
     /// Lightweight text-only batch dialogue translator for on-device OCR manga speech bubbles.
     /// Sends ONLY recognized text strings (zero vision tokens / zero image uploads) using the active AI provider.
@@ -704,7 +835,8 @@ actor AIGatewayClient {
     }
 
     /// Structured text-only AI manga translator that chooses the ideal comic font role, emphasis, alignment, and outline
-    /// for EVERY speech bubble (Dialogue / Shout / Thought / Narration / Horror / Cute / System / SFX) in a single compact JSON call.
+    /// for EVERY speech bubble (Dialogue / Shout / Thought / Narration / Horror / Cute / System / SFX) in a single compact JSON call,
+    /// with adaptive chunk splitting on large batches that timeout or truncate.
     func translateMangaBubblesStructured(
         bubbles: [MangaBubblePromptInput],
         seriesTitle: String,
@@ -731,8 +863,95 @@ actor AIGatewayClient {
             customFontHints: customFontHints
         )
 
-        let rawReply = try await completeRaw(system: prompts.system, user: prompts.user, using: cfg, jsonMode: true)
-        return Self.parseStructuredMangaResponse(rawReply, inputs: bubbles)
+        do {
+            let rawReply = try await completeRaw(system: prompts.system, user: prompts.user, using: cfg, jsonMode: true)
+            let parsed = Self.parseStructuredMangaResponse(rawReply, inputs: bubbles)
+            if parsed.isEmpty && bubbles.count > 8 {
+                return try await splitTranslateMangaBubbles(
+                    bubbles: bubbles,
+                    seriesTitle: seriesTitle,
+                    targetLanguage: targetLanguage,
+                    storyContext: storyContext,
+                    previousLines: previousLines,
+                    previousPairs: previousPairs,
+                    customFontHints: customFontHints,
+                    using: cfg
+                )
+            }
+            return parsed
+        } catch let gwErr as AIGatewayError {
+            switch gwErr {
+            case .rateLimited, .unauthorized, .localhostUnreachable:
+                throw gwErr
+            case .httpError, .transport:
+                if bubbles.count > 8 {
+                    return try await splitTranslateMangaBubbles(
+                        bubbles: bubbles,
+                        seriesTitle: seriesTitle,
+                        targetLanguage: targetLanguage,
+                        storyContext: storyContext,
+                        previousLines: previousLines,
+                        previousPairs: previousPairs,
+                        customFontHints: customFontHints,
+                        using: cfg
+                    )
+                }
+                throw gwErr
+            }
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw error
+            }
+            if bubbles.count > 8 {
+                return try await splitTranslateMangaBubbles(
+                    bubbles: bubbles,
+                    seriesTitle: seriesTitle,
+                    targetLanguage: targetLanguage,
+                    storyContext: storyContext,
+                    previousLines: previousLines,
+                    previousPairs: previousPairs,
+                    customFontHints: customFontHints,
+                    using: cfg
+                )
+            }
+            throw error
+        }
+    }
+
+    private func splitTranslateMangaBubbles(
+        bubbles: [MangaBubblePromptInput],
+        seriesTitle: String,
+        targetLanguage: String,
+        storyContext: StoryAIContext?,
+        previousLines: [String],
+        previousPairs: [(original: String, translated: String)],
+        customFontHints: [(id: String, role: String, name: String)],
+        using cfg: AIGatewayConfig
+    ) async throws -> [MangaBubbleStructuredTranslation] {
+        let mid = bubbles.count / 2
+        let left = Array(bubbles[..<mid])
+        let right = Array(bubbles[mid...])
+        async let leftRes = translateMangaBubblesStructured(
+            bubbles: left,
+            seriesTitle: seriesTitle,
+            targetLanguage: targetLanguage,
+            storyContext: storyContext,
+            previousLines: previousLines,
+            previousPairs: previousPairs,
+            customFontHints: customFontHints,
+            using: cfg
+        )
+        async let rightRes = translateMangaBubblesStructured(
+            bubbles: right,
+            seriesTitle: seriesTitle,
+            targetLanguage: targetLanguage,
+            storyContext: storyContext,
+            previousLines: previousLines,
+            previousPairs: previousPairs,
+            customFontHints: customFontHints,
+            using: cfg
+        )
+        return try await (leftRes + rightRes)
     }
 
     /// Low-latency single-line/clause cinema subtitle translation using configured AI provider, story glossary/pronouns, and recent dialogue history.
@@ -796,7 +1015,15 @@ actor AIGatewayClient {
         return cleaned
     }
 
-    private func completeRaw(system: String, user: String, using cfg: AIGatewayConfig, jsonMode: Bool = false, timeoutSeconds: TimeInterval = 90) async throws -> String {
+    private func completeRaw(
+        system: String,
+        user: String,
+        using cfg: AIGatewayConfig,
+        jsonMode: Bool = false,
+        timeoutSeconds: TimeInterval = 90,
+        relaxedParams: Bool = false,
+        allowAuthRefresh: Bool = true
+    ) async throws -> String {
         let url = try translateEndpoint(for: cfg)
         hostsCalled.append(url.host ?? url.absoluteString)
 
@@ -810,17 +1037,22 @@ actor AIGatewayClient {
 
         let lowerModel = cfg.model.lowercased()
         let isGemini25Thinking = lowerModel.contains("gemini-2.5") || lowerModel.contains("gemini-3") || lowerModel.contains("thinking")
-        let isOpenAIReasoning = lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4") || lowerModel.contains("gpt-5")
+        let isOpenAIReasoning = Self.isOpenAIReasoningModel(cfg.model)
 
         func buildGeminiGenConfig() -> JSONValue {
-            var gc: [String: JSONValue] = ["temperature": .number(0.2)]
-            if jsonMode {
+            var gc: [String: JSONValue] = [:]
+            if !relaxedParams {
+                gc["temperature"] = .number(0.2)
+            }
+            if jsonMode && !relaxedParams {
                 gc["responseMimeType"] = .string("application/json")
             }
-            if isGemini25Thinking && !lowerModel.contains("pro") {
-                gc["thinkingConfig"] = .object(["thinkingBudget": .number(0)])
-            } else if isGemini25Thinking {
-                gc["thinkingConfig"] = .object(["thinkingBudget": .number(128)])
+            if !relaxedParams {
+                if isGemini25Thinking && !lowerModel.contains("pro") {
+                    gc["thinkingConfig"] = .object(["thinkingBudget": .number(0)])
+                } else if isGemini25Thinking {
+                    gc["thinkingConfig"] = .object(["thinkingBudget": .number(128)])
+                }
             }
             return .object(gc)
         }
@@ -846,13 +1078,15 @@ actor AIGatewayClient {
             } else {
                 var p: [String: JSONValue] = [
                     "model": .string(cfg.model),
-                    "temperature": .number(0.2),
                     "messages": .array([
                         .object(["role": .string("system"), "content": .string(system)]),
                         .object(["role": .string("user"), "content": .string(user)])
                     ])
                 ]
-                if jsonMode {
+                if !relaxedParams && !isOpenAIReasoning {
+                    p["temperature"] = .number(0.2)
+                }
+                if jsonMode && !relaxedParams && !isOpenAIReasoning {
                     p["response_format"] = .object(["type": .string("json_object")])
                 }
                 payload = p
@@ -880,15 +1114,18 @@ actor AIGatewayClient {
                 }
             }
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            payload = [
+            var p: [String: JSONValue] = [
                 "model": .string(cfg.model),
                 "max_tokens": .number(4096),
-                "temperature": .number(0.2),
                 "system": .string(system),
                 "messages": .array([
                     .object(["role": .string("user"), "content": .string(user)])
                 ])
             ]
+            if !relaxedParams {
+                p["temperature"] = .number(0.2)
+            }
+            payload = p
         default:
             if !cfg.apiKey.isEmpty {
                 if cfg.azureHeaderMode {
@@ -918,32 +1155,71 @@ actor AIGatewayClient {
                     "stream": .bool(true),
                     "store": .bool(false)
                 ]
-                if isOpenAIReasoning {
-                    p["reasoning"] = .object(["effort": .string("minimal")])
+                if isOpenAIReasoning && !relaxedParams {
+                    let effort = lowerModel.contains("gpt-5") ? "low" : "medium"
+                    p["reasoning"] = .object(["effort": .string(effort)])
                 }
                 payload = p
             } else {
                 var p: [String: JSONValue] = [
                     "model": .string(cfg.model),
-                    "temperature": .number(0.2),
                     "messages": .array([
                         .object(["role": .string("system"), "content": .string(system)]),
                         .object(["role": .string("user"), "content": .string(user)])
                     ])
                 ]
-                if jsonMode && !isOpenAIReasoning {
+                if !relaxedParams && !isOpenAIReasoning {
+                    p["temperature"] = .number(0.2)
+                }
+                if jsonMode && !relaxedParams && !isOpenAIReasoning {
                     p["response_format"] = .object(["type": .string("json_object")])
                 }
-                if isOpenAIReasoning {
-                    p["reasoning_effort"] = .string("minimal")
+                if isOpenAIReasoning && !relaxedParams && lowerModel.contains("gpt-5") {
+                    p["reasoning_effort"] = .string("low")
                 }
                 payload = p
             }
         }
 
         request.httpBody = try JSONEncoder().encode(payload)
-        let (_, data) = try await perform(request: request, url: url, config: cfg)
-        return try extractText(data) ?? String(data: data, encoding: .utf8) ?? ""
+        do {
+            let (_, data) = try await perform(request: request, url: url, config: cfg)
+            return try extractText(data) ?? String(data: data, encoding: .utf8) ?? ""
+        } catch let gwErr as AIGatewayError {
+            switch gwErr {
+            case .unauthorized where cfg.useBearerAuth && allowAuthRefresh:
+                if let handler = authRefreshHandler,
+                   let refreshed = await handler(),
+                   !refreshed.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    var nextCfg = cfg
+                    nextCfg.apiKey = refreshed.apiKey
+                    if !refreshed.baseURL.isEmpty { nextCfg.baseURL = refreshed.baseURL }
+                    self.config = nextCfg
+                    return try await completeRaw(
+                        system: system,
+                        user: user,
+                        using: nextCfg,
+                        jsonMode: jsonMode,
+                        timeoutSeconds: timeoutSeconds,
+                        relaxedParams: relaxedParams,
+                        allowAuthRefresh: false
+                    )
+                }
+                throw gwErr
+            case .httpError(let code, _) where (code == 400 || code == 422) && !relaxedParams:
+                return try await completeRaw(
+                    system: system,
+                    user: user,
+                    using: cfg,
+                    jsonMode: jsonMode,
+                    timeoutSeconds: timeoutSeconds,
+                    relaxedParams: true,
+                    allowAuthRefresh: allowAuthRefresh
+                )
+            default:
+                throw gwErr
+            }
+        }
     }
 
     static func parseStructuredMangaResponse(
@@ -1062,6 +1338,26 @@ actor AIGatewayClient {
         using overrideConfig: AIGatewayConfig? = nil,
         targetLanguageName: String = "tiếng Việt"
     ) async throws -> [String] {
+        try await translateInternal(
+            segments: segments,
+            context: context,
+            previousContext: previousContext,
+            using: overrideConfig,
+            targetLanguageName: targetLanguageName,
+            relaxedParams: false,
+            allowAuthRefresh: true
+        )
+    }
+
+    private func translateInternal(
+        segments: [String],
+        context: StoryAIContext,
+        previousContext: String?,
+        using overrideConfig: AIGatewayConfig?,
+        targetLanguageName: String,
+        relaxedParams: Bool,
+        allowAuthRefresh: Bool
+    ) async throws -> [String] {
         if segments.isEmpty { return [] }
         let cfg = overrideConfig ?? config
         let url = try translateEndpoint(for: cfg)
@@ -1090,7 +1386,8 @@ actor AIGatewayClient {
                     model: cfg.model,
                     projectID: cfg.cloudProjectID ?? "default",
                     previousContext: previousContext,
-                    targetLanguageName: targetLanguageName
+                    targetLanguageName: targetLanguageName,
+                    relaxedParams: relaxedParams
                 )
             } else {
                 payload = AIRequestBuilder.translateBody(
@@ -1098,7 +1395,8 @@ actor AIGatewayClient {
                     context: context,
                     model: cfg.model,
                     previousContext: previousContext,
-                    targetLanguageName: targetLanguageName
+                    targetLanguageName: targetLanguageName,
+                    relaxedParams: relaxedParams
                 )
             }
         case .gemini:
@@ -1113,7 +1411,8 @@ actor AIGatewayClient {
                 segments: segments,
                 context: context,
                 previousContext: previousContext,
-                targetLanguageName: targetLanguageName
+                targetLanguageName: targetLanguageName,
+                relaxedParams: relaxedParams
             )
         case .claude:
             if !cfg.apiKey.isEmpty {
@@ -1165,15 +1464,52 @@ actor AIGatewayClient {
                     context: context,
                     model: cfg.model,
                     previousContext: previousContext,
-                    targetLanguageName: targetLanguageName
+                    targetLanguageName: targetLanguageName,
+                    relaxedParams: relaxedParams
                 )
             }
         }
 
         request.httpBody = try JSONEncoder().encode(payload)
-        let (_, data) = try await perform(request: request, url: url, config: cfg)
-        let text = try extractText(data) ?? String(data: data, encoding: .utf8) ?? ""
-        return AIRequestBuilder.splitTranslated(text, expected: segments.count)
+        do {
+            let (_, data) = try await perform(request: request, url: url, config: cfg)
+            let text = try extractText(data) ?? String(data: data, encoding: .utf8) ?? ""
+            return AIRequestBuilder.splitTranslated(text, expected: segments.count)
+        } catch let gwErr as AIGatewayError {
+            switch gwErr {
+            case .unauthorized where cfg.useBearerAuth && allowAuthRefresh:
+                if let handler = authRefreshHandler,
+                   let refreshed = await handler(),
+                   !refreshed.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    var nextCfg = cfg
+                    nextCfg.apiKey = refreshed.apiKey
+                    if !refreshed.baseURL.isEmpty { nextCfg.baseURL = refreshed.baseURL }
+                    self.config = nextCfg
+                    return try await translateInternal(
+                        segments: segments,
+                        context: context,
+                        previousContext: previousContext,
+                        using: nextCfg,
+                        targetLanguageName: targetLanguageName,
+                        relaxedParams: relaxedParams,
+                        allowAuthRefresh: false
+                    )
+                }
+                throw gwErr
+            case .httpError(let code, _) where (code == 400 || code == 422) && !relaxedParams:
+                return try await translateInternal(
+                    segments: segments,
+                    context: context,
+                    previousContext: previousContext,
+                    using: cfg,
+                    targetLanguageName: targetLanguageName,
+                    relaxedParams: true,
+                    allowAuthRefresh: allowAuthRefresh
+                )
+            default:
+                throw gwErr
+            }
+        }
     }
 
     /// Synthesizes speech via Gemini native audio generation, OpenAI-compatible `/v1/audio/speech`, ElevenLabs, Azure Speech, or LAN Localhost TTS (Piper/Kokoro/XTTS).
@@ -1478,25 +1814,46 @@ actor AIGatewayClient {
     }
 
     private func perform(request: URLRequest, url: URL, config cfg: AIGatewayConfig) async throws -> (Int, Data) {
-        let code: Int
-        let data: Data
-        do {
-            (code, data) = try await transport(request)
-        } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                throw CancellationError()
+        let maxAttempts = (cfg.provider.isLocal || isLocalHost(url)) ? 1 : 3
+        let delaysNs: [UInt64] = isCustomTransport
+            ? [1_000_000, 2_000_000]
+            : [800_000_000, 2_000_000_000]
+
+        for attempt in 0..<maxAttempts {
+            try Task.checkCancellation()
+            let code: Int
+            let data: Data
+            do {
+                (code, data) = try await transport(request)
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                if cfg.provider.isLocal || isLocalHost(url) {
+                    throw AIGatewayError.localhostUnreachable(url: url)
+                }
+                if attempt + 1 < maxAttempts && Self.isTransientTransportError(error) {
+                    let jitter = isCustomTransport ? 0 : UInt64.random(in: 0...250_000_000)
+                    try await Task.sleep(nanoseconds: delaysNs[min(attempt, delaysNs.count - 1)] + jitter)
+                    continue
+                }
+                throw AIGatewayError.transport(Self.describeTransportError(error, url: url))
             }
-            if cfg.provider.isLocal || isLocalHost(url) {
-                throw AIGatewayError.localhostUnreachable(url: url)
+
+            if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
+            if code == 401 || code == 403 { throw AIGatewayError.unauthorized(http: code) }
+            if (200..<300).contains(code) {
+                return (code, data)
             }
-            throw AIGatewayError.transport("Không gửi được yêu cầu tới \(url.host ?? "máy chủ").")
+            if attempt + 1 < maxAttempts && Self.shouldRetryHTTPStatus(code) {
+                let jitter = isCustomTransport ? 0 : UInt64.random(in: 0...250_000_000)
+                try await Task.sleep(nanoseconds: delaysNs[min(attempt, delaysNs.count - 1)] + jitter)
+                continue
+            }
+            throw AIGatewayError.httpError(code, Self.extractServerErrorMessage(from: data, statusCode: code))
         }
-        if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
-        if code == 401 || code == 403 { throw AIGatewayError.unauthorized(http: code) }
-        if !(200..<300).contains(code) {
-            throw AIGatewayError.transport("Máy chủ trả HTTP \(code).")
-        }
-        return (code, data)
+
+        throw AIGatewayError.transport("Không gửi được yêu cầu tới \(url.host ?? "máy chủ").")
     }
 
     private func isLocalHost(_ url: URL) -> Bool {
@@ -1530,7 +1887,7 @@ actor AIGatewayClient {
                 }
             }
         case .gemini:
-            let model = cfg.model.isEmpty ? ProviderKind.gemini.defaultModel : cfg.model
+            let model = Self.normalizedGeminiModelID(cfg.model)
             if !path.contains(":generateContent") {
                 path += "/v1beta/models/\(model):generateContent"
             }
@@ -1575,7 +1932,7 @@ actor AIGatewayClient {
         case .antigravity:
             throw AIGatewayError.transport("Antigravity hiện chỉ hỗ trợ dịch văn bản. Hãy chọn Gemini, OpenAI, ElevenLabs hoặc Giọng máy để đọc truyện.")
         case .gemini:
-            let m = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let m = Self.normalizedGeminiModelID(cfg.model)
             let speechModel = AIModelCapability.classify(modelID: m, providerKind: .gemini) == .speech && !m.isEmpty
                 ? m
                 : "gemini-2.5-flash-preview-tts"

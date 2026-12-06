@@ -6171,5 +6171,260 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(indexed.byUpstream["site-b"]?.map(\.primaryItem.id), ["site-b-item2"])
         XCTAssertEqual(indexed.untagged.map(\.primaryItem.id), ["misc-3"])
     }
+
+    func testV511AIGatewayResilienceHelpers() {
+        XCTAssertEqual(AIGatewayClient.normalizedGeminiModelID("models/gemini-2.5-flash"), "gemini-2.5-flash")
+        XCTAssertEqual(AIGatewayClient.normalizedGeminiModelID("  MODELS/gemini-2.5-pro "), "gemini-2.5-pro")
+        XCTAssertEqual(AIGatewayClient.normalizedGeminiModelID("gemini-2.5-flash"), "gemini-2.5-flash")
+
+        XCTAssertTrue(AIGatewayClient.isOpenAIReasoningModel("o1-preview"))
+        XCTAssertTrue(AIGatewayClient.isOpenAIReasoningModel("o3-mini"))
+        XCTAssertTrue(AIGatewayClient.isOpenAIReasoningModel("o4-mini"))
+        XCTAssertTrue(AIGatewayClient.isOpenAIReasoningModel("gpt-5"))
+        XCTAssertTrue(AIGatewayClient.isOpenAIReasoningModel("openai/o3-mini"))
+        XCTAssertFalse(AIGatewayClient.isOpenAIReasoningModel("gpt-4o-mini"))
+
+        XCTAssertFalse(AIGatewayClient.shouldRetryHTTPStatus(429))
+        XCTAssertFalse(AIGatewayClient.shouldRetryHTTPStatus(400))
+        XCTAssertTrue(AIGatewayClient.shouldRetryHTTPStatus(408))
+        XCTAssertTrue(AIGatewayClient.shouldRetryHTTPStatus(500))
+        XCTAssertTrue(AIGatewayClient.shouldRetryHTTPStatus(502))
+        XCTAssertTrue(AIGatewayClient.shouldRetryHTTPStatus(503))
+        XCTAssertTrue(AIGatewayClient.shouldRetryHTTPStatus(529))
+
+        let errJSON = #"{"error":{"message":"Quota exceeded temporarily"}}"#.data(using: .utf8)!
+        let msg = AIGatewayClient.extractServerErrorMessage(from: errJSON, statusCode: 503)
+        XCTAssertTrue(msg.contains("503"))
+        XCTAssertTrue(msg.contains("Quota exceeded temporarily"))
+
+        let ctx = StoryAIContext(storyID: "v511-ai-test")
+        let reasoningBody = AIRequestBuilder.translateBody(segments: ["Hello"], context: ctx, model: "o3-mini")
+        XCTAssertNil(reasoningBody["temperature"], "Reasoning models must omit temperature parameter")
+        let stdBody = AIRequestBuilder.translateBody(segments: ["Hello"], context: ctx, model: "gpt-4o-mini")
+        XCTAssertNotNil(stdBody["temperature"])
+    }
+
+    func testV511MangaBalloonSegmenterAndPixelInpainter() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 300), format: format)
+        let rendered = renderer.image { ctx in
+            let cg = ctx.cgContext
+            // Outer panel artwork tone (medium gray)
+            cg.setFillColor(UIColor(white: 0.45, alpha: 1.0).cgColor)
+            cg.fill(CGRect(x: 0, y: 0, width: 300, height: 300))
+
+            // White oval balloon with black 4px outline
+            let ovalRect = CGRect(x: 50, y: 50, width: 200, height: 200)
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fillEllipse(in: ovalRect)
+            cg.setStrokeColor(UIColor.black.cgColor)
+            cg.setLineWidth(4.0)
+            cg.strokeEllipse(in: ovalRect)
+
+            // Simulated dark original text strokes inside oval
+            cg.setFillColor(UIColor.black.cgColor)
+            cg.fill(CGRect(x: 105, y: 122, width: 90, height: 10))
+            cg.fill(CGRect(x: 112, y: 148, width: 76, height: 10))
+        }
+
+        let cgImage = try XCTUnwrap(rendered.cgImage)
+        let buffer = try XCTUnwrap(MangaPageAnalysisBuffer(cgImage: cgImage, maxWidth: 300))
+        let pxOCRRect = CGRect(x: 102, y: 118, width: 96, height: 44)
+        let infos = MangaBalloonSegmenter.labelBalloons(
+            for: [pxOCRRect],
+            buffer: buffer,
+            imageSize: CGSize(width: 300, height: 300)
+        )
+        let info = try XCTUnwrap(infos.first)
+        XCTAssertTrue(info.isEnclosedBalloon, "White oval surrounded by dark stroke should be detected as enclosed balloon")
+        let contourWidths = try XCTUnwrap(info.contourWidths)
+        XCTAssertFalse(contourWidths.isEmpty)
+
+        let normOCR = CGRect(x: 102.0 / 300.0, y: 118.0 / 300.0, width: 96.0 / 300.0, height: 44.0 / 300.0)
+        let normLine1 = CGRect(x: 105.0 / 300.0, y: 122.0 / 300.0, width: 90.0 / 300.0, height: 10.0 / 300.0)
+        let normLine2 = CGRect(x: 112.0 / 300.0, y: 148.0 / 300.0, width: 76.0 / 300.0, height: 10.0 / 300.0)
+        let patchOut = try XCTUnwrap(
+            MangaPixelInpainter.generateCleanedPatch(
+                cgImage: cgImage,
+                ocrRect: normOCR,
+                lineRects: [normLine1, normLine2],
+                isEnclosedBalloon: info.isEnclosedBalloon,
+                bgR: 1.0,
+                bgG: 1.0,
+                bgB: 1.0,
+                fgDark: true
+            )
+        )
+        let patchCG = try XCTUnwrap(patchOut.image.cgImage)
+        let pw = patchCG.width
+        let ph = patchCG.height
+        var rgba = [UInt8](repeating: 0, count: pw * ph * 4)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let pCtx = try XCTUnwrap(CGContext(
+            data: &rgba,
+            width: pw,
+            height: ph,
+            bitsPerComponent: 8,
+            bytesPerRow: pw * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        pCtx.draw(patchCG, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+        // Check center interior pixel of the cleaned patch was restored bright white (not left black)
+        let cx = pw / 2
+        let cy = ph / 2
+        let idx = (cy * pw + cx) * 4
+        let centerLuma = (0.299 * Double(rgba[idx]) + 0.587 * Double(rgba[idx + 1]) + 0.114 * Double(rgba[idx + 2])) / 255.0
+        XCTAssertGreaterThan(centerLuma, 0.85, "Cleaned patch center must erase dark original text to near-white")
+
+        let fitted = MangaBubbleTypesetter.fit(
+            bubbleID: "v511-b1",
+            text: "Xin chào, hôm nay trời thật đẹp phải không?",
+            boxSize: CGSize(width: 140, height: 120),
+            shape: .oval,
+            postScriptName: nil,
+            role: .dialogue,
+            emphasis: .normal,
+            fontScale: 1.0,
+            isAllCapsFont: false,
+            supportsUppercaseVN: true,
+            contourWidths: contourWidths
+        )
+        XCTAssertGreaterThanOrEqual(fitted.fontSize, 7.0)
+        XCTAssertFalse(fitted.displayText.isEmpty)
+    }
+
+    func testV511MovieGenreNormalizerAndMultiSelectFiltering() async {
+        XCTAssertTrue(MovieGenreNormalizer.isNoiseTag("1080p"))
+        XCTAssertTrue(MovieGenreNormalizer.isNoiseTag("WEB-DL"))
+        XCTAssertTrue(MovieGenreNormalizer.isNoiseTag("HEVC"))
+        XCTAssertTrue(MovieGenreNormalizer.isNoiseTag("up:site-a"))
+        XCTAssertFalse(MovieGenreNormalizer.isNoiseTag("Hành động"))
+
+        let enriched = MovieGenreNormalizer.enrichCinemaGenres(
+            baseGenres: ["Action", "Comedy"],
+            rawTags: ["1080p", "Sci-Fi", "HEVC"],
+            country: "Hàn Quốc",
+            typeFacet: "Phim bộ",
+            badge: "Vietsub",
+            kind: .cinema
+        )
+        XCTAssertTrue(enriched.contains("Hành động"))
+        XCTAssertTrue(enriched.contains("Hài hước"))
+        XCTAssertTrue(enriched.contains("Khoa học viễn tưởng"))
+        XCTAssertTrue(enriched.contains("Hàn Quốc"))
+        XCTAssertFalse(enriched.contains("1080p"))
+
+        let folderGenres = MovieGenreNormalizer.extractFromFolderPath(
+            "Phim Hành Động/[Kinh Dị] Đêm Tối",
+            filename: "Movie [Vietsub].mkv",
+            kind: .cinema
+        )
+        XCTAssertTrue(folderGenres.contains("Hành động"))
+        XCTAssertTrue(folderGenres.contains("Kinh dị"))
+        XCTAssertTrue(folderGenres.contains("Vietsub"))
+
+        let m3uSample = """
+        #EXTM3U
+        #EXTINF:-1 group-title="Action | Sci-Fi",Kênh Phim Hành Động
+        https://example.com/action.m3u8
+        #EXTINF:-1 group-title="Kênh Quốc Gia, HD",Kênh Quốc Gia
+        https://example.com/nat.m3u8
+        """
+        let parsedM3U = IPTVExtendedParser.parseExtendedM3U(m3uSample, upstreamID: "iptv-test")
+        XCTAssertEqual(parsedM3U.items.count, 2)
+        XCTAssertEqual(parsedM3U.items[0].genres, ["Hành động", "Khoa học viễn tưởng"])
+        XCTAssertEqual(parsedM3U.items[1].genres, ["Kênh Quốc Gia, HD"])
+
+        // Multi-site (2 sites) + multi-genre (2 genres) local filtering under OR and AND modes
+        var itemA1 = CatalogItem(id: "siteA-1", title: "Movie A1", subtitle: "", kind: .cinema, symbol: "film", genres: ["Hành động"])
+        itemA1.tags = ["up:siteA"]
+        var itemA2 = CatalogItem(id: "siteA-2", title: "Movie A2", subtitle: "", kind: .cinema, symbol: "film", genres: ["Hành động", "Hài hước"])
+        itemA2.tags = ["up:siteA"]
+        var itemB1 = CatalogItem(id: "siteB-1", title: "Movie B1", subtitle: "", kind: .cinema, symbol: "film", genres: ["Hài hước"])
+        itemB1.tags = ["up:siteB"]
+        var itemC1 = CatalogItem(id: "siteC-1", title: "Movie C1", subtitle: "", kind: .cinema, symbol: "film", genres: ["Hành động", "Hài hước"])
+        itemC1.tags = ["up:siteC"]
+
+        // Use .webdav (non-browseable upstream kind) to deterministically exercise the multi-site local catalog filter
+        let upA = UpstreamDescriptor(id: "siteA", kind: .webdav, config: .object([:]))
+        let upB = UpstreamDescriptor(id: "siteB", kind: .webdav, config: .object([:]))
+        let upC = UpstreamDescriptor(id: "siteC", kind: .webdav, config: .object([:]))
+        var manifest = SourceManifest(
+            id: SourceID(rawValue: "v511.multifilter"),
+            name: "MultiFilter",
+            version: "1.0",
+            upstreams: [upA, upB, upC]
+        )
+        manifest.catalog = [itemA1, itemA2, itemB1, itemC1]
+
+        let gAction = SourceGenre(id: "action", name: "Hành động", slug: "hanh-dong")
+        let gComedy = SourceGenre(id: "comedy", name: "Hài hước", slug: "hai-huoc")
+        let orRes = await UpstreamRunner.fetchCatalogPage(
+            source: manifest,
+            sort: .popular,
+            page: 1,
+            genres: [gAction, gComedy],
+            genreMatchAll: false,
+            upstreamIDs: Set(["siteA", "siteB"])
+        )
+        XCTAssertEqual(Set(orRes.items.map(\.id)), Set(["siteA-1", "siteA-2", "siteB-1"]))
+
+        let andRes = await UpstreamRunner.fetchCatalogPage(
+            source: manifest,
+            sort: .popular,
+            page: 1,
+            genres: [gAction, gComedy],
+            genreMatchAll: true,
+            upstreamIDs: Set(["siteA", "siteB"])
+        )
+        XCTAssertEqual(andRes.items.map(\.id), ["siteA-2"])
+    }
+
+    func testV511PlaybackBandwidthGateAndBackwardCodable() throws {
+        defer { PlaybackBandwidthGate.setActive(false) }
+        PlaybackBandwidthGate.setActive(false)
+        XCTAssertFalse(PlaybackBandwidthGate.isActive)
+        PlaybackBandwidthGate.setActive(true)
+        XCTAssertTrue(PlaybackBandwidthGate.isActive)
+        PlaybackBandwidthGate.setActive(false)
+        XCTAssertFalse(PlaybackBandwidthGate.isActive)
+
+        XCTAssertEqual(DrivePublicResolver.inferredMediaContentType(filenameHint: "Tap01.mkv", badgeHint: nil), "video/x-matroska")
+        XCTAssertEqual(DrivePublicResolver.inferredMediaContentType(filenameHint: "Movie Title", badgeHint: "MP4"), "video/mp4")
+        XCTAssertEqual(DrivePublicResolver.inferredMediaContentType(filenameHint: "Track.flac", badgeHint: nil), "audio/flac")
+        XCTAssertNil(DrivePublicResolver.inferredMediaContentType(filenameHint: "UnknownFile", badgeHint: "DRIVE"))
+
+        // Verify legacy v5.10 TranslatedBubble JSON decodes cleanly with nil v5.11 fields
+        let legacyBubble = TranslatedBubble(
+            id: "v510-b",
+            rect: CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.2),
+            ocrRect: CGRect(x: 0.12, y: 0.12, width: 0.16, height: 0.16),
+            textRect: CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.2),
+            lineRects: [],
+            originalText: "Hi",
+            translatedText: "Chào",
+            shape: .oval,
+            bgR: 1,
+            bgG: 1,
+            bgB: 1,
+            fgDark: true,
+            isVerticalSource: false
+        )
+        let data = try JSONEncoder().encode(legacyBubble)
+        var obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for key in ["isEnclosedBalloon", "contourWidths", "opticalCenterX", "opticalCenterY", "fgR", "fgG", "fgB", "patchRect"] {
+            obj.removeValue(forKey: key)
+        }
+        let legacyData = try JSONSerialization.data(withJSONObject: obj)
+        let decoded = try JSONDecoder().decode(TranslatedBubble.self, from: legacyData)
+        XCTAssertEqual(decoded.id, "v510-b")
+        XCTAssertNil(decoded.isEnclosedBalloon)
+        XCTAssertNil(decoded.contourWidths)
+        XCTAssertNil(decoded.opticalCenterX)
+        XCTAssertNil(decoded.fgR)
+    }
 }
 

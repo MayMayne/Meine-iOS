@@ -2267,9 +2267,11 @@ final class AIProviderOAuthSession: NSObject, ASWebAuthenticationPresentationCon
     }
 
     /// Deduplicated single-flight OAuth token refresh per `instance.id` (prevents rotating refresh_token races).
-    func refreshTokenIfNeeded(for instance: AIProviderInstance, secret: AIProviderSecret) async throws -> (secret: AIProviderSecret, expiresAt: Date?, resolvedBaseURL: String?)? {
+    func refreshTokenIfNeeded(for instance: AIProviderInstance, secret: AIProviderSecret, force: Bool = false) async throws -> (secret: AIProviderSecret, expiresAt: Date?, resolvedBaseURL: String?)? {
         guard instance.authMode == .oauthPKCE || instance.authMode == .oauthDeviceCode else { return nil }
-        guard let exp = instance.tokenExpiresAt, exp.timeIntervalSinceNow < 300 else { return nil }
+        if !force {
+            guard let exp = instance.tokenExpiresAt, exp.timeIntervalSinceNow < 300 else { return nil }
+        }
         let refresh = secret.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !refresh.isEmpty else { return nil }
 

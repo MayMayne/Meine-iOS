@@ -292,6 +292,7 @@ struct CinemaPlayerView: View {
             subtitleTTS.stop()
             liveSTT.stop(dsp: host.audioDSP)
             host.stopAll()
+            PlaybackBandwidthGate.setActive(false)
             if landscapeLocked { unlockOrientation() }
         }
         .task { await playbackTickLoop() }
@@ -3770,7 +3771,11 @@ struct CinemaPlayerView: View {
                 cachedResolvedPlayURL = extractedURL
             } else if let raw = target.streamURL, !raw.isEmpty, let preferred = MediaLocator.url(for: raw) {
                 let mirrors = target.mirrors.compactMap(MediaLocator.url)
-                playable = targetIsLive ? preferred : await StreamResolver.resolvePlayable(preferred: preferred, mirrors: mirrors)
+                if targetIsLive || (mirrors.isEmpty && DrivePublicResolver.isGoogleDriveDownloadURL(preferred)) {
+                    playable = preferred
+                } else {
+                    playable = await StreamResolver.resolvePlayable(preferred: preferred, mirrors: mirrors)
+                }
             } else if let detail = target.detailURL, detail.hasPrefix("wpmanga://anime-ep|"),
                       let resolvedAnime = await LiveMangaSourceEngine.resolveAnimeEpisodeStream(detailSchemeURL: detail),
                       let url = MediaLocator.url(for: resolvedAnime.streamURL) {
@@ -3803,10 +3808,19 @@ struct CinemaPlayerView: View {
             }
             guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
 
+            let isDriveSource = !playable.isFileURL && (
+                DrivePublicResolver.isGoogleDriveDownloadURL(playable)
+                    || (target.streamURL.flatMap(MediaLocator.url).map(DrivePublicResolver.isGoogleDriveDownloadURL) ?? false)
+            )
             // Resolve Google Drive >100MB virus-scan HTML confirm pages and surface explicit quota/auth errors
             var driveContentType: String?
             if !playable.isFileURL && DrivePublicResolver.isGoogleDriveDownloadURL(playable) {
-                let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(for: playable)
+                PlaybackBandwidthGate.setActive(true)
+                let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: playable,
+                    filenameHint: target.title,
+                    badgeHint: target.badge
+                )
                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
                 if let err = driveRes.errorMessage {
                     playbackErrorMessage = err
@@ -3838,6 +3852,8 @@ struct CinemaPlayerView: View {
                 }
             }
 
+            PlaybackBandwidthGate.setActive(!playable.isFileURL)
+
             // Tier 1: Route VOD HLS .m3u8 playlists through our Ad Cleaner Proxy (NEVER intercept Live IPTV streams!)
             // Also relay authenticated non-HLS streams through LocalMediaHeaderProxy when using VLCKit!
             var effectiveURL = playable
@@ -3851,7 +3867,7 @@ struct CinemaPlayerView: View {
             }
             guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
 
-            host.load(url: effectiveURL, preferVLC: preferVLC, isLive: targetIsLive, badge: target.badge, contentType: driveContentType)
+            host.load(url: effectiveURL, preferVLC: preferVLC, isLive: targetIsLive, badge: target.badge, contentType: driveContentType, isDriveStream: isDriveSource)
             host.setVolume(Float(volume))
             host.setRate(targetIsLive ? 1.0 : playbackRate)
             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
@@ -4640,7 +4656,7 @@ final class CinemaPlaybackHost {
         #endif
     }
 
-    func load(url: URL, preferVLC: Bool, isLive: Bool = false, badge: String? = nil, contentType: String? = nil) {
+    func load(url: URL, preferVLC: Bool, isLive: Bool = false, badge: String? = nil, contentType: String? = nil, isDriveStream: Bool = false) {
         stopAll()
         #if canImport(VLCKitSPM)
         vlcSessionToken &+= 1
@@ -4669,7 +4685,10 @@ final class CinemaPlaybackHost {
                 media?.addOption(":http-reconnect")
                 media?.addOption(":clock-jitter=0")
             } else {
-                media?.addOption(":network-caching=1800")
+                media?.addOption(":network-caching=\(isDriveStream ? 6000 : 5000)")
+                media?.addOption(":file-caching=2000")
+                media?.addOption(":http-reconnect")
+                media?.addOption(":http-continuous")
             }
             vlcPlayer.media = media
             applyEffectiveVolume()
@@ -4728,6 +4747,8 @@ final class CinemaPlaybackHost {
         let item = AVPlayerItem(asset: asset)
         if isLive {
             item.preferredForwardBufferDuration = 3.0
+        } else {
+            item.preferredForwardBufferDuration = isDriveStream ? 24.0 : 18.0
         }
         player.replaceCurrentItem(with: item)
         player.actionAtItemEnd = .pause

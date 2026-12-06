@@ -90,6 +90,14 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
     var outline: MangaOutlineStyle
     var originalFontProfile: FontVisualProfile?
     var lineBgHexes: [String]?
+    var isEnclosedBalloon: Bool?
+    var contourWidths: [Double]?
+    var opticalCenterX: Double?
+    var opticalCenterY: Double?
+    var fgR: Double?
+    var fgG: Double?
+    var fgB: Double?
+    var patchRect: CGRect?
 
     init(
         id: String,
@@ -115,7 +123,15 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
         alignment: MangaTextAlign = .center,
         outline: MangaOutlineStyle = .none,
         originalFontProfile: FontVisualProfile? = nil,
-        lineBgHexes: [String]? = nil
+        lineBgHexes: [String]? = nil,
+        isEnclosedBalloon: Bool? = nil,
+        contourWidths: [Double]? = nil,
+        opticalCenterX: Double? = nil,
+        opticalCenterY: Double? = nil,
+        fgR: Double? = nil,
+        fgG: Double? = nil,
+        fgB: Double? = nil,
+        patchRect: CGRect? = nil
     ) {
         self.id = id
         self.rect = rect
@@ -141,12 +157,21 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
         self.outline = outline
         self.originalFontProfile = originalFontProfile
         self.lineBgHexes = lineBgHexes
+        self.isEnclosedBalloon = isEnclosedBalloon
+        self.contourWidths = contourWidths
+        self.opticalCenterX = opticalCenterX
+        self.opticalCenterY = opticalCenterY
+        self.fgR = fgR
+        self.fgG = fgG
+        self.fgB = fgB
+        self.patchRect = patchRect
     }
 
     enum CodingKeys: String, CodingKey {
         case id, rect, ocrRect, textRect, lineRects, originalText, translatedText, shape
         case bgR, bgG, bgB, bg2R, bg2G, bg2B, bgConfidence, fgDark, isVerticalSource
         case role, customFontID, emphasis, alignment, outline, originalFontProfile, lineBgHexes
+        case isEnclosedBalloon, contourWidths, opticalCenterX, opticalCenterY, fgR, fgG, fgB, patchRect
     }
 
     init(from decoder: Decoder) throws {
@@ -175,6 +200,14 @@ struct TranslatedBubble: Codable, Identifiable, Equatable, Sendable {
         outline = try c.decodeIfPresent(MangaOutlineStyle.self, forKey: .outline) ?? .none
         originalFontProfile = try c.decodeIfPresent(FontVisualProfile.self, forKey: .originalFontProfile)
         lineBgHexes = try c.decodeIfPresent([String].self, forKey: .lineBgHexes)
+        isEnclosedBalloon = try c.decodeIfPresent(Bool.self, forKey: .isEnclosedBalloon)
+        contourWidths = try c.decodeIfPresent([Double].self, forKey: .contourWidths)
+        opticalCenterX = try c.decodeIfPresent(Double.self, forKey: .opticalCenterX)
+        opticalCenterY = try c.decodeIfPresent(Double.self, forKey: .opticalCenterY)
+        fgR = try c.decodeIfPresent(Double.self, forKey: .fgR)
+        fgG = try c.decodeIfPresent(Double.self, forKey: .fgG)
+        fgB = try c.decodeIfPresent(Double.self, forKey: .fgB)
+        patchRect = try c.decodeIfPresent(CGRect.self, forKey: .patchRect)
     }
 }
 
@@ -191,7 +224,7 @@ struct MangaBubbleOCRBlock: Equatable, Sendable {
     }
 }
 
-/// Fast downsampled sRGB page buffer (~512px wide) shared across barrier-aware clustering and bubble segmentation.
+/// Fast downsampled sRGB page buffer (~512-768px wide) shared across barrier-aware clustering and balloon segmentation.
 struct MangaPageAnalysisBuffer: Sendable {
     let width: Int
     let height: Int
@@ -203,7 +236,7 @@ struct MangaPageAnalysisBuffer: Sendable {
         guard srcW > 16, srcH > 16 else { return nil }
         let scale = min(Double(maxWidth) / Double(srcW), 1.0)
         let w = max(32, Int((Double(srcW) * scale).rounded()))
-        let h = max(32, min(2800, Int((Double(srcH) * scale).rounded())))
+        let h = max(32, min(4096, Int((Double(srcH) * scale).rounded())))
         var pixels = [UInt8](repeating: 255, count: w * h * 4)
         let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
@@ -229,6 +262,14 @@ struct MangaPageAnalysisBuffer: Sendable {
     }
 
     @inline(__always)
+    func rgb8At(x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+        let cx = min(max(x, 0), width - 1)
+        let cy = min(max(y, 0), height - 1)
+        let off = (cy * width + cx) * 4
+        return (rgba[off], rgba[off + 1], rgba[off + 2])
+    }
+
+    @inline(__always)
     func rgbAt(x: Int, y: Int) -> (r: Double, g: Double, b: Double) {
         let cx = min(max(x, 0), width - 1)
         let cy = min(max(y, 0), height - 1)
@@ -240,6 +281,15 @@ struct MangaPageAnalysisBuffer: Sendable {
     func lumaAt(x: Int, y: Int) -> Double {
         let c = rgbAt(x: x, y: y)
         return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    }
+
+    @inline(__always)
+    func edgeGradientAt(x: Int, y: Int) -> Double {
+        let lx0 = lumaAt(x: x - 1, y: y)
+        let lx1 = lumaAt(x: x + 1, y: y)
+        let ly0 = lumaAt(x: x, y: y - 1)
+        let ly1 = lumaAt(x: x, y: y + 1)
+        return abs(lx1 - lx0) + abs(ly1 - ly0)
     }
 
     /// Returns `true` if a strong separating barrier (dark outline on light bubbles, bright gutter on dark bubbles) separates two pixel-space rects.
@@ -305,12 +355,323 @@ struct MangaPageAnalysisBuffer: Sendable {
     }
 }
 
+/// Balloon-first connected-component segmenter modeled on BallonsTranslator / manga-image-translator / koharu.
+/// Identifies enclosed speech balloons, detects open-art leaks, links OCR lines inside the same balloon,
+/// and computes a 10-slice interior safe width contour + optical centroid.
+enum MangaBalloonSegmenter {
+    struct SegmentedBalloonInfo: Sendable {
+        var isEnclosedBalloon: Bool
+        var componentID: Int?
+        var interiorBoundsNorm: CGRect
+        var contourWidths: [Double]?
+        var opticalCenterNorm: CGPoint?
+    }
+
+    static func labelBalloons(
+        for pxRects: [CGRect],
+        buffer: MangaPageAnalysisBuffer,
+        imageSize: CGSize
+    ) -> [SegmentedBalloonInfo] {
+        guard !pxRects.isEmpty, imageSize.width > 0, imageSize.height > 0 else { return [] }
+        let bw = buffer.width
+        let bh = buffer.height
+        let sx = Double(bw) / Double(imageSize.width)
+        let sy = Double(bh) / Double(imageSize.height)
+
+        var ownerComponentGrid = [Int](repeating: -1, count: bw * bh)
+        var results: [SegmentedBalloonInfo] = []
+        results.reserveCapacity(pxRects.count)
+        var infoByComponentID: [Int: SegmentedBalloonInfo] = [:]
+        var nextCompID = 0
+
+        func dominantColor(samples: [(UInt8, UInt8, UInt8)]) -> (r: Double, g: Double, b: Double) {
+            guard !samples.isEmpty else { return (0.98, 0.98, 0.98) }
+            var counts: [Int: (count: Int, sr: Int, sg: Int, sb: Int)] = [:]
+            for (r, g, b) in samples {
+                let k = ((Int(r) >> 3) << 10) | ((Int(g) >> 3) << 5) | (Int(b) >> 3)
+                var cur = counts[k] ?? (0, 0, 0, 0)
+                cur.count += 1
+                cur.sr += Int(r)
+                cur.sg += Int(g)
+                cur.sb += Int(b)
+                counts[k] = cur
+            }
+            guard let best = counts.values.max(by: { $0.count < $1.count }), best.count > 0 else {
+                return (0.98, 0.98, 0.98)
+            }
+            let n = Double(best.count) * 255.0
+            return (Double(best.sr) / n, Double(best.sg) / n, Double(best.sb) / n)
+        }
+
+        for rPx in pxRects {
+            let x0 = max(0, Int(floor(Double(rPx.minX) * sx)))
+            let y0 = max(0, Int(floor(Double(rPx.minY) * sy)))
+            let x1 = min(bw - 1, Int(ceil(Double(rPx.maxX) * sx)))
+            let y1 = min(bh - 1, Int(ceil(Double(rPx.maxY) * sy)))
+            let rw = max(1, x1 - x0 + 1)
+            let rh = max(1, y1 - y0 + 1)
+            let normFallback = CGRect(
+                x: CGFloat(rPx.minX / imageSize.width),
+                y: CGFloat(rPx.minY / imageSize.height),
+                width: CGFloat(rPx.width / imageSize.width),
+                height: CGFloat(rPx.height / imageSize.height)
+            )
+
+            // Fast reuse check: if this block's surrounding pixels already lie inside an enclosed component
+            var ownerCounts: [Int: Int] = [:]
+            var probeTotal = 0
+            let stepX = max(1, rw / 5)
+            let stepY = max(1, rh / 4)
+            for py in stride(from: max(0, y0 - 2), through: min(bh - 1, y1 + 2), by: stepY) {
+                for px in stride(from: max(0, x0 - 2), through: min(bw - 1, x1 + 2), by: stepX) {
+                    probeTotal += 1
+                    let oid = ownerComponentGrid[py * bw + px]
+                    if oid >= 0 {
+                        ownerCounts[oid, default: 0] += 1
+                    }
+                }
+            }
+            if let (existingID, hitCount) = ownerCounts.max(by: { $0.value < $1.value }),
+               probeTotal > 0,
+               Double(hitCount) / Double(probeTotal) >= 0.40,
+               var existingInfo = infoByComponentID[existingID] {
+                existingInfo.interiorBoundsNorm = existingInfo.interiorBoundsNorm.union(normFallback)
+                results.append(existingInfo)
+                continue
+            }
+
+            // Estimate background tint along perimeter ring first, fallback to interior
+            let ringPad = max(1, min(3, min(rw, rh) / 5))
+            var ringSamples: [(UInt8, UInt8, UInt8)] = []
+            ringSamples.reserveCapacity((rw + rh + 8) * 4)
+            for py in max(0, y0 - ringPad)...min(bh - 1, y1 + ringPad) {
+                for px in max(0, x0 - ringPad)...min(bw - 1, x1 + ringPad) {
+                    if px >= x0 && px <= x1 && py >= y0 && py <= y1 { continue }
+                    ringSamples.append(buffer.rgb8At(x: px, y: py))
+                }
+            }
+            if ringSamples.count < 8 {
+                for py in y0...y1 {
+                    for px in x0...x1 {
+                        ringSamples.append(buffer.rgb8At(x: px, y: py))
+                    }
+                }
+            }
+            let dom = dominantColor(samples: ringSamples)
+            let bgLuma = 0.2126 * dom.r + 0.7152 * dom.g + 0.0722 * dom.b
+
+            let expandX = max(min(260, Int(Double(rw) * 2.4)), Int(Double(bw) * 0.28))
+            let expandY = max(min(260, Int(Double(rh) * 2.4)), Int(Double(bh) * 0.16))
+            let expX0 = max(0, x0 - expandX)
+            let expX1 = min(bw - 1, x1 + expandX)
+            let expY0 = max(0, y0 - expandY)
+            let expY1 = min(bh - 1, y1 + expandY)
+            let roiW = max(1, expX1 - expX0 + 1)
+            let roiH = max(1, expY1 - expY0 + 1)
+            let maxFill = max(2400, Int(Double(bw * bh) * 0.18))
+
+            @inline(__always)
+            func matchesBalloonBg(_ gx: Int, _ gy: Int) -> Bool {
+                let c = buffer.rgbAt(x: gx, y: gy)
+                let dr = c.r - dom.r
+                let dg = c.g - dom.g
+                let db = c.b - dom.b
+                let d2 = dr * dr + dg * dg + db * db
+                if bgLuma > 0.50 {
+                    let l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+                    if l < 0.34 || d2 > 0.055 { return false }
+                    if d2 > 0.028 && buffer.edgeGradientAt(x: gx, y: gy) > 0.42 { return false }
+                    return true
+                } else {
+                    if d2 > 0.048 { return false }
+                    if d2 > 0.028 && buffer.edgeGradientAt(x: gx, y: gy) > 0.42 { return false }
+                    return true
+                }
+            }
+
+            var visited = [Bool](repeating: false, count: roiW * roiH)
+            var queue: [(Int, Int)] = []
+            queue.reserveCapacity(min(maxFill, roiW * roiH / 3))
+
+            // Seed clean background pixels inside & along OCR rect so ink strokes inside the balloon never block interior flood
+            for gy in max(expY0, y0 - 1)...min(expY1, y1 + 1) {
+                for gx in max(expX0, x0 - 1)...min(expX1, x1 + 1) {
+                    if matchesBalloonBg(gx, gy) {
+                        let idx = (gy - expY0) * roiW + (gx - expX0)
+                        if !visited[idx] {
+                            visited[idx] = true
+                            queue.append((gx, gy))
+                        }
+                    }
+                }
+            }
+
+            var head = 0
+            var touchedL = false, touchedR = false, touchedT = false, touchedB = false
+            var edgeHits = 0
+            var minFX = x0, maxFX = x1, minFY = y0, maxFY = y1
+            var sumX = 0, sumY = 0
+
+            while head < queue.count {
+                if queue.count >= maxFill { break }
+                let (cx, cy) = queue[head]
+                head += 1
+                sumX += cx
+                sumY += cy
+                if cx < minFX { minFX = cx }
+                if cx > maxFX { maxFX = cx }
+                if cy < minFY { minFY = cy }
+                if cy > maxFY { maxFY = cy }
+                if cx == expX0 { touchedL = true; edgeHits += 1 }
+                if cx == expX1 { touchedR = true; edgeHits += 1 }
+                if cy == expY0 { touchedT = true; edgeHits += 1 }
+                if cy == expY1 { touchedB = true; edgeHits += 1 }
+
+                if cx > expX0 {
+                    let nx = cx - 1
+                    let idx = (cy - expY0) * roiW + (nx - expX0)
+                    if !visited[idx] && matchesBalloonBg(nx, cy) {
+                        visited[idx] = true
+                        queue.append((nx, cy))
+                    }
+                }
+                if cx < expX1 {
+                    let nx = cx + 1
+                    let idx = (cy - expY0) * roiW + (nx - expX0)
+                    if !visited[idx] && matchesBalloonBg(nx, cy) {
+                        visited[idx] = true
+                        queue.append((nx, cy))
+                    }
+                }
+                if cy > expY0 {
+                    let ny = cy - 1
+                    let idx = (ny - expY0) * roiW + (cx - expX0)
+                    if !visited[idx] && matchesBalloonBg(cx, ny) {
+                        visited[idx] = true
+                        queue.append((cx, ny))
+                    }
+                }
+                if cy < expY1 {
+                    let ny = cy + 1
+                    let idx = (ny - expY0) * roiW + (cx - expX0)
+                    if !visited[idx] && matchesBalloonBg(cx, ny) {
+                        visited[idx] = true
+                        queue.append((cx, ny))
+                    }
+                }
+            }
+
+            let touchedSides = (touchedL ? 1 : 0) + (touchedR ? 1 : 0) + (touchedT ? 1 : 0) + (touchedB ? 1 : 0)
+            let leakedRatio = Double(edgeHits) / Double(max(1, 2 * (roiW + roiH)))
+            let minValidArea = max(20, (rw * rh) / 4)
+            let leaked = (queue.count >= maxFill) || touchedSides >= 3 || leakedRatio > 0.24
+
+            if leaked || queue.count < minValidArea || maxFX <= minFX || maxFY <= minFY {
+                results.append(SegmentedBalloonInfo(
+                    isEnclosedBalloon: false,
+                    componentID: nil,
+                    interiorBoundsNorm: normFallback,
+                    contourWidths: nil,
+                    opticalCenterNorm: nil
+                ))
+                continue
+            }
+
+            let compID = nextCompID
+            nextCompID += 1
+            for (fx, fy) in queue {
+                ownerComponentGrid[fy * bw + fx] = compID
+            }
+
+            // Build tail-filtered row chords & 10-slice horizontal contour profile
+            var rowSpans: [(y: Int, left: Int, right: Int)] = []
+            var maxChordW = 0
+            rowSpans.reserveCapacity(maxFY - minFY + 1)
+            for y in minFY...maxFY {
+                let rowBase = (y - expY0) * roiW
+                var rl: Int? = nil
+                var rr: Int? = nil
+                for x in minFX...maxFX {
+                    if visited[rowBase + (x - expX0)] {
+                        rl = x
+                        break
+                    }
+                }
+                for x in stride(from: maxFX, through: minFX, by: -1) {
+                    if visited[rowBase + (x - expX0)] {
+                        rr = x
+                        break
+                    }
+                }
+                if let l = rl, let r = rr, r > l {
+                    let chord = r - l + 1
+                    if chord > maxChordW { maxChordW = chord }
+                    rowSpans.append((y, l, r))
+                }
+            }
+
+            let minBodyChord = max(4, Int(Double(maxChordW) * 0.34))
+            let bodyRows = rowSpans.filter { ($0.right - $0.left + 1) >= minBodyChord }
+            let activeRows = bodyRows.count >= 3 ? bodyRows : rowSpans
+            let bodyMinY = activeRows.first?.y ?? minFY
+            let bodyMaxY = activeRows.last?.y ?? maxFY
+            let bodyMinX = activeRows.map(\.left).min() ?? minFX
+            let bodyMaxX = activeRows.map(\.right).max() ?? maxFX
+            let fullWidthPx = max(1, bodyMaxX - bodyMinX + 1)
+
+            // Sample 10 evenly spaced Y-slices inset by 3px per side (safe padding inside dark outline)
+            let safeInsetPx = max(2, min(5, Int(Double(fullWidthPx) * 0.05)))
+            var slices: [Double] = []
+            slices.reserveCapacity(10)
+            if !activeRows.isEmpty {
+                for s in 0..<10 {
+                    let t = Double(s) / 9.0
+                    let rIdx = min(activeRows.count - 1, max(0, Int((t * Double(activeRows.count - 1)).rounded())))
+                    let row = activeRows[rIdx]
+                    let safeW = max(2, (row.right - row.left + 1) - safeInsetPx * 2)
+                    let frac = min(1.0, max(0.32, Double(safeW) / Double(fullWidthPx)))
+                    slices.append(frac)
+                }
+            }
+
+            let trimY = activeRows.count / 12
+            let safeStartY = activeRows.isEmpty ? minFY : activeRows[min(trimY, activeRows.count - 1)].y
+            let safeEndY = activeRows.isEmpty ? maxFY : activeRows[max(0, activeRows.count - 1 - trimY)].y
+            let rawCenterX = (Double(sumX) / Double(max(1, queue.count))) / Double(bw)
+            let rawCenterY = (Double(sumY) / Double(max(1, queue.count))) / Double(bh)
+
+            let interiorBounds = CGRect(
+                x: CGFloat(min(bodyMinX + safeInsetPx, bodyMaxX)) / CGFloat(bw),
+                y: CGFloat(safeStartY) / CGFloat(bh),
+                width: CGFloat(max(4, (bodyMaxX - bodyMinX + 1) - safeInsetPx * 2)) / CGFloat(bw),
+                height: CGFloat(max(4, safeEndY - safeStartY + 1)) / CGFloat(bh)
+            ).union(normFallback)
+
+            let info = SegmentedBalloonInfo(
+                isEnclosedBalloon: true,
+                componentID: compID,
+                interiorBoundsNorm: interiorBounds,
+                contourWidths: slices.count == 10 ? slices : nil,
+                opticalCenterNorm: CGPoint(x: rawCenterX, y: rawCenterY)
+            )
+            infoByComponentID[compID] = info
+            results.append(info)
+        }
+
+        return results
+    }
+}
+
 struct MangaClusteredBubble: Sendable {
     var rect: CGRect
     var lineRects: [CGRect]
     var text: String
     var isVertical: Bool
     var relativeScale: Double
+    var isEnclosedBalloon: Bool? = nil
+    var contourWidths: [Double]? = nil
+    var opticalCenter: CGPoint? = nil
+    var interiorBounds: CGRect? = nil
 }
 
 enum MangaBubbleClusterer {
@@ -320,7 +681,7 @@ enum MangaBubbleClusterer {
             .map { ($0.rect, $0.text, $0.isVertical) }
     }
 
-    /// Pixel-space, barrier-aware, furigana-safe speech bubble clusterer.
+    /// Balloon-connected-component + pixel-space, barrier-aware, furigana-safe speech bubble clusterer.
     /// Operates strictly in uniform pixel coordinates so tall 1:8 Webtoon strips never distort aspect ratios or merge across panels.
     static func clusterDetailed(
         _ blocks: [MangaBubbleOCRBlock],
@@ -358,6 +719,11 @@ enum MangaBubbleClusterer {
             return PxBlock(norm: b.rect, px: px, text: trimmed, isVertical: vertical, isFurigana: false)
         }
         guard !pxBlocks.isEmpty else { return [] }
+
+        // Segment enclosed speech balloons in the analysis buffer first when available
+        let segLabels: [MangaBalloonSegmenter.SegmentedBalloonInfo] = buffer.map {
+            MangaBalloonSegmenter.labelBalloons(for: pxBlocks.map(\.px), buffer: $0, imageSize: imageSize)
+        } ?? []
 
         // Mark narrow Japanese kana furigana columns hugging the right side of a taller kanji column:
         // exclude their text from OCR string while keeping their rect in the erasure mask!
@@ -399,10 +765,26 @@ enum MangaBubbleClusterer {
             let a = marked[i].px
             let aVert = marked[i].isVertical
             let aOrphan = !aVert && marked[i].text.count <= 2
+            let aComp = (i < segLabels.count) ? segLabels[i].componentID : nil
             for j in (i + 1)..<marked.count {
                 let b = marked[j].px
                 let bVert = marked[j].isVertical
                 let bOrphan = !bVert && marked[j].text.count <= 2
+                let bComp = (j < segLabels.count) ? segLabels[j].componentID : nil
+
+                // Exact Balloon Component Match: blocks sharing one enclosed speech balloon merge automatically!
+                if let cA = aComp, let cB = bComp {
+                    if cA == cB {
+                        let merged = clusterBounds[find(i)].union(clusterBounds[find(j)])
+                        if merged.width <= imgW * 0.78 && merged.height <= imgW * 1.15 {
+                            union(i, j)
+                        }
+                        continue
+                    } else {
+                        // Two distinct enclosed balloons NEVER merge across ink borders
+                        continue
+                    }
+                }
 
                 let hGap = max(0, max(a.minX - b.maxX, b.minX - a.maxX))
                 let vGap = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
@@ -459,9 +841,9 @@ enum MangaBubbleClusterer {
             }
         }
 
-        var groups: [Int: [PxBlock]] = [:]
+        var groups: [Int: [Int]] = [:]
         for i in 0..<marked.count {
-            groups[find(i), default: []].append(marked[i])
+            groups[find(i), default: []].append(i)
         }
 
         // Estimate median glyph size across page to compute relative emphasis scale
@@ -472,7 +854,8 @@ enum MangaBubbleClusterer {
 
         var result: [MangaClusteredBubble] = []
         result.reserveCapacity(groups.count)
-        for (_, items) in groups {
+        for (_, indices) in groups {
+            let items = indices.map { marked[$0] }
             var pxBox = items[0].px
             for item in items.dropFirst() {
                 pxBox = pxBox.union(item.px)
@@ -528,12 +911,21 @@ enum MangaBubbleClusterer {
                 width: paddedPx.width / imgW,
                 height: paddedPx.height / imgH
             )
+
+            let segHits = indices.compactMap { $0 < segLabels.count ? segLabels[$0] : nil }
+            let enclosedSeg = segHits.first(where: { $0.isEnclosedBalloon })
+            let isEnclosed: Bool? = segHits.isEmpty ? nil : (enclosedSeg != nil)
+
             result.append(MangaClusteredBubble(
                 rect: normRect,
                 lineRects: items.map(\.norm),
                 text: joined,
                 isVertical: isVertical,
-                relativeScale: relScale
+                relativeScale: relScale,
+                isEnclosedBalloon: isEnclosed,
+                contourWidths: enclosedSeg?.contourWidths,
+                opticalCenter: enclosedSeg?.opticalCenterNorm,
+                interiorBounds: enclosedSeg?.interiorBoundsNorm
             ))
         }
 
@@ -619,16 +1011,580 @@ struct MangaBubbleAppearance: Sendable {
     var fgDark: Bool
     var originalFontProfile: FontVisualProfile? = nil
     var lineBgHexes: [String]? = nil
+    var isEnclosedBalloon: Bool? = nil
+    var contourWidths: [Double]? = nil
+    var opticalCenterX: Double? = nil
+    var opticalCenterY: Double? = nil
+    var fgR: Double? = nil
+    var fgG: Double? = nil
+    var fgB: Double? = nil
+}
+
+/// True pixel-space speech-bubble cleaner and iterative boundary diffusion inpainter (Telea-style).
+/// - Inside enclosed speech balloons: flood-fills strictly inside dark ink borders, erasing only glyphs/furigana inside interior bounds with local paper/gradient interpolation (leaving curved black outlines 100% intact!).
+/// - Over open artwork (floating text / SFX): extracts only +2px dilated glyph strokes vs local perimeter background and heals pixels inward from adjacent clean artwork.
+enum MangaPixelInpainter {
+    struct PatchOutput: @unchecked Sendable {
+        var image: UIImage
+        var patchRect: CGRect
+    }
+
+    static func generateCleanedPatch(
+        cgImage: CGImage,
+        ocrRect: CGRect,
+        lineRects: [CGRect],
+        isEnclosedBalloon: Bool,
+        bgR: Double,
+        bgG: Double,
+        bgB: Double,
+        bg2R: Double? = nil,
+        bg2G: Double? = nil,
+        bg2B: Double? = nil,
+        fgDark: Bool
+    ) -> PatchOutput? {
+        let imgW = CGFloat(cgImage.width)
+        let imgH = CGFloat(cgImage.height)
+        guard imgW > 16, imgH > 16 else { return nil }
+
+        let activeLines = lineRects.isEmpty ? [ocrRect] : lineRects
+        var unionNorm = ocrRect
+        for lr in activeLines {
+            unionNorm = unionNorm.union(lr)
+        }
+        let clampedUnion = CGRect(
+            x: max(0, min(1, unionNorm.minX)),
+            y: max(0, min(1, unionNorm.minY)),
+            width: max(0.005, min(1 - max(0, unionNorm.minX), unionNorm.width)),
+            height: max(0.005, min(1 - max(0, unionNorm.minY), unionNorm.height))
+        )
+
+        let rawPxW = clampedUnion.width * imgW
+        let rawPxH = clampedUnion.height * imgH
+        let padPx = CGFloat(max(6, min(28, Int((min(rawPxW, rawPxH) * 0.16).rounded()))))
+        let fullBounds = CGRect(x: 0, y: 0, width: imgW, height: imgH)
+        let cropPx = CGRect(
+            x: floor(clampedUnion.minX * imgW - padPx),
+            y: floor(clampedUnion.minY * imgH - padPx),
+            width: ceil(rawPxW + padPx * 2),
+            height: ceil(rawPxH + padPx * 2)
+        ).intersection(fullBounds)
+
+        guard cropPx.width >= 6, cropPx.height >= 6,
+              let croppedCG = cgImage.cropping(to: cropPx) else {
+            return nil
+        }
+
+        let patchRect = CGRect(
+            x: cropPx.minX / imgW,
+            y: cropPx.minY / imgH,
+            width: cropPx.width / imgW,
+            height: cropPx.height / imgH
+        )
+
+        let maxSide: CGFloat = 560.0
+        let scale = min(1.0, maxSide / max(cropPx.width, cropPx.height))
+        let pw = max(6, Int((cropPx.width * scale).rounded()))
+        let ph = max(6, Int((cropPx.height * scale).rounded()))
+        var pixels = [UInt8](repeating: 0, count: pw * ph * 4)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: pw,
+            height: ph,
+            bitsPerComponent: 8,
+            bytesPerRow: pw * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(croppedCG, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+        let src = pixels
+
+        func toLocal(_ nr: CGRect, expand: Int) -> (x0: Int, y0: Int, x1: Int, y1: Int) {
+            let rx0 = Int(floor((nr.minX - patchRect.minX) / max(1e-6, patchRect.width) * CGFloat(pw))) - expand
+            let ry0 = Int(floor((nr.minY - patchRect.minY) / max(1e-6, patchRect.height) * CGFloat(ph))) - expand
+            let rx1 = Int(ceil((nr.maxX - patchRect.minX) / max(1e-6, patchRect.width) * CGFloat(pw))) + expand
+            let ry1 = Int(ceil((nr.maxY - patchRect.minY) / max(1e-6, patchRect.height) * CGFloat(ph))) + expand
+            return (max(0, min(pw - 1, rx0)), max(0, min(ph - 1, ry0)), max(0, min(pw - 1, rx1)), max(0, min(ph - 1, ry1)))
+        }
+
+        let total = pw * ph
+        var outputMask = [Bool](repeating: false, count: total)
+
+        if isEnclosedBalloon {
+            // Segment interior background strictly inside curved balloon borders
+            let bgLum = 0.2126 * bgR + 0.7152 * bgG + 0.0722 * bgB
+            @inline(__always)
+            func matchesBalloonBg(x: Int, y: Int) -> Bool {
+                let off = (y * pw + x) * 4
+                let r = Double(src[off]) / 255.0
+                let g = Double(src[off + 1]) / 255.0
+                let b = Double(src[off + 2]) / 255.0
+                let dr = r - bgR, dg = g - bgG, db = b - bgB
+                let d2 = dr * dr + dg * dg + db * db
+                if let r2 = bg2R, let g2 = bg2G, let b2 = bg2B {
+                    let t = Double(y) / Double(max(1, ph - 1))
+                    let mr = bgR + (r2 - bgR) * t
+                    let mg = bgG + (g2 - bgG) * t
+                    let mb = bgB + (b2 - bgB) * t
+                    let gd2 = (r - mr) * (r - mr) + (g - mg) * (g - mg) + (b - mb) * (b - mb)
+                    let minD2 = min(d2, gd2)
+                    if bgLum > 0.45 {
+                        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                        return l >= 0.34 && minD2 <= 0.068
+                    }
+                    return minD2 <= 0.060
+                }
+                if bgLum > 0.45 {
+                    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    return l >= 0.34 && d2 <= 0.062
+                }
+                return d2 <= 0.052
+            }
+
+            var interiorClean = [Bool](repeating: false, count: total)
+            var bfsQ: [Int] = []
+            bfsQ.reserveCapacity(total / 2)
+
+            for lr in activeLines {
+                let b = toLocal(lr, expand: 2)
+                for y in b.y0...b.y1 {
+                    for x in b.x0...b.x1 {
+                        let idx = y * pw + x
+                        if !interiorClean[idx] && matchesBalloonBg(x: x, y: y) {
+                            interiorClean[idx] = true
+                            bfsQ.append(idx)
+                        }
+                    }
+                }
+            }
+
+            var head = 0
+            while head < bfsQ.count {
+                let idx = bfsQ[head]
+                head += 1
+                let cx = idx % pw
+                let cy = idx / pw
+                if cx > 0 {
+                    let ni = idx - 1
+                    if !interiorClean[ni] && matchesBalloonBg(x: cx - 1, y: cy) { interiorClean[ni] = true; bfsQ.append(ni) }
+                }
+                if cx + 1 < pw {
+                    let ni = idx + 1
+                    if !interiorClean[ni] && matchesBalloonBg(x: cx + 1, y: cy) { interiorClean[ni] = true; bfsQ.append(ni) }
+                }
+                if cy > 0 {
+                    let ni = idx - pw
+                    if !interiorClean[ni] && matchesBalloonBg(x: cx, y: cy - 1) { interiorClean[ni] = true; bfsQ.append(ni) }
+                }
+                if cy + 1 < ph {
+                    let ni = idx + pw
+                    if !interiorClean[ni] && matchesBalloonBg(x: cx, y: cy + 1) { interiorClean[ni] = true; bfsQ.append(ni) }
+                }
+            }
+
+            // Compute row & column clean interior envelopes so curved dark bubble outlines are 100% preserved
+            var rowMinX = [Int](repeating: pw, count: ph)
+            var rowMaxX = [Int](repeating: -1, count: ph)
+            var colMinY = [Int](repeating: ph, count: pw)
+            var colMaxY = [Int](repeating: -1, count: pw)
+            for y in 0..<ph {
+                for x in 0..<pw where interiorClean[y * pw + x] {
+                    if x < rowMinX[y] { rowMinX[y] = x }
+                    if x > rowMaxX[y] { rowMaxX[y] = x }
+                    if y < colMinY[x] { colMinY[x] = y }
+                    if y > colMaxY[x] { colMaxY[x] = y }
+                }
+            }
+
+            // Mark pixels inside each OCR line (+2px margin) strictly within the balloon interior envelope
+            for lr in activeLines {
+                let b = toLocal(lr, expand: 2)
+                for y in b.y0...b.y1 {
+                    let lxMin = rowMinX[y], lxMax = rowMaxX[y]
+                    guard lxMin <= lxMax else { continue }
+                    let sx0 = max(b.x0, lxMin)
+                    let sx1 = min(b.x1, lxMax)
+                    guard sx0 <= sx1 else { continue }
+                    for x in sx0...sx1 {
+                        let lyMin = colMinY[x], lyMax = colMaxY[x]
+                        if lyMin <= lyMax && y >= lyMin && y <= lyMax {
+                            outputMask[y * pw + x] = true
+                        }
+                    }
+                }
+            }
+
+            // Dilate only stroke pixels inside interior envelope by 1px to kill any anti-aliased fringe
+            var rawMaskCopy = outputMask
+            for y in 1..<(ph - 1) {
+                for x in 1..<(pw - 1) where !outputMask[y * pw + x] {
+                    if x >= rowMinX[y] && x <= rowMaxX[y] && y >= colMinY[x] && y <= colMaxY[x] && !matchesBalloonBg(x: x, y: y) {
+                        let touchesMask = outputMask[y * pw + (x - 1)] || outputMask[y * pw + (x + 1)]
+                            || outputMask[(y - 1) * pw + x] || outputMask[(y + 1) * pw + x]
+                        if touchesMask {
+                            rawMaskCopy[y * pw + x] = true
+                        }
+                    }
+                }
+            }
+            outputMask = rawMaskCopy
+
+            // Fill masked interior pixels smoothly from nearest clean interior paper / gradient pixels
+            let knownClean = (0..<total).map { interiorClean[$0] && !outputMask[$0] }
+            for y in 0..<ph {
+                // Pre-scan horizontal clean anchor distances for fast row fill
+                for x in 0..<pw {
+                    let idx = y * pw + x
+                    guard outputMask[idx] else {
+                        pixels[idx * 4] = 0
+                        pixels[idx * 4 + 1] = 0
+                        pixels[idx * 4 + 2] = 0
+                        pixels[idx * 4 + 3] = 0
+                        continue
+                    }
+                    var sumR = 0.0, sumG = 0.0, sumB = 0.0, wSum = 0.0
+                    // Nearest left/right clean interior pixel on this row
+                    for dx in 1..<min(pw, 64) {
+                        if x - dx >= 0 && knownClean[y * pw + (x - dx)] {
+                            let off = (y * pw + (x - dx)) * 4
+                            let w = 1.0 / Double(dx)
+                            sumR += Double(src[off]) * w
+                            sumG += Double(src[off + 1]) * w
+                            sumB += Double(src[off + 2]) * w
+                            wSum += w
+                            break
+                        }
+                    }
+                    for dx in 1..<min(pw, 64) {
+                        if x + dx < pw && knownClean[y * pw + (x + dx)] {
+                            let off = (y * pw + (x + dx)) * 4
+                            let w = 1.0 / Double(dx)
+                            sumR += Double(src[off]) * w
+                            sumG += Double(src[off + 1]) * w
+                            sumB += Double(src[off + 2]) * w
+                            wSum += w
+                            break
+                        }
+                    }
+                    // Nearest top/bottom clean interior pixel on this column
+                    for dy in 1..<min(ph, 64) {
+                        if y - dy >= 0 && knownClean[(y - dy) * pw + x] {
+                            let off = ((y - dy) * pw + x) * 4
+                            let w = 0.9 / Double(dy)
+                            sumR += Double(src[off]) * w
+                            sumG += Double(src[off + 1]) * w
+                            sumB += Double(src[off + 2]) * w
+                            wSum += w
+                            break
+                        }
+                    }
+                    for dy in 1..<min(ph, 64) {
+                        if y + dy < ph && knownClean[(y + dy) * pw + x] {
+                            let off = ((y + dy) * pw + x) * 4
+                            let w = 0.9 / Double(dy)
+                            sumR += Double(src[off]) * w
+                            sumG += Double(src[off + 1]) * w
+                            sumB += Double(src[off + 2]) * w
+                            wSum += w
+                            break
+                        }
+                    }
+                    let fr: UInt8
+                    let fg: UInt8
+                    let fb: UInt8
+                    if wSum > 0 {
+                        fr = UInt8(min(255, max(0, Int((sumR / wSum).rounded()))))
+                        fg = UInt8(min(255, max(0, Int((sumG / wSum).rounded()))))
+                        fb = UInt8(min(255, max(0, Int((sumB / wSum).rounded()))))
+                    } else {
+                        let t = Double(y) / Double(max(1, ph - 1))
+                        let rVal = bgR + ((bg2R ?? bgR) - bgR) * t
+                        let gVal = bgG + ((bg2G ?? bgG) - bgG) * t
+                        let bVal = bgB + ((bg2B ?? bgB) - bgB) * t
+                        fr = UInt8(min(255, max(0, Int((rVal * 255.0).rounded()))))
+                        fg = UInt8(min(255, max(0, Int((gVal * 255.0).rounded()))))
+                        fb = UInt8(min(255, max(0, Int((bVal * 255.0).rounded()))))
+                    }
+                    pixels[idx * 4] = fr
+                    pixels[idx * 4 + 1] = fg
+                    pixels[idx * 4 + 2] = fb
+                    pixels[idx * 4 + 3] = 255
+                }
+            }
+        } else {
+            // Out-of-bubble floating text / SFX over artwork:
+            // Detect only exact glyph stroke pixels (+2px dilated) and run iterative boundary diffusion inpainting
+            var strokeMask = [Bool](repeating: false, count: total)
+            for lr in activeLines {
+                let b = toLocal(lr, expand: 1)
+                let ringX0 = max(0, b.x0 - 2), ringX1 = min(pw - 1, b.x1 + 2)
+                let ringY0 = max(0, b.y0 - 2), ringY1 = min(ph - 1, b.y1 + 2)
+                var counts: [Int: (c: Int, sr: Int, sg: Int, sb: Int)] = [:]
+                for y in ringY0...ringY1 {
+                    for x in ringX0...ringX1 {
+                        if x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 { continue }
+                        let off = (y * pw + x) * 4
+                        let r = src[off], g = src[off + 1], bl = src[off + 2]
+                        let k = ((Int(r) >> 3) << 10) | ((Int(g) >> 3) << 5) | (Int(bl) >> 3)
+                        var cur = counts[k] ?? (0, 0, 0, 0)
+                        cur.c += 1; cur.sr += Int(r); cur.sg += Int(g); cur.sb += Int(bl)
+                        counts[k] = cur
+                    }
+                }
+                let dom = counts.values.max(by: { $0.c < $1.c })
+                let refR = dom.map { Double($0.sr) / Double($0.c) / 255.0 } ?? bgR
+                let refG = dom.map { Double($0.sg) / Double($0.c) / 255.0 } ?? bgG
+                let refB = dom.map { Double($0.sb) / Double($0.c) / 255.0 } ?? bgB
+
+                for y in b.y0...b.y1 {
+                    for x in b.x0...b.x1 {
+                        let off = (y * pw + x) * 4
+                        let r = Double(src[off]) / 255.0
+                        let g = Double(src[off + 1]) / 255.0
+                        let bl = Double(src[off + 2]) / 255.0
+                        let dist = hypot(r - refR, hypot(g - refG, bl - refB))
+                        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl
+                        let fgContrast = fgDark ? (luma < 0.34 && dist > 0.11) : (luma > 0.74 && dist > 0.11)
+                        if dist > 0.17 || fgContrast {
+                            strokeMask[y * pw + x] = true
+                        }
+                    }
+                }
+            }
+
+            // Dilate detected stroke mask by 2px within padded patch bounds
+            var dilated = strokeMask
+            for _ in 0..<2 {
+                let prev = dilated
+                for y in 1..<(ph - 1) {
+                    for x in 1..<(pw - 1) where prev[y * pw + x] {
+                        dilated[y * pw + (x - 1)] = true
+                        dilated[y * pw + (x + 1)] = true
+                        dilated[(y - 1) * pw + x] = true
+                        dilated[(y + 1) * pw + x] = true
+                    }
+                }
+            }
+            outputMask = dilated
+
+            // Track known artwork pixels outside the dilated glyph mask and diffuse inward layer-by-layer (Telea onion-peel)
+            var known = [Bool](repeating: true, count: total)
+            var work = src
+            var remaining = 0
+            for idx in 0..<total where outputMask[idx] {
+                known[idx] = false
+                remaining += 1
+            }
+
+            let dxs = [-1, 0, 1, -1, 1, -1, 0, 1]
+            let dys = [-1, -1, -1, 0, 0, 1, 1, 1]
+            let dws = [0.707, 1.0, 0.707, 1.0, 1.0, 0.707, 1.0, 0.707]
+
+            var passes = 0
+            while remaining > 0 && passes < 16 {
+                passes += 1
+                var resolvedThisPass: [(idx: Int, r: UInt8, g: UInt8, b: UInt8)] = []
+                for y in 0..<ph {
+                    for x in 0..<pw {
+                        let idx = y * pw + x
+                        guard !known[idx] else { continue }
+                        var sr = 0.0, sg = 0.0, sb = 0.0, sw = 0.0
+                        for k in 0..<8 {
+                            let nx = x + dxs[k]
+                            let ny = y + dys[k]
+                            guard nx >= 0, nx < pw, ny >= 0, ny < ph else { continue }
+                            let nIdx = ny * pw + nx
+                            guard known[nIdx] else { continue }
+                            let nOff = nIdx * 4
+                            let w = dws[k]
+                            sr += Double(work[nOff]) * w
+                            sg += Double(work[nOff + 1]) * w
+                            sb += Double(work[nOff + 2]) * w
+                            sw += w
+                        }
+                        if sw > 0 {
+                            resolvedThisPass.append((
+                                idx,
+                                UInt8(min(255, max(0, Int((sr / sw).rounded())))),
+                                UInt8(min(255, max(0, Int((sg / sw).rounded())))),
+                                UInt8(min(255, max(0, Int((sb / sw).rounded()))))
+                            ))
+                        }
+                    }
+                }
+                if resolvedThisPass.isEmpty { break }
+                for item in resolvedThisPass {
+                    known[item.idx] = true
+                    let off = item.idx * 4
+                    work[off] = item.r
+                    work[off + 1] = item.g
+                    work[off + 2] = item.b
+                    work[off + 3] = 255
+                }
+                remaining -= resolvedThisPass.count
+            }
+
+            let fallR = UInt8(min(255, max(0, Int((bgR * 255.0).rounded()))))
+            let fallG = UInt8(min(255, max(0, Int((bgG * 255.0).rounded()))))
+            let fallB = UInt8(min(255, max(0, Int((bgB * 255.0).rounded()))))
+            for idx in 0..<total {
+                let off = idx * 4
+                if outputMask[idx] {
+                    if known[idx] {
+                        pixels[off] = work[off]
+                        pixels[off + 1] = work[off + 1]
+                        pixels[off + 2] = work[off + 2]
+                    } else {
+                        pixels[off] = fallR
+                        pixels[off + 1] = fallG
+                        pixels[off + 2] = fallB
+                    }
+                    pixels[off + 3] = 255
+                } else {
+                    pixels[off] = 0
+                    pixels[off + 1] = 0
+                    pixels[off + 2] = 0
+                    pixels[off + 3] = 0
+                }
+            }
+        }
+
+        // Write cleaned pixels cleanly into output CGImage via fresh bitmap context sharing pixels
+        guard let outCtx = CGContext(
+            data: &pixels,
+            width: pw,
+            height: ph,
+            bitsPerComponent: 8,
+            bytesPerRow: pw * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let outCG = outCtx.makeImage() else {
+            return nil
+        }
+        return PatchOutput(image: UIImage(cgImage: outCG), patchRect: patchRect)
+    }
+}
+
+/// Thread-safe in-memory RGBA cleaned patch store (`NSCache`, 48MB limit, cleared on memory warnings).
+/// Ensures disk-cached translations can also lazily regenerate crisp pixel-space cleaned patches on demand.
+final class MangaCleanedPatchStore: @unchecked Sendable {
+    static let shared = MangaCleanedPatchStore()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 48 * 1024 * 1024
+        c.countLimit = 180
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            c.removeAllObjects()
+        }
+        return c
+    }()
+
+    static func cacheKey(pageKey: String, bubbleID: String) -> String {
+        "\(pageKey)|\(bubbleID)"
+    }
+
+    func cachedPatch(pageKey: String, bubbleID: String) -> UIImage? {
+        guard !pageKey.isEmpty else { return nil }
+        return cache.object(forKey: Self.cacheKey(pageKey: pageKey, bubbleID: bubbleID) as NSString)
+    }
+
+    func store(_ image: UIImage, pageKey: String, bubbleID: String) {
+        guard !pageKey.isEmpty else { return }
+        let cost = max(1, Int(image.size.width * image.size.height * image.scale * image.scale * 4))
+        cache.setObject(image, forKey: Self.cacheKey(pageKey: pageKey, bubbleID: bubbleID) as NSString, cost: cost)
+    }
+
+    func clearAll() {
+        cache.removeAllObjects()
+    }
+
+    func ensurePatches(
+        for bubbles: [TranslatedBubble],
+        pageKey: String,
+        image: UIImage?
+    ) async -> [String: UIImage] {
+        guard !bubbles.isEmpty else { return [:] }
+        var result: [String: UIImage] = [:]
+        var missing: [TranslatedBubble] = []
+        for b in bubbles {
+            if let hit = cachedPatch(pageKey: pageKey, bubbleID: b.id) {
+                result[b.id] = hit
+            } else {
+                missing.append(b)
+            }
+        }
+        guard !missing.isEmpty, let image else { return result }
+
+        let generated: [(id: String, img: UIImage)] = await Task.detached(priority: .userInitiated) {
+            guard let cg = Self.uprightCGImage(from: image) else { return [] }
+            var out: [(String, UIImage)] = []
+            out.reserveCapacity(missing.count)
+            for b in missing {
+                let enclosed = b.isEnclosedBalloon ?? (b.shape != .floating)
+                if let patch = MangaPixelInpainter.generateCleanedPatch(
+                    cgImage: cg,
+                    ocrRect: b.ocrRect,
+                    lineRects: b.lineRects,
+                    isEnclosedBalloon: enclosed,
+                    bgR: b.bgR,
+                    bgG: b.bgG,
+                    bgB: b.bgB,
+                    bg2R: b.bg2R,
+                    bg2G: b.bg2G,
+                    bg2B: b.bg2B,
+                    fgDark: b.fgDark
+                ) {
+                    out.append((b.id, patch.image))
+                }
+            }
+            return out
+        }.value
+
+        for item in generated {
+            store(item.img, pageKey: pageKey, bubbleID: item.id)
+            result[item.id] = item.img
+        }
+        return result
+    }
+
+    private static func uprightCGImage(from image: UIImage) -> CGImage? {
+        if image.imageOrientation == .up, let cg = image.cgImage { return cg }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let size = CGSize(width: max(1, image.size.width * image.scale), height: max(1, image.size.height * image.scale))
+        let rendered = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        return rendered.cgImage ?? image.cgImage
+    }
 }
 
 /// Zero-allocation CPU pixel analyzer (<0.4ms) that extracts stroke weight, slant, outline, true original ink color,
-/// and stroke style from the original speech bubble in the 480px sRGB buffer.
+/// and stroke style from the original speech bubble in the sRGB analysis buffer.
 enum OriginalFontStyleAnalyzer {
     static func promptTag(for profile: FontVisualProfile) -> String {
         var parts = [profile.strokeStyle.rawValue, profile.weight.rawValue]
         if profile.isItalic { parts.append("italic") }
         if profile.hasOutline { parts.append("outline") }
         return parts.joined(separator: "-")
+    }
+
+    static func parseHexRGB(_ hex: String?) -> (r: Double, g: Double, b: Double)? {
+        guard let raw = hex?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let cleaned = raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
+        guard cleaned.count == 6, let val = UInt32(cleaned, radix: 16) else { return nil }
+        return (
+            Double((val >> 16) & 0xFF) / 255.0,
+            Double((val >> 8) & 0xFF) / 255.0,
+            Double(val & 0xFF) / 255.0
+        )
     }
 
     static func analyze(
@@ -923,7 +1879,7 @@ enum MangaBubbleColorSampler {
         return (dominant.r, dominant.g, dominant.b, lum > 0.36)
     }
 
-    /// Bounded flood-fill bubble segmenter + gradient/solid background modeler on the shared 512px analysis buffer.
+    /// Bounded flood-fill bubble segmenter + gradient/solid background modeler + contour propagator on the shared sRGB analysis buffer.
     static func analyzeBubble(
         in buffer: MangaPageAnalysisBuffer?,
         cgImage: CGImage,
@@ -943,7 +1899,11 @@ enum MangaBubbleColorSampler {
                 bg2G: nil,
                 bg2B: nil,
                 confidence: 0.85,
-                fgDark: baseColor.fgDark
+                fgDark: baseColor.fgDark,
+                isEnclosedBalloon: cluster.isEnclosedBalloon,
+                contourWidths: cluster.contourWidths,
+                opticalCenterX: cluster.opticalCenter.map { Double($0.x) },
+                opticalCenterY: cluster.opticalCenter.map { Double($0.y) }
             )
         }
 
@@ -1082,9 +2042,10 @@ enum MangaBubbleColorSampler {
         let fillRatio = Double(fillCount) / Double(bboxArea)
         let leakedRatio = Double(touchedROIEdge) / Double(max(1, 2 * (roiW + roiH)))
 
-        // Classify bubble geometry cleanly
+        // Classify bubble geometry cleanly (explicitly honoring MangaBalloonSegmenter leak check)
+        let segEnclosed = cluster.isEnclosedBalloon
         let shape: MangaBubbleShape
-        if confidence < 0.42 || (leakedRatio > 0.34 && confidence < 0.68) {
+        if segEnclosed == false || confidence < 0.42 || (leakedRatio > 0.34 && confidence < 0.68) {
             shape = .floating
         } else if fillRatio > 0.84 && leakedRatio < 0.14 && !cluster.isVertical && (r.width > r.height * 1.1) {
             shape = .rectBox
@@ -1106,7 +2067,6 @@ enum MangaBubbleColorSampler {
             )
             var expanded: CGRect
             if shape == .oval {
-                // Anchor vertical scan around OCR vertical center so a speech-bubble tail never drags the text box off-center
                 let spanY = max(1, maxFY - minFY)
                 let midY0 = max(minFY, min(y0, minFY + Int(Double(spanY) * 0.22)))
                 let midY1 = min(maxFY, max(y1, maxFY - Int(Double(spanY) * 0.22)))
@@ -1137,13 +2097,11 @@ enum MangaBubbleColorSampler {
                         }
                     }
                 }
-                // Filter out narrow bubble-tail rows (< 35% of max chord width)
                 let minValidChord = max(4, Int(Double(maxRowW) * 0.35))
                 let bodyRows = rowSpans.filter { ($0.right - $0.left) >= minValidChord }
                 if bodyRows.count >= 2 {
                     let bodyMinY = bodyRows.first!.y
                     let bodyMaxY = bodyRows.last!.y
-                    // Use the middle 55% of valid body rows for horizontal inscribed chord
                     let trim = bodyRows.count / 5
                     let coreRows = bodyRows[trim..<(bodyRows.count - trim)]
                     var inscribedLeft = minFX
@@ -1170,9 +2128,9 @@ enum MangaBubbleColorSampler {
                 expanded = segRect.insetBy(dx: segRect.width * 0.07, dy: segRect.height * 0.06)
             }
 
-            // Clamp center drift to <= 10% of original OCR rect so translated text stays tightly anchored over the balloon center
-            let maxDriftX = max(r.width * 0.10, 0.008)
-            let maxDriftY = max(r.height * 0.10, 0.008)
+            // Clamp center drift to <= 12% of original OCR rect so translated text stays anchored cleanly
+            let maxDriftX = max(r.width * 0.12, 0.008)
+            let maxDriftY = max(r.height * 0.12, 0.008)
             let dx = expanded.midX - r.midX
             let dy = expanded.midY - r.midY
             if abs(dx) > maxDriftX || abs(dy) > maxDriftY {
@@ -1189,7 +2147,6 @@ enum MangaBubbleColorSampler {
 
             if expanded.width >= r.width * 0.90 && expanded.width <= r.width * 2.8 && expanded.height >= r.height * 0.80 {
                 textRect = (shape == .oval) ? expanded : expanded.union(r)
-                // Always keep erasure maskRect strictly anchored to original OCR footprint `r` so surrounding balloon art/borders are never clipped
                 maskRect = r
             }
         }
@@ -1221,11 +2178,13 @@ enum MangaBubbleColorSampler {
             shape: shape,
             relativeScale: cluster.relativeScale
         )
+        let fgRGB = OriginalFontStyleAnalyzer.parseHexRGB(origFont.inkColorHex)
 
-        // For out-of-bubble floating text over art, sample tight local background hex per OCR line for clean +1–2px opaque redraw
         let lineBgHexes: [String]? = (shape == .floating && !cluster.lineRects.isEmpty)
             ? samplePerLineBackgroundHexes(in: buffer, lineRects: cluster.lineRects)
             : nil
+
+        let effectiveEnclosed = cluster.isEnclosedBalloon ?? (shape != .floating)
 
         return MangaBubbleAppearance(
             maskRect: maskRect,
@@ -1241,7 +2200,14 @@ enum MangaBubbleColorSampler {
             confidence: confidence,
             fgDark: fgDark,
             originalFontProfile: origFont,
-            lineBgHexes: lineBgHexes
+            lineBgHexes: lineBgHexes,
+            isEnclosedBalloon: effectiveEnclosed,
+            contourWidths: cluster.contourWidths,
+            opticalCenterX: cluster.opticalCenter.map { Double($0.x) },
+            opticalCenterY: cluster.opticalCenter.map { Double($0.y) },
+            fgR: fgRGB?.r,
+            fgG: fgRGB?.g,
+            fgB: fgRGB?.b
         )
     }
 
@@ -1512,7 +2478,8 @@ enum MangaBubbleStyleClassifier {
     }
 }
 
-/// CoreText binary-search speech-bubble typesetter (exact Vietnamese diacritic height, optical line balance, 5.5pt floor, zero mid-word splitting, cached at 120fps).
+/// CoreText binary-search speech-bubble typesetter with contour-aware Knuth-Plass DP line breaking
+/// (exact Vietnamese diacritic height, zero border clipping, 5.5pt floor, zero mid-word splitting, cached at 120fps).
 enum MangaBubbleTypesetter {
     struct FitResult: Equatable, Sendable {
         var fontSize: CGFloat
@@ -1526,57 +2493,186 @@ enum MangaBubbleTypesetter {
 
     private static let fitCache = FitCacheBox()
 
-    static func balanceLines(_ text: String, maxWidth: CGFloat, font: UIFont, lineSpacing: CGFloat = 1.2) -> String {
+    static func balanceLines(
+        _ text: String,
+        maxWidth: CGFloat,
+        font: UIFont,
+        lineSpacing: CGFloat = 1.2,
+        contourWidths: [Double]? = nil
+    ) -> String {
         guard !text.contains("\n"), maxWidth > 24 else { return text }
         let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard words.count >= 3, words.count <= 18 else { return text }
+        guard words.count >= 3, words.count <= 28 else { return text }
 
-        let singleAttrs: [NSAttributedString.Key: Any] = [.font: font]
-        let fullW = (text as NSString).size(withAttributes: singleAttrs).width
+        if contourWidths == nil {
+            let singleAttrs: [NSAttributedString.Key: Any] = [.font: font]
+            let fullW = (text as NSString).size(withAttributes: singleAttrs).width
 
-        if fullW > maxWidth * 1.04 && fullW <= maxWidth * 1.92 {
-            var bestCandidate: String? = nil
-            var bestDiff = CGFloat.greatestFiniteMagnitude
-            for splitIdx in 1..<words.count {
-                let left = words[0..<splitIdx].joined(separator: " ")
-                let right = words[splitIdx..<words.count].joined(separator: " ")
-                let lw = (left as NSString).size(withAttributes: singleAttrs).width
-                let rw = (right as NSString).size(withAttributes: singleAttrs).width
-                guard lw <= maxWidth - 2.0, rw <= maxWidth - 2.0 else { continue }
-                let diff = abs(lw - rw)
-                if diff < bestDiff {
-                    bestDiff = diff
-                    bestCandidate = left + "\n" + right
+            if fullW > maxWidth * 1.04 && fullW <= maxWidth * 1.92 && words.count <= 18 {
+                var bestCandidate: String? = nil
+                var bestDiff = CGFloat.greatestFiniteMagnitude
+                for splitIdx in 1..<words.count {
+                    let left = words[0..<splitIdx].joined(separator: " ")
+                    let right = words[splitIdx..<words.count].joined(separator: " ")
+                    let lw = (left as NSString).size(withAttributes: singleAttrs).width
+                    let rw = (right as NSString).size(withAttributes: singleAttrs).width
+                    guard lw <= maxWidth - 2.0, rw <= maxWidth - 2.0 else { continue }
+                    let diff = abs(lw - rw)
+                    if diff < bestDiff {
+                        bestDiff = diff
+                        bestCandidate = left + "\n" + right
+                    }
                 }
+                return bestCandidate ?? text
             }
-            return bestCandidate ?? text
+
+            if fullW > maxWidth * 1.92 && fullW <= maxWidth * 2.85 && words.count >= 5 && words.count <= 18 {
+                var bestCandidate: String? = nil
+                var bestSpread = CGFloat.greatestFiniteMagnitude
+                for s1 in 1..<(words.count - 1) {
+                    let l1 = words[0..<s1].joined(separator: " ")
+                    let w1 = (l1 as NSString).size(withAttributes: singleAttrs).width
+                    guard w1 <= maxWidth - 2.0 else { break }
+                    for s2 in (s1 + 1)..<words.count {
+                        let l2 = words[s1..<s2].joined(separator: " ")
+                        let w2 = (l2 as NSString).size(withAttributes: singleAttrs).width
+                        guard w2 <= maxWidth - 2.0 else { break }
+                        let l3 = words[s2..<words.count].joined(separator: " ")
+                        let w3 = (l3 as NSString).size(withAttributes: singleAttrs).width
+                        guard w3 <= maxWidth - 2.0 else { continue }
+                        let spread = max(w1, max(w2, w3)) - min(w1, min(w2, w3))
+                        if spread < bestSpread {
+                            bestSpread = spread
+                            bestCandidate = l1 + "\n" + l2 + "\n" + l3
+                        }
+                    }
+                }
+                return bestCandidate ?? text
+            }
+            return text
         }
 
-        if fullW > maxWidth * 1.92 && fullW <= maxWidth * 2.85 && words.count >= 5 {
-            var bestCandidate: String? = nil
-            var bestSpread = CGFloat.greatestFiniteMagnitude
-            for s1 in 1..<(words.count - 1) {
-                let l1 = words[0..<s1].joined(separator: " ")
-                let w1 = (l1 as NSString).size(withAttributes: singleAttrs).width
-                guard w1 <= maxWidth - 2.0 else { break }
-                for s2 in (s1 + 1)..<words.count {
-                    let l2 = words[s1..<s2].joined(separator: " ")
-                    let w2 = (l2 as NSString).size(withAttributes: singleAttrs).width
-                    guard w2 <= maxWidth - 2.0 else { break }
-                    let l3 = words[s2..<words.count].joined(separator: " ")
-                    let w3 = (l3 as NSString).size(withAttributes: singleAttrs).width
-                    guard w3 <= maxWidth - 2.0 else { continue }
-                    let spread = max(w1, max(w2, w3)) - min(w1, min(w2, w3))
-                    if spread < bestSpread {
-                        bestSpread = spread
-                        bestCandidate = l1 + "\n" + l2 + "\n" + l3
+        return dpWrapLines(
+            words: words,
+            font: font,
+            maxWidth: maxWidth,
+            contourWidths: contourWidths,
+            maxLines: min(words.count, 8)
+        ) ?? text
+    }
+
+    private static func sampledContourFraction(at normalizedY: Double, contourWidths: [Double]?, isOvalFallback: Bool) -> Double {
+        let clampedY = min(0.86, max(0.14, normalizedY))
+        if let contour = contourWidths, !contour.isEmpty {
+            let scaled = clampedY * Double(max(0, contour.count - 1))
+            let lo = min(contour.count - 1, max(0, Int(floor(scaled))))
+            let hi = min(contour.count - 1, lo + 1)
+            let t = scaled - Double(lo)
+            let v = contour[lo] * (1.0 - t) + contour[hi] * t
+            return min(1.0, max(0.40, v))
+        }
+        if isOvalFallback {
+            let dy = 2.0 * clampedY - 1.0
+            return min(1.0, max(0.58, sqrt(max(0.15, 1.0 - dy * dy * 0.42))))
+        }
+        return 1.0
+    }
+
+    /// Knuth-Plass DP balanced line breaking constrained to the balloon's vertical width profile.
+    private static func dpWrapLines(
+        words: [String],
+        font: UIFont,
+        maxWidth: CGFloat,
+        contourWidths: [Double]?,
+        maxLines: Int
+    ) -> String? {
+        let n = words.count
+        guard n >= 2, maxLines >= 1 else { return nil }
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        let wordWidths = words.map { ($0 as NSString).size(withAttributes: attrs).width }
+        let spaceW = (" " as NSString).size(withAttributes: attrs).width
+
+        func spanWidth(_ i: Int, _ j: Int) -> CGFloat {
+            var total: CGFloat = 0
+            for idx in i..<j {
+                total += wordWidths[idx]
+            }
+            if j - i > 1 {
+                total += spaceW * CGFloat(j - i - 1)
+            }
+            return total
+        }
+
+        let centerFrac = sampledContourFraction(at: 0.5, contourWidths: contourWidths, isOvalFallback: contourWidths != nil)
+        let fullW = spanWidth(0, n)
+        if fullW <= (maxWidth - 2.0) * CGFloat(centerFrac) {
+            return words.joined(separator: " ")
+        }
+
+        let lowerK = 2
+        let upperK = max(lowerK, min(maxLines, n))
+        var overallBestLines: [String]? = nil
+        var overallBestScore = Double.greatestFiniteMagnitude
+
+        for k in lowerK...upperK {
+            let caps: [CGFloat] = (0..<k).map { row in
+                let normY = (Double(row) + 0.5) / Double(k)
+                let frac = sampledContourFraction(at: normY, contourWidths: contourWidths, isOvalFallback: true)
+                return max(12.0, (maxWidth - 2.0) * CGFloat(frac))
+            }
+
+            // dp[row][j] = min cost to place first `j` words onto `row` lines
+            var dp = Array(repeating: Array(repeating: Double.infinity, count: n + 1), count: k + 1)
+            var back = Array(repeating: Array(repeating: -1, count: n + 1), count: k + 1)
+            dp[0][0] = 0
+
+            for row in 1...k {
+                let cap = caps[row - 1]
+                for i in (row - 1)..<n where dp[row - 1][i].isFinite {
+                    var runningW: CGFloat = 0
+                    for j in (i + 1)...n {
+                        if j > i + 1 { runningW += spaceW }
+                        runningW += wordWidths[j - 1]
+                        guard runningW <= cap else { break }
+                        let slackRatio = Double(cap - runningW) / Double(max(1.0, cap))
+                        var pen = slackRatio * slackRatio
+                        if row == k && (j - i) == 1 && k >= 2 && runningW < cap * 0.36 {
+                            pen += 0.22 // Discourage orphan 1-short-word trailing line
+                        }
+                        let candidate = dp[row - 1][i] + pen
+                        if candidate < dp[row][j] {
+                            dp[row][j] = candidate
+                            back[row][j] = i
+                        }
                     }
                 }
             }
-            return bestCandidate ?? text
+
+            if dp[k][n].isFinite {
+                // Favor compact line count while honoring contour fit
+                let adjusted = dp[k][n] + Double(k - lowerK) * 0.10
+                if adjusted < overallBestScore {
+                    overallBestScore = adjusted
+                    var splits: [String] = []
+                    splits.reserveCapacity(k)
+                    var curJ = n
+                    for row in stride(from: k, through: 1, by: -1) {
+                        let prevI = back[row][curJ]
+                        guard prevI >= 0, prevI < curJ else {
+                            splits.removeAll()
+                            break
+                        }
+                        splits.append(words[prevI..<curJ].joined(separator: " "))
+                        curJ = prevI
+                    }
+                    if splits.count == k {
+                        overallBestLines = splits.reversed()
+                    }
+                }
+            }
         }
 
-        return text
+        return overallBestLines?.joined(separator: "\n")
     }
 
     static func fit(
@@ -1589,14 +2685,16 @@ enum MangaBubbleTypesetter {
         emphasis: MangaTextEmphasis,
         fontScale: Double,
         isAllCapsFont: Bool,
-        supportsUppercaseVN: Bool
+        supportsUppercaseVN: Bool,
+        contourWidths: [Double]? = nil
     ) -> FitResult {
         let shouldUpper = (emphasis == .uppercase || emphasis == .boldUppercase || isAllCapsFont) && supportsUppercaseVN
         let rawDisplay = shouldUpper ? text.uppercased(with: Locale(identifier: "vi_VN")) : text
 
         let qw = Int((boxSize.width / 4.0).rounded()) * 4
         let qh = Int((boxSize.height / 4.0).rounded()) * 4
-        let cacheKey = "\(bubbleID)|\(qw)x\(qh)|\(postScriptName ?? role.rawValue)|\(emphasis.rawValue)|\(Int((fontScale * 100).rounded()))|\(shouldUpper ? 1 : 0)|\(rawDisplay.count)"
+        let contourTag = contourWidths?.map { String(Int(($0 * 100).rounded())) }.joined(separator: ",") ?? "none"
+        let cacheKey = "\(bubbleID)|\(qw)x\(qh)|\(postScriptName ?? role.rawValue)|\(emphasis.rawValue)|\(Int((fontScale * 100).rounded()))|\(shouldUpper ? 1 : 0)|\(rawDisplay.count)|\(contourTag)"
         fitCache.lock.lock()
         if let hit = fitCache.entries[cacheKey] {
             fitCache.lock.unlock()
@@ -1604,10 +2702,10 @@ enum MangaBubbleTypesetter {
         }
         fitCache.lock.unlock()
 
-        // Oval balloons narrow horizontally near top/bottom — CoreText uses slightly tighter inset than SwiftUI overlay
-        // so rendered SwiftUI text ALWAYS has >= room than measured!
-        let insetXFactor: CGFloat = (shape == .oval) ? 0.07 : 0.05
-        let insetYFactor: CGFloat = (shape == .oval) ? 0.06 : 0.05
+        // Oval balloons narrow horizontally near top/bottom — CoreText uses tight safe inset so rendered SwiftUI text
+        // never overflows curved corners and honors narrow-bubble invariants.
+        let insetXFactor: CGFloat = (shape == .oval) ? 0.11 : 0.05
+        let insetYFactor: CGFloat = (shape == .oval) ? 0.08 : 0.05
         let innerW = max(16, boxSize.width * (1.0 - insetXFactor * 2))
         let innerH = max(12, boxSize.height * (1.0 - insetYFactor * 2))
 
@@ -1628,6 +2726,10 @@ enum MangaBubbleTypesetter {
         para.lineHeightMultiple = 1.16
         para.lineSpacing = 1.2
 
+        let effectiveContour: [Double]? = (contourWidths?.isEmpty == false)
+            ? contourWidths
+            : (shape == .oval ? [0.64, 0.76, 0.86, 0.94, 0.98, 0.98, 0.94, 0.86, 0.76, 0.64] : nil)
+
         for _ in 0..<9 {
             let mid = (low + high) * 0.5
             let uiFont = CustomFontManager.comicUIFont(postScriptName: postScriptName, size: mid, emphasis: emphasis, role: role)
@@ -1639,7 +2741,11 @@ enum MangaBubbleTypesetter {
             let wordSize = (longestWord as NSString).size(withAttributes: attrs)
             let wordFits = wordSize.width <= innerW + 1.0 || mid <= 6.0
 
-            let rect = (rawDisplay as NSString).boundingRect(
+            let dpCandidate = (!rawDisplay.contains("\n") && words.count >= 2 && words.count <= 28 && contourWidths != nil)
+                ? dpWrapLines(words: words, font: uiFont, maxWidth: innerW, contourWidths: effectiveContour, maxLines: min(words.count, max(2, Int(floor(innerH / max(1.0, uiFont.lineHeight * 1.16))))))
+                : nil
+            let measuredSource = dpCandidate ?? rawDisplay
+            let rect = (measuredSource as NSString).boundingRect(
                 with: CGSize(width: innerW, height: .greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: attrs,
@@ -1670,10 +2776,16 @@ enum MangaBubbleTypesetter {
             verifiedSize = max(5.5, verifiedSize - 0.5)
         }
 
-        // Optical 2-line / 3-line balance (re-checked strictly against innerW / innerH so it can never cause overflow)
+        // Contour-aware DP balanced wrapping (re-checked strictly against innerW / innerH so it never causes overflow)
         let fittedFont = CustomFontManager.comicUIFont(postScriptName: postScriptName, size: verifiedSize, emphasis: emphasis, role: role)
         var finalText = rawDisplay
-        let candidateBalanced = balanceLines(rawDisplay, maxWidth: innerW, font: fittedFont)
+        let candidateBalanced: String = {
+            if let contourWidths, !contourWidths.isEmpty,
+               let dp = dpWrapLines(words: words, font: fittedFont, maxWidth: innerW, contourWidths: contourWidths, maxLines: min(words.count, 8)) {
+                return dp
+            }
+            return balanceLines(rawDisplay, maxWidth: innerW, font: fittedFont, contourWidths: contourWidths)
+        }()
         if candidateBalanced != rawDisplay {
             let attrs: [NSAttributedString.Key: Any] = [.font: fittedFont, .paragraphStyle: para]
             let bRect = (candidateBalanced as NSString).boundingRect(
@@ -1705,6 +2817,7 @@ struct MangaTurboBatchProgress: Equatable, Sendable {
     var cacheHits: Int
     var elapsedSeconds: Double
     var isDone: Bool
+    var lastErrorMessage: String? = nil
 }
 
 /// Persistent cross-page & cross-chapter normalized phrase memory cache (cap 10,000 entries)
@@ -2067,9 +3180,9 @@ actor MangaBubbleTranslationEngine {
         let prevPairs = recentSeriesPairs[seriesKey] ?? []
         let effectiveLang = (sourceLanguage == .auto) ? (detectedSeriesScript[seriesTitle] ?? .auto) : sourceLanguage
         let task = Task<([TranslatedBubble], MangaSourceLanguage?), Error> {
-            // Stage 1: On-device Vision OCR + Bubble Segmentation (bounded by OCR pool, released BEFORE network!)
+            // Stage 1: On-device Vision OCR + Connected Balloon Segmentation + Pixel Cleaning Patches
             await self.acquireOCRSlot()
-            let ocrResult: (detected: [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)], detectedScript: MangaSourceLanguage?)
+            let ocrResult: (detected: [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance, patchRect: CGRect?)], detectedScript: MangaSourceLanguage?)
             do {
                 try Task.checkCancellation()
                 ocrResult = try await Task.detached(priority: .userInitiated) {
@@ -2083,16 +3196,36 @@ actor MangaBubbleTranslationEngine {
                     let script = (sourceLanguage == .auto) ? Self.detectDominantScript(from: ocrOut.blocks) : nil
                     let ocrImg = ocrOut.ocrImage
                     let pageSize = CGSize(width: ocrImg.width, height: ocrImg.height)
-                    let analysisBuf = MangaPageAnalysisBuffer(cgImage: ocrImg, maxWidth: 480)
+                    let analysisBuf = MangaPageAnalysisBuffer(cgImage: ocrImg, maxWidth: 768)
                     let clusters = MangaBubbleClusterer.clusterDetailed(
                         ocrOut.blocks,
                         imageSize: pageSize,
                         isRTLPage: isRTLPage,
                         buffer: analysisBuf
                     )
-                    let mapped = clusters.map { cluster in
+                    var mapped: [(MangaClusteredBubble, MangaBubbleAppearance, CGRect?)] = []
+                    mapped.reserveCapacity(clusters.count)
+                    for (idx, cluster) in clusters.enumerated() {
                         let appearance = MangaBubbleColorSampler.analyzeBubble(in: analysisBuf, cgImage: ocrImg, cluster: cluster)
-                        return (cluster, appearance)
+                        let enclosed = appearance.isEnclosedBalloon ?? (appearance.shape != .floating)
+                        var pRect: CGRect? = nil
+                        if let patch = MangaPixelInpainter.generateCleanedPatch(
+                            cgImage: ocrImg,
+                            ocrRect: appearance.ocrRect,
+                            lineRects: cluster.lineRects,
+                            isEnclosedBalloon: enclosed,
+                            bgR: appearance.bgR,
+                            bgG: appearance.bgG,
+                            bgB: appearance.bgB,
+                            bg2R: appearance.bg2R,
+                            bg2G: appearance.bg2G,
+                            bg2B: appearance.bg2B,
+                            fgDark: appearance.fgDark
+                        ) {
+                            pRect = patch.patchRect
+                            MangaCleanedPatchStore.shared.store(patch.image, pageKey: pageKey, bubbleID: "\(key)-\(idx)")
+                        }
+                        mapped.append((cluster, appearance, pRect))
                     }
                     return (mapped, script)
                 }.value
@@ -2113,6 +3246,52 @@ actor MangaBubbleTranslationEngine {
 
             var bubbles: [TranslatedBubble] = []
             bubbles.reserveCapacity(detected.count)
+
+            func buildTranslatedBubble(
+                idx: Int,
+                item: (cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance, patchRect: CGRect?),
+                translatedText: String,
+                role: MangaFontRole,
+                customFontID: String?,
+                emphasis: MangaTextEmphasis,
+                alignment: MangaTextAlign,
+                outline: MangaOutlineStyle
+            ) -> TranslatedBubble {
+                TranslatedBubble(
+                    id: "\(key)-\(idx)",
+                    rect: item.appearance.maskRect,
+                    ocrRect: item.appearance.ocrRect,
+                    textRect: item.appearance.textRect,
+                    lineRects: item.cluster.lineRects,
+                    originalText: item.cluster.text,
+                    translatedText: translatedText,
+                    shape: item.appearance.shape,
+                    bgR: item.appearance.bgR,
+                    bgG: item.appearance.bgG,
+                    bgB: item.appearance.bgB,
+                    bg2R: item.appearance.bg2R,
+                    bg2G: item.appearance.bg2G,
+                    bg2B: item.appearance.bg2B,
+                    bgConfidence: item.appearance.confidence,
+                    fgDark: item.appearance.fgDark,
+                    isVerticalSource: item.cluster.isVertical,
+                    role: role,
+                    customFontID: customFontID,
+                    emphasis: emphasis,
+                    alignment: alignment,
+                    outline: outline,
+                    originalFontProfile: item.appearance.originalFontProfile,
+                    lineBgHexes: item.appearance.lineBgHexes,
+                    isEnclosedBalloon: item.appearance.isEnclosedBalloon,
+                    contourWidths: item.appearance.contourWidths,
+                    opticalCenterX: item.appearance.opticalCenterX,
+                    opticalCenterY: item.appearance.opticalCenterY,
+                    fgR: item.appearance.fgR,
+                    fgG: item.appearance.fgG,
+                    fgB: item.appearance.fgB,
+                    patchRect: item.patchRect
+                )
+            }
 
             switch backend {
             case .aiGateway:
@@ -2200,7 +3379,6 @@ actor MangaBubbleTranslationEngine {
                             cached.translated,
                             context: storyContext
                         )
-                        // Re-classify against THIS bubble's actual geometry so cached phrases never leak wrong font roles
                         let styled = MangaBubbleStyleClassifier.classify(
                             originalText: item.cluster.text,
                             translatedText: fixedCached,
@@ -2209,31 +3387,15 @@ actor MangaBubbleTranslationEngine {
                             bgConfidence: item.appearance.confidence,
                             relativeScale: item.cluster.relativeScale
                         )
-                        bubbles.append(TranslatedBubble(
-                            id: "\(key)-\(idx)",
-                            rect: item.appearance.maskRect,
-                            ocrRect: item.appearance.ocrRect,
-                            textRect: item.appearance.textRect,
-                            lineRects: item.cluster.lineRects,
-                            originalText: item.cluster.text,
+                        bubbles.append(buildTranslatedBubble(
+                            idx: idx,
+                            item: item,
                             translatedText: fixedCached,
-                            shape: item.appearance.shape,
-                            bgR: item.appearance.bgR,
-                            bgG: item.appearance.bgG,
-                            bgB: item.appearance.bgB,
-                            bg2R: item.appearance.bg2R,
-                            bg2G: item.appearance.bg2G,
-                            bg2B: item.appearance.bg2B,
-                            bgConfidence: item.appearance.confidence,
-                            fgDark: item.appearance.fgDark,
-                            isVerticalSource: item.cluster.isVertical,
                             role: styled.role,
                             customFontID: nil,
                             emphasis: styled.emphasis,
                             alignment: styled.alignment,
-                            outline: styled.outline,
-                            originalFontProfile: item.appearance.originalFontProfile,
-                            lineBgHexes: item.appearance.lineBgHexes
+                            outline: styled.outline
                         ))
                     } else if let aiItem = byIdx[idx],
                               aiItem.skipOverlay || !aiItem.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2267,31 +3429,15 @@ actor MangaBubbleTranslationEngine {
                                 )
                             ))
                         }
-                        bubbles.append(TranslatedBubble(
-                            id: "\(key)-\(idx)",
-                            rect: item.appearance.maskRect,
-                            ocrRect: item.appearance.ocrRect,
-                            textRect: item.appearance.textRect,
-                            lineRects: item.cluster.lineRects,
-                            originalText: item.cluster.text,
+                        bubbles.append(buildTranslatedBubble(
+                            idx: idx,
+                            item: item,
                             translatedText: fixedTrans,
-                            shape: item.appearance.shape,
-                            bgR: item.appearance.bgR,
-                            bgG: item.appearance.bgG,
-                            bgB: item.appearance.bgB,
-                            bg2R: item.appearance.bg2R,
-                            bg2G: item.appearance.bg2G,
-                            bg2B: item.appearance.bg2B,
-                            bgConfidence: item.appearance.confidence,
-                            fgDark: item.appearance.fgDark,
-                            isVerticalSource: item.cluster.isVertical,
                             role: reconciled.role,
                             customFontID: aiItem.fontID,
                             emphasis: reconciled.emphasis,
                             alignment: reconciled.alignment,
-                            outline: reconciled.outline,
-                            originalFontProfile: item.appearance.originalFontProfile,
-                            lineBgHexes: item.appearance.lineBgHexes
+                            outline: reconciled.outline
                         ))
                     } else {
                         let fallbackRaw = googleFallbackByIdx[idx] ?? item.cluster.text
@@ -2305,30 +3451,15 @@ actor MangaBubbleTranslationEngine {
                             relativeScale: item.cluster.relativeScale
                         )
                         if fallback.skipOverlay { continue }
-                        bubbles.append(TranslatedBubble(
-                            id: "\(key)-\(idx)",
-                            rect: item.appearance.maskRect,
-                            ocrRect: item.appearance.ocrRect,
-                            textRect: item.appearance.textRect,
-                            lineRects: item.cluster.lineRects,
-                            originalText: item.cluster.text,
+                        bubbles.append(buildTranslatedBubble(
+                            idx: idx,
+                            item: item,
                             translatedText: fixedFallback,
-                            shape: item.appearance.shape,
-                            bgR: item.appearance.bgR,
-                            bgG: item.appearance.bgG,
-                            bgB: item.appearance.bgB,
-                            bg2R: item.appearance.bg2R,
-                            bg2G: item.appearance.bg2G,
-                            bg2B: item.appearance.bg2B,
-                            bgConfidence: item.appearance.confidence,
-                            fgDark: item.appearance.fgDark,
-                            isVerticalSource: item.cluster.isVertical,
                             role: fallback.role,
+                            customFontID: nil,
                             emphasis: fallback.emphasis,
                             alignment: fallback.alignment,
-                            outline: fallback.outline,
-                            originalFontProfile: item.appearance.originalFontProfile,
-                            lineBgHexes: item.appearance.lineBgHexes
+                            outline: fallback.outline
                         ))
                     }
                 }
@@ -2360,30 +3491,15 @@ actor MangaBubbleTranslationEngine {
                         relativeScale: item.cluster.relativeScale
                     )
                     if styled.skipOverlay { continue }
-                    bubbles.append(TranslatedBubble(
-                        id: "\(key)-\(idx)",
-                        rect: item.appearance.maskRect,
-                        ocrRect: item.appearance.ocrRect,
-                        textRect: item.appearance.textRect,
-                        lineRects: item.cluster.lineRects,
-                        originalText: item.cluster.text,
+                    bubbles.append(buildTranslatedBubble(
+                        idx: idx,
+                        item: item,
                         translatedText: finalTrans,
-                        shape: item.appearance.shape,
-                        bgR: item.appearance.bgR,
-                        bgG: item.appearance.bgG,
-                        bgB: item.appearance.bgB,
-                        bg2R: item.appearance.bg2R,
-                        bg2G: item.appearance.bg2G,
-                        bg2B: item.appearance.bg2B,
-                        bgConfidence: item.appearance.confidence,
-                        fgDark: item.appearance.fgDark,
-                        isVerticalSource: item.cluster.isVertical,
                         role: styled.role,
+                        customFontID: nil,
                         emphasis: styled.emphasis,
                         alignment: styled.alignment,
-                        outline: styled.outline,
-                        originalFontProfile: item.appearance.originalFontProfile,
-                        lineBgHexes: item.appearance.lineBgHexes
+                        outline: styled.outline
                     ))
                 }
             }
@@ -2435,6 +3551,7 @@ actor MangaBubbleTranslationEngine {
     private struct TurboDetectedBubble: Sendable {
         let cluster: MangaClusteredBubble
         let appearance: MangaBubbleAppearance
+        let patchRect: CGRect?
     }
 
     private struct TurboPendingPage: Sendable {
@@ -2467,6 +3584,11 @@ actor MangaBubbleTranslationEngine {
         let resolved: TurboResolvedBubble
     }
 
+    private struct TurboWaveResult: Sendable {
+        let items: [TurboWaveItemResult]
+        let errorMessage: String?
+    }
+
     private nonisolated static func runTurboMegaWave(
         _ slice: [TurboWorkBubble],
         backend: MangaTranslateBackend,
@@ -2476,7 +3598,7 @@ actor MangaBubbleTranslationEngine {
         storyContext: StoryAIContext?,
         customFontHints: [(id: String, role: String, name: String)],
         aiConfig: AIGatewayConfig?
-    ) async -> [TurboWaveItemResult] {
+    ) async -> TurboWaveResult {
         var waveOut: [TurboWaveItemResult] = []
         waveOut.reserveCapacity(slice.count)
 
@@ -2502,15 +3624,26 @@ actor MangaBubbleTranslationEngine {
                     maxCharBudget: maxChars
                 )
             }
-            let structured = (try? await AIGatewayClient.shared.translateMangaBubblesStructured(
-                bubbles: inputs,
-                seriesTitle: seriesTitle,
-                targetLanguage: targetLangName,
-                storyContext: storyContext,
-                previousPairs: [],
-                customFontHints: customFontHints,
-                using: aiConfig
-            )) ?? []
+            let structured: [MangaBubbleStructuredTranslation]
+            do {
+                structured = try await AIGatewayClient.shared.translateMangaBubblesStructured(
+                    bubbles: inputs,
+                    seriesTitle: seriesTitle,
+                    targetLanguage: targetLangName,
+                    storyContext: storyContext,
+                    previousPairs: [],
+                    customFontHints: customFontHints,
+                    using: aiConfig
+                )
+            } catch let gwErr as AIGatewayError {
+                return TurboWaveResult(items: [], errorMessage: gwErr.hudText)
+            } catch {
+                if error is CancellationError {
+                    return TurboWaveResult(items: [], errorMessage: nil)
+                }
+                return TurboWaveResult(items: [], errorMessage: error.localizedDescription)
+            }
+
             let byIdx = Dictionary(structured.map { ($0.index, $0) }, uniquingKeysWith: { _, latest in latest })
             var phrasesToStore: [(String, MangaPhraseMemoryCache.PhraseEntry)] = []
             phrasesToStore.reserveCapacity(slice.count)
@@ -2568,7 +3701,17 @@ actor MangaBubbleTranslationEngine {
 
         case .googleFree:
             let texts = slice.map(\.cluster.text)
-            let translatedTexts = (try? await NonAITranslator.translateGoogleWeb(texts, targetLang: targetLangCode)) ?? []
+            let translatedTexts: [String]
+            do {
+                translatedTexts = try await NonAITranslator.translateGoogleWeb(texts, targetLang: targetLangCode)
+            } catch let gwErr as AIGatewayError {
+                return TurboWaveResult(items: [], errorMessage: gwErr.hudText)
+            } catch {
+                if error is CancellationError {
+                    return TurboWaveResult(items: [], errorMessage: nil)
+                }
+                return TurboWaveResult(items: [], errorMessage: error.localizedDescription)
+            }
             var phrasesToStore: [(String, MangaPhraseMemoryCache.PhraseEntry)] = []
             phrasesToStore.reserveCapacity(slice.count)
             for (idx, wb) in slice.enumerated() {
@@ -2618,7 +3761,7 @@ actor MangaBubbleTranslationEngine {
                 await MangaPhraseMemoryCache.shared.storeMany(phrasesToStore, targetLang: targetLangCode)
             }
         }
-        return waveOut
+        return TurboWaveResult(items: waveOut, errorMessage: nil)
     }
 
     func translatePagesTurboBatch(
@@ -2716,7 +3859,7 @@ actor MangaBubbleTranslationEngine {
             return finalProg
         }
 
-        // Phase 2: Bounded ANE-friendly concurrent OCR (maxOCRJobs = 2...3, reusing downscaled 960px bitmap for color buffer!)
+        // Phase 2: Bounded ANE-friendly concurrent OCR + Connected-Balloon Segmentation + Pixel-Space Patch Cleaning
         var pendingPages: [TurboPendingPage] = []
         pendingPages.reserveCapacity(ocrQueue.count)
         let effectiveOCRSlots = max(2, min(3, maxOCRJobs))
@@ -2739,16 +3882,36 @@ actor MangaBubbleTranslationEngine {
                     }
                     let detectedScript = (sourceLanguage == .auto) ? Self.detectDominantScript(from: rawBlocks) : nil
                     let pageSize = CGSize(width: ocrImage.width, height: ocrImage.height)
-                    let analysisBuf = MangaPageAnalysisBuffer(cgImage: ocrImage, maxWidth: 480)
+                    let analysisBuf = MangaPageAnalysisBuffer(cgImage: ocrImage, maxWidth: 768)
                     let clusters = MangaBubbleClusterer.clusterDetailed(
                         rawBlocks,
                         imageSize: pageSize,
                         isRTLPage: isRTLPage,
                         buffer: analysisBuf
                     )
-                    let mapped = clusters.map { cluster in
+                    var mapped: [TurboDetectedBubble] = []
+                    mapped.reserveCapacity(clusters.count)
+                    for (bIdx, cluster) in clusters.enumerated() {
                         let app = MangaBubbleColorSampler.analyzeBubble(in: analysisBuf, cgImage: ocrImage, cluster: cluster)
-                        return TurboDetectedBubble(cluster: cluster, appearance: app)
+                        let enclosed = app.isEnclosedBalloon ?? (app.shape != .floating)
+                        var pRect: CGRect? = nil
+                        if let patch = MangaPixelInpainter.generateCleanedPatch(
+                            cgImage: ocrImage,
+                            ocrRect: app.ocrRect,
+                            lineRects: cluster.lineRects,
+                            isEnclosedBalloon: enclosed,
+                            bgR: app.bgR,
+                            bgG: app.bgG,
+                            bgB: app.bgB,
+                            bg2R: app.bg2R,
+                            bg2G: app.bg2G,
+                            bg2B: app.bg2B,
+                            fgDark: app.fgDark
+                        ) {
+                            pRect = patch.patchRect
+                            MangaCleanedPatchStore.shared.store(patch.image, pageKey: job.pageKey, bubbleID: "\(job.cacheKey)-\(bIdx)")
+                        }
+                        mapped.append(TurboDetectedBubble(cluster: cluster, appearance: app, patchRect: pRect))
                     }
                     return (job.pageIndex, job.pageKey, job.cacheKey, mapped, detectedScript)
                 }
@@ -2796,7 +3959,6 @@ actor MangaBubbleTranslationEngine {
                 if let phraseHit = phraseHits[normKey] {
                     let fixed = MangaBubbleStyleClassifier.applyCharacterFixRules(phraseHit.translated, context: storyContext)
                     let bgLum = RelativeLuminance.value(r: b.appearance.bgR, g: b.appearance.bgG, b: b.appearance.bgB)
-                    // Re-classify style against THIS bubble's actual geometry so cached phrases never leak shout/horror roles!
                     let styled = MangaBubbleStyleClassifier.classify(
                         originalText: b.cluster.text,
                         translatedText: fixed,
@@ -2820,7 +3982,8 @@ actor MangaBubbleTranslationEngine {
             }
         }
 
-        // Phase 4: Dispatch concurrent HTTP/2 fast batches (24 bubbles/request -> 5x lower tail latency!)
+        // Phase 4: Dispatch concurrent HTTP/2 fast batches (non-silent error tracking + early halt on auth/rate errors)
+        var firstErrorMessage: String? = nil
         if !unresolvedWork.isEmpty && !Task.isCancelled {
             let batchSize = 24
             var slices: [[TurboWorkBubble]] = []
@@ -2832,7 +3995,7 @@ actor MangaBubbleTranslationEngine {
             let effectiveWaves = max(1, min(maxAIJobs, slices.count))
             var nextSliceIdx = 0
 
-            await withTaskGroup(of: [TurboWaveItemResult].self) { group in
+            await withTaskGroup(of: TurboWaveResult.self) { group in
                 while nextSliceIdx < effectiveWaves {
                     let waveSlice = slices[nextSliceIdx]
                     nextSliceIdx += 1
@@ -2849,14 +4012,17 @@ actor MangaBubbleTranslationEngine {
                         )
                     }
                 }
-                while let results = await group.next() {
-                    for r in results {
+                while let waveResult = await group.next() {
+                    if let err = waveResult.errorMessage, firstErrorMessage == nil {
+                        firstErrorMessage = err
+                    }
+                    for r in waveResult.items {
                         if resolvedPerPage.indices.contains(r.pageArrayIdx),
                            resolvedPerPage[r.pageArrayIdx].indices.contains(r.bubbleIdx) {
                             resolvedPerPage[r.pageArrayIdx][r.bubbleIdx] = r.resolved
                         }
                     }
-                    if nextSliceIdx < slices.count && !Task.isCancelled {
+                    if nextSliceIdx < slices.count && !Task.isCancelled && firstErrorMessage == nil {
                         let waveSlice = slices[nextSliceIdx]
                         nextSliceIdx += 1
                         group.addTask {
@@ -2876,12 +4042,17 @@ actor MangaBubbleTranslationEngine {
             }
         }
 
-        // Phase 5: Assemble final per-page TranslatedBubbles, cache in RAM immediately, offload disk writes off-actor
+        // Phase 5: Assemble & cache only pages whose bubbles actually translated (never cache raw text when AI wave failed!)
         var pendingDiskSaves: [(URL, [TranslatedBubble])] = []
         pendingDiskSaves.reserveCapacity(pendingPages.count)
         for pIdx in pendingPages.indices {
             if Task.isCancelled { break }
             let pending = pendingPages[pIdx]
+            let hasMissing = resolvedPerPage[pIdx].contains(where: { $0 == nil })
+            if firstErrorMessage != nil && hasMissing {
+                continue
+            }
+
             var finalBubbles: [TranslatedBubble] = []
             finalBubbles.reserveCapacity(pending.detected.count)
 
@@ -2912,7 +4083,15 @@ actor MangaBubbleTranslationEngine {
                         alignment: r.alignment,
                         outline: r.outline,
                         originalFontProfile: item.appearance.originalFontProfile,
-                        lineBgHexes: item.appearance.lineBgHexes
+                        lineBgHexes: item.appearance.lineBgHexes,
+                        isEnclosedBalloon: item.appearance.isEnclosedBalloon,
+                        contourWidths: item.appearance.contourWidths,
+                        opticalCenterX: item.appearance.opticalCenterX,
+                        opticalCenterY: item.appearance.opticalCenterY,
+                        fgR: item.appearance.fgR,
+                        fgG: item.appearance.fgG,
+                        fgB: item.appearance.fgB,
+                        patchRect: item.patchRect
                     ))
                 } else {
                     let bgLum = RelativeLuminance.value(r: item.appearance.bgR, g: item.appearance.bgG, b: item.appearance.bgB)
@@ -2949,7 +4128,15 @@ actor MangaBubbleTranslationEngine {
                         alignment: fallback.alignment,
                         outline: fallback.outline,
                         originalFontProfile: item.appearance.originalFontProfile,
-                        lineBgHexes: item.appearance.lineBgHexes
+                        lineBgHexes: item.appearance.lineBgHexes,
+                        isEnclosedBalloon: item.appearance.isEnclosedBalloon,
+                        contourWidths: item.appearance.contourWidths,
+                        opticalCenterX: item.appearance.opticalCenterX,
+                        opticalCenterY: item.appearance.opticalCenterY,
+                        fgR: item.appearance.fgR,
+                        fgG: item.appearance.fgG,
+                        fgB: item.appearance.fgB,
+                        patchRect: item.patchRect
                     ))
                 }
             }
@@ -2962,7 +4149,8 @@ actor MangaBubbleTranslationEngine {
                 totalPages: totalPages,
                 cacheHits: cacheHits,
                 elapsedSeconds: Date().timeIntervalSince(startTime),
-                isDone: false
+                isDone: false,
+                lastErrorMessage: firstErrorMessage
             ))
         }
 
@@ -2983,7 +4171,8 @@ actor MangaBubbleTranslationEngine {
             totalPages: totalPages,
             cacheHits: cacheHits,
             elapsedSeconds: Date().timeIntervalSince(startTime),
-            isDone: true
+            isDone: true,
+            lastErrorMessage: firstErrorMessage
         )
         onProgress(doneProg)
         return doneProg
@@ -3039,7 +4228,7 @@ actor MangaBubbleTranslationEngine {
         modelID: String,
         contextDigest: String = "none"
     ) -> String {
-        StableHash.sha256Hex(of: "mb7|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
+        StableHash.sha256Hex(of: "mb8|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
     }
 
     /// Detects the dominant manga script (Japanese/Korean/Chinese/English/Russian) from OCR blocks to lock single-script Vision OCR on subsequent pages.
@@ -3262,31 +4451,62 @@ actor MangaBubbleTranslationEngine {
     }
 }
 
-/// Renders adaptive color-matched / gradient / glyph-only speech-bubble masks in Pass 1 + CoreText-fitted comic typography in Pass 2.
+private struct PatchSmartInvertModifier: ViewModifier {
+    var enabled: Bool
+    func body(content: Content) -> some View {
+        if enabled {
+            content.colorEffect(ShaderLibrary.meineSmartInvert(.float(1.0)))
+        } else {
+            content
+        }
+    }
+}
+
+/// Two-pass comic translation overlay:
+/// - Pass 1 renders exact pixel-space cleaned patches (preserving curved balloon borders & healing open-art strokes via Telea diffusion, with SmartInvert shader parity).
+/// - Pass 2 renders Knuth-Plass DP contour-aware typography with original foreground ink hue + WCAG contrast protection.
 struct MangaBubbleOverlayView: View {
     let bubbles: [TranslatedBubble]
     var peekOriginal: Bool = false
     var smartInvert: Bool = false
     var settings: MangaTranslationSettings = MangaTranslationSettings()
     var customFonts: [CustomFontRecord] = []
+    var pageImage: UIImage? = nil
+    var pageKey: String = ""
+
+    @State private var patchesByBubbleID: [String: UIImage] = [:]
 
     var body: some View {
+        let patchTaskID = "\(pageKey)|\(bubbles.count)|\(bubbles.first?.id ?? "")|\(pageImage != nil)"
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
             let visibleBubbles = bubbles.filter { $0.role != .sfx || settings.showSFX }
             ZStack(alignment: .topLeading) {
-                // PASS 1: 100% Opaque Original-Text Erasure Masks (strictly over original OCR footprints before any translated text)
+                // PASS 1: Pixel-Space Inpainted Cleaning Layer
                 ForEach(visibleBubbles) { bubble in
                     erasureMaskView(bubble, pageWidth: w, pageHeight: h)
                 }
 
-                // PASS 2: Comic Lettering Typography Layer (rendered cleanly ABOVE every erasure mask)
+                // PASS 2: Contour-Aware Comic Lettering Layer
                 ForEach(visibleBubbles) { bubble in
                     translatedTextView(bubble, pageWidth: w, pageHeight: h)
                 }
             }
             .opacity(peekOriginal ? 0.0 : 1.0)
+        }
+        .task(id: patchTaskID) {
+            guard !pageKey.isEmpty, !bubbles.isEmpty else {
+                patchesByBubbleID = [:]
+                return
+            }
+            let resolved = await MangaCleanedPatchStore.shared.ensurePatches(
+                for: bubbles,
+                pageKey: pageKey,
+                image: pageImage
+            )
+            guard !Task.isCancelled else { return }
+            patchesByBubbleID = resolved
         }
         .environment(\.layoutDirection, .leftToRight)
         .allowsHitTesting(false)
@@ -3294,52 +4514,74 @@ struct MangaBubbleOverlayView: View {
 
     @ViewBuilder
     private func erasureMaskView(_ bubble: TranslatedBubble, pageWidth w: CGFloat, pageHeight h: CGFloat) -> some View {
-        let colors = resolvedColors(for: bubble)
-        let pad = CGFloat(min(max(settings.maskBorderPaddingPx, 1.0), 4.0))
-
-        if bubble.shape == .floating && !bubble.lineRects.isEmpty {
-            // Out-of-bubble floating text over artwork: crisp 100% opaque per-line redraw matched to local art color
-            ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { lIdx, lr in
-                let lrw = max(10, lr.width * w + pad * 2)
-                let lrh = max(10, lr.height * h + pad * 2)
-                let lcx = min(max(lrw * 0.5, lr.midX * w), max(lrw * 0.5, w - lrw * 0.5))
-                let lcy = min(max(lrh * 0.5, lr.midY * h), max(lrh * 0.5, h - lrh * 0.5))
-                let lineFill = resolvedLineFill(for: bubble, lineIndex: lIdx, fallback: colors.fillTop)
-                RoundedRectangle(cornerRadius: 2.0, style: .continuous)
-                    .fill(lineFill)
-                    .frame(width: lrw, height: lrh)
-                    .position(x: lcx, y: lcy)
+        let livePatch: UIImage? = {
+            guard settings.maskStyle != .cleanWhite else { return nil }
+            if let stateHit = patchesByBubbleID[bubble.id] { return stateHit }
+            if !pageKey.isEmpty, let memHit = MangaCleanedPatchStore.shared.cachedPatch(pageKey: pageKey, bubbleID: bubble.id) {
+                return memHit
             }
+            return nil
+        }()
+
+        if let patch = livePatch {
+            let pr = bubble.patchRect ?? bubble.ocrRect
+            let pw = max(8, pr.width * w)
+            let ph = max(8, pr.height * h)
+            let pcx = min(max(pw * 0.5, pr.midX * w), max(pw * 0.5, w - pw * 0.5))
+            let pcy = min(max(ph * 0.5, pr.midY * h), max(ph * 0.5, h - ph * 0.5))
+            Image(uiImage: patch)
+                .resizable()
+                .interpolation(.medium)
+                .modifier(PatchSmartInvertModifier(enabled: smartInvert))
+                .frame(width: pw, height: ph)
+                .position(x: pcx, y: pcy)
         } else {
-            let fillStyle: AnyShapeStyle = {
-                if let bot = colors.fillBottom {
-                    return AnyShapeStyle(LinearGradient(colors: [colors.fillTop, bot], startPoint: .top, endPoint: .bottom))
-                }
-                return AnyShapeStyle(colors.fillTop)
-            }()
-            let ocr = bubble.ocrRect
-            let coverPad = max(2.0, pad)
-            let ocrW = max(16, ocr.width * w + coverPad * 2)
-            let ocrH = max(14, ocr.height * h + coverPad * 2)
-            let ocrCX = min(max(ocrW * 0.5, ocr.midX * w), max(ocrW * 0.5, w - ocrW * 0.5))
-            let ocrCY = min(max(ocrH * 0.5, ocr.midY * h), max(ocrH * 0.5, h - ocrH * 0.5))
-            let corner: CGFloat = (bubble.shape == .rectBox) ? 2.5 : min(min(ocrW, ocrH) * 0.20, 12.0)
+            let colors = resolvedColors(for: bubble)
+            let pad = CGFloat(min(max(settings.maskBorderPaddingPx, 1.0), 4.0))
 
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .fill(fillStyle)
-                .frame(width: ocrW, height: ocrH)
-                .position(x: ocrCX, y: ocrCY)
-
-            if !bubble.lineRects.isEmpty {
-                ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { _, lr in
-                    let lrw = max(8, lr.width * w + coverPad * 2)
-                    let lrh = max(8, lr.height * h + coverPad * 2)
+            if (bubble.isEnclosedBalloon == false || bubble.shape == .floating) && !bubble.lineRects.isEmpty {
+                ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { lIdx, lr in
+                    let lrw = max(10, lr.width * w + pad * 2)
+                    let lrh = max(10, lr.height * h + pad * 2)
                     let lcx = min(max(lrw * 0.5, lr.midX * w), max(lrw * 0.5, w - lrw * 0.5))
                     let lcy = min(max(lrh * 0.5, lr.midY * h), max(lrh * 0.5, h - lrh * 0.5))
+                    let lineFill = resolvedLineFill(for: bubble, lineIndex: lIdx, fallback: colors.fillTop)
                     RoundedRectangle(cornerRadius: 2.0, style: .continuous)
-                        .fill(fillStyle)
+                        .fill(lineFill)
                         .frame(width: lrw, height: lrh)
                         .position(x: lcx, y: lcy)
+                }
+            } else {
+                let fillStyle: AnyShapeStyle = {
+                    if let bot = colors.fillBottom {
+                        return AnyShapeStyle(LinearGradient(colors: [colors.fillTop, bot], startPoint: .top, endPoint: .bottom))
+                    }
+                    return AnyShapeStyle(colors.fillTop)
+                }()
+                let ocr = bubble.ocrRect
+                let coverPad = max(2.0, pad)
+                let ocrW = max(16, ocr.width * w + coverPad * 2)
+                let ocrH = max(14, ocr.height * h + coverPad * 2)
+                let ocrCX = min(max(ocrW * 0.5, ocr.midX * w), max(ocrW * 0.5, w - ocrW * 0.5))
+                let ocrCY = min(max(ocrH * 0.5, ocr.midY * h), max(ocrH * 0.5, h - ocrH * 0.5))
+                let corner: CGFloat = (bubble.shape == .rectBox) ? 2.5 : min(min(ocrW, ocrH) * 0.25, 14.0)
+
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(fillStyle)
+                    .frame(width: ocrW, height: ocrH)
+                    .position(x: ocrCX, y: ocrCY)
+
+                if !bubble.lineRects.isEmpty {
+                    ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { _, lr in
+                        let lrw = max(8, lr.width * w + coverPad * 2)
+                        let lrh = max(8, lr.height * h + coverPad * 2)
+                        let lcx = min(max(lrw * 0.5, lr.midX * w), max(lrw * 0.5, w - lrw * 0.5))
+                        let lcy = min(max(lrh * 0.5, lr.midY * h), max(lrh * 0.5, h - lrh * 0.5))
+                        RoundedRectangle(cornerRadius: 2.0, style: .continuous)
+                            .fill(fillStyle)
+                            .frame(width: lrw, height: lrh)
+                            .position(x: lcx, y: lcy)
+                    }
                 }
             }
         }
@@ -3354,8 +4596,24 @@ struct MangaBubbleOverlayView: View {
 
         let textW = max(24, bubble.textRect.width * w)
         let textH = max(18, bubble.textRect.height * h)
-        let textCenterX = min(max(textW * 0.5, bubble.textRect.midX * w), max(textW * 0.5, w - textW * 0.5))
-        let textCenterY = min(max(textH * 0.5, bubble.textRect.midY * h), max(textH * 0.5, h - textH * 0.5))
+        let targetMidX: CGFloat = {
+            if let ocx = bubble.opticalCenterX, bubble.isEnclosedBalloon ?? (bubble.shape != .floating) {
+                let minAllowed = bubble.textRect.minX + bubble.textRect.width * 0.25
+                let maxAllowed = bubble.textRect.maxX - bubble.textRect.width * 0.25
+                return (bubble.textRect.midX * 0.55) + (min(max(CGFloat(ocx), minAllowed), maxAllowed) * 0.45)
+            }
+            return bubble.textRect.midX
+        }()
+        let targetMidY: CGFloat = {
+            if let ocy = bubble.opticalCenterY, bubble.isEnclosedBalloon ?? (bubble.shape != .floating) {
+                let minAllowed = bubble.textRect.minY + bubble.textRect.height * 0.25
+                let maxAllowed = bubble.textRect.maxY - bubble.textRect.height * 0.25
+                return (bubble.textRect.midY * 0.55) + (min(max(CGFloat(ocy), minAllowed), maxAllowed) * 0.45)
+            }
+            return bubble.textRect.midY
+        }()
+        let textCenterX = min(max(textW * 0.5, targetMidX * w), max(textW * 0.5, w - textW * 0.5))
+        let textCenterY = min(max(textH * 0.5, targetMidY * h), max(textH * 0.5, h - textH * 0.5))
 
         let colors = resolvedColors(for: bubble)
         let fit = MangaBubbleTypesetter.fit(
@@ -3368,7 +4626,8 @@ struct MangaBubbleOverlayView: View {
             emphasis: bubble.emphasis,
             fontScale: settings.fontSizeScale,
             isAllCapsFont: isAllCaps,
-            supportsUppercaseVN: supportsUpperVN
+            supportsUppercaseVN: supportsUpperVN,
+            contourWidths: bubble.contourWidths
         )
         let font = CustomFontManager.fixedComicFont(
             postScriptName: psName,
@@ -3378,9 +4637,16 @@ struct MangaBubbleOverlayView: View {
         )
         let textAlign: TextAlignment = (bubble.alignment == .leading) ? .leading : .center
         let frameAlign: Alignment = (bubble.alignment == .leading) ? .leading : .center
-        let effectiveOutline: MangaOutlineStyle = (bubble.shape == .floating && bubble.outline == .none)
-            ? .comicStroke
-            : bubble.outline
+        let isFloating = (bubble.isEnclosedBalloon == false) || bubble.shape == .floating
+        let effectiveOutline: MangaOutlineStyle = {
+            if isFloating {
+                return (bubble.outline == .none) ? .comicStroke : bubble.outline
+            }
+            if bubble.outline == .comicStroke || bubble.outline == .horrorGlow || bubble.bgConfidence < 0.62 {
+                return bubble.outline
+            }
+            return .none
+        }()
 
         comicTextLayer(
             text: fit.displayText,
@@ -3585,8 +4851,15 @@ struct MangaBubbleOverlayView: View {
             ? Color(red: r2!, green: g2!, blue: b2!)
             : nil
 
+        let sampledRGB: (r: Double, g: Double, b: Double)? = {
+            if let fr = bubble.fgR, let fg = bubble.fgG, let fb = bubble.fgB {
+                return (fr, fg, fb)
+            }
+            return Self.parseHexRGB(bubble.originalFontProfile?.inkColorHex)
+        }()
+
         let ink: Color
-        if let sampledInk = Self.parseHexRGB(bubble.originalFontProfile?.inkColorHex) {
+        if let sampledInk = sampledRGB {
             ink = Self.huePreservingReadableInk(
                 inkRGB: sampledInk,
                 bgRGB: (r1, g1, b1),

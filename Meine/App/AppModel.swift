@@ -84,6 +84,8 @@ struct AIPresetTemplate: Codable, Hashable, Identifiable, Sendable {
 struct SourceBrowseState: Sendable {
     var sort: SourceBrowseSort = .popular
     var selectedGenre: SourceGenre? = nil
+    var selectedGenres: [SourceGenre] = []
+    var genreMatchAll: Bool = false
     var genres: [SourceGenre] = []
     var items: [CatalogItem] = []
     var works: [CatalogWork] = []
@@ -416,12 +418,61 @@ final class AppModel {
         itemLookupCache.removeValue(forKey: key)
         searchIndexCache.removeValue(forKey: key)
         homeMetricsCache.removeValue(forKey: key)
-        genresCache.removeAll(keepingCapacity: true)
+        let prefix = "\(key)|"
+        genresCache = genresCache.filter { !$0.key.hasPrefix("all|") && !$0.key.hasPrefix(prefix) }
         if markDirty {
             dirtySourceIDs.insert(key)
         } else if !dirtySourceIDs.contains(key) {
             lastPersistedSourceVersion[key] = nextVer
         }
+    }
+
+    nonisolated static func buildWorkGroupBundle(
+        items: [CatalogItem],
+        sourceID: SourceID,
+        upstreamIDs: [String]
+    ) -> (works: [CatalogWork], byID: [String: CatalogWork], byUpstream: [String: [CatalogWork]], untagged: [CatalogWork]) {
+        let works = CatalogWorkGrouper.group(items: items, sourceID: sourceID)
+        var lookup: [String: CatalogWork] = Dictionary(minimumCapacity: works.count * 2)
+        let upstreamSet = Set(upstreamIDs)
+        var buckets: [String: [CatalogWork]] = Dictionary(minimumCapacity: upstreamIDs.count)
+        for uid in upstreamIDs {
+            buckets[uid] = []
+        }
+        var untagged: [CatalogWork] = []
+
+        for work in works {
+            lookup[work.id] = work
+            if let sid = work.primaryItem.seriesID, !sid.isEmpty, lookup[sid] == nil {
+                lookup[sid] = work
+            }
+            var matchedUIDs: Set<String> = []
+            for ep in work.episodes {
+                if lookup[ep.id] == nil {
+                    lookup[ep.id] = work
+                }
+                for tag in ep.tags where tag.hasPrefix("up:") {
+                    let uid = String(tag.dropFirst(3))
+                    if upstreamSet.contains(uid) {
+                        matchedUIDs.insert(uid)
+                    }
+                }
+                for idx in ep.id.indices where ep.id[idx] == "-" || ep.id[idx] == ":" {
+                    let prefix = String(ep.id[..<idx])
+                    if upstreamSet.contains(prefix) {
+                        matchedUIDs.insert(prefix)
+                    }
+                }
+            }
+            if matchedUIDs.isEmpty {
+                untagged.append(work)
+            } else {
+                for uid in matchedUIDs {
+                    buckets[uid, default: []].append(work)
+                }
+            }
+        }
+        return (works, lookup, buckets, untagged)
     }
 
     func groupedWorks(for source: SourceManifest) -> [CatalogWork] {
@@ -972,6 +1023,12 @@ final class AppModel {
         // Load persisted library Phase 1 (<15ms) before Frame 1 renders so the user never sees a SampleCatalog flash.
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             loadPersisted()
+            Task {
+                await AIGatewayClient.shared.setAuthRefreshHandler { [weak self] in
+                    guard let self else { return nil }
+                    return await self.ensureFreshActiveAIConfig(forceRefresh: true)
+                }
+            }
         }
     }
 
@@ -1456,19 +1513,33 @@ final class AppModel {
             let includeNSFW = self.effectiveShowNSFW(for: sourceID)
             let outcome = await UpstreamRunner.hydrateWithDiagnostics(current, includeNSFW: includeNSFW) { [weak self] partial in
                 guard let strongSelf = self else { return }
-                await MainActor.run {
+                let preparedPartial: SourceManifest? = await MainActor.run {
                     guard !Task.isCancelled,
                           strongSelf.activeHydrationRunIDs[key] == runID,
                           !partial.catalog.isEmpty,
-                          let idx = strongSelf.sources.firstIndex(where: { $0.id == partial.id }) else { return }
+                          let idx = strongSelf.sources.firstIndex(where: { $0.id == partial.id }) else { return nil }
                     var updated = partial
                     updated.design = strongSelf.sources[idx].design ?? partial.design
                     updated.passwordProtected = strongSelf.sources[idx].passwordProtected
                     updated.catalog = strongSelf.preserveHarvestedMetadata(incoming: updated.catalog, existing: strongSelf.sources[idx].catalog)
+                    return updated
+                }
+                guard let prepared = preparedPartial else { return }
+                let upstreamIDs = prepared.upstreams.map(\.id)
+                let bundle = await Task.detached(priority: .userInitiated) {
+                    AppModel.buildWorkGroupBundle(items: prepared.catalog, sourceID: sourceID, upstreamIDs: upstreamIDs)
+                }.value
+                await MainActor.run {
+                    guard !Task.isCancelled,
+                          strongSelf.activeHydrationRunIDs[key] == runID,
+                          let idx = strongSelf.sources.firstIndex(where: { $0.id == prepared.id }) else { return }
                     strongSelf.sourceHydrationErrors.removeValue(forKey: key)
                     strongSelf.invalidateSourceCaches(for: sourceID, markDirty: false)
-                    strongSelf.sources[idx] = updated
-                    strongSelf.prefetchLeadingCovers(for: updated, limit: 8)
+                    strongSelf.sources[idx] = prepared
+                    let stamp = strongSelf.catalogStamp(for: prepared)
+                    strongSelf.workGroupCache[key] = (stamp, bundle.works, bundle.byID)
+                    strongSelf.worksByUpstreamCache[key] = (stamp, bundle.byUpstream, bundle.untagged)
+                    strongSelf.prefetchLeadingCovers(for: prepared, limit: 8)
                 }
             }
 
@@ -1476,26 +1547,36 @@ final class AppModel {
             let hydrated = outcome.manifest
             if !hydrated.catalog.isEmpty,
                let idx = self.sources.firstIndex(where: { $0.id == hydrated.id }) {
-                self.lastCloudHydrationAt[key] = Date()
-                self.sourceHydrationErrors.removeValue(forKey: key)
                 var updated = hydrated
                 updated.design = self.sources[idx].design ?? hydrated.design
                 updated.passwordProtected = self.sources[idx].passwordProtected
                 updated.catalog = self.preserveHarvestedMetadata(incoming: updated.catalog, existing: self.sources[idx].catalog)
+                let upstreamIDs = updated.upstreams.map(\.id)
+                let catalogSnapshot = updated.catalog
+                let bundle = await Task.detached(priority: .userInitiated) {
+                    AppModel.buildWorkGroupBundle(items: catalogSnapshot, sourceID: sourceID, upstreamIDs: upstreamIDs)
+                }.value
+                guard !Task.isCancelled, self.activeHydrationRunIDs[key] == runID,
+                      let commitIdx = self.sources.firstIndex(where: { $0.id == updated.id }) else { return }
+                self.lastCloudHydrationAt[key] = Date()
+                self.sourceHydrationErrors.removeValue(forKey: key)
                 self.invalidateSourceCaches(for: sourceID)
-                self.sources[idx] = updated
+                self.sources[commitIdx] = updated
+                let stamp = self.catalogStamp(for: updated)
+                self.workGroupCache[key] = (stamp, bundle.works, bundle.byID)
+                self.worksByUpstreamCache[key] = (stamp, bundle.byUpstream, bundle.untagged)
                 self.persistSoon()
                 self.prefetchLeadingCovers(for: updated)
                 let seededItems = updated.catalog
+                let seededWorks = bundle.works
                 let hasMore = UpstreamRunner.supportsBrowseTabs(for: updated, includeNSFW: includeNSFW)
                 Task(priority: .utility) {
-                    let works = CatalogWorkGrouper.group(items: seededItems, sourceID: sourceID)
                     await BrowsePageCache.shared.set(
                         sourceID: sourceID.rawValue,
                         sort: .popular,
                         genreSlug: nil,
                         items: seededItems,
-                        works: works,
+                        works: seededWorks,
                         hasNextPage: hasMore
                     )
                 }
@@ -3449,14 +3530,19 @@ final class AppModel {
 
     // MARK: - Genre Exploration & Discovery (Cinema, Manga, Novel)
 
-    func availableGenres(for kind: MediaKind? = nil, sourceID: SourceID? = nil) -> [(name: String, count: Int)] {
+    func availableGenres(
+        for kind: MediaKind? = nil,
+        sourceID: SourceID? = nil,
+        upstreamIDs: Set<String> = []
+    ) -> [(name: String, count: Int)] {
         let pool: [SourceManifest]
         if let sourceID, let src = source(byID: sourceID) {
             pool = [src]
         } else {
             pool = visibleSources
         }
-        let cacheKey = "\(sourceID?.rawValue ?? "all")|\(kind?.rawValue ?? "any")"
+        let sortedUpKey = (sourceID != nil && !upstreamIDs.isEmpty) ? upstreamIDs.sorted().joined(separator: ",") : ""
+        let cacheKey = "\(sourceID?.rawValue ?? "all")|\(sortedUpKey)|\(kind?.rawValue ?? "any")"
         let stampKey = pool.map { "\($0.id.rawValue):\(sourceCatalogVersions[$0.id.rawValue] ?? 0):\($0.catalog.count)" }.joined(separator: ",")
         if let hit = genresCache[cacheKey], hit.stampKey == stampKey {
             return hit.genres
@@ -3464,19 +3550,39 @@ final class AppModel {
 
         var counts: [String: (display: String, count: Int)] = [:]
         for src in pool {
-            for work in groupedWorks(for: src) {
+            let scopedWorks: [CatalogWork]
+            if sourceID != nil && !upstreamIDs.isEmpty {
+                let byUp = worksByUpstream(for: src).byUpstream
+                var merged: [CatalogWork] = []
+                var seenIDs = Set<String>()
+                for uid in upstreamIDs {
+                    for w in (byUp[uid] ?? []) where seenIDs.insert(w.id).inserted {
+                        merged.append(w)
+                    }
+                }
+                scopedWorks = merged
+            } else {
+                scopedWorks = groupedWorks(for: src)
+            }
+            for work in scopedWorks {
                 if let kind, work.kind != kind { continue }
-                let rawGenres = work.genres.isEmpty ? work.primaryItem.tags : work.genres
+                var rawCandidates = work.genres
+                for t in work.primaryItem.tags where !MovieGenreNormalizer.isNoiseTag(t) {
+                    rawCandidates.append(t)
+                }
                 var seenInWork = Set<String>()
-                for g in rawGenres {
-                    let trimmed = g.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let key = GenreSlugHelper.canonicalKey(trimmed)
-                    guard !key.isEmpty, trimmed.count <= 32, seenInWork.insert(key).inserted else { continue }
-                    if var existing = counts[key] {
-                        existing.count += 1
-                        counts[key] = existing
-                    } else {
-                        counts[key] = (trimmed, 1)
+                for raw in rawCandidates {
+                    for tok in MovieGenreNormalizer.splitTokens(raw) {
+                        guard !MovieGenreNormalizer.isNoiseTag(tok) else { continue }
+                        let display = MovieGenreNormalizer.normalize(tok, kind: work.kind) ?? tok.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let key = GenreSlugHelper.canonicalKey(display)
+                        guard !key.isEmpty, display.count <= 32, seenInWork.insert(key).inserted else { continue }
+                        if var existing = counts[key] {
+                            existing.count += 1
+                            counts[key] = existing
+                        } else {
+                            counts[key] = (display, 1)
+                        }
                     }
                 }
             }
@@ -3569,11 +3675,17 @@ final class AppModel {
             || item.id.hasPrefix("\(upstreamID):")
     }
 
-    private func browseStateKey(sourceID: SourceID, upstreamID: String?) -> String {
-        if let upstreamID, !upstreamID.isEmpty {
-            return "\(sourceID.rawValue)::\(upstreamID)"
+    private func browseStateKey(sourceID: SourceID, upstreamIDs: Set<String>) -> String {
+        if !upstreamIDs.isEmpty {
+            let joined = upstreamIDs.sorted().joined(separator: ",")
+            return "\(sourceID.rawValue)::\(joined)"
         }
         return sourceID.rawValue
+    }
+
+    private func browseStateKey(sourceID: SourceID, upstreamID: String?) -> String {
+        let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
+        return browseStateKey(sourceID: sourceID, upstreamIDs: ids)
     }
 
     private func clearBrowseStates(for sourceID: SourceID) {
@@ -3591,20 +3703,30 @@ final class AppModel {
     }
 
     func browseState(for sourceID: SourceID, upstreamID: String? = nil) -> SourceBrowseState {
-        browseStates[browseStateKey(sourceID: sourceID, upstreamID: upstreamID)] ?? SourceBrowseState()
+        let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
+        return browseState(for: sourceID, upstreamIDs: ids)
+    }
+
+    func browseState(for sourceID: SourceID, upstreamIDs: Set<String>) -> SourceBrowseState {
+        browseStates[browseStateKey(sourceID: sourceID, upstreamIDs: upstreamIDs)] ?? SourceBrowseState()
     }
 
     func loadGenresIfNeeded(sourceID: SourceID, upstreamID: String? = nil) {
-        let key = browseStateKey(sourceID: sourceID, upstreamID: upstreamID)
+        let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
+        loadGenresIfNeeded(sourceID: sourceID, upstreamIDs: ids)
+    }
+
+    func loadGenresIfNeeded(sourceID: SourceID, upstreamIDs: Set<String>) {
+        let key = browseStateKey(sourceID: sourceID, upstreamIDs: upstreamIDs)
         let incNSFW = effectiveShowNSFW(for: sourceID)
         guard let src = source(byID: sourceID),
-              UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamID: upstreamID) else { return }
+              UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamIDs: upstreamIDs) else { return }
         var state = browseStates[key] ?? SourceBrowseState()
         guard state.genres.isEmpty && !state.isLoadingGenres else { return }
         state.isLoadingGenres = true
         browseStates[key] = state
         Task { [weak self] in
-            let fetched = await UpstreamRunner.fetchGenres(for: src, includeNSFW: incNSFW, upstreamID: upstreamID)
+            let fetched = await UpstreamRunner.fetchGenres(for: src, includeNSFW: incNSFW, upstreamIDs: upstreamIDs)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 var st = self.browseStates[key] ?? SourceBrowseState()
@@ -3612,7 +3734,7 @@ final class AppModel {
                 if !fetched.isEmpty {
                     st.genres = fetched
                 } else {
-                    let local = self.availableGenres(sourceID: sourceID)
+                    let local = self.availableGenres(sourceID: sourceID, upstreamIDs: upstreamIDs)
                     st.genres = local.map { SourceGenre(id: GenreSlugHelper.slugify($0.name), name: $0.name, slug: GenreSlugHelper.slugify($0.name)) }
                 }
                 self.browseStates[key] = st
@@ -3628,10 +3750,31 @@ final class AppModel {
         clearGenre: Bool = false,
         reset: Bool = true
     ) {
-        let key = browseStateKey(sourceID: sourceID, upstreamID: upstreamID)
+        let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
+        loadBrowseTab(
+            sourceID: sourceID,
+            upstreamIDs: ids,
+            sort: sort,
+            genres: genre.map { [$0] },
+            genreMatchAll: nil,
+            clearGenres: clearGenre,
+            reset: reset
+        )
+    }
+
+    func loadBrowseTab(
+        sourceID: SourceID,
+        upstreamIDs: Set<String>,
+        sort: SourceBrowseSort? = nil,
+        genres: [SourceGenre]? = nil,
+        genreMatchAll: Bool? = nil,
+        clearGenres: Bool = false,
+        reset: Bool = true
+    ) {
+        let key = browseStateKey(sourceID: sourceID, upstreamIDs: upstreamIDs)
         let incNSFW = effectiveShowNSFW(for: sourceID)
         guard let src = source(byID: sourceID),
-              UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamID: upstreamID) else { return }
+              UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamIDs: upstreamIDs) else { return }
         activeBrowseTasks[key]?.cancel()
         if reset {
             activePrefetchTasks[key]?.cancel()
@@ -3640,16 +3783,22 @@ final class AppModel {
 
         var state = browseStates[key] ?? SourceBrowseState()
         if let sort { state.sort = sort }
-        if clearGenre {
+        if clearGenres {
+            state.selectedGenres = []
             state.selectedGenre = nil
-        } else if let genre {
-            state.selectedGenre = genre
+        } else if let genres {
+            state.selectedGenres = genres
+            state.selectedGenre = genres.first
+        }
+        if let genreMatchAll {
+            state.genreMatchAll = genreMatchAll
         }
         let targetPage = reset ? 1 : (state.currentPage + 1)
         state.errorMessage = nil
 
         let chosenSort = state.sort
-        let chosenGenre = state.selectedGenre
+        let chosenGenres = state.selectedGenres
+        let matchAll = state.genreMatchAll
         let existingItems = reset ? [] : state.items
         if !reset {
             state.isLoading = true
@@ -3660,11 +3809,12 @@ final class AppModel {
             guard let self else { return }
             await self.performBrowseTabLoad(
                 sourceID: sourceID,
-                upstreamID: upstreamID,
+                upstreamIDs: upstreamIDs,
                 key: key,
                 src: src,
                 chosenSort: chosenSort,
-                chosenGenre: chosenGenre,
+                chosenGenres: chosenGenres,
+                matchAll: matchAll,
                 targetPage: targetPage,
                 existingItems: existingItems,
                 reset: reset
@@ -3674,18 +3824,24 @@ final class AppModel {
 
     private func performBrowseTabLoad(
         sourceID: SourceID,
-        upstreamID: String?,
+        upstreamIDs: Set<String>,
         key: String,
         src: SourceManifest,
         chosenSort: SourceBrowseSort,
-        chosenGenre: SourceGenre?,
+        chosenGenres: [SourceGenre],
+        matchAll: Bool,
         targetPage: Int,
         existingItems: [CatalogItem],
         reset: Bool
     ) async {
+        let upCacheKey: String? = upstreamIDs.isEmpty ? nil : upstreamIDs.sorted().joined(separator: ",")
+        let genreCacheKey: String? = chosenGenres.isEmpty
+            ? nil
+            : "\(matchAll ? "all:" : "any:")\(chosenGenres.map(\.slug).sorted().joined(separator: ","))"
+
         var paintedCache = false
         if reset {
-            if let cached = await BrowsePageCache.shared.get(sourceID: sourceID.rawValue, upstreamID: upstreamID, sort: chosenSort, genreSlug: chosenGenre?.slug),
+            if let cached = await BrowsePageCache.shared.get(sourceID: sourceID.rawValue, upstreamID: upCacheKey, sort: chosenSort, genreSlug: genreCacheKey),
                !cached.page.items.isEmpty {
                 let cachedItems = cached.page.items
                 let cachedWorks: [CatalogWork]
@@ -3762,9 +3918,9 @@ final class AppModel {
         if !reset,
            let prefetched = await BrowsePageCache.shared.takePrefetchedPage(
             sourceID: sourceID.rawValue,
-            upstreamID: upstreamID,
+            upstreamID: upCacheKey,
             sort: chosenSort,
-            genreSlug: chosenGenre?.slug,
+            genreSlug: genreCacheKey,
             page: targetPage
            ) {
             result = prefetched
@@ -3773,9 +3929,10 @@ final class AppModel {
                 source: src,
                 sort: chosenSort,
                 page: targetPage,
-                genre: chosenGenre,
+                genres: chosenGenres,
+                genreMatchAll: matchAll,
                 includeNSFW: effectiveShowNSFW(for: sourceID),
-                upstreamID: upstreamID,
+                upstreamIDs: upstreamIDs,
                 onPartialBatch: partialCallback
             )
         }
@@ -3800,9 +3957,9 @@ final class AppModel {
         if reset && !result.items.isEmpty {
             await BrowsePageCache.shared.set(
                 sourceID: sourceID.rawValue,
-                upstreamID: upstreamID,
+                upstreamID: upCacheKey,
                 sort: chosenSort,
-                genreSlug: chosenGenre?.slug,
+                genreSlug: genreCacheKey,
                 items: groupedPayload.mergedItems,
                 works: groupedPayload.works,
                 hasNextPage: result.hasNextPage
@@ -3832,29 +3989,49 @@ final class AppModel {
     }
 
     func loadNextBrowsePage(sourceID: SourceID, upstreamID: String? = nil) {
-        let st = browseState(for: sourceID, upstreamID: upstreamID)
-        guard st.hasNextPage, !st.isLoading else { return }
-        loadBrowseTab(sourceID: sourceID, upstreamID: upstreamID, reset: false)
+        let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
+        loadNextBrowsePage(sourceID: sourceID, upstreamIDs: ids)
     }
 
-    /// Predictive Page `N+1` prefetch triggered when the user scrolls past 50% of the current grid,
-    /// so reaching the bottom appends the next page in ~0ms with zero spinner wait!
+    func loadNextBrowsePage(sourceID: SourceID, upstreamIDs: Set<String>) {
+        let st = browseState(for: sourceID, upstreamIDs: upstreamIDs)
+        guard st.hasNextPage, !st.isLoading else { return }
+        loadBrowseTab(sourceID: sourceID, upstreamIDs: upstreamIDs, reset: false)
+    }
+
     func prefetchNextBrowsePageIfNeeded(
         sourceID: SourceID,
         upstreamID: String? = nil,
         currentIndex: Int,
         totalCount: Int
     ) {
+        let ids: Set<String> = upstreamID.flatMap { $0.isEmpty ? nil : Set([$0]) } ?? []
+        prefetchNextBrowsePageIfNeeded(sourceID: sourceID, upstreamIDs: ids, currentIndex: currentIndex, totalCount: totalCount)
+    }
+
+    /// Predictive Page `N+1` prefetch triggered when the user scrolls past 50% of the current grid,
+    /// so reaching the bottom appends the next page in ~0ms with zero spinner wait!
+    func prefetchNextBrowsePageIfNeeded(
+        sourceID: SourceID,
+        upstreamIDs: Set<String>,
+        currentIndex: Int,
+        totalCount: Int
+    ) {
         guard totalCount >= 6, currentIndex >= totalCount / 2 else { return }
-        let key = browseStateKey(sourceID: sourceID, upstreamID: upstreamID)
+        let key = browseStateKey(sourceID: sourceID, upstreamIDs: upstreamIDs)
         let st = browseStates[key] ?? SourceBrowseState()
         guard st.hasNextPage, !st.isLoading, activePrefetchTasks[key] == nil else { return }
         let incNSFW = effectiveShowNSFW(for: sourceID)
         guard let src = source(byID: sourceID),
-              UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamID: upstreamID) else { return }
+              UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: incNSFW, upstreamIDs: upstreamIDs) else { return }
         let nextPage = st.currentPage + 1
         let chosenSort = st.sort
-        let chosenGenre = st.selectedGenre
+        let chosenGenres = st.selectedGenres
+        let matchAll = st.genreMatchAll
+        let upCacheKey: String? = upstreamIDs.isEmpty ? nil : upstreamIDs.sorted().joined(separator: ",")
+        let genreCacheKey: String? = chosenGenres.isEmpty
+            ? nil
+            : "\(matchAll ? "all:" : "any:")\(chosenGenres.map(\.slug).sorted().joined(separator: ","))"
 
         activePrefetchTasks[key] = Task(priority: .utility) { [weak self] in
             defer {
@@ -3864,9 +4041,9 @@ final class AppModel {
             }
             if await BrowsePageCache.shared.hasPrefetchedPage(
                 sourceID: sourceID.rawValue,
-                upstreamID: upstreamID,
+                upstreamID: upCacheKey,
                 sort: chosenSort,
-                genreSlug: chosenGenre?.slug,
+                genreSlug: genreCacheKey,
                 page: nextPage
             ) {
                 return
@@ -3875,16 +4052,17 @@ final class AppModel {
                 source: src,
                 sort: chosenSort,
                 page: nextPage,
-                genre: chosenGenre,
+                genres: chosenGenres,
+                genreMatchAll: matchAll,
                 includeNSFW: incNSFW,
-                upstreamID: upstreamID
+                upstreamIDs: upstreamIDs
             )
             guard !Task.isCancelled, !res.items.isEmpty else { return }
             await BrowsePageCache.shared.storePrefetchedPage(
                 sourceID: sourceID.rawValue,
-                upstreamID: upstreamID,
+                upstreamID: upCacheKey,
                 sort: chosenSort,
-                genreSlug: chosenGenre?.slug,
+                genreSlug: genreCacheKey,
                 page: nextPage,
                 result: res
             )
@@ -3897,11 +4075,12 @@ final class AppModel {
         }
     }
 
-    /// High-speed off-MainActor work search backed by per-source pre-folded search indexes (supports per-site `scopeUpstreamID` or global multi-source search).
+    /// High-speed off-MainActor work search backed by per-source pre-folded search indexes (supports per-site `scopeUpstreamID` / `scopeUpstreamIDs` or global multi-source search).
     func fastSearchWorks(
         query: String,
         scopeSourceIDs: Set<String>? = nil,
         scopeUpstreamID: String? = nil,
+        scopeUpstreamIDs: Set<String> = [],
         limit: Int = 80
     ) async -> [(SourceID, CatalogWork)] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3930,7 +4109,11 @@ final class AppModel {
 
         let readySnapshot = readyEntries
         let missingSnapshot = missingSpecs
-        let upstreamFilter = (scopeSourceIDs?.count == 1) ? scopeUpstreamID : nil
+        var mergedUpstreamFilter: Set<String> = (scopeSourceIDs?.count == 1) ? scopeUpstreamIDs : []
+        if (scopeSourceIDs?.count == 1), let upID = scopeUpstreamID, !upID.isEmpty {
+            mergedUpstreamFilter.insert(upID)
+        }
+        let upstreamFilter = mergedUpstreamFilter
         let builtAndFiltered: (built: [(key: String, stamp: CatalogVersionStamp, entries: [SourceSearchEntry])], hits: [(SourceID, CatalogWork)]) = await Task.detached(priority: .userInitiated) {
             var built: [(key: String, stamp: CatalogVersionStamp, entries: [SourceSearchEntry])] = []
             var allEntries = readySnapshot
@@ -3946,9 +4129,11 @@ final class AppModel {
             var matched: [(SourceID, CatalogWork)] = []
             matched.reserveCapacity(min(limit, 32))
             for entry in allEntries {
-                if let upID = upstreamFilter, !upID.isEmpty {
-                    let matchesSite = AppModel.itemMatchesUpstream(entry.work.primaryItem, upstreamID: upID)
-                        || entry.work.episodes.contains { AppModel.itemMatchesUpstream($0, upstreamID: upID) }
+                if !upstreamFilter.isEmpty {
+                    let matchesSite = upstreamFilter.contains { upID in
+                        AppModel.itemMatchesUpstream(entry.work.primaryItem, upstreamID: upID)
+                            || entry.work.episodes.contains { AppModel.itemMatchesUpstream($0, upstreamID: upID) }
+                    }
                     if !matchesSite { continue }
                 }
                 var ok = true
@@ -3986,6 +4171,7 @@ final class AppModel {
         _ query: String,
         scopeSourceIDs: Set<String>? = nil,
         scopeUpstreamID: String? = nil,
+        scopeUpstreamIDs: Set<String> = [],
         onPartialBatch: (@MainActor ([(SourceID, CatalogItem)]) -> Void)? = nil
     ) async -> (hits: [(SourceID, CatalogItem)], errors: [String]) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3995,14 +4181,18 @@ final class AppModel {
 
         let nsfwByID = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, effectiveShowNSFW(for: $0.id)) })
         let scopedSingleSource = scopeSourceIDs?.count == 1
+        var resolvedUpstreamIDs: Set<String> = scopedSingleSource ? scopeUpstreamIDs : []
+        if scopedSingleSource, let scopeUpstreamID, !scopeUpstreamID.isEmpty {
+            resolvedUpstreamIDs.insert(scopeUpstreamID)
+        }
         var allHits: [(SourceID, CatalogItem)] = []
         var errors: [String] = []
         await withTaskGroup(of: (SourceID, [CatalogItem], String?).self) { group in
             for source in targets {
                 let incNSFW = nsfwByID[source.id] ?? showNSFWContent
-                let upFilter = scopedSingleSource ? scopeUpstreamID : nil
+                let upIDsFilter = resolvedUpstreamIDs
                 group.addTask {
-                    let res = await UpstreamRunner.search(source: source, query: trimmed, page: 1, includeNSFW: incNSFW, upstreamID: upFilter)
+                    let res = await UpstreamRunner.search(source: source, query: trimmed, page: 1, includeNSFW: incNSFW, upstreamIDs: upIDsFilter)
                     return (source.id, res.items, res.error)
                 }
             }
@@ -4195,6 +4385,37 @@ final class AppModel {
                 // Transient offline errors keep the existing refresh token intact for the next online request.
             }
         }
+    }
+
+    func ensureFreshActiveAIConfig(forceRefresh: Bool = false) async -> AIGatewayConfig {
+        guard let activeID = activeAIProviderID,
+              let inst = aiProviders.first(where: { $0.id == activeID }) else {
+            return aiConfig
+        }
+        let secret = AIProviderSecretVault.load(instanceID: activeID)
+        let shouldAttempt = forceRefresh
+            || ((inst.authMode == .oauthPKCE || inst.authMode == .oauthDeviceCode)
+                && (inst.tokenExpiresAt == nil || (inst.tokenExpiresAt?.timeIntervalSinceNow ?? 0) < 300)
+                && !secret.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        if shouldAttempt {
+            do {
+                if let refreshed = try await AIProviderOAuthSession.shared.refreshTokenIfNeeded(for: inst, secret: secret, force: forceRefresh || inst.tokenExpiresAt == nil) {
+                    AIProviderSecretVault.save(refreshed.secret, instanceID: activeID)
+                    if let idx = aiProviders.firstIndex(where: { $0.id == activeID }) {
+                        aiProviders[idx].tokenExpiresAt = refreshed.expiresAt
+                        if let nextBase = refreshed.resolvedBaseURL, !nextBase.isEmpty {
+                            aiProviders[idx].baseURL = nextBase
+                        }
+                        persistSoon()
+                        aiConfig = gatewayConfig(for: aiProviders[idx], forSpeech: false)
+                        applyAIConfig()
+                    }
+                }
+            } catch {
+                // Keep existing config so gateway surfaces exact error transparently if still failing
+            }
+        }
+        return aiConfig
     }
 
     func applyAIConfig(persistToKeychain: Bool = true) {

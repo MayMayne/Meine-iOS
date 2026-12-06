@@ -956,7 +956,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return
             }
             relay.inFlightBytes += data.count
-            let shouldSuspend = relay.inFlightBytes > 1_048_576 && !relay.isSuspended
+            let shouldSuspend = relay.inFlightBytes > 4_194_304 && !relay.isSuspended
             if shouldSuspend { relay.isSuspended = true }
             relay.lock.unlock()
             if shouldSuspend {
@@ -973,7 +973,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
                 relay.lock.lock()
                 relay.inFlightBytes = max(0, relay.inFlightBytes - data.count)
-                let shouldResume = relay.isSuspended && relay.inFlightBytes < 524_288 && !relay.finished
+                let shouldResume = relay.isSuspended && relay.inFlightBytes < 2_097_152 && !relay.finished
                 if shouldResume { relay.isSuspended = false }
                 let taskToResume = shouldResume ? relay.task : nil
                 relay.lock.unlock()
