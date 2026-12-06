@@ -4917,13 +4917,6 @@ final class AppModel {
                         migratedSources[idx].version = freshKei.version
                         migratedSources[idx].design = freshKei.design
                         dirtySourceIDs.insert(existing.id.rawValue)
-                        if var sel = selectedUpstreamIDsBySource[existing.id.rawValue] {
-                            sel.remove("keiyoushi-otruyen-vi")
-                            if sel.isEmpty, let firstID = freshKei.upstreams.first?.id {
-                                sel.insert(firstID)
-                            }
-                            selectedUpstreamIDsBySource[existing.id.rawValue] = sel
-                        }
                     }
                     UserDefaults.standard.set(true, forKey: migratedV514Key)
                     scheduleDebouncedPersist()
@@ -5037,6 +5030,15 @@ final class AppModel {
                 offlineTTSVoiceID = novelSystemVoiceID
             }
             if let upMap = blob.activeUpstreamIDsBySource { activeUpstreamIDsBySource = upMap }
+            if var keiSel = activeUpstreamIDsBySource["meine.manga.verified-bundle"],
+               keiSel.contains("keiyoushi-otruyen-vi") {
+                keiSel.removeAll { $0 == "keiyoushi-otruyen-vi" }
+                if keiSel.isEmpty {
+                    activeUpstreamIDsBySource.removeValue(forKey: "meine.manga.verified-bundle")
+                } else {
+                    activeUpstreamIDsBySource["meine.manga.verified-bundle"] = keiSel
+                }
+            }
             audioEngine.apply(bands: audioBands, bass: audioBassBoost)
             audioEngine.applyAudioMode(
                 spatial: audioSpatialMode,

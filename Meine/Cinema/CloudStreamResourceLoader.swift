@@ -732,7 +732,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         }
     }
 
-    private final class LoadingRequestBox: @unchecked Sendable {
+    fileprivate final class LoadingRequestBox: @unchecked Sendable {
         let value: AVAssetResourceLoadingRequest
         init(_ value: AVAssetResourceLoadingRequest) { self.value = value }
     }
