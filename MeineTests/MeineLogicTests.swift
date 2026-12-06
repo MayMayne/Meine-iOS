@@ -6699,8 +6699,8 @@ final class MeineLogicTests: XCTestCase {
         // 2. Ephemeral signed Googleusercontent redirect URLs must be detected so they are never persisted
         let ephURL = URL(string: "https://doc-0k-12-docs.googleusercontent.com/docs/securesc/abc/file.mp4")!
         let canonURL = URL(string: "https://drive.usercontent.google.com/download?id=12345&export=download&confirm=t")!
-        XCTAssertTrue(CloudStreamResourceLoader.isEphemeralRedirectURL(ephURL))
-        XCTAssertFalse(CloudStreamResourceLoader.isEphemeralRedirectURL(canonURL))
+        XCTAssertTrue(CloudMediaTypeSniffer.isEphemeralRedirectURL(ephURL))
+        XCTAssertFalse(CloudMediaTypeSniffer.isEphemeralRedirectURL(canonURL))
 
         // 3. Trusted same-provider CDN redirect allows Google Drive download CDN hops
         XCTAssertTrue(SafeRedirectDelegate.isTrustedSameProviderCDNRedirect(
@@ -6753,10 +6753,11 @@ final class MeineLogicTests: XCTestCase {
             data: Data(repoJSON.utf8),
             repoURL: "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.json"
         ))
-        XCTAssertEqual(parsed.sources.count, 1)
-        XCTAssertEqual(parsed.sources.first?.name, "Nhật Truyện")
-        XCTAssertEqual(parsed.sources.first?.baseURL, "https://nhattruyenqq.com")
-        XCTAssertEqual(parsed.sources.first?.lang, "vi")
+        let allSources = parsed.extensions.flatMap(\.sources)
+        XCTAssertEqual(allSources.count, 1)
+        XCTAssertEqual(allSources.first?.name, "Nhật Truyện")
+        XCTAssertEqual(allSources.first?.baseURL, "https://nhattruyenqq.com")
+        XCTAssertEqual(allSources.first?.lang, "vi")
 
         // 2. Cứu Truyện DRM descrambler handles 8-bit grayscale manga scans cleanly via sRGB output context
         var grayPixels = [UInt8](repeating: 200, count: 64 * 64)

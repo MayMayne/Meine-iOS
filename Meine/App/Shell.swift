@@ -4401,7 +4401,7 @@ struct MediaCard: View {
                 switch item.kind {
                 case .music: return 154
                 case .novel: return 192
-                case .cinema, .shortFilm, .manga: return 204
+                case .cinema, .shortFilm, .shorts, .manga: return 204
                 }
             }
         }()

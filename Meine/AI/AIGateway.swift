@@ -202,6 +202,20 @@ struct AIGatewayConfig: Codable, Equatable, Sendable {
         copilotHeaders = try c.decodeIfPresent(Bool.self, forKey: .copilotHeaders) ?? false
     }
 
+    /// Returns true when this config targets a local/LAN AI server that does not require an API key.
+    var allowsKeylessRequest: Bool {
+        if provider.isLocal { return true }
+        guard let host = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() else {
+            return false
+        }
+        return host == "localhost"
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host.hasPrefix("192.168.")
+            || host.hasPrefix("10.")
+            || host.hasSuffix(".local")
+    }
+
     static let empty = AIGatewayConfig(
         provider: .openAICompatible,
         baseURL: "https://api.openai.com",
@@ -1657,7 +1671,7 @@ actor AIGatewayClient {
         do {
             let (_, data) = try await perform(request: request, url: url, config: cfg)
             return isGeminiNative ? try Self.extractGeminiAudioData(from: data) : data
-        } catch AIGatewayError.unauthorized where cfg.useBearerAuth && allowAuthRefresh {
+        } catch AIGatewayError.unauthorized(let code) where cfg.useBearerAuth && allowAuthRefresh {
             if let handler = authRefreshHandler,
                let refreshed = await handler(),
                !refreshed.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1672,7 +1686,7 @@ actor AIGatewayClient {
                     allowAuthRefresh: false
                 )
             }
-            throw AIGatewayError.unauthorized
+            throw AIGatewayError.unauthorized(http: code)
         }
     }
 
@@ -1862,7 +1876,7 @@ actor AIGatewayClient {
         do {
             let (_, data) = try await perform(request: req, url: url, config: cfg)
             return String(data: data, encoding: .utf8) ?? ""
-        } catch AIGatewayError.unauthorized where cfg.useBearerAuth {
+        } catch AIGatewayError.unauthorized(let code) where cfg.useBearerAuth {
             if let handler = authRefreshHandler,
                let refreshed = await handler(),
                !refreshed.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1873,7 +1887,7 @@ actor AIGatewayClient {
                 let (_, data) = try await perform(request: req, url: url, config: nextCfg)
                 return String(data: data, encoding: .utf8) ?? ""
             }
-            throw AIGatewayError.unauthorized
+            throw AIGatewayError.unauthorized(http: code)
         }
     }
 

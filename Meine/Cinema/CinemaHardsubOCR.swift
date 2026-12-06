@@ -838,7 +838,7 @@ struct CinemaSubtitleEditorSheet: View {
                     HStack(spacing: 4) {
                         Image(systemName: "play.fill")
                             .font(.caption2)
-                        Text("#\(idx + 1) · \(SubtitleSRTExporter.formatTimestamp(cue.start)) → \(SubtitleSRTExporter.formatTimestamp(cue.end))")
+                        Text("#\(idx + 1) · \(SRTExporter.formatTimestamp(cue.start)) → \(SRTExporter.formatTimestamp(cue.end))")
                             .font(.caption2.monospacedDigit().weight(.semibold))
                     }
                     .foregroundStyle(isNearPlayback ? .white : accentColor)

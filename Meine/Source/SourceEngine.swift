@@ -10573,7 +10573,7 @@ enum MihonRepoParser {
                 let lowerPkg = pkg.lowercased()
                 let lowerName = name.lowercased()
                 let rawSources = item["sources"]?.array ?? []
-                if (lowerPkg.contains("outdated") || lowerName.contains("outdated")) && rawSources.isEmpty {
+                if lowerPkg.contains("outdated") || lowerName.contains("outdated") || lowerName.contains("obsolete") {
                     continue
                 }
                 let contentWarning = (item["contentWarning"]?.string ?? "").uppercased()
@@ -10596,6 +10596,8 @@ enum MihonRepoParser {
 
                 let sources: [MihonSourceEntry] = rawSources.enumerated().compactMap { sIdx, s in
                     guard let sName = s["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !sName.isEmpty else { return nil }
+                    let sLower = sName.lowercased()
+                    if sLower.contains("(outdated)") || sLower.contains("(obsolete)") { return nil }
                     let rawURLField = s["homeUrl"]?.string
                         ?? s["baseUrl"]?.string
                         ?? s["baseURL"]?.string
@@ -10605,7 +10607,7 @@ enum MihonRepoParser {
                     let bURL = urlParts.first ?? (s["mirrors"]?.array?.first?.string ?? "")
                     let extraMirrors = Array(urlParts.dropFirst()) + (s["mirrors"]?.array?.compactMap(\.string) ?? [])
                     let sLang = s["language"]?.string ?? s["lang"]?.string ?? "all"
-                    let sAnime = isAnimeExt || sName.lowercased().contains("anime")
+                    let sAnime = isAnimeExt || sLower.contains("anime")
                     return MihonSourceEntry(
                         id: s["id"]?.stringified ?? "\(pkg)-\(sIdx)",
                         name: sName,
