@@ -791,7 +791,7 @@ struct HomeView: View {
                     .padding(.top, 6)
                     .padding(.bottom, 24)
                 }
-                .contentMargins(.bottom, app.audioEngine.current != nil ? 156 : 96, for: .scrollContent)
+                .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
                 .trackTabBarScroll()
                 .refreshable {
                     await app.syncDocumentsLibrarySources(force: false)
@@ -5675,7 +5675,7 @@ struct VaultView: View {
                 .frame(maxWidth: sizeClass == .regular ? 820 : .infinity)
                 .frame(maxWidth: .infinity)
             }
-            .contentMargins(.bottom, app.audioEngine.current != nil ? 156 : 96, for: .scrollContent)
+            .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
             .trackTabBarScroll()
             .onScrollPhaseChange { _, phase in
                 ScrollMotionGate.shared.isScrolling = phase.isScrolling
@@ -6630,7 +6630,7 @@ struct RecentsView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
-            .contentMargins(.bottom, app.audioEngine.current != nil ? 156 : 96, for: .scrollContent)
+            .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
             .trackTabBarScroll()
             .onScrollPhaseChange { _, phase in
                 ScrollMotionGate.shared.isScrolling = phase.isScrolling

@@ -56,7 +56,7 @@ final class HTMLNode: @unchecked Sendable {
             let raw = attr(stripped).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !raw.isEmpty else { return "" }
             if let base = resolvedBaseURL,
-               let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: base, fallbackOrigin: base) {
+               let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: base.absoluteString, fallbackOrigin: base) {
                 return resolved
             }
             return raw
@@ -985,7 +985,7 @@ enum CSSWebScraperEngine {
             guard !rawHref.isEmpty,
                   !rawHref.hasPrefix("#"),
                   !rawHref.lowercased().hasPrefix("javascript:"),
-                  let resolvedHref = DynamicAPIMapper.resolveAssetURL(rawHref, baseURL: originURL, fallbackOrigin: originURL) else {
+                  let resolvedHref = DynamicAPIMapper.resolveAssetURL(rawHref, baseURL: originURL.absoluteString, fallbackOrigin: originURL) else {
                 continue
             }
             guard seenLinks.insert(resolvedHref).inserted else { continue }
@@ -1015,7 +1015,7 @@ enum CSSWebScraperEngine {
                 ? (card.tagName == "img" ? card : card.selectFirst("img"))
                 : card.selectFirst(coverSelector)
             let rawCover = resolveImageSrc(from: imgNode, preferredAttr: coverAttr)
-            let resolvedCover = DynamicAPIMapper.resolveAssetURL(rawCover, baseURL: originURL, fallbackOrigin: originURL)
+            let resolvedCover = DynamicAPIMapper.resolveAssetURL(rawCover, baseURL: originURL.absoluteString, fallbackOrigin: originURL)
 
             let synopsis = synopsisSelector.isEmpty ? nil : card.selectFirst(synopsisSelector)?.text()
             let badge = badgeSelector.isEmpty ? nil : card.selectFirst(badgeSelector)?.text()
@@ -1162,7 +1162,7 @@ enum CSSWebScraperEngine {
             guard !href.isEmpty,
                   !href.hasPrefix("#"),
                   !href.lowercased().hasPrefix("javascript:"),
-                  let resolved = DynamicAPIMapper.resolveAssetURL(href, baseURL: detailURL, fallbackOrigin: detailURL),
+                  let resolved = DynamicAPIMapper.resolveAssetURL(href, baseURL: detailURL.absoluteString, fallbackOrigin: detailURL),
                   seenChap.insert(resolved).inserted else { continue }
             let chTitle = a.text().isEmpty ? "Chương \(idx + 1)" : a.text()
             let hash = String(StableHash.sha256Hex(of: resolved).prefix(10))
@@ -1399,7 +1399,7 @@ enum CSSWebScraperEngine {
         var seen = Set<String>()
         func add(_ raw: String?) {
             guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
-                  let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: originURL, fallbackOrigin: originURL),
+                  let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: originURL.absoluteString, fallbackOrigin: originURL),
                   seen.insert(resolved).inserted else { return }
             found.append(resolved)
         }
@@ -1432,7 +1432,7 @@ enum CSSWebScraperEngine {
         var seen = Set<String>()
         for img in imgNodes {
             guard let raw = resolveImageSrc(from: img),
-                  let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: originURL, fallbackOrigin: originURL) else { continue }
+                  let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: originURL.absoluteString, fallbackOrigin: originURL) else { continue }
             if isProbableAdAssetURL(resolved.lowercased()) {
                 continue
             }

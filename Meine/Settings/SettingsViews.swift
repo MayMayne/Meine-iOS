@@ -63,7 +63,7 @@ struct SettingsRootView: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
-            .contentMargins(.bottom, app.audioEngine.current != nil ? 156 : 96, for: .scrollContent)
+            .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
             .trackTabBarScroll()
             .onScrollPhaseChange { _, phase in
                 ScrollMotionGate.shared.isScrolling = phase.isScrolling

@@ -10446,6 +10446,23 @@ enum GenreSlugHelper {
         let qKey = synonymToCanonical[qFold.replacingOccurrences(of: "-", with: " ")] ?? qFold
         return cKey == qKey
     }
+
+    static func matches(_ candidate: SourceGenre, selected: SourceGenre) -> Bool {
+        if !selected.id.isEmpty && !candidate.id.isEmpty,
+           candidate.id.caseInsensitiveCompare(selected.id) == .orderedSame {
+            return true
+        }
+        if !selected.slug.isEmpty && !candidate.slug.isEmpty,
+           candidate.slug.caseInsensitiveCompare(selected.slug) == .orderedSame {
+            return true
+        }
+        if matches(candidate.name, query: selected.name) {
+            return true
+        }
+        let cKey = canonicalKey(candidate.name)
+        let sKey = canonicalKey(selected.name)
+        return !cKey.isEmpty && cKey == sKey
+    }
 }
 
 /// Zero-regex normalizer & enricher for movie, IPTV, cloud-folder, and series genre taxonomies.
