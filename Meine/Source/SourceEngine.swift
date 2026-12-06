@@ -10248,21 +10248,20 @@ enum MovieGenreNormalizer {
         return Array(result.prefix(10))
     }
 
+    private static let folderPhraseMatchPairs: [(paddedKey: String, rawKey: String, display: String)] = {
+        let ambiguousShortKeys: Set<String> = ["hai"]
+        return cinemaDisplayMap
+            .filter { $0.key.count >= 4 && !ambiguousShortKeys.contains($0.key) }
+            .sorted { $0.key.count > $1.key.count }
+            .map { (paddedKey: " \($0.key) ", rawKey: $0.key, display: $0.value) }
+    }()
+
     static func extractFromFolderPath(_ folderPath: String, filename: String = "", kind: MediaKind = .cinema) -> [String] {
         var candidates: [String] = []
-        let segments = folderPath.split(separator: "/").map(String.init)
-        // Skip leaf if it looks like a movie title folder when deeper segments exist, or include parent category folders
-        for seg in segments {
-            for tok in splitTokens(seg) {
-                candidates.append(tok)
-            }
-        }
-        if !filename.isEmpty {
-            let stem = (filename as NSString).deletingPathExtension
-            // Extract bracketed genre/region tokens e.g. "[Kinh Dị]", "(Hành Động)"
+        func collectBrackets(from raw: String) {
             var cur = ""
             var inBracket = false
-            for ch in stem {
+            for ch in raw {
                 if ch == "[" || ch == "(" {
                     inBracket = true
                     cur = ""
@@ -10277,16 +10276,40 @@ enum MovieGenreNormalizer {
                 }
             }
         }
+
+        let segments = folderPath.split(separator: "/").map(String.init)
+        for seg in segments {
+            collectBrackets(from: seg)
+            for tok in splitTokens(seg) {
+                candidates.append(tok)
+            }
+        }
+        if !filename.isEmpty {
+            let stem = (filename as NSString).deletingPathExtension
+            collectBrackets(from: stem)
+        }
+
         var out: [String] = []
         var seen = Set<String>()
+        func addCanonical(_ display: String) {
+            let k = GenreSlugHelper.canonicalKey(display)
+            if !k.isEmpty, seen.insert(k).inserted {
+                out.append(display)
+            }
+        }
+
         for raw in candidates {
-            let folded = GenreSlugHelper.fold(raw).replacingOccurrences(of: "-", with: " ")
-            guard !isNoiseTag(raw), cinemaDisplayMap[folded] != nil else { continue }
-            if let clean = normalize(raw, kind: kind) {
-                let k = GenreSlugHelper.canonicalKey(clean)
-                if !k.isEmpty, seen.insert(k).inserted {
-                    out.append(clean)
-                }
+            let folded = GenreSlugHelper.fold(raw)
+                .replacingOccurrences(of: "-", with: " ")
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+            guard !folded.isEmpty, !isNoiseTag(raw) else { continue }
+            if let exact = cinemaDisplayMap[folded] {
+                addCanonical(normalize(exact, kind: kind) ?? exact)
+            }
+            let padded = " \(folded) "
+            for pair in folderPhraseMatchPairs where padded.contains(pair.paddedKey) {
+                addCanonical(pair.display)
             }
         }
         return Array(out.prefix(6))

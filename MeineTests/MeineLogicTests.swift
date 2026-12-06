@@ -6272,11 +6272,15 @@ final class MeineLogicTests: XCTestCase {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ))
         pCtx.draw(patchCG, in: CGRect(x: 0, y: 0, width: pw, height: ph))
-        // Check center interior pixel of the cleaned patch was restored bright white (not left black)
-        let cx = pw / 2
-        let cy = ph / 2
-        let idx = (cy * pw + cx) * 4
+        // Check erased stroke center inside normLine1 (y=127, x=150) was painted opaque white (not left transparent or black)
+        let pr = patchOut.patchRect
+        let relX = (normLine1.midX - pr.minX) / max(1e-6, pr.width)
+        let relY = (normLine1.midY - pr.minY) / max(1e-6, pr.height)
+        let sx = min(pw - 1, max(0, Int((relX * CGFloat(pw)).rounded())))
+        let sy = min(ph - 1, max(0, Int((relY * CGFloat(ph)).rounded())))
+        let idx = (sy * pw + sx) * 4
         let centerLuma = (0.299 * Double(rgba[idx]) + 0.587 * Double(rgba[idx + 1]) + 0.114 * Double(rgba[idx + 2])) / 255.0
+        XCTAssertGreaterThan(rgba[idx + 3], 240, "Erased stroke pixel must be opaque in patch")
         XCTAssertGreaterThan(centerLuma, 0.85, "Cleaned patch center must erase dark original text to near-white")
 
         let fitted = MangaBubbleTypesetter.fit(

@@ -468,7 +468,7 @@ enum MangaBalloonSegmenter {
             let expY1 = min(bh - 1, y1 + expandY)
             let roiW = max(1, expX1 - expX0 + 1)
             let roiH = max(1, expY1 - expY0 + 1)
-            let maxFill = max(2400, Int(Double(bw * bh) * 0.18))
+            let maxFill = max(4800, Int(Double(bw * bh) * 0.45))
 
             @inline(__always)
             func matchesBalloonBg(_ gx: Int, _ gy: Int) -> Bool {
