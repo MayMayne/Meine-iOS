@@ -3272,7 +3272,7 @@ extension View {
         modifier(MeineSheetPresentationModifier(cornerRadius: cornerRadius))
     }
 
-    func meineSheetPresentation(for theme: AppTheme, cornerRadius: CGFloat? = nil) -> some View {
+    func meineSheetPresentation(for theme: ThemeStore, cornerRadius: CGFloat? = nil) -> some View {
         let tpl = theme.uiTemplate
         let resolvedCorner: CGFloat = cornerRadius ?? (tpl == .neoBrutal ? 6 : 28)
         return Group {

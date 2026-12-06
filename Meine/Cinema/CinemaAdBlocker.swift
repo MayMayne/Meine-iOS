@@ -816,7 +816,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
 final class LocalMediaHeaderProxy: @unchecked Sendable {
     static let shared = LocalMediaHeaderProxy()
 
-    private final class ActiveRelay: @unchecked Sendable {
+    fileprivate final class ActiveRelay: @unchecked Sendable {
         let taskID: Int
         let method: String
         let upstream: URL

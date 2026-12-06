@@ -242,7 +242,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         let badgeHint: String?
     }
 
-    private final class PendingStreamTransfer: @unchecked Sendable {
+    fileprivate final class PendingStreamTransfer: @unchecked Sendable {
         let loadingRequest: AVAssetResourceLoadingRequest
         let descriptor: StreamRequestDescriptor
         let startOffset: Int64
