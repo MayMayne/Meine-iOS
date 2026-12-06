@@ -5686,11 +5686,17 @@ final class MeineLogicTests: XCTestCase {
             XCTAssertTrue(rec.supportsVietnamese, "Bundled font must support Vietnamese: \(rec.displayName)")
         }
 
-        // 2) Strict role gate: Shout role never selects a Cute Chibi or Dialogue font
+        // 2) Visual-first font matching (v5.13): picks visually closest Vietnamese font across roles while honoring role affinity
         let lightProfile = FontVisualProfile(strokeStyle: .handwritten, weight: .light, isItalic: false, isAllCaps: false, inkColorHex: "#111318")
-        let shoutMatch = CustomFontManager.matchBestFont(for: lightProfile, role: .shout, customFonts: [])
+        let lightMatch = CustomFontManager.matchBestFont(for: lightProfile, role: .dialogue, customFonts: [])
+        XCTAssertEqual(lightMatch?.suggestedRole, .thought)
+
+        let shoutProfile = FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isAllCaps: true, inkColorHex: "#111318")
+        let shoutMatch = CustomFontManager.matchBestFont(for: shoutProfile, role: .shout, customFonts: [])
         XCTAssertEqual(shoutMatch?.suggestedRole, .shout)
-        let systemMatch = CustomFontManager.matchBestFont(for: lightProfile, role: .system, customFonts: [])
+
+        let pixelProfile = FontVisualProfile(strokeStyle: .pixel, weight: .regular, isItalic: false, isAllCaps: false, inkColorHex: "#111318")
+        let systemMatch = CustomFontManager.matchBestFont(for: pixelProfile, role: .system, customFonts: [])
         XCTAssertEqual(systemMatch?.suggestedRole, .system)
 
         // 3) Vivid crimson ink on dark/white bubble is preserved instead of flattened to monochrome
