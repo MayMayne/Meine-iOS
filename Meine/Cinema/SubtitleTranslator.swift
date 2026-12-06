@@ -841,7 +841,11 @@ final class MovieSubtitleTranslator {
             lastError = "Model hiện tại là model giọng nói (TTS). Vui lòng chọn một model văn bản trong AI & Providers để dịch phụ đề."
             return
         }
-        if !config.provider.isLocal && config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let isLocalEndpoint = config.provider.isLocal
+            || config.baseURL.lowercased().contains("localhost")
+            || config.baseURL.lowercased().contains("127.0.0.1")
+            || config.baseURL.lowercased().contains(".local")
+        if !isLocalEndpoint && config.provider != .antigravity && config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lastError = "Chưa có khóa xác thực AI. Vào Cài đặt → AI & Providers để đăng nhập."
             return
         }

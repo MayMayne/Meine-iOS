@@ -284,6 +284,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var album: String?
     var seriesID: String?
     var seriesTitle: String?
+    var edition: String?
     var season: Int?
     var episode: Int?
     var episodeTotal: Int?
@@ -322,6 +323,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         album: String? = nil,
         seriesID: String? = nil,
         seriesTitle: String? = nil,
+        edition: String? = nil,
         season: Int? = nil,
         episode: Int? = nil,
         episodeTotal: Int? = nil,
@@ -359,6 +361,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         self.album = album
         self.seriesID = seriesID
         self.seriesTitle = seriesTitle
+        self.edition = edition
         self.season = season
         self.episode = episode
         self.episodeTotal = episodeTotal
@@ -371,7 +374,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         case synopsis, overview, summary, year, releaseYear, status, director, author
         case cast, actors, genres, rating, badge, tags, mirrors
         case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, lyricOptions, subtitles, subtitleURL
-        case duration, artist, album, seriesID, seriesTitle, season, episode, episodeTotal, detailURL
+        case duration, artist, album, seriesID, seriesTitle, edition, season, episode, episodeTotal, detailURL
     }
 
     private static let fallbackSlugRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"[^a-z0-9]+"#)
@@ -455,6 +458,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         album = c.contains(.album) ? (try? c.decodeIfPresent(String.self, forKey: .album)) : nil
         seriesID = decodeFlexibleString([.seriesID])
         seriesTitle = decodeFlexibleString([.seriesTitle])
+        edition = decodeFlexibleString([.edition])
         season = decodeFlexibleInt(.season)
         episode = decodeFlexibleInt(.episode)
         episodeTotal = decodeFlexibleInt(.episodeTotal)
@@ -527,6 +531,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         try c.encodeIfPresent(album, forKey: .album)
         try c.encodeIfPresent(seriesID, forKey: .seriesID)
         try c.encodeIfPresent(seriesTitle, forKey: .seriesTitle)
+        try c.encodeIfPresent(edition, forKey: .edition)
         try c.encodeIfPresent(season, forKey: .season)
         try c.encodeIfPresent(episode, forKey: .episode)
         try c.encodeIfPresent(episodeTotal, forKey: .episodeTotal)
@@ -996,8 +1001,10 @@ enum MangaFontRole: String, Codable, CaseIterable, Identifiable, Hashable, Senda
 
 enum MangaBubbleShape: String, Codable, Hashable, Sendable {
     case oval
+    case roundedRect
     case rectBox
     case spiky
+    case cloud
     case floating
 }
 
@@ -1483,12 +1490,15 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
     var iptvPreferVLCForLive: Bool = false
     var subtitleFontSize: Double = 18.0
     var subtitleBoxOpacity: Double = 0.56
+    var subtitleVerticalOffsetPercent: Double = 8.0
+    var subtitleTimeOffsetSeconds: Double = 0.0
     var subtitleDisplayModeRaw: String = "bilingual"
     var subtitleDubbingEnabled: Bool = false
     var subtitleDubbingUseAI: Bool = false
     var subtitleDubbingRate: Float = 1.05
     var subtitleDubbingDuckingVolume: Float = 0.25
     var subtitleDubbingVoiceID: String = ""
+    var subtitleDubbingAIVoiceOverride: String = ""
 
     init(
         engineMode: CinemaEngineMode = .auto,
@@ -1499,12 +1509,15 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         iptvPreferVLCForLive: Bool = false,
         subtitleFontSize: Double = 18.0,
         subtitleBoxOpacity: Double = 0.56,
+        subtitleVerticalOffsetPercent: Double = 8.0,
+        subtitleTimeOffsetSeconds: Double = 0.0,
         subtitleDisplayModeRaw: String = "bilingual",
         subtitleDubbingEnabled: Bool = false,
         subtitleDubbingUseAI: Bool = false,
         subtitleDubbingRate: Float = 1.05,
         subtitleDubbingDuckingVolume: Float = 0.25,
-        subtitleDubbingVoiceID: String = ""
+        subtitleDubbingVoiceID: String = "",
+        subtitleDubbingAIVoiceOverride: String = ""
     ) {
         self.engineMode = engineMode
         self.aspectMode = aspectMode
@@ -1514,20 +1527,23 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         self.iptvPreferVLCForLive = iptvPreferVLCForLive
         self.subtitleFontSize = min(max(subtitleFontSize, 12.0), 34.0)
         self.subtitleBoxOpacity = min(max(subtitleBoxOpacity, 0.0), 0.95)
+        self.subtitleVerticalOffsetPercent = min(max(subtitleVerticalOffsetPercent, 2.0), 85.0)
+        self.subtitleTimeOffsetSeconds = min(max(subtitleTimeOffsetSeconds, -30.0), 30.0)
         self.subtitleDisplayModeRaw = subtitleDisplayModeRaw
         self.subtitleDubbingEnabled = subtitleDubbingEnabled
         self.subtitleDubbingUseAI = subtitleDubbingUseAI
         self.subtitleDubbingRate = min(max(subtitleDubbingRate, 0.70), 1.80)
         self.subtitleDubbingDuckingVolume = min(max(subtitleDubbingDuckingVolume, 0.0), 1.0)
         self.subtitleDubbingVoiceID = subtitleDubbingVoiceID
+        self.subtitleDubbingAIVoiceOverride = subtitleDubbingAIVoiceOverride
     }
 
     enum CodingKeys: String, CodingKey {
         case engineMode, aspectMode, playbackRate, smartSkipEnabled
         case iptvAutoReconnect, iptvPreferVLCForLive
-        case subtitleFontSize, subtitleBoxOpacity, subtitleDisplayModeRaw
+        case subtitleFontSize, subtitleBoxOpacity, subtitleVerticalOffsetPercent, subtitleTimeOffsetSeconds, subtitleDisplayModeRaw
         case subtitleDubbingEnabled, subtitleDubbingUseAI, subtitleDubbingRate
-        case subtitleDubbingDuckingVolume, subtitleDubbingVoiceID
+        case subtitleDubbingDuckingVolume, subtitleDubbingVoiceID, subtitleDubbingAIVoiceOverride
     }
 
     init(from decoder: Decoder) throws {
@@ -1540,12 +1556,15 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         iptvPreferVLCForLive = try c.decodeIfPresent(Bool.self, forKey: .iptvPreferVLCForLive) ?? false
         subtitleFontSize = min(max(try c.decodeIfPresent(Double.self, forKey: .subtitleFontSize) ?? 18.0, 12.0), 34.0)
         subtitleBoxOpacity = min(max(try c.decodeIfPresent(Double.self, forKey: .subtitleBoxOpacity) ?? 0.56, 0.0), 0.95)
+        subtitleVerticalOffsetPercent = min(max(try c.decodeIfPresent(Double.self, forKey: .subtitleVerticalOffsetPercent) ?? 8.0, 2.0), 85.0)
+        subtitleTimeOffsetSeconds = min(max(try c.decodeIfPresent(Double.self, forKey: .subtitleTimeOffsetSeconds) ?? 0.0, -30.0), 30.0)
         subtitleDisplayModeRaw = try c.decodeIfPresent(String.self, forKey: .subtitleDisplayModeRaw) ?? "bilingual"
         subtitleDubbingEnabled = try c.decodeIfPresent(Bool.self, forKey: .subtitleDubbingEnabled) ?? false
         subtitleDubbingUseAI = try c.decodeIfPresent(Bool.self, forKey: .subtitleDubbingUseAI) ?? false
         subtitleDubbingRate = min(max(try c.decodeIfPresent(Float.self, forKey: .subtitleDubbingRate) ?? 1.05, 0.70), 1.80)
         subtitleDubbingDuckingVolume = min(max(try c.decodeIfPresent(Float.self, forKey: .subtitleDubbingDuckingVolume) ?? 0.25, 0.0), 1.0)
         subtitleDubbingVoiceID = try c.decodeIfPresent(String.self, forKey: .subtitleDubbingVoiceID) ?? ""
+        subtitleDubbingAIVoiceOverride = try c.decodeIfPresent(String.self, forKey: .subtitleDubbingAIVoiceOverride) ?? ""
     }
 }
 

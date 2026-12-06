@@ -1532,6 +1532,16 @@ actor AIGatewayClient {
 
     /// Synthesizes speech via Gemini native audio generation, OpenAI-compatible `/v1/audio/speech`, ElevenLabs, Azure Speech, or LAN Localhost TTS (Piper/Kokoro/XTTS).
     func synthesizeSpeech(text: String, speed: Double = 1.0, pitch: Double = 1.0, using overrideConfig: AIGatewayConfig? = nil) async throws -> Data {
+        try await synthesizeSpeechInternal(text: text, speed: speed, pitch: pitch, using: overrideConfig, allowAuthRefresh: true)
+    }
+
+    private func synthesizeSpeechInternal(
+        text: String,
+        speed: Double,
+        pitch: Double,
+        using overrideConfig: AIGatewayConfig?,
+        allowAuthRefresh: Bool
+    ) async throws -> Data {
         let cfg = overrideConfig ?? config
         let url = try speechEndpoint(for: cfg)
         hostsCalled.append(url.host ?? url.absoluteString)
@@ -1543,8 +1553,10 @@ actor AIGatewayClient {
             request.setValue(ua, forHTTPHeaderField: "User-Agent")
         }
 
+        let isGeminiNative: Bool
         switch cfg.provider {
         case .gemini, .antigravity:
+            isGeminiNative = true
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if !cfg.apiKey.isEmpty {
                 if cfg.useBearerAuth {
@@ -1572,10 +1584,9 @@ actor AIGatewayClient {
                 ])
             ]
             request.httpBody = try JSONEncoder().encode(body)
-            let (_, data) = try await perform(request: request, url: url, config: cfg)
-            return try Self.extractGeminiAudioData(from: data)
 
         case .elevenLabs:
+            isGeminiNative = false
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
             if !cfg.apiKey.isEmpty {
@@ -1588,6 +1599,7 @@ actor AIGatewayClient {
             request.httpBody = try JSONEncoder().encode(body)
 
         case .azureSpeech:
+            isGeminiNative = false
             request.setValue("application/ssml+xml", forHTTPHeaderField: "Content-Type")
             request.setValue("audio-24khz-96kbitrate-mono-mp3", forHTTPHeaderField: "X-Microsoft-OutputFormat")
             if !cfg.apiKey.isEmpty {
@@ -1616,6 +1628,7 @@ actor AIGatewayClient {
             request.httpBody = Data(ssml.utf8)
 
         case .localPiper, .localKokoro, .localXTTS:
+            isGeminiNative = false
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let body: [String: JSONValue] = [
                 "text": .string(text),
@@ -1626,6 +1639,7 @@ actor AIGatewayClient {
             request.httpBody = try JSONEncoder().encode(body)
 
         default:
+            isGeminiNative = false
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if !cfg.apiKey.isEmpty {
                 request.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
@@ -1640,8 +1654,26 @@ actor AIGatewayClient {
             request.httpBody = try JSONEncoder().encode(body)
         }
 
-        let (_, data) = try await perform(request: request, url: url, config: cfg)
-        return data
+        do {
+            let (_, data) = try await perform(request: request, url: url, config: cfg)
+            return isGeminiNative ? try Self.extractGeminiAudioData(from: data) : data
+        } catch AIGatewayError.unauthorized where cfg.useBearerAuth && allowAuthRefresh {
+            if let handler = authRefreshHandler,
+               let refreshed = await handler(),
+               !refreshed.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                var nextCfg = cfg
+                nextCfg.apiKey = refreshed.apiKey
+                if !refreshed.baseURL.isEmpty { nextCfg.baseURL = refreshed.baseURL }
+                return try await synthesizeSpeechInternal(
+                    text: text,
+                    speed: speed,
+                    pitch: pitch,
+                    using: nextCfg,
+                    allowAuthRefresh: false
+                )
+            }
+            throw AIGatewayError.unauthorized
+        }
     }
 
     static func extractGeminiAudioData(from responseData: Data) throws -> Data {
@@ -1827,8 +1859,22 @@ actor AIGatewayClient {
         }
         req.httpBody = body
 
-        let (_, data) = try await perform(request: req, url: url, config: cfg)
-        return String(data: data, encoding: .utf8) ?? ""
+        do {
+            let (_, data) = try await perform(request: req, url: url, config: cfg)
+            return String(data: data, encoding: .utf8) ?? ""
+        } catch AIGatewayError.unauthorized where cfg.useBearerAuth {
+            if let handler = authRefreshHandler,
+               let refreshed = await handler(),
+               !refreshed.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                var nextCfg = cfg
+                nextCfg.apiKey = refreshed.apiKey
+                if !refreshed.baseURL.isEmpty { nextCfg.baseURL = refreshed.baseURL }
+                req.setValue("Bearer \(nextCfg.apiKey)", forHTTPHeaderField: "Authorization")
+                let (_, data) = try await perform(request: req, url: url, config: nextCfg)
+                return String(data: data, encoding: .utf8) ?? ""
+            }
+            throw AIGatewayError.unauthorized
+        }
     }
 
     private func perform(request: URLRequest, url: URL, config cfg: AIGatewayConfig) async throws -> (Int, Data) {

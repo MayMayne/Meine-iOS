@@ -54,7 +54,7 @@ struct CinemaPlayerView: View {
     @State private var colorTintEnabled = false
 
     private enum CinemaModal: String, Identifiable {
-        case captions, options, colorStudio, openSubtitles, aiSubtitles, subtitleFilePicker, channels
+        case captions, options, colorStudio, openSubtitles, aiSubtitles, subtitleFilePicker, subtitleEditor, channels
         var id: String { rawValue }
     }
 
@@ -79,13 +79,14 @@ struct CinemaPlayerView: View {
         let url: URL
     }
 
-    // Subtitles, AI Translation (Bảng tên + Bảng lỗi) & Danmaku
+    // Subtitles, Hardsub OCR, AI Translation (Bảng tên + Bảng lỗi) & Danmaku
     @State private var cues: [SubtitleCue] = []
     @State private var importedCues: [SubtitleCue] = []
     @State private var subtitleTranslator = MovieSubtitleTranslator()
     @State private var subtitleTTS = SubtitleTTSDriver()
     @State private var subtitleDisplayMode: SubtitleDisplayMode = .bilingual
     @State private var liveSTT = LiveAudioSubtitleEngine()
+    @State private var hardsubOCR = CinemaHardsubOCREngine()
     @State private var exportSRTItem: ExportedSubtitleFile?
     @State private var newGlossaryOrig = ""
     @State private var newGlossaryTrans = ""
@@ -99,6 +100,8 @@ struct CinemaPlayerView: View {
     @State private var cueInkOpacity: Double = 1.0
     @State private var cueBox = Color.black
     @State private var cueBoxOpacity: Double = 0.72
+    @State private var cueVerticalOffsetPercent: Double = 8.0
+    @State private var cueTimeOffsetSeconds: Double = 0.0
     @State private var danmakuOn = false
     @State private var danmakuOpacity: Double = 0.85
     @State private var danmakuSpeed: Double = 1.0
@@ -312,6 +315,7 @@ struct CinemaPlayerView: View {
                 subtitleTranslator.pause()
                 subtitleTTS.stop()
                 liveSTT.stop(dsp: host.audioDSP)
+                hardsubOCR.stopAll()
                 app.cinemaSession.dismissCompletely()
                 PlaybackBandwidthGate.setActive(false)
             }
@@ -352,6 +356,70 @@ struct CinemaPlayerView: View {
                 DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
                     loadSubtitleFile(url)
                 }
+            case .subtitleEditor:
+                CinemaSubtitleEditorSheet(
+                    mediaTitle: activeItem.title,
+                    currentPlaybackSeconds: clock.seconds,
+                    initialCues: activeCues,
+                    initialTranslations: subtitleTranslator.translatedByCueID,
+                    accentColor: app.theme.filledAccentColor,
+                    onSeekTo: { sec in
+                        host.seek(to: sec)
+                        clock.seconds = sec
+                        subtitleTTS.handleSeek()
+                    },
+                    onRetranslateCue: { targetCue in
+                        let cfg = await app.ensureFreshActiveAIConfig()
+                        let lang = subtitleTranslator.targetLanguage
+                        let sys = "Bạn là biên dịch viên phụ đề phim chuyên nghiệp. Chỉ trả về duy nhất câu dịch sang \(lang.title), ngắn gọn, tự nhiên, đúng văn cảnh."
+                        if let ans = try? await AIGatewayClient.shared.completePrompt(
+                            system: sys,
+                            user: targetCue.text,
+                            using: cfg,
+                            timeoutSeconds: 18
+                        ) {
+                            let clean = ans.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty { return clean }
+                        }
+                        if let fallback = try? await NonAITranslator.translateGoogleWeb([targetCue.text]),
+                           let first = fallback.first, !first.isEmpty {
+                            return first
+                        }
+                        return nil
+                    },
+                    onSave: { editedCues, editedTranslations in
+                        importedCues = editedCues
+                        subtitleTranslator.translatedByCueID = editedTranslations
+                        let mediaKey = "\(sourceID.rawValue)::\(activeItem.id)"
+                        SubtitleEditStore.save(
+                            mediaKey: mediaKey,
+                            cues: editedCues,
+                            translatedByCueID: editedTranslations
+                        )
+                        syncSubtitleTranslator()
+                        subtitleTranslator.translatedByCueID = editedTranslations
+                        if !editedTranslations.isEmpty && subtitleDisplayMode == .original {
+                            subtitleDisplayMode = .bilingual
+                        }
+                        app.showHUD("Đã lưu \(editedCues.count) câu phụ đề SRT")
+                    },
+                    onExportSRT: { editedCues, editedTranslations in
+                        let exportMode: SubtitleDisplayMode = editedTranslations.isEmpty
+                            ? .original
+                            : (subtitleDisplayMode == .original ? .bilingual : subtitleDisplayMode)
+                        if let url = SubtitleSRTExporter.writeTemporarySRT(
+                            title: activeItem.title,
+                            cues: editedCues,
+                            translatedByCueID: editedTranslations,
+                            mode: exportMode
+                        ) {
+                            exportSRTItem = ExportedSubtitleFile(url: url)
+                        }
+                    }
+                )
+                .sheet(item: $exportSRTItem) { exported in
+                    ShareSheet(items: [exported.url])
+                }
             case .channels:
                 channelDrawerSheet
             }
@@ -363,6 +431,8 @@ struct CinemaPlayerView: View {
         .onChange(of: subtitleDisplayMode) { _, _ in saveCinemaDefaults() }
         .onChange(of: cueFontSize) { _, _ in saveCinemaDefaults() }
         .onChange(of: cueBoxOpacity) { _, _ in saveCinemaDefaults() }
+        .onChange(of: cueVerticalOffsetPercent) { _, _ in saveCinemaDefaults() }
+        .onChange(of: cueTimeOffsetSeconds) { _, _ in saveCinemaDefaults() }
     }
 
     private var effectiveColorPreset: CinemaColorPreset {
@@ -523,6 +593,7 @@ struct CinemaPlayerView: View {
         CinemaCaptionOverlay(
             clock: clock,
             liveSTT: liveSTT,
+            hardsubOCR: hardsubOCR,
             subtitleTranslator: subtitleTranslator,
             subtitleDisplayMode: subtitleDisplayMode,
             cueFontChoice: cueFontChoice,
@@ -531,6 +602,7 @@ struct CinemaPlayerView: View {
             cueInkOpacity: cueInkOpacity,
             cueBox: cueBox,
             cueBoxOpacity: cueBoxOpacity,
+            verticalOffsetPercent: cueVerticalOffsetPercent,
             chrome: chrome,
             insets: insets,
             cueAt: { currentCue(at: $0) }
@@ -648,22 +720,22 @@ struct CinemaPlayerView: View {
         )
     }
 
-    private func frostedObsidianCapsule(opacity: Double = 0.78) -> some View {
+    private func frostedObsidianCapsule(opacity: Double = 0.42) -> some View {
         let shape = app.theme.uiTemplate.pillShape()
         return shape
             .fill(hudObsidian.opacity(opacity))
             .background(.ultraThinMaterial, in: shape)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9))
+            .overlay(shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.85))
     }
 
-    private func frostedObsidianCircle(size: CGFloat, opacity: Double = 0.72) -> some View {
+    private func frostedObsidianCircle(size: CGFloat, opacity: Double = 0.38) -> some View {
         let shape = app.theme.uiTemplate.playOrbShape()
         return shape
             .fill(hudObsidian.opacity(opacity))
             .background(.ultraThinMaterial, in: shape)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.9))
+            .overlay(shape.strokeBorder(Color.white.opacity(0.26), lineWidth: 0.85))
             .frame(width: size, height: size)
-            .shadow(color: .black.opacity(0.50), radius: 12, y: 4)
+            .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
     }
 
     // MARK: - High-Contrast Frosted Obsidian Cinema Chrome (Readable on 100% Pure White Scenes!)
@@ -694,7 +766,7 @@ struct CinemaPlayerView: View {
             .allowsHitTesting(false)
 
             VStack(spacing: 0) {
-                // TOP FROSTED OBSIDIAN BAR (Slim layout + LIVE badge & Channel Zapping drawer when available!)
+                // TOP FROSTED OBSIDIAN BAR (Slim layout + LIVE badge, Movie Edition Switcher & Channel Zapping!)
                 HStack(spacing: 4) {
                     IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: hudCyan) {
                         persist()
@@ -752,6 +824,43 @@ struct CinemaPlayerView: View {
                         .background(Color.white.opacity(0.10), in: Capsule())
                     }
                     Spacer(minLength: 8)
+                    let editions = siblingEditionMatches
+                    if !isLiveChannel && editions.count > 1 {
+                        Menu {
+                            ForEach(editions, id: \.edition) { pair in
+                                Button {
+                                    HapticTap.selection()
+                                    if pair.item.id != activeItem.id {
+                                        switchToEdition(pair.item, label: pair.edition)
+                                    }
+                                } label: {
+                                    if pair.item.id == activeItem.id {
+                                        Label(pair.edition, systemImage: "checkmark")
+                                    } else {
+                                        Text(pair.edition)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "captions.bubble.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(hudCyan)
+                                Text(activeItem.edition ?? editions.first?.edition ?? "Bản")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().strokeBorder(hudCyan.opacity(0.45), lineWidth: 0.75))
+                        }
+                        .accessibilityLabel("Chuyển bản Vietsub / Lồng Tiếng")
+                    }
                     if liveChannelPool.count > 1 {
                         IconButton(
                             systemName: isLiveChannel ? "tv.and.mediabox" : "list.bullet.rectangle",
@@ -1151,21 +1260,132 @@ struct CinemaPlayerView: View {
                         .pickerStyle(.segmented)
                     }
 
-                    Button {
-                        HapticTap.light()
-                        syncSubtitleTranslator()
-                        presentModal(.aiSubtitles)
-                    } label: {
-                        Label(
-                            subtitleTranslator.isTranslating
-                            ? "Tiến độ (\(subtitleTranslator.translatedCount)/\(activeCues.count))"
-                            : (subtitleTranslator.translatedCount > 0 && !subtitleTranslator.isComplete
-                               ? "Tiếp tục dịch AI"
-                               : "Dịch phụ đề AI"),
-                            systemImage: "sparkles"
-                        )
+                    HStack(spacing: 10) {
+                        Button {
+                            HapticTap.light()
+                            syncSubtitleTranslator()
+                            presentModal(.aiSubtitles)
+                        } label: {
+                            Label(
+                                subtitleTranslator.isTranslating
+                                ? "Tiến độ (\(subtitleTranslator.translatedCount)/\(activeCues.count))"
+                                : (subtitleTranslator.translatedCount > 0 && !subtitleTranslator.isComplete
+                                   ? "Tiếp tục dịch AI"
+                                   : "Dịch phụ đề AI"),
+                                systemImage: "sparkles"
+                            )
+                        }
+                        .buttonStyle(MeineButtonStyle(.primary))
+
+                        Button {
+                            HapticTap.light()
+                            presentModal(.subtitleEditor)
+                        } label: {
+                            Label("Sửa SRT", systemImage: "pencil.line")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
                     }
-                    .buttonStyle(MeineButtonStyle(.primary))
+                }
+                .padding(14)
+                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                        .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+                )
+
+                // Hardsub OCR -> Live Translate & Batch SRT Extraction Card
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "text.viewfinder")
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Dịch Hardsub bằng OCR → SRT")
+                                .font(.subheadline.weight(.semibold))
+                            Text(hardsubOCR.statusMessage ?? "Nhận diện chữ cứng trong video, chuyển thành SRT để sửa tay & thuyết minh.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                    }
+
+                    HStack(spacing: 8) {
+                        Picker("Vùng", selection: Binding(
+                            get: { hardsubOCR.cropZone },
+                            set: { hardsubOCR.cropZone = $0 }
+                        )) {
+                            ForEach(HardsubCropZone.allCases) { zone in
+                                Text(zone.title).tag(zone)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(app.theme.filledAccentColor)
+
+                        Spacer()
+
+                        Picker("Ngôn ngữ", selection: Binding(
+                            get: { hardsubOCR.sourceLanguage },
+                            set: { hardsubOCR.sourceLanguage = $0 }
+                        )) {
+                            ForEach(HardsubSourceLanguage.allCases) { lang in
+                                Text(lang.title).tag(lang)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(app.theme.filledAccentColor)
+                    }
+
+                    Toggle("Dịch AI tự động khi quét Hardsub", isOn: Binding(
+                        get: { hardsubOCR.liveAITranslate },
+                        set: { hardsubOCR.liveAITranslate = $0 }
+                    ))
+                    .font(.subheadline)
+                    .tint(app.theme.filledAccentColor)
+
+                    if hardsubOCR.isBatchExtracting {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: hardsubOCR.batchProgress)
+                                .tint(app.theme.filledAccentColor)
+                            HStack {
+                                Text("Đang trích xuất \(Int(hardsubOCR.batchProgress * 100))% · \(hardsubOCR.batchCueCount) câu")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Dừng") {
+                                    hardsubOCR.cancelBatchExtraction()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            HapticTap.medium()
+                            if hardsubOCR.isLiveRunning {
+                                hardsubOCR.stopLive()
+                                app.showHUD("Đã dừng quét Hardsub OCR")
+                            } else {
+                                startLiveHardsubOCR()
+                            }
+                        } label: {
+                            Label(
+                                hardsubOCR.isLiveRunning ? "Dừng quét" : "Quét trực tiếp",
+                                systemImage: hardsubOCR.isLiveRunning ? "stop.circle.fill" : "eye.fill"
+                            )
+                        }
+                        .buttonStyle(MeineButtonStyle(hardsubOCR.isLiveRunning ? .destructive : .primary))
+
+                        Button {
+                            HapticTap.light()
+                            startBatchHardsubSRTExtraction()
+                        } label: {
+                            Label("Tạo SRT", systemImage: "doc.text.magnifyingglass")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
+                        .disabled(hardsubOCR.isBatchExtracting || isLiveChannel)
+                    }
                 }
                 .padding(14)
                 .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
@@ -1415,20 +1635,48 @@ struct CinemaPlayerView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "waveform.and.mic")
                             .foregroundStyle(app.theme.filledAccentColor)
-                        Text("Thuyết minh Phụ đề (TTS)")
-                            .font(.subheadline.weight(.semibold))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Thuyết minh Phụ đề (AI & Giọng thường)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Đọc phụ đề SRT, Hardsub OCR hoặc nghe trực tiếp bằng giọng AI / Offline.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
                         Toggle("", isOn: Binding(
                             get: { subtitleTTS.isEnabled },
                             set: { enabled in
                                 subtitleTTS.isEnabled = enabled
                                 app.cinemaDefaults.subtitleDubbingEnabled = enabled
-                                if !enabled { subtitleTTS.pause() }
+                                if !enabled {
+                                    subtitleTTS.pause()
+                                } else if subtitleTTS.useAI {
+                                    Task {
+                                        _ = await app.ensureFreshActiveTTSConfig(
+                                            voiceOverride: app.cinemaDefaults.subtitleDubbingAIVoiceOverride
+                                        )
+                                    }
+                                }
                                 app.persistSoon()
                             }
                         ))
                         .labelsHidden()
                         .tint(app.theme.filledAccentColor)
+                    }
+
+                    if let dubErr = subtitleTTS.lastError, !dubErr.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text(dubErr)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
 
                     if subtitleTTS.isEnabled {
@@ -1438,10 +1686,17 @@ struct CinemaPlayerView: View {
                                 subtitleTTS.useAI = next
                                 app.cinemaDefaults.subtitleDubbingUseAI = next
                                 subtitleTTS.handleSeek()
+                                if next {
+                                    Task {
+                                        _ = await app.ensureFreshActiveTTSConfig(
+                                            voiceOverride: app.cinemaDefaults.subtitleDubbingAIVoiceOverride
+                                        )
+                                    }
+                                }
                                 app.persistSoon()
                             }
                         )) {
-                            Text("Offline (iOS)").tag(false)
+                            Text("Giọng thường (iOS)").tag(false)
                             Text("Giọng AI").tag(true)
                         }
                         .pickerStyle(.segmented)
@@ -1449,7 +1704,7 @@ struct CinemaPlayerView: View {
                         if subtitleTTS.useAI {
                             let ttsProviders = app.ttsCapableAIProviders
                             if ttsProviders.isEmpty {
-                                Text("Chưa có AI TTS — tự động đọc bằng giọng Offline iOS. Thêm model TTS trong Cài đặt › AI.")
+                                Text("Chưa có AI TTS — tự động đọc bằng giọng thường iOS. Thêm model TTS trong Cài đặt › AI & Giọng nói.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else {
@@ -1465,6 +1720,45 @@ struct CinemaPlayerView: View {
                                                 app.selectActiveTTSProvider(prov.id)
                                                 subtitleTTS.handleSeek()
                                             }
+                                        }
+                                    }
+                                }
+                                if let activeTTS = app.activeTTSProviderInstance {
+                                    let presets = AIVoicePreset.presets(for: activeTTS.vendor)
+                                    let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let effectiveVoice = curOverride.isEmpty ? activeTTS.ttsVoiceID : curOverride
+                                    if !presets.isEmpty {
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 8) {
+                                                ForEach(presets) { p in
+                                                    let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
+                                                    MeineChoiceChip(title: p.name, isSelected: sel) {
+                                                        app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
+                                                        subtitleTTS.handleSeek()
+                                                        app.persistSoon()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    HStack(spacing: 8) {
+                                        TextField("Voice ID AI tùy chỉnh…", text: Binding(
+                                            get: { app.cinemaDefaults.subtitleDubbingAIVoiceOverride },
+                                            set: { next in
+                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = next
+                                                app.persistSoon()
+                                            }
+                                        ))
+                                        .textFieldStyle(.roundedBorder)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        if !app.cinemaDefaults.subtitleDubbingAIVoiceOverride.isEmpty {
+                                            Button("Mặc định") {
+                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = ""
+                                                subtitleTTS.handleSeek()
+                                                app.persistSoon()
+                                            }
+                                            .font(.caption.weight(.semibold))
                                         }
                                     }
                                 }
@@ -1549,7 +1843,52 @@ struct CinemaPlayerView: View {
                 )
 
             case .style:
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Vị trí hiển thị phụ đề")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("\(Int(cueVerticalOffsetPercent))% từ đáy")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $cueVerticalOffsetPercent, in: 2...85, step: 1)
+                        .tint(app.theme.filledAccentColor)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach([("Đáy", 8.0), ("Trên Hardsub", 22.0), ("Giữa", 45.0), ("Đỉnh", 78.0)], id: \.0) { label, pct in
+                                MeineChoiceChip(title: label, isSelected: abs(cueVerticalOffsetPercent - pct) < 2.0) {
+                                    HapticTap.selection()
+                                    cueVerticalOffsetPercent = pct
+                                }
+                            }
+                        }
+                    }
+
+                    HStack {
+                        Text("Độ lệch thời gian (Sync)")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(String(format: "%+.1fs", cueTimeOffsetSeconds))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Button("-0.5s") { cueTimeOffsetSeconds = max(-30, cueTimeOffsetSeconds - 0.5) }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        Button("-0.1s") { cueTimeOffsetSeconds = max(-30, cueTimeOffsetSeconds - 0.1) }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        Button("0s") { cueTimeOffsetSeconds = 0 }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        Button("+0.1s") { cueTimeOffsetSeconds = min(30, cueTimeOffsetSeconds + 0.1) }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        Button("+0.5s") { cueTimeOffsetSeconds = min(30, cueTimeOffsetSeconds + 0.5) }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                    }
+
+                    Divider()
+
                     HStack {
                         Text("Cỡ chữ")
                         Spacer()
@@ -3099,12 +3438,13 @@ struct CinemaPlayerView: View {
     private func currentCue(at time: Double) -> SubtitleCue? {
         let list = activeCues
         guard !list.isEmpty else { return nil }
+        let adjusted = time - cueTimeOffsetSeconds
         var lo = 0
         var hi = list.count - 1
         var candidate = -1
         while lo <= hi {
             let mid = (lo + hi) >> 1
-            if list[mid].start <= time {
+            if list[mid].start <= adjusted {
                 candidate = mid
                 lo = mid + 1
             } else {
@@ -3116,11 +3456,73 @@ struct CinemaPlayerView: View {
         let floorIdx = max(0, candidate - 4)
         for idx in stride(from: candidate, through: floorIdx, by: -1) {
             let c = list[idx]
-            if time >= c.start && time <= c.end {
+            if adjusted >= c.start && adjusted <= c.end {
                 return c
             }
         }
         return nil
+    }
+
+    private func startLiveHardsubOCR() {
+        hardsubOCR.targetLanguage = subtitleTranslator.targetLanguage
+        if cueVerticalOffsetPercent < 16 {
+            // Automatically lift translated overlay slightly above burned-in hardsubs when at bottom default
+            cueVerticalOffsetPercent = 22
+        }
+        let mediaKey = "\(sourceID.rawValue)::\(activeItem.id)"
+        hardsubOCR.startLive(
+            player: host.player,
+            usingVLC: { host.usingVLC },
+            vlcDrawable: { app.cinemaSession.vlcDrawableView },
+            currentTime: { clock.seconds },
+            isPlaying: { host.isPlaying },
+            aiConfigProvider: { await app.ensureFreshActiveAIConfig() },
+            onCueDiscovered: { discoveredCue, translatedText in
+                if let idx = importedCues.firstIndex(where: { $0.id == discoveredCue.id }) {
+                    importedCues[idx] = discoveredCue
+                } else {
+                    importedCues.append(discoveredCue)
+                    importedCues.sort { $0.start < $1.start }
+                }
+                if let translatedText, !translatedText.isEmpty {
+                    subtitleTranslator.translatedByCueID[discoveredCue.id] = translatedText
+                }
+                SubtitleEditStore.save(
+                    mediaKey: mediaKey,
+                    cues: importedCues,
+                    translatedByCueID: subtitleTranslator.translatedByCueID
+                )
+            }
+        )
+        app.showHUD("Đang quét Hardsub trực tiếp bằng OCR…")
+    }
+
+    private func startBatchHardsubSRTExtraction() {
+        guard let asset = host.player.currentItem?.asset else {
+            if host.usingVLC, let rawURL = playURL {
+                let direct = CloudStreamResourceLoader.decodeOriginalURL(from: rawURL) ?? rawURL
+                let asset = AVURLAsset(url: direct)
+                let dur = clock.length > 2 ? clock.length : (activeItem.duration ?? 0)
+                runBatchHardsubExtraction(asset: asset, duration: dur)
+                return
+            }
+            app.showHUD("Hãy đợi video phát ổn định hoặc dùng Quét trực tiếp.")
+            return
+        }
+        let dur = clock.length > 2 ? clock.length : (activeItem.duration ?? 0)
+        runBatchHardsubExtraction(asset: asset, duration: dur)
+    }
+
+    private func runBatchHardsubExtraction(asset: AVAsset, duration: Double) {
+        let mediaKey = "\(sourceID.rawValue)::\(activeItem.id)"
+        hardsubOCR.startBatchExtraction(asset: asset, duration: duration, stepSeconds: 1.2) { extracted in
+            let cleaned = SubtitleEditStore.renumberAndSort(cues: extracted, translatedByCueID: [:])
+            importedCues = cleaned.cues
+            subtitleTranslator.translatedByCueID = cleaned.translatedByCueID
+            SubtitleEditStore.save(mediaKey: mediaKey, cues: cleaned.cues, translatedByCueID: [:])
+            syncSubtitleTranslator()
+            app.showHUD("Đã tạo \(cleaned.cues.count) câu SRT từ Hardsub — có thể dịch AI hoặc sửa tay!")
+        }
     }
 
     private var seriesSkipKey: String {
@@ -3189,12 +3591,28 @@ struct CinemaPlayerView: View {
         }
     }
 
+    private var siblingEditionMatches: [(edition: String, item: CatalogItem)] {
+        guard let series = activeItem.seriesID, !series.isEmpty else { return [] }
+        let rows = app.itemsForSeries(series, sourceID: sourceID)
+        return AppModel.siblingEditionMatches(for: activeItem, in: rows)
+    }
+
+    private func switchToEdition(_ target: CatalogItem, label: String) {
+        let resumeMark = clock.seconds > 1 ? clock.seconds : nil
+        persist()
+        activeItem = target
+        cachedNextEpisode = computeNextEpisode(for: target)
+        cachedNextEpisodeSourceItemID = target.id
+        app.showHUD("Đã chuyển sang bản \(label)")
+        boot(for: target, resumeAt: resumeMark)
+    }
+
     private var nextEpisode: CatalogItem? {
         if cachedNextEpisodeSourceItemID == activeItem.id {
             return cachedNextEpisode
         }
         guard let series = activeItem.seriesID, !series.isEmpty else { return nil }
-        let rows = app.itemsForSeries(series, sourceID: sourceID)
+        let rows = AppModel.episodesInSameEdition(as: activeItem, in: app.itemsForSeries(series, sourceID: sourceID))
         guard let idx = rows.firstIndex(where: { $0.id == activeItem.id }) else { return nil }
         let next = idx + 1
         return rows.indices.contains(next) ? rows[next] : nil
@@ -3202,7 +3620,7 @@ struct CinemaPlayerView: View {
 
     private func computeNextEpisode(for target: CatalogItem) -> CatalogItem? {
         guard let series = target.seriesID, !series.isEmpty else { return nil }
-        let rows = app.itemsForSeries(series, sourceID: sourceID)
+        let rows = AppModel.episodesInSameEdition(as: target, in: app.itemsForSeries(series, sourceID: sourceID))
         guard let idx = rows.firstIndex(where: { $0.id == target.id }) else { return nil }
         let next = idx + 1
         return rows.indices.contains(next) ? rows[next] : nil
@@ -3327,6 +3745,8 @@ struct CinemaPlayerView: View {
         subtitleDisplayMode = SubtitleDisplayMode(rawValue: d.subtitleDisplayModeRaw) ?? .bilingual
         cueFontSize = d.subtitleFontSize
         cueBoxOpacity = d.subtitleBoxOpacity
+        cueVerticalOffsetPercent = d.subtitleVerticalOffsetPercent
+        cueTimeOffsetSeconds = d.subtitleTimeOffsetSeconds
         subtitleTTS.isEnabled = d.subtitleDubbingEnabled
         subtitleTTS.useAI = d.subtitleDubbingUseAI
         subtitleTTS.baseRate = Double(d.subtitleDubbingRate)
@@ -3348,6 +3768,8 @@ struct CinemaPlayerView: View {
         d.subtitleDisplayModeRaw = subtitleDisplayMode.rawValue
         d.subtitleFontSize = cueFontSize
         d.subtitleBoxOpacity = cueBoxOpacity
+        d.subtitleVerticalOffsetPercent = cueVerticalOffsetPercent
+        d.subtitleTimeOffsetSeconds = cueTimeOffsetSeconds
         d.subtitleDubbingEnabled = subtitleTTS.isEnabled
         d.subtitleDubbingUseAI = subtitleTTS.useAI
         d.subtitleDubbingRate = Float(subtitleTTS.baseRate)
@@ -3538,6 +3960,7 @@ struct CinemaPlayerView: View {
         }
 
         liveSTT.resetForNewMedia(dsp: host.audioDSP)
+        hardsubOCR.stopAll()
         bindLiveSTTContext()
         subtitleTTS.handleSeek()
         torrStatsTask?.cancel()
@@ -3551,8 +3974,17 @@ struct CinemaPlayerView: View {
         lastTickSeconds = -1
 
         cues = SubtitleParser.parse(target.subtitles ?? "")
-        importedCues = []
-        syncSubtitleTranslator()
+        let mediaKey = "\(sourceID.rawValue)::\(target.id)"
+        if let saved = SubtitleEditStore.load(mediaKey: mediaKey) {
+            importedCues = saved.cues
+            syncSubtitleTranslator()
+            if !saved.translatedByCueID.isEmpty {
+                subtitleTranslator.translatedByCueID = saved.translatedByCueID
+            }
+        } else {
+            importedCues = []
+            syncSubtitleTranslator()
+        }
         clock.length = target.duration ?? 0
         introSkipCancelledForEpisode = false
         outroSkipCancelledForEpisode = false
@@ -3921,11 +4353,12 @@ struct CinemaPlayerView: View {
         }
     }
 
-    private func prepareVLCURL(from url: URL, filenameHint: String? = nil, badgeHint: String? = nil) async -> URL {
+    private func prepareVLCURL(from url: URL, filenameHint: String? = nil, badgeHint: String? = nil) async -> (url: URL, errorMessage: String?) {
         var out = CloudStreamResourceLoader.decodeOriginalURL(from: url) ?? url
         if CloudDriveResolver.isDeferredCloudURL(out) {
             let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(out, sourceIDKey: sourceID.rawValue)
-            if deferred.errorMessage == nil { out = deferred.url }
+            if let err = deferred.errorMessage { return (out, err) }
+            out = deferred.url
         }
         if !out.isFileURL && DrivePublicResolver.isGoogleDriveDownloadURL(out) {
             let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(
@@ -3933,22 +4366,61 @@ struct CinemaPlayerView: View {
                 filenameHint: filenameHint,
                 badgeHint: badgeHint
             )
-            if driveRes.errorMessage == nil { out = driveRes.url }
+            if let err = driveRes.errorMessage { return (out, err) }
+            out = driveRes.url
         }
         if !isLiveChannel && app.cinemaHLSAdBlockEnabled && HLSAdCleaner.isHLSURL(out) {
-            return await LocalHLSProxyServer.shared.proxiedURL(for: out)
+            return (await LocalHLSProxyServer.shared.proxiedURL(for: out), nil)
         }
         if !out.isFileURL {
             let hdrs = CloudHTTPAuthRegistry.shared.headers(for: out)
             if LocalMediaHeaderProxy.needsRelay(for: out, headers: hdrs) {
-                return await LocalMediaHeaderProxy.shared.relayedURL(
-                    for: out,
-                    filenameHint: filenameHint,
-                    badgeHint: badgeHint
+                return (
+                    await LocalMediaHeaderProxy.shared.relayedURL(
+                        for: out,
+                        filenameHint: filenameHint,
+                        badgeHint: badgeHint
+                    ),
+                    nil
                 )
             }
         }
-        return out
+        return (out, nil)
+    }
+
+    private static func unwrapAVPlayerErrorInfo(item: AVPlayerItem?) -> (httpStatus: Int?, message: String?) {
+        var current: NSError? = item?.error as NSError?
+        var bestStatus: Int?
+        var bestMessage: String?
+        var depth = 0
+        while let err = current, depth < 8 {
+            depth += 1
+            if err.domain == "app.meine.cloudstream" {
+                bestStatus = (err.userInfo["httpStatus"] as? Int) ?? err.code
+                bestMessage = err.localizedDescription
+                break
+            }
+            if let st = err.userInfo["httpStatus"] as? Int, bestStatus == nil {
+                bestStatus = st
+            }
+            if bestMessage == nil && !err.localizedDescription.isEmpty {
+                bestMessage = err.localizedDescription
+            }
+            current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        if bestStatus == nil, let events = item?.errorLog()?.events {
+            for ev in events.reversed() {
+                let code = abs(ev.errorStatusCode)
+                if [401, 403, 404, 429].contains(code) {
+                    bestStatus = code
+                    if bestMessage == nil, let comment = ev.errorComment, !comment.isEmpty {
+                        bestMessage = comment
+                    }
+                    break
+                }
+            }
+        }
+        return (bestStatus, bestMessage)
     }
 
     private static func fetchSubtitleText(from url: URL) async -> String? {
@@ -4053,16 +4525,37 @@ struct CinemaPlayerView: View {
                     clock.seconds = t
                 }
             }
-            if subtitleTTS.isEnabled && !activeCues.isEmpty {
-                let ttsCfg: AIGatewayConfig? = app.ttsCapableAIProviders.isEmpty ? nil : app.activeTTSGatewayConfig()
-                subtitleTTS.update(
-                    currentTime: clock.seconds,
-                    cues: activeCues,
-                    translatedMap: subtitleTranslator.translatedByCueID,
-                    displayMode: subtitleDisplayMode,
-                    isPlaying: host.isPlaying,
-                    aiConfig: ttsCfg
-                )
+            if subtitleTTS.isEnabled {
+                let voiceOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride
+                let ttsCfg: AIGatewayConfig? = app.ttsCapableAIProviders.isEmpty
+                    ? nil
+                    : app.activeTTSGatewayConfig(voiceOverride: voiceOverride)
+                if !activeCues.isEmpty && !hardsubOCR.isLiveRunning {
+                    subtitleTTS.update(
+                        currentTime: clock.seconds - cueTimeOffsetSeconds,
+                        cues: activeCues,
+                        translatedMap: subtitleTranslator.translatedByCueID,
+                        displayMode: subtitleDisplayMode,
+                        isPlaying: host.isPlaying,
+                        aiConfig: ttsCfg
+                    )
+                } else if hardsubOCR.isLiveRunning, let cap = hardsubOCR.displayCaption, !hardsubOCR.liveCaptionKey.isEmpty {
+                    subtitleTTS.speakLiveCaption(
+                        key: hardsubOCR.liveCaptionKey,
+                        text: cap.primary,
+                        estimatedDuration: 3.0,
+                        isPlaying: host.isPlaying,
+                        aiConfig: ttsCfg
+                    )
+                } else if liveSTT.isRunning, let cap = liveSTT.displayCaption {
+                    subtitleTTS.speakLiveCaption(
+                        key: "stt-\(cap.primary.hashValue)",
+                        text: cap.primary,
+                        estimatedDuration: 2.8,
+                        isPlaying: host.isPlaying,
+                        aiConfig: ttsCfg
+                    )
+                }
             }
             let total = host.durationSeconds()
             if total.isFinite && total > 0 { clock.length = total }
@@ -4085,20 +4578,23 @@ struct CinemaPlayerView: View {
             let avFailed = !host.usingVLC && host.player.currentItem?.status == .failed
             let vlcFailed = host.usingVLC && host.isVLCFailedOrStopped(isLive: isLiveChannel)
             if (avFailed || vlcFailed), playbackErrorMessage == nil, let url = playURL {
-                let avErr = avFailed ? (host.player.currentItem?.error as NSError?) : nil
-                let avHTTPStatus: Int? = (avErr?.userInfo["httpStatus"] as? Int)
-                    ?? (avErr?.domain == "app.meine.cloudstream" ? avErr?.code : nil)
-                let avMsgLower = (avErr?.localizedDescription ?? "").lowercased()
+                let unwrapped = avFailed ? Self.unwrapAVPlayerErrorInfo(item: host.player.currentItem) : (nil, nil)
+                let avHTTPStatus = unwrapped.httpStatus
+                let avMsg = unwrapped.message
+                let avMsgLower = (avMsg ?? "").lowercased()
                 let isTerminalHTTP = avHTTPStatus.map { [401, 403, 404, 429].contains($0) } ?? false
                 let isQuotaMsg = avMsgLower.contains("giới hạn") || avMsgLower.contains("quota")
+                let rawOrigURL = CloudStreamResourceLoader.decodeOriginalURL(from: url) ?? url
+                let isCloudDriveURL = !rawOrigURL.isFileURL && (
+                    DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) || CloudMediaTypeSniffer.isCloudHost(rawOrigURL)
+                )
 
                 if engineMode == .auto && liveFailoverAttempts < 4 {
                     liveFailoverAttempts += 1
                     liveStallTicks = 0
                     if liveFailoverAttempts == 1 {
-                        let rawOrig = CloudStreamResourceLoader.decodeOriginalURL(from: url) ?? url
-                        if DrivePublicResolver.isGoogleDriveDownloadURL(rawOrig) {
-                            await DrivePublicResolver.invalidateCachedDirectURL(for: rawOrig.absoluteString)
+                        if DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) {
+                            await DrivePublicResolver.invalidateCachedDirectURL(for: rawOrigURL.absoluteString)
                         }
                     }
                     if avFailed && (isTerminalHTTP || isQuotaMsg) {
@@ -4122,14 +4618,14 @@ struct CinemaPlayerView: View {
                                 : resolvedMirror
                             cachedResolvedPlayURLItemID = activeItem.id
                             cachedResolvedPlayURL = resolvedMirror
-                            host.load(url: loadURL, preferVLC: false, isLive: isLiveChannel, badge: activeItem.badge, isDriveStream: DrivePublicResolver.isGoogleDriveDownloadURL(resolvedMirror))
+                            host.load(url: loadURL, preferVLC: false, isLive: isLiveChannel, badge: activeItem.badge, isDriveStream: DrivePublicResolver.isGoogleDriveDownloadURL(resolvedMirror) || CloudMediaTypeSniffer.isCloudHost(resolvedMirror))
                             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                             if !isLiveChannel && clock.seconds > 1 { host.seek(to: clock.seconds) }
                             host.play()
                             app.showHUD("Đang thử đường truyền dự phòng (\(activeMirrorIndex)/\(mirrors.count))…")
                             continue
                         }
-                        playbackErrorMessage = avErr?.localizedDescription ?? "Không thể truy cập video đám mây (HTTP \(avHTTPStatus ?? 403))."
+                        playbackErrorMessage = avMsg ?? "Không thể truy cập video đám mây (HTTP \(avHTTPStatus ?? 403))."
                         host.stopAll()
                         continue
                     }
@@ -4151,13 +4647,19 @@ struct CinemaPlayerView: View {
                                 let isHLS = HLSAdCleaner.isHLSURL(freshURL)
                                 let readyURL: URL
                                 if useVLC {
-                                    readyURL = await prepareVLCURL(from: freshURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                    let prep = await prepareVLCURL(from: freshURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                    if let err = prep.errorMessage {
+                                        playbackErrorMessage = err
+                                        host.stopAll()
+                                        continue
+                                    }
+                                    readyURL = prep.url
                                 } else if !isLiveChannel && !isHLS && CloudStreamResourceLoader.shouldUseResourceLoader(for: freshURL, isLive: false, isHLS: false) {
                                     readyURL = CloudStreamResourceLoader.resourceLoaderURL(for: freshURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
                                 } else {
                                     readyURL = freshURL
                                 }
-                                host.load(url: readyURL, preferVLC: useVLC, isLive: isLiveChannel, badge: activeItem.badge)
+                                host.load(url: readyURL, preferVLC: useVLC, isLive: isLiveChannel, badge: activeItem.badge, isDriveStream: isCloudDriveURL)
                                 host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                                 if !isLiveChannel && clock.seconds > 1 { host.seek(to: clock.seconds) }
                                 host.play()
@@ -4167,8 +4669,13 @@ struct CinemaPlayerView: View {
                         }
                     }
                     if avFailed {
-                        let fallbackURL = await prepareVLCURL(from: url, filenameHint: activeItem.title, badgeHint: activeItem.badge)
-                        host.load(url: fallbackURL, preferVLC: true, isLive: isLiveChannel, badge: activeItem.badge)
+                        let prep = await prepareVLCURL(from: url, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                        if let err = prep.errorMessage {
+                            playbackErrorMessage = err
+                            host.stopAll()
+                            continue
+                        }
+                        host.load(url: prep.url, preferVLC: true, isLive: isLiveChannel, badge: activeItem.badge, isDriveStream: isCloudDriveURL)
                         host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                         if !isLiveChannel && clock.seconds > 1 { host.seek(to: clock.seconds) }
                         host.play()
@@ -4179,7 +4686,13 @@ struct CinemaPlayerView: View {
                         try? await Task.sleep(nanoseconds: backoffNs)
                         guard !Task.isCancelled else { break }
                         let tryAVPlayer = (liveFailoverAttempts == 1) && HLSAdCleaner.isHLSURL(url)
-                        let nextURL = tryAVPlayer ? url : await prepareVLCURL(from: url, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                        let nextURL: URL
+                        if tryAVPlayer {
+                            nextURL = url
+                        } else {
+                            let prep = await prepareVLCURL(from: url, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            nextURL = prep.url
+                        }
                         host.load(url: nextURL, preferVLC: !tryAVPlayer, isLive: true, badge: activeItem.badge)
                         host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                         host.play()
@@ -4193,16 +4706,21 @@ struct CinemaPlayerView: View {
                                 let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(mirrorURL, sourceIDKey: sourceID.rawValue)
                                 if d.errorMessage == nil { mirrorURL = d.url }
                             }
-                            let nextVLC = await prepareVLCURL(from: mirrorURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            let prep = await prepareVLCURL(from: mirrorURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            if let err = prep.errorMessage {
+                                playbackErrorMessage = err
+                                host.stopAll()
+                                continue
+                            }
                             cachedResolvedPlayURLItemID = activeItem.id
                             cachedResolvedPlayURL = mirrorURL
-                            host.load(url: nextVLC, preferVLC: true, isLive: false, badge: activeItem.badge)
+                            host.load(url: prep.url, preferVLC: true, isLive: false, badge: activeItem.badge, isDriveStream: DrivePublicResolver.isGoogleDriveDownloadURL(mirrorURL) || CloudMediaTypeSniffer.isCloudHost(mirrorURL))
                             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                             if clock.seconds > 1 { host.seek(to: clock.seconds) }
                             host.play()
                             app.showHUD("Đang thử đường truyền dự phòng (\(activeMirrorIndex)/\(mirrors.count))…")
                         } else if liveFailoverAttempts <= 2 {
-                            var avURL = url
+                            var avURL = rawOrigURL
                             var avContentType: String?
                             if CloudDriveResolver.isDeferredCloudURL(avURL) {
                                 let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(avURL, sourceIDKey: sourceID.rawValue)
@@ -4230,7 +4748,7 @@ struct CinemaPlayerView: View {
                                 let loadURL = (!isHLS && CloudStreamResourceLoader.shouldUseResourceLoader(for: avURL, isLive: false, isHLS: false))
                                     ? CloudStreamResourceLoader.resourceLoaderURL(for: avURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
                                     : avURL
-                                host.load(url: loadURL, preferVLC: false, isLive: false, badge: activeItem.badge, contentType: avContentType, isDriveStream: DrivePublicResolver.isGoogleDriveDownloadURL(avURL))
+                                host.load(url: loadURL, preferVLC: false, isLive: false, badge: activeItem.badge, contentType: avContentType, isDriveStream: DrivePublicResolver.isGoogleDriveDownloadURL(avURL) || CloudMediaTypeSniffer.isCloudHost(avURL))
                                 host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                                 if clock.seconds > 1 { host.seek(to: clock.seconds) }
                                 host.play()
@@ -4241,8 +4759,7 @@ struct CinemaPlayerView: View {
                         }
                     }
                 } else {
-                    let detail = host.player.currentItem?.error?.localizedDescription
-                    if let detail, !detail.isEmpty, avFailed {
+                    if let detail = avMsg, !detail.isEmpty, avFailed {
                         playbackErrorMessage = "Trình phát mặc định không mở được luồng (\(detail)). Thử chuyển sang trình phát Mở rộng (VLC)."
                     } else if vlcFailed {
                         playbackErrorMessage = "Trình phát mở rộng (VLC) không mở được luồng này. Hãy thử lại hoặc chuyển sang trình phát Mặc định."
@@ -4261,7 +4778,12 @@ struct CinemaPlayerView: View {
                         liveStallTicks = 0
                         liveFailoverAttempts += 1
                         app.showHUD("Luồng bị đứng — đang tự kết nối lại…")
-                        let reconnectURL = host.usingVLC ? await prepareVLCURL(from: url) : url
+                        let reconnectURL: URL
+                        if host.usingVLC {
+                            reconnectURL = (await prepareVLCURL(from: url)).url
+                        } else {
+                            reconnectURL = url
+                        }
                         host.load(url: reconnectURL, preferVLC: host.usingVLC, isLive: true, badge: activeItem.badge)
                         host.play()
                     }
@@ -4548,6 +5070,7 @@ final class CinemaPlaybackClock {
 private struct CinemaCaptionOverlay: View {
     var clock: CinemaPlaybackClock
     var liveSTT: LiveAudioSubtitleEngine
+    var hardsubOCR: CinemaHardsubOCREngine
     var subtitleTranslator: MovieSubtitleTranslator
     var subtitleDisplayMode: SubtitleDisplayMode
     var cueFontChoice: String
@@ -4556,6 +5079,7 @@ private struct CinemaCaptionOverlay: View {
     var cueInkOpacity: Double
     var cueBox: Color
     var cueBoxOpacity: Double
+    var verticalOffsetPercent: Double
     var chrome: Bool
     var insets: EdgeInsets
     var cueAt: (Double) -> SubtitleCue?
@@ -4563,56 +5087,61 @@ private struct CinemaCaptionOverlay: View {
     var body: some View {
         let sec = clock.seconds
         let cue = cueAt(sec)
-        VStack {
-            Spacer()
-            if let live = liveSTT.displayCaption, (liveSTT.isRunning || cue == nil) {
-                VStack(spacing: 4) {
-                    Text(live.primary)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .shadow(color: .black.opacity(0.9), radius: 3, y: 1)
-                    if let secondary = live.secondary, !secondary.isEmpty {
-                        Text(secondary)
-                            .font(.callout)
-                            .foregroundStyle(.white.opacity(0.84))
-                            .multilineTextAlignment(.center)
-                    }
+        let clampedPct = min(85.0, max(2.0, verticalOffsetPercent))
+        GeometryReader { geo in
+            let safeBottom = max(insets.bottom, 12)
+            let safeTop = max(insets.top, 16)
+            let usableHeight = max(120, geo.size.height - safeBottom - safeTop - 44)
+            let userBottomPad = safeBottom + usableHeight * (clampedPct / 100.0)
+            // When chrome HUD is visible and user keeps subs near bottom (<20%), gently lift above the seek bar
+            let resolvedBottomPad = (chrome && clampedPct < 20.0)
+                ? max(userBottomPad, safeBottom + 116)
+                : userBottomPad
+
+            VStack {
+                Spacer(minLength: safeTop)
+                if let hs = hardsubOCR.displayCaption, hardsubOCR.isLiveRunning {
+                    captionCard(primary: hs.primary, secondary: hs.secondary)
+                        .padding(.horizontal, max(insets.leading, insets.trailing) + 24)
+                        .padding(.bottom, resolvedBottomPad)
+                } else if let live = liveSTT.displayCaption, (liveSTT.isRunning || cue == nil) {
+                    captionCard(primary: live.primary, secondary: live.secondary)
+                        .padding(.horizontal, max(insets.leading, insets.trailing) + 24)
+                        .padding(.bottom, resolvedBottomPad)
+                } else if let cue {
+                    let rendered = subtitleTranslator.displayLines(for: cue, mode: subtitleDisplayMode)
+                    captionCard(primary: rendered.primary, secondary: rendered.secondary)
+                        .padding(.horizontal, max(insets.leading, insets.trailing) + 28)
+                        .padding(.bottom, resolvedBottomPad)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .padding(.horizontal, 24)
-                .padding(.bottom, max(insets.bottom, 16) + 64)
-                .accessibilityLabel(live.secondary.map { "\(live.primary). \($0)" } ?? live.primary)
-            } else if let cue {
-                let rendered = subtitleTranslator.displayLines(for: cue, mode: subtitleDisplayMode)
-                VStack(spacing: 4) {
-                    Text(rendered.primary)
-                        .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: cueFontSize, fallbackDesign: .default).weight(.semibold))
-                        .foregroundStyle(cueInk.opacity(cueInkOpacity))
-                        .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
-                        .multilineTextAlignment(.center)
-                    if let secondary = rendered.secondary, !secondary.isEmpty {
-                        Text(secondary)
-                            .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: max(11, cueFontSize * 0.76), fallbackDesign: .default).weight(.regular))
-                            .foregroundStyle(cueInk.opacity(cueInkOpacity * 0.86))
-                            .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
-                            .multilineTextAlignment(.center)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(
-                    cueBox.opacity(cueBoxOpacity),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .padding(.horizontal, max(insets.leading, insets.trailing) + 28)
-                .padding(.bottom, max(insets.bottom, 12) + (chrome ? 128 : 34))
-                .accessibilityLabel(rendered.secondary.map { "\(rendered.primary). \($0)" } ?? rendered.primary)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .allowsHitTesting(false)
+    }
+
+    private func captionCard(primary: String, secondary: String?) -> some View {
+        VStack(spacing: 4) {
+            Text(primary)
+                .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: cueFontSize, fallbackDesign: .default).weight(.semibold))
+                .foregroundStyle(cueInk.opacity(cueInkOpacity))
+                .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
+                .multilineTextAlignment(.center)
+            if let secondary, !secondary.isEmpty {
+                Text(secondary)
+                    .font(CustomFontManager.resolvedFont(choice: cueFontChoice, size: max(11, cueFontSize * 0.76), fallbackDesign: .default).weight(.regular))
+                    .foregroundStyle(cueInk.opacity(cueInkOpacity * 0.86))
+                    .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(
+            cueBox.opacity(cueBoxOpacity),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .accessibilityLabel(secondary.map { "\(primary). \($0)" } ?? primary)
     }
 }
 
@@ -5197,6 +5726,7 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private var vlcStateObserver: NSObjectProtocol?
     @ObservationIgnored private var vlcDrawableAttached = false
     @ObservationIgnored private var pendingVLCPlay = false
+    @ObservationIgnored private var vlcPlayRequested = false
     @ObservationIgnored private var pendingVLCSeekSeconds: Double?
     @ObservationIgnored private var vlcHasEverPlayed = false
     @ObservationIgnored private var vlcLoadStartedAt: Date?
@@ -5232,13 +5762,18 @@ final class CinemaPlaybackHost {
             vlcPlayer.drawable = view
         }
         vlcDrawableAttached = true
-        if usingVLC && pendingVLCPlay && !vlcPlayer.isPlaying {
+        let st = vlcPlayer.state
+        if usingVLC && pendingVLCPlay && !vlcPlayer.isPlaying && st != .opening && st != .playing {
             startVLCPlaybackNow()
         }
     }
 
     private func startVLCPlaybackNow() {
         guard usingVLC, vlcPlayer.media != nil, vlcDrawableAttached, vlcPlayer.drawable != nil else { return }
+        let st = vlcPlayer.state
+        pendingVLCPlay = false
+        vlcPlayRequested = true
+        if st == .opening || st == .playing { return }
         vlcLoadStartedAt = Date()
         isOpeningStream = true
         vlcPlayer.play()
@@ -5258,6 +5793,7 @@ final class CinemaPlaybackHost {
             isOpeningStream = false
             vlcErrorOccurred = false
             vlcHasEverPlayed = true
+            pendingVLCPlay = false
             isPlaying = true
             applyEffectiveVolume()
             applyVLCModeEQ()
@@ -5277,19 +5813,22 @@ final class CinemaPlaybackHost {
             isOpeningStream = false
             isPlaying = false
             pendingVLCPlay = false
+            vlcPlayRequested = false
             vlcErrorOccurred = true
         case .stopped, .stopping:
             isOpeningStream = false
             isPlaying = false
             let elapsed = vlcLoadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
-            if !vlcHasEverPlayed && pendingVLCPlay {
+            if !vlcHasEverPlayed && vlcPlayRequested {
                 // Ignore stale asynchronous `.stopped` notifications emitted by the previous `stopAll()`
                 if vlcHasSeenOpening || elapsed > 3.0 {
                     vlcErrorOccurred = true
                     pendingVLCPlay = false
+                    vlcPlayRequested = false
                 }
             } else {
                 pendingVLCPlay = false
+                vlcPlayRequested = false
             }
         default:
             break
@@ -5317,6 +5856,7 @@ final class CinemaPlaybackHost {
             usingVLC = true
             vlcHasEverPlayed = false
             pendingVLCPlay = false
+            vlcPlayRequested = false
             pendingVLCSeekSeconds = nil
             vlcLoadStartedAt = Date()
             imageGenerator = nil
@@ -5329,12 +5869,13 @@ final class CinemaPlaybackHost {
                 media?.addOption(":network-caching=1500")
                 media?.addOption(":live-caching=1500")
                 media?.addOption(":http-reconnect")
+                media?.addOption(":http-continuous")
                 media?.addOption(":clock-jitter=0")
             } else {
+                // NEVER set `:http-continuous` on VOD: libvlc disables HTTP Range seeking and tail `moov` reads on Drive MP4/MKV!
                 media?.addOption(":network-caching=\(isDriveStream ? 6000 : 5000)")
                 media?.addOption(":file-caching=2000")
                 media?.addOption(":http-reconnect")
-                media?.addOption(":http-continuous")
             }
             vlcPlayer.media = media
             applyEffectiveVolume()
@@ -5421,10 +5962,10 @@ final class CinemaPlaybackHost {
         if st == .error { return true }
         if st == .stopped || st == .stopping {
             let elapsed = vlcLoadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
-            if !vlcHasEverPlayed && pendingVLCPlay && (vlcHasSeenOpening || elapsed > 3.0) { return true }
+            if !vlcHasEverPlayed && vlcPlayRequested && (vlcHasSeenOpening || elapsed > 3.0) { return true }
             if isLive && isPlaying && currentSeconds() > 2.0 { return true }
         }
-        if pendingVLCPlay && !vlcHasEverPlayed,
+        if vlcPlayRequested && !vlcHasEverPlayed,
            let started = vlcLoadStartedAt,
            Date().timeIntervalSince(started) > 20.0 {
             return true
@@ -5535,6 +6076,7 @@ final class CinemaPlaybackHost {
         if usingVLC {
             vlcErrorOccurred = false
             pendingVLCPlay = true
+            vlcPlayRequested = true
             if vlcDrawableAttached && vlcPlayer.drawable != nil {
                 startVLCPlaybackNow()
             } else {
@@ -5553,6 +6095,7 @@ final class CinemaPlaybackHost {
         #if canImport(VLCKitSPM)
         if usingVLC {
             pendingVLCPlay = false
+            vlcPlayRequested = false
             vlcPlayer.pause()
             isPlaying = false
             return
@@ -5571,12 +6114,14 @@ final class CinemaPlaybackHost {
         player.replaceCurrentItem(with: nil)
         activeAsset?.cancelLoading()
         activeAsset = nil
+        CloudStreamResourceLoader.shared.cancelActiveTransfers()
         pip?.stopPictureInPicture()
         ocrBox.set(nil)
         #if canImport(VLCKitSPM)
         vlcSessionToken &+= 1
         vlcHasSeenOpening = false
         pendingVLCPlay = false
+        vlcPlayRequested = false
         pendingVLCSeekSeconds = nil
         vlcHasEverPlayed = false
         vlcLoadStartedAt = nil

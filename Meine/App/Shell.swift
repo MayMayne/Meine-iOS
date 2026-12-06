@@ -725,7 +725,7 @@ struct HomeView: View {
     @State private var activeSheet: HomeSheet?
     @State private var selectedCategory = "Tất cả"
     @State private var activeFilterTags: Set<String> = []
-    @State private var genreMatchAll = false
+    @State private var genreMatchAll = true
     @State private var visibleSiteLimit = 8
     @State private var mergedKindFilter: MediaKind? = nil
     @State private var refreshingSourceID: SourceID?
@@ -943,7 +943,7 @@ struct HomeView: View {
             .task { await app.refreshSourceETags() }
             .task(id: app.selectedHomeSource?.id) {
                 activeFilterTags.removeAll()
-                genreMatchAll = false
+                genreMatchAll = true
                 visibleSiteLimit = 8
                 if let active = app.selectedHomeSource {
                     let initialUps = app.effectiveUpstreamIDs(for: active)
@@ -1031,7 +1031,7 @@ struct HomeView: View {
                             selectedCategory = "Tất cả"
                             selectedUpstreamIDs = app.effectiveUpstreamIDs(for: src)
                             activeFilterTags.removeAll()
-                            genreMatchAll = false
+                            genreMatchAll = true
                             visibleSiteLimit = 8
                         }
                     } label: {
@@ -1077,7 +1077,7 @@ struct HomeView: View {
                             selectedCategory = "Tất cả"
                             selectedUpstreamIDs.removeAll()
                             activeFilterTags.removeAll()
-                            genreMatchAll = false
+                            genreMatchAll = true
                             visibleSiteLimit = 8
                         }
                         app.persistSoon()
@@ -1267,7 +1267,11 @@ struct HomeView: View {
             if let heroBannerURL, !heroBannerURL.isEmpty, item.coverURL == heroBannerURL { return false }
             if !foldedFilterTags.isEmpty {
                 let itemKeys = Set((item.tags + item.genres).map { GenreSlugHelper.canonicalKey($0) })
-                if foldedFilterTags.isDisjoint(with: itemKeys) { return false }
+                if genreMatchAll {
+                    if !foldedFilterTags.isSubset(of: itemKeys) { return false }
+                } else if foldedFilterTags.isDisjoint(with: itemKeys) {
+                    return false
+                }
             }
             return true
         }
@@ -1275,7 +1279,8 @@ struct HomeView: View {
 
         let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: activeUpstreamIDs)
         let browseState = supportsBrowse ? app.browseState(for: source.id, upstreamIDs: activeUpstreamIDs) : SourceBrowseState()
-        let siteWebURL = activeUpstreamIDs.count <= 1 ? UpstreamRunner.webURL(forSource: source, upstreamID: singleSelectedUpstreamID) : nil
+        let firstSelectedUpstreamID = singleSelectedUpstreamID ?? activeUps.first(where: { activeUpstreamIDs.contains($0.id) })?.id
+        let siteWebURL = UpstreamRunner.webURL(forSource: source, upstreamID: firstSelectedUpstreamID)
         let localGenres = isMusicFocused ? [] : app.availableGenres(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
         let showUnifiedBar = activeUps.count > 1 || supportsBrowse || localGenres.count >= 2 || !activeFilterTags.isEmpty || !activeUpstreamIDs.isEmpty
 
@@ -1913,7 +1918,7 @@ struct HomeView: View {
     ) {
         activeFilterTags.removeAll()
         selectedCategory = "Tất cả"
-        genreMatchAll = false
+        genreMatchAll = true
         if supportsBrowse {
             let st = app.browseState(for: source.id, upstreamIDs: activeUpstreamIDs)
             if !st.items.isEmpty || !st.selectedGenres.isEmpty {
@@ -4387,11 +4392,17 @@ struct MediaCard: View {
 
         let coverHeight: CGFloat = {
             switch design?.posterAspect {
-            case "poster": return 172
-            case "square": return 148
-            case "wide": return 100
-            case "landscape": return 126
-            default: return isPosterBleed ? 188 : 132
+            case "poster": return 204
+            case "square": return 154
+            case "wide": return 108
+            case "landscape": return 128
+            default:
+                if isPosterBleed { return 212 }
+                switch item.kind {
+                case .music: return 154
+                case .novel: return 192
+                case .cinema, .shortFilm, .manga: return 204
+                }
             }
         }()
 
@@ -4403,6 +4414,9 @@ struct MediaCard: View {
             default: return .system(.subheadline, design: app.theme.displayFontDesign).weight(.semibold)
             }
         }()
+
+        let cardPad: CGFloat = isMinimal ? 4 : 8
+        let innerRadius: CGFloat = max(6, radius - cardPad)
 
         Group {
             if isPosterBleed {
@@ -4429,10 +4443,10 @@ struct MediaCard: View {
                 .meineMediaFrame(cornerRadius: radius)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    posterArtView(coverURL: coverURL, palette: palette, accent: accent, corner: max(8, radius - 4), displayBadge: displayBadge, displayRating: displayRating)
+                    posterArtView(coverURL: coverURL, palette: palette, accent: accent, corner: innerRadius, displayBadge: displayBadge, displayRating: displayRating)
                         .frame(height: coverHeight)
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         if let sourceNameBadge, !sourceNameBadge.isEmpty {
                             Text(sourceNameBadge)
                                 .font(.caption2.weight(.semibold))
@@ -4442,7 +4456,8 @@ struct MediaCard: View {
                         Text(displayTitle)
                             .font(titleFont)
                             .foregroundStyle(resolvedInk)
-                            .lineLimit(1)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
                         if !displaySubtitle.isEmpty {
                             Text(displaySubtitle)
                                 .font(.caption)
@@ -4450,8 +4465,10 @@ struct MediaCard: View {
                                 .lineLimit(1)
                         }
                     }
+                    .padding(.horizontal, 2)
+                    .padding(.bottom, 2)
                 }
-                .padding(isMinimal ? 4 : 10)
+                .padding(cardPad)
                 .background {
                     if let customSurface {
                         ZStack {
@@ -5423,9 +5440,11 @@ private struct SDUIBlock: View {
     private func matchesActiveFilter(_ item: CatalogItem) -> Bool {
         let catMatch = selectedCategory == "Tất cả" || item.kind.accessibilityName == selectedCategory
         if activeFilterTags.isEmpty { return catMatch }
-        let foldedActive = Set(activeFilterTags.map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) })
-        let foldedItem = Set((item.tags + item.genres).map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) })
-        return catMatch && !foldedActive.isDisjoint(with: foldedItem)
+        let candidates = item.tags + item.genres
+        let allMatched = activeFilterTags.allSatisfy { filterTag in
+            candidates.contains { GenreSlugHelper.matches($0, query: filterTag) }
+        }
+        return catMatch && allMatched
     }
 }
 
@@ -7001,8 +7020,8 @@ private struct SourceGenrePickerSheet: View {
                         Section {
                             if draftGenreKeys.count >= 2 {
                                 Picker("Chế độ khớp thể loại", selection: $draftMatchAll) {
-                                    Text("Khớp 1 thể loại (HOẶC)").tag(false)
-                                    Text("Khớp tất cả (VÀ)").tag(true)
+                                    Text("Đủ tất cả (VÀ)").tag(true)
+                                    Text("Ít nhất 1 (HOẶC)").tag(false)
                                 }
                                 .pickerStyle(.segmented)
                                 .padding(.vertical, 4)
@@ -7061,7 +7080,7 @@ private struct SourceGenrePickerSheet: View {
                                     Button("Xoá thể loại") {
                                         HapticTap.selection()
                                         draftGenreKeys.removeAll()
-                                        draftMatchAll = false
+                                        draftMatchAll = true
                                     }
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(accent)
@@ -7124,7 +7143,7 @@ private struct SourceGenrePickerSheet: View {
                         Button("Xoá thể loại") {
                             HapticTap.selection()
                             draftGenreKeys.removeAll()
-                            draftMatchAll = false
+                            draftMatchAll = true
                         }
                     }
                 }

@@ -977,10 +977,14 @@ enum CSSWebScraperEngine {
         var seenLinks = Set<String>()
 
         for (idx, card) in nodes.enumerated() {
-            // Link resolution
-            let linkNode: HTMLNode? = linkSelector.isEmpty
-                ? (card.tagName == "a" ? card : card.selectFirst("a[href]"))
-                : card.selectFirst(linkSelector)
+            // Link resolution (also handles cards that are themselves `<a>`)
+            let linkNode: HTMLNode? = {
+                if linkSelector.isEmpty {
+                    return card.tagName == "a" ? card : card.selectFirst("a[href]")
+                }
+                if let nested = card.selectFirst(linkSelector) { return nested }
+                return card.tagName == "a" ? card : nil
+            }()
             let rawHref = linkNode?.attr("href").trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !rawHref.isEmpty,
                   !rawHref.hasPrefix("#"),
@@ -1010,10 +1014,14 @@ enum CSSWebScraperEngine {
 
             guard rawTitle.count >= 2 else { continue }
 
-            // Cover image resolution (handles lazy-loading attributes cleanly!)
-            let imgNode: HTMLNode? = coverSelector.isEmpty
-                ? (card.tagName == "img" ? card : card.selectFirst("img"))
-                : card.selectFirst(coverSelector)
+            // Cover image resolution (handles lazy-loading attributes and self-matching `<img>` cards cleanly!)
+            let imgNode: HTMLNode? = {
+                if coverSelector.isEmpty {
+                    return card.tagName == "img" ? card : card.selectFirst("img")
+                }
+                if let nested = card.selectFirst(coverSelector) { return nested }
+                return card.tagName == "img" ? card : nil
+            }()
             let rawCover = resolveImageSrc(from: imgNode, preferredAttr: coverAttr)
             let resolvedCover = DynamicAPIMapper.resolveAssetURL(rawCover, baseURL: nil, fallbackOrigin: originURL)
 
@@ -1382,10 +1390,15 @@ enum CSSWebScraperEngine {
             || lowercasedURL.contains("/sponsor/") {
             return true
         }
-        return lowercasedURL.contains("logo")
-            || lowercasedURL.contains("avatar")
-            || lowercasedURL.contains("icon")
-            || lowercasedURL.contains("banner")
+        // Only reject obvious site-chrome asset filenames/folders, never manga titles like `avatar-the-last-airbender`!
+        let pathOnly = lowercasedURL.split(separator: "?").first.map(String.init) ?? lowercasedURL
+        let lastSeg = pathOnly.split(separator: "/").last.map(String.init) ?? pathOnly
+        let chromeFilePrefixes = ["logo.", "logo-", "logo_", "site-logo", "header-logo", "favicon", "avatar.", "default-avatar", "no-avatar", "icon.", "icon-", "icon_", "banner-ad", "ad-banner"]
+        if chromeFilePrefixes.contains(where: { lastSeg.hasPrefix($0) }) {
+            return true
+        }
+        let chromeFolders = ["/avatars/", "/icons/", "/logos/", "/favicon/", "/site-assets/"]
+        return chromeFolders.contains(where: { pathOnly.contains($0) })
     }
 
     static func isDirectPlayableMediaURL(_ raw: String) -> Bool {

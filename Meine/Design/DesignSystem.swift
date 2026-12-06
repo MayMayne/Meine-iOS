@@ -489,7 +489,7 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var cardCornerRadius: CGFloat {
         switch self {
-        case .liquidGlass: return 24
+        case .liquidGlass: return 20
         case .cyberpunk: return 12
         case .y3kChrome: return 26
         case .frutigerAero: return 24
@@ -584,7 +584,7 @@ enum AppUIStyleTemplate: String, Codable, CaseIterable, Identifiable, Sendable {
         case .retroCRT:
             return MeineThemeShape(kind: .continuous(min(cornerRadiusOverride ?? 4, 6)))
         case .liquidGlass:
-            return MeineThemeShape(kind: .continuous(cornerRadiusOverride ?? 24))
+            return MeineThemeShape(kind: .continuous(cornerRadiusOverride ?? 20))
         case .cinemaOLED:
             return MeineThemeShape(kind: .continuous(min(cornerRadiusOverride ?? 16, 18)))
         case .minimalInk:
@@ -2362,7 +2362,7 @@ struct MeineChoiceChip: View {
             }
             .foregroundStyle(isSelected ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
             .padding(.horizontal, 13)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
             .background(
                 isSelected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
                 in: shape
@@ -2381,6 +2381,7 @@ struct MeineChoiceChip: View {
                 x: tpl == .neoBrutal ? 2 : 0,
                 y: tpl == .neoBrutal ? 2 : 0
             )
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
@@ -2630,9 +2631,9 @@ private struct MeineSurfaceModifier: ViewModifier {
                 }
             }
             if opacity <= 0.01 { return 0.0 }
-            if hasCustomTint { return opacity * (dark ? 0.72 : 0.66) }
-            if isScrollFast { return dark ? max(0.68, opacity * 0.86) : max(0.76, opacity * 0.92) }
-            return dark ? (opacity * 0.78) : (opacity * 0.86)
+            if hasCustomTint { return opacity * (dark ? 0.62 : 0.60) }
+            if isScrollFast { return dark ? max(0.44, opacity * 0.64) : max(0.62, opacity * 0.78) }
+            return dark ? (opacity * 0.62) : (opacity * 0.74)
         }()
 
         let materialAlpha: Double = {
@@ -2752,12 +2753,16 @@ private struct MeineSurfaceModifier: ViewModifier {
                     } else if fillAlpha > 0.005 {
                         shape.fill(baseTint.opacity(fillAlpha))
                         if tpl == .liquidGlass && !hasCustomTint {
-                            // Subtle optical top meniscus gleam
+                            // Subtle luminous glass specular sheen catching top-left light
                             shape.fill(
                                 LinearGradient(
-                                    colors: [Color.white.opacity(dark ? 0.14 : 0.52), Color.clear],
-                                    startPoint: .top,
-                                    endPoint: .center
+                                    stops: [
+                                        .init(color: Color.white.opacity(dark ? 0.16 : 0.62), location: 0.0),
+                                        .init(color: Color.white.opacity(dark ? 0.04 : 0.16), location: 0.35),
+                                        .init(color: Color.clear, location: 1.0)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
                                 )
                             )
                         }

@@ -79,7 +79,11 @@ struct LiveSTTTranslationContext: Sendable {
         let base = aiConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = aiConfig.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = aiConfig.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !base.isEmpty && !model.isEmpty && (!key.isEmpty || aiConfig.provider == .antigravity)
+        let isLocal = aiConfig.provider.isLocal
+            || base.lowercased().contains("localhost")
+            || base.lowercased().contains("127.0.0.1")
+            || base.lowercased().contains(".local")
+        return !base.isEmpty && !model.isEmpty && (!key.isEmpty || isLocal || aiConfig.provider == .antigravity)
     }
 }
 

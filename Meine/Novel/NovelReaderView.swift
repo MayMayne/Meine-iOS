@@ -67,6 +67,9 @@ struct NovelReaderView: View {
     @State private var customPromptDraft = ""
     @State private var negativeDraft = ""
     @State private var newPresetName = ""
+    @State private var isSummarizingChapter = false
+    @State private var chapterSummaryText: String? = nil
+    @State private var showChapterSummarySheet = false
 
     // TTS & Procedural Ambient White Noise state
     @State private var ttsDriver = NovelTTSDriver()
@@ -215,6 +218,59 @@ struct NovelReaderView: View {
             }
         }
         .translationPresentation(isPresented: $showAppleSheet, text: appleText)
+        .sheet(isPresented: $showChapterSummarySheet) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let title = chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : nil {
+                            Text(title)
+                                .font(.headline)
+                        }
+                        if isSummarizingChapter {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text("AI đang tóm tắt chương hiện tại…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 12)
+                        } else if let summary = chapterSummaryText, !summary.isEmpty {
+                            Text(summary)
+                                .font(.body)
+                                .lineSpacing(4)
+                                .textSelection(.enabled)
+                        } else {
+                            Text("Chưa có nội dung tóm tắt.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(18)
+                }
+                .navigationTitle("Tóm tắt chương AI")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Đóng") { showChapterSummarySheet = false }
+                    }
+                    if let summary = chapterSummaryText, !summary.isEmpty {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Lưu vào bối cảnh") {
+                                if storySynopsisDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    storySynopsisDraft = summary
+                                } else {
+                                    storySynopsisDraft += "\n\n" + summary
+                                }
+                                savePrompts()
+                                showChapterSummarySheet = false
+                                app.showHUD("Đã thêm vào Bối cảnh truyện")
+                            }
+                        }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .onAppear(perform: restore)
         .task {
             if chapters.isEmpty, let resolvedPath = resolvedNovelFilePath() {
@@ -1137,6 +1193,23 @@ struct NovelReaderView: View {
                                 }
                             }
                         }
+                        if let activeProv = textProviders.first(where: { $0.id == app.activeAIProviderID }) ?? textProviders.first,
+                           activeProv.textModels.count > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(activeProv.textModels, id: \.self) { modelID in
+                                        MeineChoiceChip(
+                                            title: modelID,
+                                            isSelected: activeProv.effectiveTextModel == modelID
+                                        ) {
+                                            var updated = activeProv
+                                            updated.selectedModel = modelID
+                                            app.upsertAIProvider(updated, setActiveIfFirst: false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 VStack(alignment: .leading, spacing: 10) {
@@ -1200,8 +1273,28 @@ struct NovelReaderView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Bối cảnh truyện")
-                        .font(.subheadline.weight(.semibold))
+                    HStack {
+                        Text("Bối cảnh truyện")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button {
+                            HapticTap.light()
+                            summarizeCurrentChapterWithAI()
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isSummarizingChapter {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                Text("Tóm tắt chương AI")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        .disabled(isSummarizingChapter || chapters.isEmpty)
+                    }
                     TextField("Tóm tắt cốt truyện, quan hệ nhân vật…", text: $storySynopsisDraft, axis: .vertical)
                         .lineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
@@ -2206,7 +2299,56 @@ struct NovelReaderView: View {
         batchTask = Task { await translateBatch(indices: all, skipCached: false) }
     }
 
+    private func summarizeCurrentChapterWithAI() {
+        guard !isSummarizingChapter, chapters.indices.contains(chapterIndex) else { return }
+        inflateLazyChapterIfNeeded(index: chapterIndex)
+        let chapter = chapters[chapterIndex]
+        let bodyText = bodies.indices.contains(chapterIndex) && !bodies[chapterIndex].isEmpty
+            ? bodies[chapterIndex]
+            : chapter.body
+        let trimmed = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            app.showHUD("Chương hiện tại chưa có nội dung để tóm tắt")
+            return
+        }
+        isSummarizingChapter = true
+        chapterSummaryText = nil
+        showChapterSummarySheet = true
+        let excerpt = String(trimmed.prefix(9000))
+        let bookTitle = item.title
+        let chapTitle = chapter.title
+        Task {
+            defer { isSummarizingChapter = false }
+            let cfg = await app.ensureFreshActiveAIConfig()
+            let sys = "Bạn là biên tập viên truyện giàu kinh nghiệm. Hãy tóm tắt súc tích bằng tiếng Việt (3–6 gạch đầu dòng): sự kiện chính, nhân vật xuất hiện và quan hệ/xưng hô đáng chú ý để dùng làm bối cảnh dịch chương tiếp theo."
+            let usr = "Truyện: \(bookTitle)\nChương: \(chapTitle)\n\nNội dung:\n\(excerpt)"
+            do {
+                let answer = try await AIGatewayClient.shared.completePrompt(
+                    system: sys,
+                    user: usr,
+                    using: cfg,
+                    timeoutSeconds: 35
+                )
+                let cleaned = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+                chapterSummaryText = cleaned.isEmpty ? "AI không trả về nội dung tóm tắt." : cleaned
+            } catch {
+                showChapterSummarySheet = false
+                app.showError("Không tóm tắt được bằng AI: \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func translateBatch(indices: [Int], skipCached: Bool) async {
+        if translateMode == .appleOffline {
+            if let firstIdx = indices.first, chapters.indices.contains(firstIdx) {
+                inflateLazyChapterIfNeeded(index: firstIdx)
+                let rawParts = NovelParagraphs.split(chapters[firstIdx].body)
+                appleText = rawParts.prefix(6).joined(separator: "\n\n")
+                showAppleSheet = true
+            }
+            app.showHUD("Apple Offline chỉ hỗ trợ dịch từng đoạn qua bảng hệ thống. Chọn AI Gateway hoặc Google Dịch để dịch hàng loạt.")
+            return
+        }
         BackgroundTranslateScheduler.syncPolicy(enabled: app.allowBackgroundTranslate)
         let total = indices.count
         remainingBatchIndices = indices
@@ -2258,6 +2400,7 @@ struct NovelReaderView: View {
             let translated: [String]
             switch translateMode {
             case .aiGateway:
+                _ = await app.ensureFreshActiveAIConfig()
                 translated = try await AIGatewayClient.shared.translate(
                     segments: segments,
                     context: ctx,
@@ -2268,7 +2411,9 @@ struct NovelReaderView: View {
             case .deepLFree:
                 translated = try await NonAITranslator.translateDeepLFree(segments, apiKey: app.aiConfig.deepLApiKey)
             case .appleOffline:
-                return true
+                appleText = segments.prefix(6).joined(separator: "\n\n")
+                showAppleSheet = true
+                return false
             }
 
             guard !Task.isCancelled else { return false }
@@ -2450,53 +2595,67 @@ struct NovelReaderView: View {
         let chapParas = paragraphsForChapter(activeChap)
         guard !chapParas.isEmpty else { return }
         let policy: AudioSessionPolicy = ttsMixMusic ? .ttsDuckedMusic : .ttsSolo
-        Task { await AudioSessionCoordinator.shared.request(policy) }
         let keepAmbient = ambientEngine.isRunning || app.novelAmbientSound != .off
-        ttsDriver.start(
-            title: "\(item.title) · \(chapters[activeChap].title)",
-            chapterIndex: activeChap,
-            paragraphs: chapParas,
-            startIndex: startIndex,
-            speed: ttsSpeed,
-            pitch: ttsPitch,
-            dialogueModulation: ttsDialogueModulation,
-            useGateway: ttsUseGateway,
-            gatewayConfig: app.activeTTSGatewayConfig(),
-            systemVoiceID: app.offlineTTSVoiceID.isEmpty ? app.novelSystemVoiceID : app.offlineTTSVoiceID,
-            duckBackground: ttsMixMusic,
-            keepAmbientMixed: keepAmbient,
-            phoneticRules: app.phoneticRules,
-            onParagraphChanged: { idx in
-                chapterIndex = activeChap
-                paragraphIndex = idx
-                if pageMode, !textKitPages.isEmpty {
-                    pageIndex = CharacterAnchorLock.pageIndex(forParagraph: idx, in: textKitPages)
-                } else {
-                    pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: activeChap, paragraphIndex: idx)
-                }
-            },
-            onChapterFinished: {
-                let nextChap = activeChap + 1
-                guard chapters.indices.contains(nextChap) else { return }
-                Task { @MainActor in
-                    if !loadedChapterIndices.contains(nextChap) {
-                        await appendNextChapterIfNeeded()
+        let voiceOverride = app.novelAIVoiceOverride
+        let useAI = ttsUseGateway
+        let speed = ttsSpeed
+        let pitch = ttsPitch
+        let dialogueMod = ttsDialogueModulation
+        let mixMusic = ttsMixMusic
+        let sysVoice = app.offlineTTSVoiceID.isEmpty ? app.novelSystemVoiceID : app.offlineTTSVoiceID
+        let phoneticRules = app.phoneticRules
+        let title = "\(item.title) · \(chapters[activeChap].title)"
+        Task { @MainActor in
+            await AudioSessionCoordinator.shared.request(policy)
+            let gatewayCfg = useAI
+                ? await app.ensureFreshActiveTTSConfig(voiceOverride: voiceOverride)
+                : app.activeTTSGatewayConfig(voiceOverride: voiceOverride)
+            ttsDriver.start(
+                title: title,
+                chapterIndex: activeChap,
+                paragraphs: chapParas,
+                startIndex: startIndex,
+                speed: speed,
+                pitch: pitch,
+                dialogueModulation: dialogueMod,
+                useGateway: useAI,
+                gatewayConfig: gatewayCfg,
+                systemVoiceID: sysVoice,
+                duckBackground: mixMusic,
+                keepAmbientMixed: keepAmbient,
+                phoneticRules: phoneticRules,
+                onParagraphChanged: { idx in
+                    chapterIndex = activeChap
+                    paragraphIndex = idx
+                    if pageMode, !textKitPages.isEmpty {
+                        pageIndex = CharacterAnchorLock.pageIndex(forParagraph: idx, in: textKitPages)
+                    } else {
+                        pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: activeChap, paragraphIndex: idx)
                     }
-                    if !loadedChapterIndices.contains(nextChap) {
-                        inflateLazyChapterIfNeeded(index: nextChap)
-                        loadedChapterIndices.append(nextChap)
+                },
+                onChapterFinished: {
+                    let nextChap = activeChap + 1
+                    guard chapters.indices.contains(nextChap) else { return }
+                    Task { @MainActor in
+                        if !loadedChapterIndices.contains(nextChap) {
+                            await appendNextChapterIfNeeded()
+                        }
+                        if !loadedChapterIndices.contains(nextChap) {
+                            inflateLazyChapterIfNeeded(index: nextChap)
+                            loadedChapterIndices.append(nextChap)
+                        }
+                        chapterIndex = nextChap
+                        paragraphIndex = 0
+                        startTTS(from: 0, inChapter: nextChap)
                     }
-                    chapterIndex = nextChap
-                    paragraphIndex = 0
-                    startTTS(from: 0, inChapter: nextChap)
+                },
+                onError: { msg in
+                    app.showError(msg)
                 }
-            },
-            onError: { msg in
-                app.showError(msg)
+            )
+            if keepAmbient {
+                ambientEngine.resumeIfNeeded()
             }
-        )
-        if keepAmbient {
-            ambientEngine.resumeIfNeeded()
         }
     }
 }

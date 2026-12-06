@@ -5,12 +5,29 @@ import WebKit
 /// so solving Cloudflare Turnstile or signing into a web source immediately unlocks API & image fetches in Meine.
 @MainActor
 enum WebViewCookieBridge {
+    /// Google Drive and MangaDex manage their own cookies/User-Agent rules; freezing stale WebView cookies
+    /// or browser `Mozilla/5.0` UA into `CloudHTTPAuthRegistry` causes Google Drive 403/HTML loops and MangaDex bot challenges.
+    nonisolated static func shouldSkipStaticRegistry(forHost host: String) -> Bool {
+        let h = host.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        if h.isEmpty { return true }
+        let excluded = [
+            "google.com", "googleusercontent.com", "googleapis.com", "gstatic.com",
+            "mangadex.org", "mangadex.network"
+        ]
+        return excluded.contains(where: { h == $0 || h.hasSuffix(".\($0)") })
+    }
+
     static func syncFromWebView(
         websiteDataStore: WKWebsiteDataStore? = nil,
         for hosts: [String]
     ) async {
         let store = websiteDataStore ?? .default()
-        let cookies = await store.httpCookieStore.allCookies()
+        let rawCookies = await store.httpCookieStore.allCookies()
+        let now = Date()
+        let cookies = rawCookies.filter { cookie in
+            guard let expires = cookie.expiresDate else { return true }
+            return expires > now
+        }
         guard !cookies.isEmpty else { return }
         let shared = HTTPCookieStorage.shared
         var groupedByDomain: [String: [HTTPCookie]] = [:]
@@ -30,7 +47,7 @@ enum WebViewCookieBridge {
             targetHosts.insert(domain)
         }
 
-        for targetHost in targetHosts {
+        for targetHost in targetHosts where !shouldSkipStaticRegistry(forHost: targetHost) {
             let matching = cookies.filter { cookie in
                 let d = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
                 return !d.isEmpty && (targetHost == d || targetHost.hasSuffix(".\(d)"))
@@ -75,7 +92,7 @@ enum WebViewCookieBridge {
         var byDomain: [String: [HTTPCookie]] = [:]
         for cookie in validCookies {
             let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-            guard !domain.isEmpty else { continue }
+            guard !domain.isEmpty, !shouldSkipStaticRegistry(forHost: domain) else { continue }
             byDomain[domain, default: []].append(cookie)
         }
         for (domain, domainCookies) in byDomain {
@@ -117,7 +134,7 @@ enum WebViewCookieBridge {
         var byDomain: [String: [HTTPCookie]] = [:]
         for cookie in validCookies {
             let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-            guard !domain.isEmpty else { continue }
+            guard !domain.isEmpty, !shouldSkipStaticRegistry(forHost: domain) else { continue }
             byDomain[domain, default: []].append(cookie)
         }
 

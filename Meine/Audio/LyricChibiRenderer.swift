@@ -88,158 +88,233 @@ struct LyricWordFlowLayout: Layout {
     }
 }
 
-// MARK: - 5 Procedural Vector Canvas Chibi Mascots (Gwen, Shin, Doraemon, Mochi, Usagi)
+// MARK: - Expressive Chibi Sprite View (Custom Transparent PNG Sprites + Upgraded Built-in Mascots)
 
 struct LyricChibiSpriteView: View {
     var mascot: LyricChibiMascot
+    var customChibiID: String? = nil
     var phase: Double
     var hopHeight: Double
     var reduceMotion: Bool
 
     var body: some View {
-        let verticalOffset: CGFloat = reduceMotion ? 0 : CGFloat(-max(0, hopHeight) * 9.5)
-        let tiltDeg: Double = reduceMotion ? 0 : sin(phase * .pi * 2.0) * 6.5
+        let customProfile = CustomChibiManager.shared.profile(for: customChibiID)
+        let customFrames = CustomChibiManager.shared.frames(for: customChibiID)
+        let scaleMul = CGFloat(customProfile?.scale ?? 1.0)
+        let bounceMul = customProfile?.bounceHeight ?? 1.0
+        let hopClamped = max(0, hopHeight)
+        let verticalOffset: CGFloat = reduceMotion ? 0 : CGFloat(-hopClamped * 11.0 * bounceMul)
+        let tiltDeg: Double = reduceMotion ? 0 : sin(phase * .pi * 2.0) * 6.0
+        let squashX: CGFloat = reduceMotion ? 1.0 : (1.0 + CGFloat(0.08 * (1.0 - hopClamped * 1.4)))
+        let squashY: CGFloat = reduceMotion ? 1.0 : (1.0 / squashX)
+        let shadowScale = CGFloat(reduceMotion ? 1.0 : max(0.45, 1.0 - hopClamped * 0.48))
 
-        Canvas { ctx, size in
-            let w = size.width
-            let h = size.height
-            let cx = w * 0.5
-            let cy = h * 0.54
-            let r = min(w, h) * 0.36
+        if !customFrames.isEmpty {
+            let frameIdx = customFrames.count > 1
+                ? Int(floor(abs(phase) * 2.2)) % customFrames.count
+                : 0
+            let spriteSize = 38.0 * scaleMul
 
-            // Soft ground contact shadow
-            let shadowScale = CGFloat(reduceMotion ? 1.0 : max(0.55, 1.0 - hopHeight * 0.45))
-            let shadowRect = Path(ellipseIn: CGRect(
-                x: cx - r * 0.65 * shadowScale,
-                y: h - 4.5,
-                width: r * 1.3 * shadowScale,
-                height: 4.0
-            ))
-            ctx.fill(shadowRect, with: .color(.black.opacity(0.28 * Double(shadowScale))))
+            ZStack(alignment: .bottom) {
+                Ellipse()
+                    .fill(.black.opacity(0.28 * Double(shadowScale)))
+                    .frame(width: spriteSize * 0.56 * shadowScale, height: 4.5)
+                    .offset(y: 1.5)
 
-            switch mascot {
-            case .none:
-                break
-
-            case .gwen:
-                // Pastel pink/white hood + cyan web-lens eyes
-                let hoodRect = CGRect(x: cx - r, y: cy - r * 0.92, width: r * 2, height: r * 1.85)
-                ctx.fill(Path(ellipseIn: hoodRect), with: .color(Color(hex: "#F8FAFC")))
-                ctx.stroke(Path(ellipseIn: hoodRect), with: .color(Color(hex: "#F472B6")), lineWidth: 2.2)
-
-                let maskRect = CGRect(x: cx - r * 0.68, y: cy - r * 0.55, width: r * 1.36, height: r * 1.1)
-                ctx.fill(Path(ellipseIn: maskRect), with: .color(.white))
-
-                let leftEye = Path(ellipseIn: CGRect(x: cx - r * 0.50, y: cy - r * 0.22, width: r * 0.36, height: r * 0.28))
-                let rightEye = Path(ellipseIn: CGRect(x: cx + r * 0.14, y: cy - r * 0.22, width: r * 0.36, height: r * 0.28))
-                ctx.fill(leftEye, with: .color(Color(hex: "#0F172A")))
-                ctx.fill(rightEye, with: .color(Color(hex: "#0F172A")))
-                ctx.stroke(leftEye, with: .color(Color(hex: "#38BDF8")), lineWidth: 1.1)
-                ctx.stroke(rightEye, with: .color(Color(hex: "#38BDF8")), lineWidth: 1.1)
-
-                // Pink collar accent
-                let collar = Path(roundedRect: CGRect(x: cx - r * 0.55, y: cy + r * 0.72, width: r * 1.1, height: r * 0.34), cornerRadius: 3)
-                ctx.fill(collar, with: .color(Color(hex: "#EC4899")))
-
-            case .shin:
-                // Round cheek face + dark cap hair + signature thick brows + red shirt
-                let hairRect = CGRect(x: cx - r * 0.96, y: cy - r * 0.98, width: r * 1.92, height: r * 0.92)
-                ctx.fill(Path(roundedRect: hairRect, cornerRadius: r * 0.45), with: .color(Color(hex: "#111827")))
-
-                let faceRect = CGRect(x: cx - r * 0.90, y: cy - r * 0.70, width: r * 1.88, height: r * 1.44)
-                ctx.fill(Path(roundedRect: faceRect, cornerRadius: r * 0.62), with: .color(Color(hex: "#FDE2C8")))
-
-                // Thick caterpillar eyebrows
-                let lBrow = Path(roundedRect: CGRect(x: cx - r * 0.56, y: cy - r * 0.46, width: r * 0.44, height: r * 0.17), cornerRadius: 2)
-                let rBrow = Path(roundedRect: CGRect(x: cx + r * 0.12, y: cy - r * 0.46, width: r * 0.44, height: r * 0.17), cornerRadius: 2)
-                ctx.fill(lBrow, with: .color(Color(hex: "#111827")))
-                ctx.fill(rBrow, with: .color(Color(hex: "#111827")))
-
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.44, y: cy - r * 0.22, width: r * 0.24, height: r * 0.22)), with: .color(.black))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.20, y: cy - r * 0.22, width: r * 0.24, height: r * 0.22)), with: .color(.black))
-
-                // Blush + red tee
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.72, y: cy + r * 0.08, width: r * 0.30, height: r * 0.22)), with: .color(Color(hex: "#FB7185").opacity(0.6)))
-                ctx.fill(Path(roundedRect: CGRect(x: cx - r * 0.55, y: cy + r * 0.66, width: r * 1.1, height: r * 0.40), cornerRadius: 3), with: .color(Color(hex: "#EF4444")))
-
-            case .doraemon:
-                // Sky-blue round head, white muzzle/face, red nose, gold bell & spinning bamboo-copter
-                let rotorAngle = reduceMotion ? 0 : (phase * 1440.0).truncatingRemainder(dividingBy: 360)
-                let bladeSpan = max(CGFloat(3.5), CGFloat(abs(cos(rotorAngle * .pi / 180.0))) * r * 1.25)
-                ctx.fill(Path(roundedRect: CGRect(x: cx - 1, y: cy - r * 1.28, width: 2, height: r * 0.38), cornerRadius: 1), with: .color(Color(hex: "#FBBF24")))
-                ctx.fill(Path(roundedRect: CGRect(x: cx - bladeSpan, y: cy - r * 1.32, width: bladeSpan * 2, height: 2.4), cornerRadius: 1.2), with: .color(Color(hex: "#FDE047")))
-
-                let headRect = CGRect(x: cx - r, y: cy - r * 0.90, width: r * 2, height: r * 1.82)
-                ctx.fill(Path(ellipseIn: headRect), with: .color(Color(hex: "#0EA5E9")))
-
-                let innerFace = CGRect(x: cx - r * 0.80, y: cy - r * 0.46, width: r * 1.60, height: r * 1.30)
-                ctx.fill(Path(ellipseIn: innerFace), with: .color(.white))
-
-                // Eyes
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.42, y: cy - r * 0.68, width: r * 0.38, height: r * 0.46)), with: .color(.white))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.04, y: cy - r * 0.68, width: r * 0.38, height: r * 0.46)), with: .color(.white))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.25, y: cy - r * 0.50, width: r * 0.14, height: r * 0.16)), with: .color(.black))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.11, y: cy - r * 0.50, width: r * 0.14, height: r * 0.16)), with: .color(.black))
-
-                // Red nose + red collar + gold bell
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.16, y: cy - r * 0.26, width: r * 0.32, height: r * 0.28)), with: .color(Color(hex: "#EF4444")))
-                ctx.fill(Path(roundedRect: CGRect(x: cx - r * 0.68, y: cy + r * 0.72, width: r * 1.36, height: r * 0.22), cornerRadius: 3), with: .color(Color(hex: "#EF4444")))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.18, y: cy + r * 0.74, width: r * 0.36, height: r * 0.36)), with: .color(Color(hex: "#FBBF24")))
-
-            case .mochi:
-                // Squishy sakura-white mochi cat
-                let squash: CGFloat = reduceMotion ? 1.0 : (1.0 + CGFloat(sin(phase * .pi * 2.0)) * 0.08)
-                let bodyW = r * 1.95 * squash
-                let bodyH = r * 1.65 / squash
-
-                // Cat ears
-                var lEar = Path()
-                lEar.move(to: CGPoint(x: cx - bodyW * 0.36, y: cy - bodyH * 0.30))
-                lEar.addLine(to: CGPoint(x: cx - bodyW * 0.44, y: cy - bodyH * 0.74))
-                lEar.addLine(to: CGPoint(x: cx - bodyW * 0.12, y: cy - bodyH * 0.44))
-                lEar.closeSubpath()
-                ctx.fill(lEar, with: .color(.white))
-
-                var rEar = Path()
-                rEar.move(to: CGPoint(x: cx + bodyW * 0.36, y: cy - bodyH * 0.30))
-                rEar.addLine(to: CGPoint(x: cx + bodyW * 0.44, y: cy - bodyH * 0.74))
-                rEar.addLine(to: CGPoint(x: cx + bodyW * 0.12, y: cy - bodyH * 0.44))
-                rEar.closeSubpath()
-                ctx.fill(rEar, with: .color(.white))
-
-                let blob = Path(roundedRect: CGRect(x: cx - bodyW * 0.5, y: cy - bodyH * 0.46, width: bodyW, height: bodyH), cornerRadius: bodyH * 0.48)
-                ctx.fill(blob, with: .color(Color(hex: "#FFF7FA")))
-                ctx.stroke(blob, with: .color(Color(hex: "#FDA4AF")), lineWidth: 1.4)
-
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.44, y: cy - r * 0.10, width: r * 0.18, height: r * 0.18)), with: .color(Color(hex: "#1E293B")))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.26, y: cy - r * 0.10, width: r * 0.18, height: r * 0.18)), with: .color(Color(hex: "#1E293B")))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.68, y: cy + r * 0.06, width: r * 0.28, height: r * 0.18)), with: .color(Color(hex: "#FB7185").opacity(0.62)))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.40, y: cy + r * 0.06, width: r * 0.28, height: r * 0.18)), with: .color(Color(hex: "#FB7185").opacity(0.62)))
-
-            case .usagi:
-                // Cream energetic bunny with bouncy ears
-                let earFlop: CGFloat = reduceMotion ? 0 : CGFloat(sin(phase * .pi * 3.0) * 3.0)
-                let lEar = Path(roundedRect: CGRect(x: cx - r * 0.52, y: cy - r * 1.45 + earFlop, width: r * 0.36, height: r * 0.85), cornerRadius: r * 0.18)
-                let rEar = Path(roundedRect: CGRect(x: cx + r * 0.16, y: cy - r * 1.45 - earFlop, width: r * 0.36, height: r * 0.85), cornerRadius: r * 0.18)
-                ctx.fill(lEar, with: .color(Color(hex: "#FEF3C7")))
-                ctx.fill(rEar, with: .color(Color(hex: "#FEF3C7")))
-                ctx.stroke(lEar, with: .color(Color(hex: "#F59E0B")), lineWidth: 1.0)
-                ctx.stroke(rEar, with: .color(Color(hex: "#F59E0B")), lineWidth: 1.0)
-
-                let head = Path(ellipseIn: CGRect(x: cx - r * 0.88, y: cy - r * 0.68, width: r * 1.76, height: r * 1.48))
-                ctx.fill(head, with: .color(Color(hex: "#FFFBEB")))
-                ctx.stroke(head, with: .color(Color(hex: "#FBBF24")), lineWidth: 1.3)
-
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.42, y: cy - r * 0.12, width: r * 0.18, height: r * 0.20)), with: .color(Color(hex: "#1E293B")))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.24, y: cy - r * 0.12, width: r * 0.18, height: r * 0.20)), with: .color(Color(hex: "#1E293B")))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.64, y: cy + r * 0.10, width: r * 0.26, height: r * 0.16)), with: .color(Color(hex: "#FCA5A5").opacity(0.75)))
-                ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.38, y: cy + r * 0.10, width: r * 0.26, height: r * 0.16)), with: .color(Color(hex: "#FCA5A5").opacity(0.75)))
+                Image(uiImage: customFrames[frameIdx])
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: spriteSize, height: spriteSize)
+                    .scaleEffect(x: squashX, y: squashY, anchor: .bottom)
+                    .rotationEffect(.degrees(tiltDeg), anchor: .bottom)
+                    .offset(y: verticalOffset)
+                    .shadow(color: .black.opacity(0.26), radius: 3, y: 1.5)
             }
+            .frame(width: spriteSize + 4, height: spriteSize + 4)
+            .allowsHitTesting(false)
+        } else {
+            Canvas { ctx, size in
+                let w = size.width
+                let h = size.height
+                let cx = w * 0.5
+                let cy = h * 0.54
+                let r = min(w, h) * 0.35
+
+                // Soft ground contact shadow
+                let shadowRect = Path(ellipseIn: CGRect(
+                    x: cx - r * 0.68 * shadowScale,
+                    y: h - 4.5,
+                    width: r * 1.36 * shadowScale,
+                    height: 4.0
+                ))
+                ctx.fill(shadowRect, with: .color(.black.opacity(0.26 * Double(shadowScale))))
+
+                func drawSparkleEye(x: CGFloat, y: CGFloat, w ew: CGFloat, h eh: CGFloat, iris: Color = Color(hex: "#0F172A")) {
+                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: ew, height: eh)), with: .color(iris))
+                    ctx.fill(Path(ellipseIn: CGRect(x: x + ew * 0.22, y: y + eh * 0.16, width: ew * 0.36, height: eh * 0.36)), with: .color(.white))
+                    ctx.fill(Path(ellipseIn: CGRect(x: x + ew * 0.56, y: y + eh * 0.56, width: ew * 0.20, height: eh * 0.20)), with: .color(.white.opacity(0.85)))
+                }
+
+                switch mascot {
+                case .none:
+                    break
+
+                case .gwen:
+                    // Crisp chibi hood with pastel pink rim, cyan glowing lenses & hoodie collar
+                    let hoodRect = CGRect(x: cx - r * 1.05, y: cy - r * 0.96, width: r * 2.10, height: r * 1.88)
+                    ctx.fill(Path(ellipseIn: hoodRect), with: .color(Color(hex: "#F8FAFC")))
+                    ctx.stroke(Path(ellipseIn: hoodRect), with: .color(Color(hex: "#EC4899")), lineWidth: 2.0)
+
+                    let innerHood = CGRect(x: cx - r * 0.80, y: cy - r * 0.72, width: r * 1.60, height: r * 1.44)
+                    ctx.fill(Path(ellipseIn: innerHood), with: .color(Color(hex: "#FCE7F3")))
+
+                    let maskRect = CGRect(x: cx - r * 0.68, y: cy - r * 0.58, width: r * 1.36, height: r * 1.18)
+                    ctx.fill(Path(ellipseIn: maskRect), with: .color(.white))
+                    ctx.stroke(Path(ellipseIn: maskRect), with: .color(Color(hex: "#334155").opacity(0.35)), lineWidth: 0.9)
+
+                    // Expressive slanted Spider-Gwen lenses
+                    let lEye = Path(ellipseIn: CGRect(x: cx - r * 0.52, y: cy - r * 0.24, width: r * 0.40, height: r * 0.30))
+                    let rEye = Path(ellipseIn: CGRect(x: cx + r * 0.12, y: cy - r * 0.24, width: r * 0.40, height: r * 0.30))
+                    ctx.fill(lEye, with: .color(Color(hex: "#0F172A")))
+                    ctx.fill(rEye, with: .color(Color(hex: "#0F172A")))
+                    ctx.stroke(lEye, with: .color(Color(hex: "#38BDF8")), lineWidth: 1.4)
+                    ctx.stroke(rEye, with: .color(Color(hex: "#38BDF8")), lineWidth: 1.4)
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.40, y: cy - r * 0.16, width: r * 0.16, height: r * 0.12)), with: .color(.white))
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.24, y: cy - r * 0.16, width: r * 0.16, height: r * 0.12)), with: .color(.white))
+
+                    // Cute hoodie torso & teal ribbon accent
+                    let torso = Path(roundedRect: CGRect(x: cx - r * 0.58, y: cy + r * 0.66, width: r * 1.16, height: r * 0.46), cornerRadius: 5)
+                    ctx.fill(torso, with: .color(Color(hex: "#1E1B4B")))
+                    ctx.stroke(torso, with: .color(Color(hex: "#EC4899")), lineWidth: 1.2)
+
+                case .shin:
+                    // Adorable round cheek chibi with dark bob hair, playful smile & red shirt
+                    let hairRect = CGRect(x: cx - r * 0.98, y: cy - r * 1.02, width: r * 1.96, height: r * 0.98)
+                    ctx.fill(Path(roundedRect: hairRect, cornerRadius: r * 0.48), with: .color(Color(hex: "#111827")))
+
+                    let faceRect = CGRect(x: cx - r * 0.92, y: cy - r * 0.68, width: r * 1.92, height: r * 1.44)
+                    ctx.fill(Path(roundedRect: faceRect, cornerRadius: r * 0.64), with: .color(Color(hex: "#FDE2C8")))
+                    ctx.stroke(Path(roundedRect: faceRect, cornerRadius: r * 0.64), with: .color(Color(hex: "#78350F").opacity(0.35)), lineWidth: 1.0)
+
+                    // Thick expressive brows
+                    ctx.fill(Path(roundedRect: CGRect(x: cx - r * 0.56, y: cy - r * 0.48, width: r * 0.44, height: r * 0.16), cornerRadius: 3), with: .color(Color(hex: "#111827")))
+                    ctx.fill(Path(roundedRect: CGRect(x: cx + r * 0.14, y: cy - r * 0.48, width: r * 0.44, height: r * 0.16), cornerRadius: 3), with: .color(Color(hex: "#111827")))
+
+                    drawSparkleEye(x: cx - r * 0.46, y: cy - r * 0.24, w: r * 0.28, h: r * 0.28)
+                    drawSparkleEye(x: cx + r * 0.20, y: cy - r * 0.24, w: r * 0.28, h: r * 0.28)
+
+                    // Rosy cheeks + cheerful open smile
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.76, y: cy + r * 0.06, width: r * 0.34, height: r * 0.22)), with: .color(Color(hex: "#FB7185").opacity(0.55)))
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.44, y: cy + r * 0.06, width: r * 0.34, height: r * 0.22)), with: .color(Color(hex: "#FB7185").opacity(0.55)))
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.14, y: cy + r * 0.16, width: r * 0.30, height: r * 0.24)), with: .color(Color(hex: "#EF4444")))
+
+                    let shirt = Path(roundedRect: CGRect(x: cx - r * 0.56, y: cy + r * 0.68, width: r * 1.12, height: r * 0.42), cornerRadius: 4)
+                    ctx.fill(shirt, with: .color(Color(hex: "#EF4444")))
+                    ctx.stroke(shirt, with: .color(Color(hex: "#7F1D1D").opacity(0.45)), lineWidth: 1.0)
+
+                case .doraemon:
+                    // Crisp chibi robotic cat with spinning bamboo-copter, whiskers, smile & gold bell
+                    let rotorAngle = reduceMotion ? 0 : (phase * 1440.0).truncatingRemainder(dividingBy: 360)
+                    let bladeSpan = max(CGFloat(4.0), CGFloat(abs(cos(rotorAngle * .pi / 180.0))) * r * 1.30)
+                    ctx.fill(Path(roundedRect: CGRect(x: cx - 1.2, y: cy - r * 1.30, width: 2.4, height: r * 0.40), cornerRadius: 1), with: .color(Color(hex: "#F59E0B")))
+                    ctx.fill(Path(roundedRect: CGRect(x: cx - bladeSpan, y: cy - r * 1.34, width: bladeSpan * 2, height: 2.8), cornerRadius: 1.4), with: .color(Color(hex: "#FDE047")))
+
+                    let headRect = CGRect(x: cx - r * 1.02, y: cy - r * 0.90, width: r * 2.04, height: r * 1.84)
+                    ctx.fill(Path(ellipseIn: headRect), with: .color(Color(hex: "#0284C7")))
+                    ctx.stroke(Path(ellipseIn: headRect), with: .color(Color(hex: "#0C4A6E").opacity(0.6)), lineWidth: 1.2)
+
+                    let innerFace = CGRect(x: cx - r * 0.82, y: cy - r * 0.44, width: r * 1.64, height: r * 1.30)
+                    ctx.fill(Path(ellipseIn: innerFace), with: .color(.white))
+
+                    // Expressive big white eyes with sparkle pupils
+                    let lSocket = Path(ellipseIn: CGRect(x: cx - r * 0.44, y: cy - r * 0.72, width: r * 0.42, height: r * 0.50))
+                    let rSocket = Path(ellipseIn: CGRect(x: cx + r * 0.02, y: cy - r * 0.72, width: r * 0.42, height: r * 0.50))
+                    ctx.fill(lSocket, with: .color(.white))
+                    ctx.fill(rSocket, with: .color(.white))
+                    ctx.stroke(lSocket, with: .color(Color(hex: "#0F172A")), lineWidth: 0.9)
+                    ctx.stroke(rSocket, with: .color(Color(hex: "#0F172A")), lineWidth: 0.9)
+                    drawSparkleEye(x: cx - r * 0.28, y: cy - r * 0.54, w: r * 0.20, h: r * 0.22)
+                    drawSparkleEye(x: cx + r * 0.08, y: cy - r * 0.54, w: r * 0.20, h: r * 0.22)
+
+                    // Glossy red nose + happy mouth arc + whiskers
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.17, y: cy - r * 0.28, width: r * 0.34, height: r * 0.30)), with: .color(Color(hex: "#EF4444")))
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.08, y: cy - r * 0.22, width: r * 0.10, height: r * 0.08)), with: .color(.white.opacity(0.85)))
+                    var smile = Path()
+                    smile.addArc(center: CGPoint(x: cx, y: cy + r * 0.08), radius: r * 0.42, startAngle: .degrees(18), endAngle: .degrees(162), clockwise: false)
+                    ctx.stroke(smile, with: .color(Color(hex: "#1E293B")), lineWidth: 1.2)
+
+                    // Red collar + shiny gold bell
+                    ctx.fill(Path(roundedRect: CGRect(x: cx - r * 0.68, y: cy + r * 0.72, width: r * 1.36, height: r * 0.22), cornerRadius: 3), with: .color(Color(hex: "#DC2626")))
+                    let bell = Path(ellipseIn: CGRect(x: cx - r * 0.20, y: cy + r * 0.72, width: r * 0.40, height: r * 0.40))
+                    ctx.fill(bell, with: .color(Color(hex: "#FACC15")))
+                    ctx.stroke(bell, with: .color(Color(hex: "#A16207")), lineWidth: 0.9)
+
+                case .mochi:
+                    // Soft pastel kawaii mochi cat with inner pink ears, sparkling eyes & w-smile
+                    let bodyW = r * 2.02
+                    let bodyH = r * 1.72
+
+                    var lEar = Path()
+                    lEar.move(to: CGPoint(x: cx - bodyW * 0.38, y: cy - bodyH * 0.26))
+                    lEar.addLine(to: CGPoint(x: cx - bodyW * 0.46, y: cy - bodyH * 0.76))
+                    lEar.addLine(to: CGPoint(x: cx - bodyW * 0.10, y: cy - bodyH * 0.42))
+                    lEar.closeSubpath()
+                    ctx.fill(lEar, with: .color(Color(hex: "#FFF7FA")))
+                    ctx.stroke(lEar, with: .color(Color(hex: "#F472B6")), lineWidth: 1.3)
+
+                    var rEar = Path()
+                    rEar.move(to: CGPoint(x: cx + bodyW * 0.38, y: cy - bodyH * 0.26))
+                    rEar.addLine(to: CGPoint(x: cx + bodyW * 0.46, y: cy - bodyH * 0.76))
+                    rEar.addLine(to: CGPoint(x: cx + bodyW * 0.10, y: cy - bodyH * 0.42))
+                    rEar.closeSubpath()
+                    ctx.fill(rEar, with: .color(Color(hex: "#FFF7FA")))
+                    ctx.stroke(rEar, with: .color(Color(hex: "#F472B6")), lineWidth: 1.3)
+
+                    let blob = Path(roundedRect: CGRect(x: cx - bodyW * 0.5, y: cy - bodyH * 0.46, width: bodyW, height: bodyH), cornerRadius: bodyH * 0.48)
+                    ctx.fill(blob, with: .color(Color(hex: "#FFF7FA")))
+                    ctx.stroke(blob, with: .color(Color(hex: "#F472B6")), lineWidth: 1.5)
+
+                    drawSparkleEye(x: cx - r * 0.48, y: cy - r * 0.12, w: r * 0.24, h: r * 0.26)
+                    drawSparkleEye(x: cx + r * 0.24, y: cy - r * 0.12, w: r * 0.24, h: r * 0.26)
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.74, y: cy + r * 0.08, width: r * 0.32, height: r * 0.20)), with: .color(Color(hex: "#FB7185").opacity(0.60)))
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.42, y: cy + r * 0.08, width: r * 0.32, height: r * 0.20)), with: .color(Color(hex: "#FB7185").opacity(0.60)))
+                    // Cute cat ":3" mouth
+                    var catMouth = Path()
+                    catMouth.move(to: CGPoint(x: cx - r * 0.18, y: cy + r * 0.14))
+                    catMouth.addQuadCurve(to: CGPoint(x: cx, y: cy + r * 0.16), control: CGPoint(x: cx - r * 0.09, y: cy + r * 0.28))
+                    catMouth.addQuadCurve(to: CGPoint(x: cx + r * 0.18, y: cy + r * 0.14), control: CGPoint(x: cx + r * 0.09, y: cy + r * 0.28))
+                    ctx.stroke(catMouth, with: .color(Color(hex: "#334155")), lineWidth: 1.2)
+
+                case .usagi:
+                    // Energetic cream bunny with inner pink ears, sparkle eyes & tiny scarf
+                    let earFlop: CGFloat = reduceMotion ? 0 : CGFloat(sin(phase * .pi * 3.0) * 3.0)
+                    let lEar = Path(roundedRect: CGRect(x: cx - r * 0.56, y: cy - r * 1.48 + earFlop, width: r * 0.40, height: r * 0.90), cornerRadius: r * 0.20)
+                    let rEar = Path(roundedRect: CGRect(x: cx + r * 0.16, y: cy - r * 1.48 - earFlop, width: r * 0.40, height: r * 0.90), cornerRadius: r * 0.20)
+                    ctx.fill(lEar, with: .color(Color(hex: "#FEF3C7")))
+                    ctx.fill(rEar, with: .color(Color(hex: "#FEF3C7")))
+                    ctx.stroke(lEar, with: .color(Color(hex: "#D97706")), lineWidth: 1.2)
+                    ctx.stroke(rEar, with: .color(Color(hex: "#D97706")), lineWidth: 1.2)
+                    ctx.fill(Path(roundedRect: CGRect(x: cx - r * 0.46, y: cy - r * 1.32 + earFlop, width: r * 0.20, height: r * 0.56), cornerRadius: r * 0.10), with: .color(Color(hex: "#FDA4AF").opacity(0.75)))
+                    ctx.fill(Path(roundedRect: CGRect(x: cx + r * 0.26, y: cy - r * 1.32 - earFlop, width: r * 0.20, height: r * 0.56), cornerRadius: r * 0.10), with: .color(Color(hex: "#FDA4AF").opacity(0.75)))
+
+                    let head = Path(ellipseIn: CGRect(x: cx - r * 0.92, y: cy - r * 0.68, width: r * 1.84, height: r * 1.54))
+                    ctx.fill(head, with: .color(Color(hex: "#FFFBEB")))
+                    ctx.stroke(head, with: .color(Color(hex: "#D97706")), lineWidth: 1.35)
+
+                    drawSparkleEye(x: cx - r * 0.46, y: cy - r * 0.14, w: r * 0.24, h: r * 0.26)
+                    drawSparkleEye(x: cx + r * 0.22, y: cy - r * 0.14, w: r * 0.24, h: r * 0.26)
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.70, y: cy + r * 0.10, width: r * 0.30, height: r * 0.18)), with: .color(Color(hex: "#FDA4AF").opacity(0.80)))
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx + r * 0.40, y: cy + r * 0.10, width: r * 0.30, height: r * 0.18)), with: .color(Color(hex: "#FDA4AF").opacity(0.80)))
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r * 0.10, y: cy + r * 0.06, width: r * 0.20, height: r * 0.14)), with: .color(Color(hex: "#FB7185")))
+                }
+            }
+            .frame(width: 36, height: 36)
+            .scaleEffect(x: squashX, y: squashY, anchor: .bottom)
+            .offset(y: verticalOffset)
+            .rotationEffect(.degrees(tiltDeg), anchor: .bottom)
+            .allowsHitTesting(false)
         }
-        .frame(width: 28, height: 28)
-        .offset(y: verticalOffset)
-        .rotationEffect(.degrees(tiltDeg))
-        .allowsHitTesting(false)
     }
 }
 
@@ -255,6 +330,7 @@ struct ActiveKineticLyricRowView: View {
     var displayStyle: LyricDisplayStyle
     var syncMode: LyricSyncMode
     var chibi: LyricChibiMascot
+    var customChibiID: String? = nil
     var isPlaying: Bool
     var accent: Color
     var stageInk: Color
@@ -268,6 +344,15 @@ struct ActiveKineticLyricRowView: View {
     @State private var wordFrames: [Int: CGRect] = [:]
     @State private var flowWidth: CGFloat = 240
     @State private var didAppearFlip: Bool = false
+
+    private var hasActiveCustomChibi: Bool {
+        guard let cid = customChibiID, !cid.isEmpty else { return false }
+        return !CustomChibiManager.shared.frames(for: cid).isEmpty
+    }
+
+    private var hasActiveChibi: Bool {
+        hasActiveCustomChibi || chibi != .none
+    }
 
     private var flowHorizontalAlignment: HorizontalAlignment {
         if isSecondaryDuetAgent { return .trailing }
@@ -290,12 +375,13 @@ struct ActiveKineticLyricRowView: View {
         )
         let activeTick = isPlaying && !reduceMotion && scenePhase == .active
         let endBoundary = max(line.time + 0.45, line.endTime ?? nextLineTime ?? (line.time + 3.5))
+        let customScale = CGFloat(CustomChibiManager.shared.profile(for: customChibiID)?.scale ?? 1.0)
+        let headShift: CGFloat = hasActiveChibi ? (hasActiveCustomChibi ? max(36, 40 * customScale) : 36) : 0
 
         return TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !activeTick)) { ctx in
             let now = liveTimeProvider(ctx.date)
             let lineDur = max(0.35, endBoundary - line.time)
             let lineProgress = min(max((now - line.time) / lineDur, 0), 1)
-            let headShift = (chibi != .none) ? CGFloat(28) : 0
 
             VStack(alignment: flowHorizontalAlignment, spacing: 7) {
                 if displayStyle == .editorialWave {
@@ -312,8 +398,8 @@ struct ActiveKineticLyricRowView: View {
                 )
                 .padding(.top, headShift)
                 .overlay(alignment: .topLeading) {
-                    if chibi != .none {
-                        chibiOverlay(now: now, lineProgress: lineProgress)
+                    if hasActiveChibi {
+                        chibiOverlay(now: now, lineProgress: lineProgress, headShift: headShift)
                     }
                 }
                 .background(
@@ -389,15 +475,16 @@ struct ActiveKineticLyricRowView: View {
     }
 
     @ViewBuilder
-    private func chibiOverlay(now: Double, lineProgress: Double) -> some View {
+    private func chibiOverlay(now: Double, lineProgress: Double, headShift: CGFloat) -> some View {
         let activePosition = resolveChibiTarget(now: now, lineProgress: lineProgress)
         LyricChibiSpriteView(
             mascot: chibi,
+            customChibiID: customChibiID,
             phase: lineProgress * 3.0,
             hopHeight: activePosition.hop,
             reduceMotion: reduceMotion
         )
-        .position(x: activePosition.x, y: max(14, activePosition.y))
+        .position(x: activePosition.x, y: max(headShift * 0.5, activePosition.y))
         .animation(reduceMotion ? .linear(duration: 0.12) : .interpolatingSpring(stiffness: 210, damping: 20), value: activePosition.wordIndex)
     }
 
@@ -411,8 +498,7 @@ struct ActiveKineticLyricRowView: View {
                     if let frame = wordFrames[idx] {
                         let cx = frame.minX + frame.width * (0.2 + 0.6 * frac)
                         let hop = sin(frac * .pi)
-                        // Position inside reserved 28pt headroom above top of word's row
-                        return (min(max(16, cx), max(16, flowWidth - 16)), max(14, frame.minY + 14), hop, idx)
+                        return (min(max(18, cx), max(18, flowWidth - 18)), max(18, frame.minY + 18), hop, idx)
                     }
                 }
                 if now >= w.time {
@@ -420,7 +506,7 @@ struct ActiveKineticLyricRowView: View {
                 }
             }
             if let fallbackFrame = wordFrames[activeIdx] {
-                return (min(max(16, fallbackFrame.midX), max(16, flowWidth - 16)), max(14, fallbackFrame.minY + 14), 0.15, activeIdx)
+                return (min(max(18, fallbackFrame.midX), max(18, flowWidth - 18)), max(18, fallbackFrame.minY + 18), 0.15, activeIdx)
             }
         }
         // Line-synced track: glide gently along the 28pt headroom rail

@@ -2592,6 +2592,22 @@ struct ManageProvidersView: View {
                             Text("\(prov.label) · \(prov.effectiveTextModel)").tag(prov.id)
                         }
                     }
+
+                    if let activeTextProv = app.textCapableAIProviders.first(where: { $0.id == app.activeAIProviderID }) ?? app.textCapableAIProviders.first,
+                       activeTextProv.textModels.count > 1 {
+                        Picker("Model dịch đang dùng", selection: Binding(
+                            get: { activeTextProv.effectiveTextModel },
+                            set: { nextModel in
+                                var updated = activeTextProv
+                                updated.selectedModel = nextModel
+                                app.upsertAIProvider(updated, setActiveIfFirst: false)
+                            }
+                        )) {
+                            ForEach(activeTextProv.textModels, id: \.self) { m in
+                                Text(m).tag(m)
+                            }
+                        }
+                    }
                 }
 
                 if app.ttsCapableAIProviders.isEmpty {
@@ -2605,6 +2621,42 @@ struct ManageProvidersView: View {
                     )) {
                         ForEach(app.ttsCapableAIProviders) { prov in
                             Text("\(prov.label) · \(prov.effectiveSpeechModel)").tag(prov.id)
+                        }
+                    }
+
+                    if let activeTTS = app.activeTTSProviderInstance {
+                        if activeTTS.speechModels.count > 1 {
+                            Picker("Model giọng đọc AI", selection: Binding(
+                                get: { activeTTS.effectiveSpeechModel },
+                                set: { nextSpeech in
+                                    var updated = activeTTS
+                                    updated.selectedSpeechModel = nextSpeech
+                                    app.upsertAIProvider(updated, setActiveIfFirst: false)
+                                }
+                            )) {
+                                ForEach(activeTTS.speechModels, id: \.self) { m in
+                                    Text(m).tag(m)
+                                }
+                            }
+                        }
+                        let voicePresets = AIVoicePreset.presets(for: activeTTS.vendor)
+                        if !voicePresets.isEmpty {
+                            Picker("Giọng AI mặc định", selection: Binding(
+                                get: {
+                                    voicePresets.contains(where: { $0.id == activeTTS.ttsVoiceID })
+                                        ? activeTTS.ttsVoiceID
+                                        : (voicePresets.first?.id ?? activeTTS.ttsVoiceID)
+                                },
+                                set: { nextVoice in
+                                    var updated = activeTTS
+                                    updated.ttsVoiceID = nextVoice
+                                    app.upsertAIProvider(updated, setActiveIfFirst: false)
+                                }
+                            )) {
+                                ForEach(voicePresets) { v in
+                                    Text("\(v.name) · \(v.subtitle)").tag(v.id)
+                                }
+                            }
                         }
                     }
                 }

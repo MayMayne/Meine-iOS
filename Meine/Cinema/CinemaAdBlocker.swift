@@ -929,7 +929,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
             let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             let isHTMLOrAuthError = (ctype.contains("text/html") && (200..<300).contains(http.statusCode)) || http.statusCode == 403
-            if isHTMLOrAuthError && !relay.didRetryDrive && DrivePublicResolver.isGoogleDriveDownloadURL(relay.upstream) {
+            let isDriveUpstream = DrivePublicResolver.isGoogleDriveDownloadURL(relay.upstream)
+                || (relay.upstream.host?.lowercased().contains("googleusercontent.com") ?? false)
+            if isHTMLOrAuthError && !relay.didRetryDrive && isDriveUpstream {
                 relay.lock.lock()
                 relay.isInspectingHTMLOrError = true
                 relay.responseHTTP = http
@@ -945,7 +947,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
 
             let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            let needsSniff = relay.method == "GET" && (rawCT.isEmpty || rawCT.contains("octet-stream") || rawCT.contains("force-download"))
+            let startsAtByteZero = LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader)
+            let needsSniff = relay.method == "GET"
+                && startsAtByteZero
+                && (rawCT.isEmpty || rawCT.contains("octet-stream") || rawCT.contains("force-download"))
             relay.lock.lock()
             relay.responseHTTP = http
             if needsSniff {
@@ -988,12 +993,12 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         }
 
         private func buildHTTPHeaderBlob(from http: HTTPURLResponse, relay: ActiveRelay, sniffBytes: Data?) -> Data {
-            let statusReason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            let statusReason = LocalMediaHeaderProxy.asciiHTTPReasonPhrase(for: http.statusCode)
             var headerLines = ["HTTP/1.1 \(http.statusCode) \(statusReason)"]
             let disp = http.value(forHTTPHeaderField: "Content-Disposition")
             let rawCT = http.value(forHTTPHeaderField: "Content-Type")
             let sniffed = CloudMediaTypeSniffer.infer(
-                dataPrefix: sniffBytes,
+                dataPrefix: LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader) ? sniffBytes : nil,
                 serverContentType: rawCT,
                 contentDisposition: disp,
                 filenameHint: relay.filenameHint,
@@ -1148,6 +1153,44 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         relayDelegate.owner = self
     }
 
+    /// Strict RFC 9110 ASCII HTTP status reason phrases (prevents `HTTPURLResponse.localizedString` from
+    /// emitting non-ASCII Vietnamese status lines under `CFBundleDevelopmentRegion = vi` that break libvlc!).
+    static func asciiHTTPReasonPhrase(for statusCode: Int) -> String {
+        switch statusCode {
+        case 200: return "OK"
+        case 201: return "Created"
+        case 204: return "No Content"
+        case 206: return "Partial Content"
+        case 301: return "Moved Permanently"
+        case 302: return "Found"
+        case 304: return "Not Modified"
+        case 307: return "Temporary Redirect"
+        case 308: return "Permanent Redirect"
+        case 400: return "Bad Request"
+        case 401: return "Unauthorized"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 416: return "Range Not Satisfiable"
+        case 429: return "Too Many Requests"
+        case 500: return "Internal Server Error"
+        case 502: return "Bad Gateway"
+        case 503: return "Service Unavailable"
+        case 504: return "Gateway Timeout"
+        default: return (200..<300).contains(statusCode) ? "OK" : "Error"
+        }
+    }
+
+    /// Returns `true` only when no `Range` header is present or the requested byte range starts at byte 0.
+    static func rangeStartsAtZero(_ rangeHeader: String?) -> Bool {
+        guard let raw = rangeHeader?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return true
+        }
+        if raw.hasPrefix("bytes=0-") || raw == "bytes=0" {
+            return true
+        }
+        return false
+    }
+
     /// Returns `true` when the URL requires custom HTTP headers (`Authorization: Bearer`, `Cookie`, `Origin`, etc.)
     /// or is a Google Drive / Cloud stream needing virus-confirm/MIME handling inside VLCKit 4.
     static func needsRelay(for url: URL, headers: [String: String]) -> Bool {
@@ -1290,6 +1333,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 guard let self else { return }
                 do {
                     let params = NWParameters.tcp
+                    params.allowLocalEndpointReuse = true
                     params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
                     let newListener = try NWListener(using: params)
                     newListener.stateUpdateHandler = { [weak self, weak newListener] state in
@@ -1301,7 +1345,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                             if self.startToken == token { self.listeningPort = port }
                             self.stateLock.unlock()
                             self.finishPendingStarts(port: port)
-                        case .failed, .cancelled:
+                        case .waiting, .failed, .cancelled:
                             self.tearDown(expectedToken: token)
                         default:
                             break
@@ -1420,12 +1464,14 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             await DrivePublicResolver.invalidateCachedDirectURL(for: orig.absoluteString)
             let rk = DrivePublicResolver.resourceKey(from: orig.absoluteString)
             let fid = DrivePublicResolver.extractFileID(from: orig)
+            let cleanCanonical = fid.flatMap { DrivePublicResolver.directDownload(fileID: $0, resourceKey: rk) } ?? orig
+            await DrivePublicResolver.invalidateCachedDirectURL(for: cleanCanonical.absoluteString)
             let targetURL: URL
             if let confirmed = DrivePublicResolver.parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fid, resourceKey: rk) {
                 targetURL = confirmed
             } else {
                 let refreshed = await DrivePublicResolver.resolveDirectPlayableURL(
-                    for: orig,
+                    for: cleanCanonical,
                     filenameHint: relay.filenameHint,
                     badgeHint: relay.badgeHint
                 )
@@ -1461,7 +1507,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         req.timeoutInterval = 30
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         }
         if let rangeHeader, !rangeHeader.isEmpty {
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")

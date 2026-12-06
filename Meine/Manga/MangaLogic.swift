@@ -815,7 +815,9 @@ enum CuuTruyenDRMDescrambler {
         let actualScaleX = Double(outW) / Double(srcW)
         let actualScaleY = Double(outH) / Double(srcH)
 
-        let colorSpace = cgImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        // Always draw into an sRGB RGBA bitmap context — grayscale B&W scans have a 1-channel CGColorSpace
+        // which causes `CGContext(..., bitmapInfo: .premultipliedLast)` to return `nil`!
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
             width: outW,

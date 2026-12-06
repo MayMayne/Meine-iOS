@@ -266,7 +266,7 @@ struct MangaReaderView: View {
                             .frame(minHeight: 44)
                             .background(
                                 pillShape
-                                    .fill(Color(hex: "#0D1018").opacity(0.84))
+                                    .fill(Color(hex: "#0D1018").opacity(0.44))
                                     .background(.ultraThinMaterial, in: pillShape)
                                     .overlay(pillShape.strokeBorder(activeCyan.opacity(0.55), lineWidth: 0.9))
                             )
@@ -1216,7 +1216,7 @@ struct MangaReaderView: View {
 
     private func chrome(safeInsets: EdgeInsets) -> some View {
         let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
-        let hudSurface = Color(hex: "#0D1018").opacity(0.88)
+        let hudSurface = Color(hex: "#0D1018").opacity(0.46)
         let hudStroke = Color.white.opacity(0.24)
         let shownPage = pageScrubPreview ?? min(pageIndex, max(pageCount - 1, 0))
         let hasActiveFilter = smartInvert || enhanceUnsharp || autoCrop
@@ -1526,7 +1526,7 @@ struct MangaReaderView: View {
                 .padding(.vertical, 6)
                 .background(
                     app.theme.uiTemplate.pillShape()
-                        .fill(Color(hex: "#0D1018").opacity(0.84))
+                        .fill(Color(hex: "#0D1018").opacity(0.44))
                         .background(.ultraThinMaterial, in: app.theme.uiTemplate.pillShape())
                         .overlay(app.theme.uiTemplate.pillShape().strokeBorder(activeCyan.opacity(0.55), lineWidth: 0.9))
                 )

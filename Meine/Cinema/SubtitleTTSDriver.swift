@@ -155,8 +155,52 @@ final class SubtitleTTSDriver {
         }
     }
 
+    @ObservationIgnored private var lastSpokenLiveKey: String? = nil
+
+    /// Speaks a live streaming caption (from Live Audio STT or Live Hardsub OCR) using AI or Offline TTS.
+    func speakLiveCaption(
+        key: String,
+        text: String,
+        estimatedDuration: Double = 3.2,
+        isPlaying: Bool,
+        aiConfig: AIGatewayConfig?
+    ) {
+        if !isEnabled {
+            if isSpeaking || aiSpeakTask != nil { stop() }
+            return
+        }
+        if !isPlaying {
+            if isSpeaking || aiSpeakTask != nil { pause() }
+            return
+        }
+        let clean = Self.stripSubtitleMarkup(text)
+        guard !clean.isEmpty, key != lastSpokenLiveKey else { return }
+        lastSpokenLiveKey = key
+
+        let rate = Self.adaptiveRate(baseRate: baseRate, text: clean, durationSeconds: max(0.8, estimatedDuration))
+        stopCurrentAudioOnly(restoreDuck: false)
+        activeGeneration &+= 1
+        let gen = activeGeneration
+        isSpeaking = true
+        lastError = nil
+        onDuckingChanged?(duckingGain)
+
+        if useAI, let cfg = aiConfig {
+            speakAIOrFallback(
+                cueID: key.hashValue,
+                text: clean,
+                rate: rate,
+                config: cfg,
+                generation: gen
+            )
+        } else {
+            speakOffline(text: clean, rate: rate, generation: gen)
+        }
+    }
+
     func handleSeek() {
         lastSpokenCueID = nil
+        lastSpokenLiveKey = nil
         stopCurrentAudioOnly(restoreDuck: true)
     }
 
@@ -166,6 +210,7 @@ final class SubtitleTTSDriver {
 
     func stop() {
         lastSpokenCueID = nil
+        lastSpokenLiveKey = nil
         for (_, task) in prefetchTasks { task.cancel() }
         prefetchTasks.removeAll()
         stopCurrentAudioOnly(restoreDuck: true)
@@ -193,7 +238,7 @@ final class SubtitleTTSDriver {
     private func chosenText(for cue: SubtitleCue, translatedMap: [Int: String], displayMode: SubtitleDisplayMode) -> String {
         switch displayMode {
         case .original:
-            return translatedMap[cue.id].flatMap { $0.isEmpty ? nil : $0 } ?? cue.text
+            return cue.text
         case .translated, .bilingual:
             if let trans = translatedMap[cue.id], !trans.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return trans

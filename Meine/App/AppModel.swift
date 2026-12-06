@@ -85,7 +85,7 @@ struct SourceBrowseState: Sendable {
     var sort: SourceBrowseSort = .popular
     var selectedGenre: SourceGenre? = nil
     var selectedGenres: [SourceGenre] = []
-    var genreMatchAll: Bool = false
+    var genreMatchAll: Bool = true
     var genres: [SourceGenre] = []
     var items: [CatalogItem] = []
     var works: [CatalogWork] = []
@@ -383,6 +383,7 @@ final class AppModel {
     var audioEffectPalette: AudioEffectPalette = .albumAuto
     var audioLyricOffset: Double = 0
     var audioLyricChibi: LyricChibiMascot = .none
+    var audioCustomChibiID: String? = nil
     var audioAutomixEnabled: Bool = false
     var audioAutomixDuration: Double = 7.0
     var lyricTranslationLanguage: LyricTranslationLanguage = .vi
@@ -1412,6 +1413,56 @@ final class AppModel {
             }
         }
         return []
+    }
+
+    /// Returns ordered distinct editions (`Vietsub`, `Lồng Tiếng`, `Thuyết Minh`, …) present in a work's episodes.
+    static func distinctEditions(in episodes: [CatalogItem]) -> [String] {
+        var seen: Set<String> = []
+        var ordered: [String] = []
+        for ep in episodes {
+            guard let ed = ep.edition?.trimmingCharacters(in: .whitespacesAndNewlines), !ed.isEmpty else { continue }
+            if seen.insert(ed).inserted {
+                ordered.append(ed)
+            }
+        }
+        return ordered
+    }
+
+    /// Filters a series' episodes to the same audio/subtitle edition as `item` (so Auto-Next stays on Vietsub or Lồng Tiếng instead of jumping across editions).
+    static func episodesInSameEdition(as item: CatalogItem, in episodes: [CatalogItem]) -> [CatalogItem] {
+        guard let targetEdition = item.edition?.trimmingCharacters(in: .whitespacesAndNewlines), !targetEdition.isEmpty else {
+            return episodes
+        }
+        let matching = episodes.filter {
+            $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == targetEdition
+        }
+        return matching.isEmpty ? episodes : matching
+    }
+
+    /// Finds matching episode items in other available editions (e.g. switching from `Tập 5 · Vietsub` -> `Tập 5 · Lồng Tiếng` mid-playback).
+    static func siblingEditionMatches(for item: CatalogItem, in episodes: [CatalogItem]) -> [(edition: String, item: CatalogItem)] {
+        let editions = distinctEditions(in: episodes)
+        guard editions.count > 1 else { return [] }
+        let sameEditionList = episodesInSameEdition(as: item, in: episodes)
+        let ordinalIdx = sameEditionList.firstIndex(where: { $0.id == item.id })
+        var results: [(edition: String, item: CatalogItem)] = []
+        for ed in editions {
+            let edItems = episodes.filter { $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == ed }
+            guard !edItems.isEmpty else { continue }
+            if item.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == ed {
+                results.append((ed, item))
+                continue
+            }
+            if let epNum = item.episode,
+               let byNum = edItems.first(where: { $0.episode == epNum && ($0.season == item.season || $0.season == nil || item.season == nil) }) {
+                results.append((ed, byNum))
+            } else if let ordinalIdx, ordinalIdx < edItems.count {
+                results.append((ed, edItems[ordinalIdx]))
+            } else if let first = edItems.first {
+                results.append((ed, first))
+            }
+        }
+        return results
     }
 
     func registerTransientSearchItem(sourceID: SourceID, item: CatalogItem) {
@@ -4284,7 +4335,7 @@ final class AppModel {
             for item in result.items {
                 registerTransientSearchItem(sourceID: sourceID, item: item)
             }
-            st.currentPage = targetPage
+            st.currentPage = max(targetPage, result.nextPage - 1)
             st.hasNextPage = result.hasNextPage
             st.errorMessage = nil
             let covers = result.items.compactMap(\.coverURL).prefix(12)
@@ -4634,7 +4685,7 @@ final class AppModel {
         return ttsCapableAIProviders.first
     }
 
-    func activeTTSGatewayConfig() -> AIGatewayConfig {
+    func activeTTSGatewayConfig(voiceOverride: String? = nil) -> AIGatewayConfig {
         var cfg: AIGatewayConfig
         if let inst = activeTTSProviderInstance {
             cfg = gatewayConfig(for: inst, forSpeech: true)
@@ -4642,11 +4693,39 @@ final class AppModel {
         } else {
             cfg = aiConfig
         }
-        let voiceOverride = novelAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !voiceOverride.isEmpty {
-            cfg.ttsVoiceID = voiceOverride
+        let explicit = (voiceOverride ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            cfg.ttsVoiceID = explicit
         }
         return cfg
+    }
+
+    func ensureFreshActiveTTSConfig(voiceOverride: String? = nil, forceRefresh: Bool = false) async -> AIGatewayConfig {
+        guard let inst = activeTTSProviderInstance else {
+            var cfg = await ensureFreshActiveAIConfig(forceRefresh: forceRefresh)
+            let explicit = (voiceOverride ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !explicit.isEmpty { cfg.ttsVoiceID = explicit }
+            return cfg
+        }
+        let targetID = inst.id
+        let secret = AIProviderSecretVault.load(instanceID: targetID)
+        let shouldAttempt = forceRefresh
+            || ((inst.authMode == .oauthPKCE || inst.authMode == .oauthDeviceCode)
+                && (inst.tokenExpiresAt == nil || (inst.tokenExpiresAt?.timeIntervalSinceNow ?? 0) < 300)
+                && !secret.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        if shouldAttempt {
+            if let refreshed = try? await AIProviderOAuthSession.shared.refreshTokenIfNeeded(for: inst, secret: secret, force: forceRefresh || inst.tokenExpiresAt == nil) {
+                AIProviderSecretVault.save(refreshed.secret, instanceID: targetID)
+                if let idx = aiProviders.firstIndex(where: { $0.id == targetID }) {
+                    aiProviders[idx].tokenExpiresAt = refreshed.expiresAt
+                    if let nextBase = refreshed.resolvedBaseURL, !nextBase.isEmpty {
+                        aiProviders[idx].baseURL = nextBase
+                    }
+                    persistSoon()
+                }
+            }
+        }
+        return activeTTSGatewayConfig(voiceOverride: voiceOverride)
     }
 
     func syncActiveAIProviderToGateway(persistToKeychain: Bool = true) {
@@ -4822,6 +4901,33 @@ final class AppModel {
                     UserDefaults.standard.set(true, forKey: migratedDefaultsKey)
                     scheduleDebouncedPersist()
                 }
+
+                // One-time v5.14 migration: upgrade default Keiyoushi pack by removing dead `keiyoushi-otruyen-vi` (404)
+                // and ensuring BOTH live APIs and live Web sites (Nhật Truyện Web, TruyệnGG Web) are present while preserving user-added sites.
+                let migratedV514Key = "meine.migratedDefaults.v514"
+                if !UserDefaults.standard.bool(forKey: migratedV514Key) {
+                    let freshKei = MeineStarterSources.keiyoushiDefaultManga()
+                    if let idx = migratedSources.firstIndex(where: { $0.id.rawValue == "meine.manga.verified-bundle" }) {
+                        let existing = migratedSources[idx]
+                        let freshIDs = Set(freshKei.upstreams.map(\.id))
+                        let customUserUpstreams = existing.upstreams.filter { up in
+                            up.id != "keiyoushi-otruyen-vi" && !freshIDs.contains(up.id)
+                        }
+                        migratedSources[idx].upstreams = freshKei.upstreams + customUserUpstreams
+                        migratedSources[idx].version = freshKei.version
+                        migratedSources[idx].design = freshKei.design
+                        dirtySourceIDs.insert(existing.id.rawValue)
+                        if var sel = selectedUpstreamIDsBySource[existing.id.rawValue] {
+                            sel.remove("keiyoushi-otruyen-vi")
+                            if sel.isEmpty, let firstID = freshKei.upstreams.first?.id {
+                                sel.insert(firstID)
+                            }
+                            selectedUpstreamIDsBySource[existing.id.rawValue] = sel
+                        }
+                    }
+                    UserDefaults.standard.set(true, forKey: migratedV514Key)
+                    scheduleDebouncedPersist()
+                }
                 sources = migratedSources
                 rebuildSourceIndex()
             }
@@ -4904,6 +5010,7 @@ final class AppModel {
             if let ep = blob.audioEffectPalette { audioEffectPalette = ep }
             if let lo = blob.audioLyricOffset { audioLyricOffset = min(max(lo, -5.0), 5.0) }
             if let lc = blob.audioLyricChibi { audioLyricChibi = lc }
+            audioCustomChibiID = blob.audioCustomChibiID
             if let savedBands = blob.audioBands, savedBands.count == 10 { audioBands = savedBands }
             if let savedBass = blob.audioBassBoost { audioBassBoost = savedBass }
             if let am = blob.audioAutomixEnabled { audioAutomixEnabled = am }
@@ -5262,6 +5369,7 @@ final class AppModel {
             audioEffectPalette: audioEffectPalette,
             audioLyricOffset: audioLyricOffset,
             audioLyricChibi: audioLyricChibi,
+            audioCustomChibiID: audioCustomChibiID,
             audioBands: audioBands,
             audioBassBoost: audioBassBoost,
             audioAutomixEnabled: audioAutomixEnabled,
@@ -5628,6 +5736,7 @@ struct LibraryBlob: Codable, Sendable {
     var audioEffectPalette: AudioEffectPalette?
     var audioLyricOffset: Double?
     var audioLyricChibi: LyricChibiMascot?
+    var audioCustomChibiID: String?
     var audioBands: [Float]?
     var audioBassBoost: Float?
     var audioAutomixEnabled: Bool?

@@ -130,6 +130,9 @@ struct AudioPlayerView: View {
     @State private var lyricLoopRange: (start: Double, end: Double, label: String)? = nil
     @State private var glossSheetText: LyricGlossSheetItem? = nil
     @State private var isLoadingGloss = false
+    @State private var customChibiPhotoItem: PhotosPickerItem? = nil
+    @State private var showChibiFileImporter = false
+    @State private var appendingFrameChibiID: String? = nil
 
     // Real-time DSP & Automix state (mirrored to AppModel for background continuity)
     @State private var bands: [Float] = Array(repeating: 0, count: 10)
@@ -2137,6 +2140,37 @@ struct AudioPlayerView: View {
                 .disabled(lines.isEmpty || translatingLyrics)
                 .accessibilityLabel("Dịch lời bài hát bằng AI")
 
+                Button {
+                    let targetIdx = (activeLine >= 0 && lines.indices.contains(activeLine)) ? activeLine : 0
+                    if lines.indices.contains(targetIdx) {
+                        requestAILyricGloss(line: lines[targetIdx])
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isLoadingGloss {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(stageInk)
+                        } else {
+                            Image(systemName: "text.bubble")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(stageInk)
+                        }
+                        Text("Giải thích")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(stageInk)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .background(pillShape.fill(.ultraThinMaterial))
+                    .overlay(pillShape.strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .disabled(lines.isEmpty || isLoadingGloss)
+                .accessibilityLabel("Giải thích nghĩa câu hát bằng AI")
+
                 Spacer(minLength: 4)
 
                 Button {
@@ -3315,6 +3349,7 @@ struct AudioPlayerView: View {
                 displayStyle: displayStyle,
                 syncMode: lyricSyncMode,
                 chibi: app.audioLyricChibi,
+                customChibiID: app.audioCustomChibiID,
                 isPlaying: engine.playing,
                 accent: lyricHighlightAccent,
                 stageInk: stageInk,
@@ -4226,15 +4261,48 @@ struct AudioPlayerView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Nhân vật Chibi nhảy trên chữ")
-                        .font(.subheadline.weight(.semibold))
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Nhân vật Chibi nhảy trên chữ")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        PhotosPicker(
+                            selection: $customChibiPhotoItem,
+                            matching: .images,
+                            photoLibrary: .shared()
+                        ) {
+                            Label("PNG Ảnh", systemImage: "photo.badge.plus")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(app.theme.filledAccentColor.opacity(0.14), in: pillShape)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            HapticTap.light()
+                            appendingFrameChibiID = nil
+                            showChibiFileImporter = true
+                        } label: {
+                            Label("Tệp PNG", systemImage: "doc.badge.plus")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(app.theme.filledAccentColor.opacity(0.14), in: pillShape)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // Built-in mascots row
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(LyricChibiMascot.allCases) { mascot in
-                                let picked = app.audioLyricChibi == mascot
+                                let picked = app.audioCustomChibiID == nil && app.audioLyricChibi == mascot
                                 Button {
                                     HapticTap.selection()
+                                    app.audioCustomChibiID = nil
                                     app.audioLyricChibi = mascot
                                     app.persistSoon()
                                 } label: {
@@ -4246,8 +4314,8 @@ struct AudioPlayerView: View {
                                                 hopHeight: 0,
                                                 reduceMotion: true
                                             )
-                                            .scaleEffect(0.8)
-                                            .frame(width: 22, height: 22)
+                                            .scaleEffect(0.72)
+                                            .frame(width: 26, height: 26)
                                         } else {
                                             Image(systemName: "eye.slash")
                                                 .font(.caption.weight(.semibold))
@@ -4272,6 +4340,191 @@ struct AudioPlayerView: View {
                                 .buttonStyle(.plain)
                             }
                         }
+                    }
+
+                    // User-imported Transparent PNG Chibis
+                    let customChibis = CustomChibiManager.shared.profiles
+                    if !customChibis.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(customChibis) { profile in
+                                    let picked = app.audioCustomChibiID == profile.id
+                                    let thumb = CustomChibiManager.shared.frames(for: profile.id).first
+                                    Button {
+                                        HapticTap.selection()
+                                        app.audioCustomChibiID = profile.id
+                                        app.audioLyricChibi = .none
+                                        app.persistSoon()
+                                    } label: {
+                                        HStack(spacing: 7) {
+                                            ZStack {
+                                                TransparentCheckerboardBackdrop(tileSize: 5)
+                                                if let thumb {
+                                                    Image(uiImage: thumb)
+                                                        .resizable()
+                                                        .scaledToFit()
+                                                        .padding(2)
+                                                }
+                                            }
+                                            .frame(width: 28, height: 28)
+                                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(profile.name)
+                                                    .font(.caption.weight(picked ? .bold : .medium))
+                                                    .lineLimit(1)
+                                                if profile.frameFileNames.count > 1 {
+                                                    Text("\(profile.frameFileNames.count) khung")
+                                                        .font(.caption2)
+                                                        .opacity(0.75)
+                                                }
+                                            }
+                                        }
+                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                        .padding(.leading, 8)
+                                        .padding(.trailing, 12)
+                                        .frame(minHeight: 44)
+                                        .background(
+                                            picked ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                            in: pillShape
+                                        )
+                                        .overlay(
+                                            pillShape.strokeBorder(
+                                                picked ? app.theme.filledAccentColor : app.theme.hairlineBorderColor,
+                                                lineWidth: picked ? 1 : 0.65
+                                            )
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        if let activeCID = app.audioCustomChibiID,
+                           let activeProf = CustomChibiManager.shared.profile(for: activeCID) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("Kích thước Chibi")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int(activeProf.scale * 100))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { activeProf.scale },
+                                        set: { CustomChibiManager.shared.update(id: activeCID, scale: $0) }
+                                    ),
+                                    in: 0.75...1.60,
+                                    step: 0.05
+                                )
+                                .tint(app.theme.filledAccentColor)
+
+                                HStack {
+                                    Text("Độ nảy khi nhảy chữ")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int(activeProf.bounceHeight * 100))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { activeProf.bounceHeight },
+                                        set: { CustomChibiManager.shared.update(id: activeCID, bounceHeight: $0) }
+                                    ),
+                                    in: 0.40...1.60,
+                                    step: 0.10
+                                )
+                                .tint(app.theme.filledAccentColor)
+
+                                HStack(spacing: 10) {
+                                    Button {
+                                        HapticTap.light()
+                                        appendingFrameChibiID = activeCID
+                                        showChibiFileImporter = true
+                                    } label: {
+                                        Label("+ Thêm khung động", systemImage: "square.stack.3d.up")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+
+                                    Spacer()
+
+                                    Button(role: .destructive) {
+                                        HapticTap.light()
+                                        CustomChibiManager.shared.delete(id: activeCID)
+                                        app.audioCustomChibiID = nil
+                                        app.persistSoon()
+                                        app.showHUD("Đã xóa Chibi tùy chỉnh")
+                                    } label: {
+                                        Label("Xóa Chibi", systemImage: "trash")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                            .padding(10)
+                            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    } else {
+                        Text("Hỗ trợ ảnh PNG/WebP đã tách nền (giữ nguyên độ trong suốt). Có thể thêm nhiều khung hình để chạy hoạt ảnh.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: customChibiPhotoItem) { _, pickedItem in
+                    guard let pickedItem else { return }
+                    Task {
+                        defer { customChibiPhotoItem = nil }
+                        if let data = try? await pickedItem.loadTransferable(type: Data.self) {
+                            do {
+                                let created = try CustomChibiManager.shared.importTransparentPNG(data: data, name: "Chibi #\(CustomChibiManager.shared.profiles.count + 1)")
+                                app.audioCustomChibiID = created.id
+                                app.audioLyricChibi = .none
+                                app.persistSoon()
+                                app.showHUD("Đã thêm Chibi PNG tách nền!")
+                            } catch {
+                                app.showError(error.localizedDescription)
+                            }
+                        }
+                    }
+                }
+                .fileImporter(
+                    isPresented: $showChibiFileImporter,
+                    allowedContentTypes: [.png, .image],
+                    allowsMultipleSelection: false
+                ) { result in
+                    defer { appendingFrameChibiID = nil }
+                    switch result {
+                    case .success(let urls):
+                        guard let url = urls.first else { return }
+                        let accessed = url.startAccessingSecurityScopedResource()
+                        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                        guard let data = try? Data(contentsOf: url) else {
+                            app.showError("Không đọc được tệp ảnh PNG đã chọn.")
+                            return
+                        }
+                        do {
+                            if let targetID = appendingFrameChibiID {
+                                try CustomChibiManager.shared.appendFrame(data: data, to: targetID)
+                                app.showHUD("Đã thêm khung hoạt ảnh cho Chibi!")
+                            } else {
+                                let baseName = url.deletingPathExtension().lastPathComponent
+                                let created = try CustomChibiManager.shared.importTransparentPNG(data: data, name: baseName)
+                                app.audioCustomChibiID = created.id
+                                app.audioLyricChibi = .none
+                                app.persistSoon()
+                                app.showHUD("Đã nạp Chibi PNG: \(created.name)")
+                            }
+                        } catch {
+                            app.showError(error.localizedDescription)
+                        }
+                    case .failure(let err):
+                        app.showError("Lỗi nạp tệp PNG: \(err.localizedDescription)")
                     }
                 }
 
@@ -5735,6 +5988,7 @@ struct AudioPlayerView: View {
             }
 
             do {
+                _ = await app.ensureFreshActiveAIConfig()
                 let translated = try await AIGatewayClient.shared.translateLyrics(
                     lines: snapshotLines.map(\.text),
                     title: title,

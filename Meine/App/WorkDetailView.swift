@@ -18,6 +18,7 @@ struct WorkDetailView: View {
     @State private var detailLoadFailed = false
     @State private var expandSynopsis = false
     @State private var sortAscending = true
+    @State private var selectedEdition: String? = nil
     @State private var selectedSeason: Int? = nil
     @State private var webViewTarget: WebSheetTarget?
 
@@ -199,11 +200,11 @@ struct WorkDetailView: View {
             .clipped()
             .overlay(
                 LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.54),
-                        Color.black.opacity(0.24),
-                        sourceCanvasColor.opacity(0.84),
-                        sourceCanvasColor
+                    stops: [
+                        .init(color: Color.black.opacity(0.46), location: 0.0),
+                        .init(color: Color.black.opacity(0.14), location: 0.36),
+                        .init(color: sourceCanvasColor.opacity(0.76), location: 0.78),
+                        .init(color: sourceCanvasColor, location: 1.0)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -226,8 +227,8 @@ struct WorkDetailView: View {
                 .frame(width: 102, height: 148)
                 .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
                 .overlay(
-                    app.theme.controlShape()
-                        .strokeBorder(.white.opacity(0.16), lineWidth: 0.7)
+                    RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                        .strokeBorder(.white.opacity(0.18), lineWidth: 0.75)
                 )
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -475,27 +476,66 @@ struct WorkDetailView: View {
                 }
             }
         } else if work.episodes.count > 1 || (hydratedWork != nil && !work.episodes.isEmpty) {
-            let seasons = Array(Set(work.episodes.compactMap(\.season))).sorted()
-            let activeSeason = selectedSeason ?? seasons.first
+            let editions = AppModel.distinctEditions(in: work.episodes)
+            let activeEdition: String? = {
+                guard editions.count > 1 else { return editions.first }
+                if let sel = selectedEdition, editions.contains(sel) { return sel }
+                return editions.first
+            }()
+            let editionEpisodes: [CatalogItem] = {
+                guard editions.count > 1, let activeEdition else { return work.episodes }
+                return work.episodes.filter {
+                    $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == activeEdition
+                }
+            }()
+            let seasons = Array(Set(editionEpisodes.compactMap(\.season))).sorted()
+            let activeSeason: Int? = {
+                if let sel = selectedSeason, seasons.contains(sel) { return sel }
+                return seasons.first
+            }()
             let filteredEpisodes: [CatalogItem] = {
                 let base = seasons.count > 1
-                    ? work.episodes.filter { ($0.season ?? seasons.first) == activeSeason }
-                    : work.episodes
+                    ? editionEpisodes.filter { ($0.season ?? seasons.first) == activeSeason }
+                    : editionEpisodes
                 return sortAscending ? base : base.reversed()
             }()
-            let hasDistinctCovers = Set(work.episodes.compactMap(\.coverURL).filter { !$0.isEmpty }).count > 1
+            let hasDistinctCovers = Set(editionEpisodes.compactMap(\.coverURL).filter { !$0.isEmpty }).count > 1
+            let displayCount = editions.count > 1 ? editionEpisodes.count : work.episodes.count
             let sectionTitle = (work.kind == .manga || work.kind == .novel)
-                ? "Chương (\(work.episodes.count))"
-                : "Tập phim (\(work.episodes.count))"
+                ? "Chương (\(displayCount))"
+                : "Tập phim (\(displayCount))"
 
             LazyVStack(alignment: .leading, spacing: 10) {
                 sectionBar(title: sectionTitle, batchDownloadItems: filteredEpisodes)
+
+                if editions.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(editions, id: \.self) { edition in
+                                let edCount = work.episodes.filter {
+                                    $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == edition
+                                }.count
+                                MeineChoiceChip(
+                                    title: edCount > 1 ? "\(edition) (\(edCount))" : edition,
+                                    isSelected: activeEdition == edition
+                                ) {
+                                    HapticTap.selection()
+                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                        selectedEdition = edition
+                                        selectedSeason = nil
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if seasons.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(seasons, id: \.self) { season in
                                 MeineChoiceChip(title: "Mùa \(season)", isSelected: activeSeason == season) {
+                                    HapticTap.selection()
                                     selectedSeason = season
                                 }
                             }
@@ -717,9 +757,19 @@ struct WorkDetailView: View {
             }
             return (work.primaryItem, 0, false)
         }
+        let editions = AppModel.distinctEditions(in: work.episodes)
+        let scopedEpisodes: [CatalogItem] = {
+            if editions.count > 1, let sel = selectedEdition, editions.contains(sel) {
+                let matching = work.episodes.filter {
+                    $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == sel
+                }
+                if !matching.isEmpty { return matching }
+            }
+            return work.episodes
+        }()
         var latestItem: CatalogItem?
         var latestDate: Date = .distantPast
-        for ep in work.episodes {
+        for ep in scopedEpisodes {
             let ref = app.mediaRef(sourceID: sourceID, item: ep)
             if let snap = app.progress(for: ref), snap.updatedAt > latestDate {
                 latestDate = snap.updatedAt
@@ -729,7 +779,7 @@ struct WorkDetailView: View {
         if let latestItem {
             return (latestItem, nil, true)
         }
-        return (work.primaryItem, nil, false)
+        return (scopedEpisodes.first ?? work.primaryItem, nil, false)
     }
 
     private func hydrateIfNeeded(force: Bool = false) async {
@@ -756,6 +806,22 @@ struct WorkDetailView: View {
                 hydratedWork = enriched
                 detailLoadFailed = false
                 app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
+                if selectedEdition == nil {
+                    let editions = AppModel.distinctEditions(in: enriched.episodes)
+                    if editions.count > 1 {
+                        // Sync initial edition pill to whichever edition the user watched most recently
+                        var latestEd: String?
+                        var latestDate: Date = .distantPast
+                        for ep in enriched.episodes {
+                            guard let ed = ep.edition?.trimmingCharacters(in: .whitespacesAndNewlines), !ed.isEmpty else { continue }
+                            if let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: ep)), snap.updatedAt > latestDate {
+                                latestDate = snap.updatedAt
+                                latestEd = ed
+                            }
+                        }
+                        selectedEdition = latestEd ?? editions.first
+                    }
+                }
                 // Warm the resume/first manga chapter page list + leading 2 pages in background so opening Reader is instant!
                 if enriched.kind == .manga {
                     let targetChapter = resolveResumeTarget(for: enriched).item

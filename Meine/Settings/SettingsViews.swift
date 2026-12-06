@@ -1560,6 +1560,54 @@ struct PlayerReaderSettingsView: View {
                 .pickerStyle(.segmented)
             }
 
+            Section {
+                if app.textCapableAIProviders.isEmpty {
+                    NavigationLink {
+                        ManageProvidersView()
+                    } label: {
+                        Label("Kết nối AI dịch & tóm tắt…", systemImage: "sparkles")
+                    }
+                } else {
+                    Picker("AI dịch mặc định", selection: Binding(
+                        get: {
+                            app.textCapableAIProviders.first(where: { $0.id == app.activeAIProviderID })?.id
+                                ?? app.textCapableAIProviders.first?.id
+                                ?? ""
+                        },
+                        set: { app.selectActiveAIProvider($0) }
+                    )) {
+                        ForEach(app.textCapableAIProviders) { prov in
+                            Text("\(prov.label) · \(prov.effectiveTextModel)").tag(prov.id)
+                        }
+                    }
+
+                    if let activeProv = app.textCapableAIProviders.first(where: { $0.id == app.activeAIProviderID }) ?? app.textCapableAIProviders.first,
+                       activeProv.textModels.count > 1 {
+                        Picker("Model AI", selection: Binding(
+                            get: { activeProv.effectiveTextModel },
+                            set: { nextModel in
+                                var updated = activeProv
+                                updated.selectedModel = nextModel
+                                app.upsertAIProvider(updated, setActiveIfFirst: false)
+                            }
+                        )) {
+                            ForEach(activeProv.textModels, id: \.self) { m in
+                                Text(m).tag(m)
+                            }
+                        }
+                    }
+
+                    NavigationLink {
+                        ManageProvidersView()
+                    } label: {
+                        Label("Quản lý AI & Giọng nói (OAuth / API Key / TTS)", systemImage: "slider.horizontal.3")
+                            .font(.subheadline)
+                    }
+                }
+            } header: {
+                Label("AI Dịch & Giọng đọc đang dùng", systemImage: "sparkles")
+            }
+
             // 1) Cinema & IPTV Defaults
             if selectedSection == .cinema {
                 Section {
@@ -1642,6 +1690,18 @@ struct PlayerReaderSettingsView: View {
                                 .tint(app.theme.filledAccentColor)
                         }
 
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Vị trí hiển thị phụ đề (từ đáy)")
+                                Spacer()
+                                Text("\(Int(app.cinemaDefaults.subtitleVerticalOffsetPercent))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.cinemaDefaults.subtitleVerticalOffsetPercent, in: 2...85, step: 1)
+                                .tint(app.theme.filledAccentColor)
+                        }
+
                         Toggle("Shorts: Tự chuyển video kế tiếp", isOn: $app.shortsDefaults.autoScrollNext)
                             .tint(app.theme.filledAccentColor)
                         Toggle("Shorts: Chế độ xem tối giản", isOn: $app.shortsDefaults.cleanMode)
@@ -1658,8 +1718,55 @@ struct PlayerReaderSettingsView: View {
                         .tint(app.theme.filledAccentColor)
 
                     Picker("Nguồn giọng thuyết minh", selection: $app.cinemaDefaults.subtitleDubbingUseAI) {
-                        Text("Offline (iOS)").tag(false)
+                        Text("Giọng thường (Offline iOS)").tag(false)
                         Text("Giọng AI").tag(true)
+                    }
+
+                    if app.cinemaDefaults.subtitleDubbingUseAI {
+                        if app.ttsCapableAIProviders.isEmpty {
+                            NavigationLink {
+                                ManageProvidersView()
+                            } label: {
+                                Label("Thêm nhà cung cấp giọng AI (TTS)…", systemImage: "sparkles")
+                                    .font(.subheadline)
+                            }
+                        } else {
+                            Picker("Nhà cung cấp giọng AI", selection: Binding(
+                                get: { app.activeTTSProviderInstance?.id ?? app.ttsCapableAIProviders.first?.id ?? "" },
+                                set: { app.selectActiveTTSProvider($0) }
+                            )) {
+                                ForEach(app.ttsCapableAIProviders) { prov in
+                                    Text("\(prov.label) · \(prov.effectiveSpeechModel)").tag(prov.id)
+                                }
+                            }
+                            if let activeTTS = app.activeTTSProviderInstance {
+                                let presets = AIVoicePreset.presets(for: activeTTS.vendor)
+                                if !presets.isEmpty {
+                                    Picker("Giọng AI thuyết minh", selection: Binding(
+                                        get: {
+                                            let cur = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            return cur.isEmpty ? activeTTS.ttsVoiceID : cur
+                                        },
+                                        set: { next in
+                                            app.cinemaDefaults.subtitleDubbingAIVoiceOverride = next
+                                            app.persistSoon()
+                                        }
+                                    )) {
+                                        ForEach(presets) { p in
+                                            Text("\(p.name) · \(p.subtitle)").tag(p.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let offlineVoices = AppModel.availableOfflineVoices()
+                        Picker("Giọng thường (iOS)", selection: $app.offlineTTSVoiceID) {
+                            Text("Tự động (Tiếng Việt)").tag("")
+                            ForEach(offlineVoices, id: \.identifier) { voice in
+                                Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
+                            }
+                        }
                     }
 
                     DisclosureGroup("Nâng cao thuyết minh (TTS)") {
@@ -1688,7 +1795,7 @@ struct PlayerReaderSettingsView: View {
                         }
                     }
                 } header: {
-                    Label("Thuyết minh Phụ đề (TTS)", systemImage: "waveform.and.mic")
+                    Label("Thuyết minh Phụ đề (AI & Giọng thường)", systemImage: "waveform.and.mic")
                 }
 
                 Section {

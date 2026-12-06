@@ -1,6 +1,7 @@
 import CoreText
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import Meine
 
@@ -6547,8 +6548,10 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(kkUpstream?.config["listURL"]?.string?.contains("v1/api/danh-sach/phim-moi-cap-nhat") == true)
 
         let keiyoushi = defaults.last
-        XCTAssertEqual(keiyoushi?.upstreams.count, 4)
+        XCTAssertEqual(keiyoushi?.upstreams.count, 5)
         XCTAssertTrue(keiyoushi?.upstreams.allSatisfy { ($0.name?.isEmpty == false) } == true)
+        XCTAssertFalse(keiyoushi?.upstreams.contains { $0.kind == .otruyen } == true)
+        XCTAssertTrue(keiyoushi?.upstreams.contains { $0.kind == .wpManga } == true)
 
         let curated = MihonRepoParser.buildCuratedBundleManifest(from: nil)
         XCTAssertEqual(curated.upstreams.count, 3)
@@ -6686,6 +6689,231 @@ final class MeineLogicTests: XCTestCase {
 
         let sysFont = CTFontCreateWithName("HelveticaNeue" as CFString, 14, nil)
         XCTAssertTrue(MangaTranslatorV2.supportsFullVietnamese(sysFont))
+    }
+
+    func testV514DriveVideoPlaybackHardening() {
+        // 1. `.m4v` MUST resolve to unprotected MPEG-4 movie UTI (NOT FairPlay appleProtectedMPEG4Video)
+        XCTAssertEqual(CloudMediaTypeSniffer.fromExtension("m4v")?.uti, UTType.mpeg4Movie.identifier)
+        XCTAssertEqual(CloudMediaTypeSniffer.fromMime("video/x-m4v")?.uti, UTType.mpeg4Movie.identifier)
+
+        // 2. Ephemeral signed Googleusercontent redirect URLs must be detected so they are never persisted
+        let ephURL = URL(string: "https://doc-0k-12-docs.googleusercontent.com/docs/securesc/abc/file.mp4")!
+        let canonURL = URL(string: "https://drive.usercontent.google.com/download?id=12345&export=download&confirm=t")!
+        XCTAssertTrue(CloudStreamResourceLoader.isEphemeralRedirectURL(ephURL))
+        XCTAssertFalse(CloudStreamResourceLoader.isEphemeralRedirectURL(canonURL))
+
+        // 3. Trusted same-provider CDN redirect allows Google Drive download CDN hops
+        XCTAssertTrue(SafeRedirectDelegate.isTrustedSameProviderCDNRedirect(
+            from: "drive.google.com",
+            to: "drive.usercontent.google.com"
+        ))
+        XCTAssertFalse(SafeRedirectDelegate.isTrustedSameProviderCDNRedirect(
+            from: "drive.google.com",
+            to: "evil-host.example.com"
+        ))
+
+        // 4. WebViewCookieBridge skips static header registry for Google Drive & MangaDex
+        XCTAssertTrue(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "drive.usercontent.google.com"))
+        XCTAssertTrue(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "api.mangadex.org"))
+        XCTAssertFalse(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "nhattruyenqq.com"))
+
+        // 5. LocalMediaHeaderProxy HTTP status reason phrases are pure ASCII RFC 9110
+        XCTAssertEqual(LocalMediaHeaderProxy.asciiHTTPReasonPhrase(for: 206), "Partial Content")
+        XCTAssertEqual(LocalMediaHeaderProxy.asciiHTTPReasonPhrase(for: 200), "OK")
+        XCTAssertTrue(LocalMediaHeaderProxy.asciiHTTPReasonPhrase(for: 403).unicodeScalars.allSatisfy(\.isASCII))
+    }
+
+    func testV514KeiyoushiAPIWeb2026ParserAndCuuTruyenGrayscale() throws {
+        // 1. Keiyoushi 2026 nested `extensionList.extensions` JSON schema parsing
+        let repoJSON = """
+        {
+          "extensionList": {
+            "extensions": [
+              {
+                "name": "Tachiyomi: NhatTruyen",
+                "packageName": "eu.kanade.tachiyomi.extension.vi.nhattruyen",
+                "resources": { "iconUrl": "https://cdn.example.com/icon.png" },
+                "contentWarning": "NONE",
+                "sources": [
+                  { "name": "Nhật Truyện", "homeUrl": "https://nhattruyenqq.com", "language": "vi" }
+                ]
+              },
+              {
+                "name": "Tachiyomi: Outdated Test",
+                "packageName": "eu.kanade.tachiyomi.extension.en.outdated",
+                "sources": [
+                  { "name": "Dead Source (Outdated)", "homeUrl": "https://dead.example.com", "language": "en" }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        let parsed = try XCTUnwrap(MihonRepoParser.parse(
+            data: Data(repoJSON.utf8),
+            repoURL: "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.json"
+        ))
+        XCTAssertEqual(parsed.sources.count, 1)
+        XCTAssertEqual(parsed.sources.first?.name, "Nhật Truyện")
+        XCTAssertEqual(parsed.sources.first?.baseURL, "https://nhattruyenqq.com")
+        XCTAssertEqual(parsed.sources.first?.lang, "vi")
+
+        // 2. Cứu Truyện DRM descrambler handles 8-bit grayscale manga scans cleanly via sRGB output context
+        var grayPixels = [UInt8](repeating: 200, count: 64 * 64)
+        let grayCtx = try XCTUnwrap(CGContext(
+            data: &grayPixels,
+            width: 64,
+            height: 64,
+            bitsPerComponent: 8,
+            bytesPerRow: 64,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ))
+        let grayCG = try XCTUnwrap(grayCtx.makeImage())
+        // Build a valid base64 DRM payload using the exact XOR key "3141592653589793"
+        let keyBytes = Array("3141592653589793".utf8)
+        let plain = Array("#v4|0-32|32-32".utf8)
+        let encoded = Data(plain.enumerated().map { $0.element ^ keyBytes[$0.offset % keyBytes.count] }).base64EncodedString()
+        let unscrambled = CuuTruyenDRMDescrambler.unscramble(image: grayCG, drmDataBase64: encoded)
+        XCTAssertNotNil(unscrambled)
+        XCTAssertEqual(unscrambled?.width, 64)
+        XCTAssertEqual(unscrambled?.height, 64)
+    }
+
+    @MainActor
+    func testV514MovieEditionsVsSeasonsAndStrictANDGenres() {
+        // 1. Movie editions (`Vietsub` / `Lồng Tiếng` / `Thuyết Minh`) must NOT become Season 1 / Season 2
+        let ed1 = DynamicAPIMapper.classifyServerBlockLabel("#Hà Nội (Vietsub)", serverIndex: 0, totalServers: 2)
+        XCTAssertEqual(ed1.edition, "Vietsub")
+        XCTAssertNil(ed1.season)
+
+        let ed2 = DynamicAPIMapper.classifyServerBlockLabel("#Hà Nội (Lồng Tiếng)", serverIndex: 1, totalServers: 2)
+        XCTAssertEqual(ed2.edition, "Lồng Tiếng")
+        XCTAssertNil(ed2.season)
+
+        let edSeason = DynamicAPIMapper.classifyServerBlockLabel("Mùa 2 (Thuyết Minh)", serverIndex: 0, totalServers: 1)
+        XCTAssertEqual(edSeason.edition, "Thuyết Minh")
+        XCTAssertEqual(edSeason.season, 2)
+
+        // 2. Edition-scoped Auto-Next & sibling edition switcher match exact episode across editions
+        let ep1Sub = CatalogItem(id: "e1-sub", title: "Phim · Tập 1", subtitle: "Tập 1 · Vietsub", kind: .cinema, symbol: "film", seriesID: "s1", edition: "Vietsub", episode: 1)
+        let ep2Sub = CatalogItem(id: "e2-sub", title: "Phim · Tập 2", subtitle: "Tập 2 · Vietsub", kind: .cinema, symbol: "film", seriesID: "s1", edition: "Vietsub", episode: 2)
+        let ep1Dub = CatalogItem(id: "e1-dub", title: "Phim · Tập 1", subtitle: "Tập 1 · Lồng Tiếng", kind: .cinema, symbol: "film", seriesID: "s1", edition: "Lồng Tiếng", episode: 1)
+        let ep2Dub = CatalogItem(id: "e2-dub", title: "Phim · Tập 2", subtitle: "Tập 2 · Lồng Tiếng", kind: .cinema, symbol: "film", seriesID: "s1", edition: "Lồng Tiếng", episode: 2)
+        let allEps = [ep1Sub, ep2Sub, ep1Dub, ep2Dub]
+
+        let subOnly = AppModel.episodesInSameEdition(as: ep1Sub, in: allEps)
+        XCTAssertEqual(subOnly.map(\.id), ["e1-sub", "e2-sub"])
+
+        let siblings = AppModel.siblingEditionMatches(for: ep2Sub, in: allEps)
+        XCTAssertEqual(siblings.map(\.edition), ["Vietsub", "Lồng Tiếng"])
+        XCTAssertEqual(siblings.last?.item.id, "e2-dub")
+
+        // 3. Multi-genre strict AND word-boundary guard
+        XCTAssertFalse(GenreSlugHelper.matches("Hải tặc", query: "Hài"))
+        XCTAssertTrue(GenreSlugHelper.matches("Hài hước", query: "Comedy"))
+        XCTAssertTrue(GenreSlugHelper.matches("Tình cảm", query: "Romance"))
+    }
+
+    func testV514HardsubOCRSRTEditorAndCustomTransparentPNGChibi() throws {
+        // 1. SubtitleEditStore shift & renumber preserves sorting and remaps translations
+        let c1 = SubtitleCue(id: 5, start: 10.0, end: 12.0, text: "Second")
+        let c0 = SubtitleCue(id: 9, start: 2.0, end: 4.5, text: "First")
+        let shifted = SubtitleEditStore.shiftTimings(cues: [c1, c0], deltaSeconds: -3.0)
+        XCTAssertEqual(shifted[1].start, 0.0, accuracy: 0.001)
+        let normalized = SubtitleEditStore.renumberAndSort(
+            cues: shifted,
+            translatedByCueID: [5: "Thứ hai", 9: "Thứ nhất"]
+        )
+        XCTAssertEqual(normalized.cues.map(\.text), ["First", "Second"])
+        XCTAssertEqual(normalized.translatedByCueID[0], "Thứ nhất")
+        XCTAssertEqual(normalized.translatedByCueID[1], "Thứ hai")
+
+        // 2. Hardsub OCR similarity deduplication
+        XCTAssertGreaterThanOrEqual(HardsubOCRHelper.textSimilarity("Hello world!", "Hello world."), 0.85)
+        XCTAssertLessThan(HardsubOCRHelper.textSimilarity("Hello world", "Goodbye moon"), 0.30)
+
+        // 3. CustomChibiManager preserves alpha channel on transparent PNG sprites
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+        let sampleImg = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { ctx in
+            UIColor.systemPink.setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 16, y: 16, width: 32, height: 32))
+        }
+        let rawPNG = try XCTUnwrap(sampleImg.pngData())
+        let preserved = try XCTUnwrap(CustomChibiManager.preserveAlphaPNGData(from: rawPNG, maxDimension: 128))
+        let decoded = try XCTUnwrap(UIImage(data: preserved)?.cgImage)
+        XCTAssertTrue(
+            decoded.alphaInfo == .premultipliedLast
+                || decoded.alphaInfo == .last
+                || decoded.alphaInfo == .premultipliedFirst
+                || decoded.alphaInfo == .first
+        )
+    }
+
+    func testV514MangaV2TaggedAIAutoPageCalibratedFontAndLiquidGlassRadius() {
+        // 1. Tagged structured AI response parsing supports [N|role|fontID] and plain [N]
+        let raw = """
+        [1|shout] Dừng tay lại ngay!
+        [2|thought|font_italic] Mình không thể thua được…
+        [3] Xin chào mọi người.
+        """
+        let tagged = MangaTranslatorV2.parseTaggedNumberedResponse(raw, expectedCount: 3)
+        XCTAssertEqual(tagged[1]?.text, "Dừng tay lại ngay!")
+        XCTAssertEqual(tagged[1]?.role, .shout)
+        XCTAssertEqual(tagged[2]?.role, .thought)
+        XCTAssertEqual(tagged[2]?.customFontID, "font_italic")
+        XCTAssertEqual(tagged[3]?.text, "Xin chào mọi người.")
+        XCTAssertNil(tagged[3]?.role)
+
+        // 2. Automatic page-calibrated per-bubble font sizing prevents short bubbles from blowing up to 25pt
+        let shortBubble = TranslatedBubble(
+            id: "b1",
+            rect: CGRect(x: 0.1, y: 0.1, width: 0.25, height: 0.18),
+            originalText: "何?!",
+            translatedText: "Hả?!",
+            shape: .oval,
+            bgR: 1, bgG: 1, bgB: 1,
+            fgDark: true,
+            isVerticalSource: true,
+            role: .dialogue,
+            originalRelativeScale: 1.0
+        )
+        let longBubble = TranslatedBubble(
+            id: "b2",
+            rect: CGRect(x: 0.5, y: 0.3, width: 0.34, height: 0.22),
+            originalText: "Long line",
+            translatedText: "Chúng ta không còn nhiều thời gian nữa, mau lên đường đi!",
+            shape: .cloud,
+            bgR: 1, bgG: 1, bgB: 1,
+            fgDark: true,
+            isVerticalSource: true,
+            role: .dialogue,
+            originalRelativeScale: 1.0
+        )
+        let pageBase = MangaCoreTextTypesetterV2.computePageBaseFontSize(
+            for: [shortBubble, longBubble],
+            pageWidth: 390,
+            pageHeight: 600,
+            userScale: 1.0
+        )
+        let desiredShort = MangaCoreTextTypesetterV2.desiredFontSize(for: shortBubble, pageBase: pageBase)
+        let fitShort = MangaCoreTextTypesetterV2.fitAndBalance(
+            text: shortBubble.translatedText,
+            boxSize: CGSize(width: 98, height: 108),
+            postScriptName: nil,
+            role: .dialogue,
+            emphasis: .normal,
+            shape: .oval,
+            targetFontSize: desiredShort
+        )
+        // Must stay harmoniously near pageBase (<= 1.15x target) instead of exploding to 25pt!
+        XCTAssertLessThanOrEqual(fitShort.fontSize, desiredShort * 1.16 + 0.1)
+        XCTAssertGreaterThanOrEqual(fitShort.fontSize, 10.0)
+
+        // 3. LiquidGlass concentric card radius is 20pt (matching 8pt pad + 12pt inner poster)
+        XCTAssertEqual(AppUIStyleTemplate.liquidGlass.cardCornerRadius, 20)
     }
 }
 
