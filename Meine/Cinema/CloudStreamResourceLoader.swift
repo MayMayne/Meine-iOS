@@ -236,7 +236,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         var resolvedAt: Date
     }
 
-    private struct StreamRequestDescriptor {
+    fileprivate struct StreamRequestDescriptor: Sendable {
         let originalURL: URL
         let filenameHint: String?
         let badgeHint: String?

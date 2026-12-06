@@ -175,6 +175,7 @@ struct RootTabView: View {
 
     var body: some View {
         @Bindable var app = app
+        @Bindable var cinemaSession = app.cinemaSession
         ZStack {
             MetallicCanvasBackground()
 
@@ -226,7 +227,7 @@ struct RootTabView: View {
                 }
             }
         }
-        .fullScreenCover(isPresented: $app.cinemaSession.isFullscreenPresented) {
+        .fullScreenCover(isPresented: $cinemaSession.isFullscreenPresented) {
             if let sid = app.cinemaSession.activeSourceID, let item = app.cinemaSession.activeItem {
                 NavigationStack {
                     CinemaPlayerView(sourceID: sid, item: item)

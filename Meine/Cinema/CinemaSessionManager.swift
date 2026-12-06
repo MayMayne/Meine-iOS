@@ -195,14 +195,14 @@ final class CinemaSessionManager {
             isPiPPossible = pip.isPictureInPicturePossible
             isPiPActive = pip.isPictureInPictureActive
 
-            pipPossibleObs = pip.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] controller, _ in
-                let possible = controller.isPictureInPicturePossible
+            pipPossibleObs = pip.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, change in
+                let possible = change.newValue ?? false
                 Task { @MainActor [weak self] in
                     self?.isPiPPossible = possible
                 }
             }
-            pipActiveObs = pip.observe(\.isPictureInPictureActive, options: [.new]) { [weak self] controller, _ in
-                let active = controller.isPictureInPictureActive
+            pipActiveObs = pip.observe(\.isPictureInPictureActive, options: [.new]) { [weak self] _, change in
+                let active = change.newValue ?? false
                 Task { @MainActor [weak self] in
                     self?.isPiPActive = active
                 }

@@ -108,15 +108,14 @@ struct LyricChibiSpriteView: View {
             let r = min(w, h) * 0.36
 
             // Soft ground contact shadow
-            let shadowScale = reduceMotion ? 1.0 : max(0.55, 1.0 - hopHeight * 0.45)
-            var shadowRect = Path(ellipseIn: CGRect(
+            let shadowScale = CGFloat(reduceMotion ? 1.0 : max(0.55, 1.0 - hopHeight * 0.45))
+            let shadowRect = Path(ellipseIn: CGRect(
                 x: cx - r * 0.65 * shadowScale,
                 y: h - 4.5,
                 width: r * 1.3 * shadowScale,
                 height: 4.0
             ))
-            ctx.fill(shadowRect, with: .color(.black.opacity(0.28 * shadowScale)))
-            _ = &shadowRect
+            ctx.fill(shadowRect, with: .color(.black.opacity(0.28 * Double(shadowScale))))
 
             switch mascot {
             case .none:
@@ -166,7 +165,7 @@ struct LyricChibiSpriteView: View {
             case .doraemon:
                 // Sky-blue round head, white muzzle/face, red nose, gold bell & spinning bamboo-copter
                 let rotorAngle = reduceMotion ? 0 : (phase * 1440.0).truncatingRemainder(dividingBy: 360)
-                let bladeSpan = max(3.5, abs(cos(rotorAngle * .pi / 180.0)) * r * 1.25)
+                let bladeSpan = max(CGFloat(3.5), CGFloat(abs(cos(rotorAngle * .pi / 180.0))) * r * 1.25)
                 ctx.fill(Path(roundedRect: CGRect(x: cx - 1, y: cy - r * 1.28, width: 2, height: r * 0.38), cornerRadius: 1), with: .color(Color(hex: "#FBBF24")))
                 ctx.fill(Path(roundedRect: CGRect(x: cx - bladeSpan, y: cy - r * 1.32, width: bladeSpan * 2, height: 2.4), cornerRadius: 1.2), with: .color(Color(hex: "#FDE047")))
 
@@ -219,7 +218,7 @@ struct LyricChibiSpriteView: View {
 
             case .usagi:
                 // Cream energetic bunny with bouncy ears
-                let earFlop = reduceMotion ? 0 : sin(phase * .pi * 3.0) * 3.0
+                let earFlop: CGFloat = reduceMotion ? 0 : CGFloat(sin(phase * .pi * 3.0) * 3.0)
                 let lEar = Path(roundedRect: CGRect(x: cx - r * 0.52, y: cy - r * 1.45 + earFlop, width: r * 0.36, height: r * 0.85), cornerRadius: r * 0.18)
                 let rEar = Path(roundedRect: CGRect(x: cx + r * 0.16, y: cy - r * 1.45 - earFlop, width: r * 0.36, height: r * 0.85), cornerRadius: r * 0.18)
                 ctx.fill(lEar, with: .color(Color(hex: "#FEF3C7")))
