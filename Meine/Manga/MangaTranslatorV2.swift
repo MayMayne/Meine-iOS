@@ -110,10 +110,11 @@ enum MangaTranslatorV2 {
                     switch rTok {
                     case "dialogue", "dialog", "speech", "normal": role = .dialogue
                     case "shout", "yell", "scream", "angry": role = .shout
-                    case "thought", "think", "inner": role = .thought
+                    case "thought", "think", "inner", "whisper", "murmur": role = .thought
                     case "narration", "narrator", "box", "caption": role = .narration
-                    case "whisper", "murmur", "small": role = .whisper
-                    case "handwritten", "note", "aside": role = .handwritten
+                    case "horror", "scary", "creepy", "dark": role = .horror
+                    case "cute", "chibi", "handwritten", "note", "aside": role = .cute
+                    case "system", "ui", "status", "tech": role = .system
                     case "sfx", "sound": role = .sfx
                     default: break
                     }
@@ -520,7 +521,7 @@ enum MangaDialogueDetectorV2 {
         let useAccurate = (speed == .accurate) || sourceLanguage.isCJK
         req.recognitionLevel = useAccurate ? .accurate : .fast
         req.revision = VNRecognizeTextRequestRevision3
-        req.usesLanguageCorrection = enableLanguageCorrection || (useAccurate && sourceLanguage != .japanese)
+        req.usesLanguageCorrection = enableLanguageCorrection || (useAccurate && sourceLanguage != .ja)
         req.automaticallyDetectsLanguage = useAccurate && (sourceLanguage == .auto)
         if useAccurate {
             req.recognitionLanguages = sourceLanguage.visionLanguages
@@ -1116,10 +1117,11 @@ enum MangaCoreTextTypesetterV2 {
         let roleMul: CGFloat = {
             switch bubble.role {
             case .shout: return 1.22
-            case .whisper: return 0.85
+            case .horror: return 1.08
             case .narration: return 0.94
-            case .thought: return 0.96
-            case .handwritten: return 0.95
+            case .thought: return 0.95
+            case .cute: return 0.96
+            case .system: return 0.92
             case .dialogue: return 1.0
             case .sfx: return 1.15
             }
