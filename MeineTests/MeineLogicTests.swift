@@ -5689,7 +5689,9 @@ final class MeineLogicTests: XCTestCase {
         // 2) Visual-first font matching (v5.13): picks visually closest Vietnamese font across roles while honoring role affinity
         let lightProfile = FontVisualProfile(strokeStyle: .handwritten, weight: .light, isItalic: false, isAllCaps: false, inkColorHex: "#111318")
         let lightMatch = CustomFontManager.matchBestFont(for: lightProfile, role: .dialogue, customFonts: [])
-        XCTAssertEqual(lightMatch?.suggestedRole, .thought)
+        XCTAssertEqual(lightMatch?.suggestedRole, .dialogue)
+        let crossRoleVisualMatch = CustomFontManager.matchBestFont(for: lightProfile, role: .shout, customFonts: [])
+        XCTAssertEqual(crossRoleVisualMatch?.suggestedRole, .thought)
 
         let shoutProfile = FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isAllCaps: true, inkColorHex: "#111318")
         let shoutMatch = CustomFontManager.matchBestFont(for: shoutProfile, role: .shout, customFonts: [])
