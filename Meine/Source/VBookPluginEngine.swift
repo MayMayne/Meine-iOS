@@ -344,6 +344,10 @@ actor VBookPackageStore {
                     if let d = try? ZIPStreamArchive.readEntry(entry, from: zipData),
                        let code = String(data: d, encoding: .utf8) ?? String(data: d, encoding: .isoLatin1) {
                         scripts[fileName] = code
+                        if let srcRange = normPath.range(of: "src/") {
+                            let rel = String(normPath[srcRange.lowerBound...])
+                            scripts[rel] = code
+                        }
                         let srcDir = dir.appendingPathComponent("src", isDirectory: true)
                         try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
                         try? d.write(to: srcDir.appendingPathComponent(fileName), options: .atomic)
@@ -378,6 +382,7 @@ actor VBookPackageStore {
         for file in files where file.pathExtension.lowercased() == "js" {
             if let text = try? String(contentsOf: file, encoding: .utf8) {
                 scripts[file.lastPathComponent] = text
+                scripts["src/\(file.lastPathComponent)"] = text
             }
         }
         guard !scripts.isEmpty else { return nil }
@@ -392,9 +397,18 @@ enum VBookJSRuntime {
         pattern: #"load\s*\(\s*['"]([^'"]+)['"]\s*\)\s*;?"#
     )
 
-    /// Expands `load('config.js')` text substitutions per vBook `extension-api.md` specification.
-    static func preprocessLoads(_ source: String, scripts: [String: String]) -> String {
-        guard let rx = loadDirectiveRegex else { return source }
+    private static func lookupScript(_ name: String, in scripts: [String: String]) -> String? {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let direct = scripts[clean] { return direct }
+        let noDot = clean.hasPrefix("./") ? String(clean.dropFirst(2)) : clean
+        if let hit = scripts[noDot] { return hit }
+        let base = (noDot as NSString).lastPathComponent
+        return scripts[base]
+    }
+
+    /// Expands `load('config.js')` text substitutions recursively (up to depth 4) per vBook specification.
+    static func preprocessLoads(_ source: String, scripts: [String: String], depth: Int = 0) -> String {
+        guard depth < 4, let rx = loadDirectiveRegex else { return source }
         let ns = source as NSString
         let matches = rx.matches(in: source, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return source }
@@ -402,7 +416,8 @@ enum VBookJSRuntime {
         var result = source
         for m in matches.reversed() where m.numberOfRanges >= 2 {
             let fileName = ns.substring(with: m.range(at: 1))
-            let replacement = scripts[fileName] ?? ""
+            let rawReplacement = lookupScript(fileName, in: scripts) ?? ""
+            let replacement = rawReplacement.isEmpty ? "" : preprocessLoads(rawReplacement, scripts: scripts, depth: depth + 1)
             if let swiftRange = Range(m.range, in: result) {
                 result.replaceSubrange(swiftRange, with: replacement)
             }
@@ -416,7 +431,7 @@ enum VBookJSRuntime {
         in package: LoadedVBookPackage,
         arguments: [String] = []
     ) async -> VBookJSResult {
-        guard let rawCode = package.scripts[scriptName] else {
+        guard let rawCode = lookupScript(scriptName, in: package.scripts) else {
             return VBookJSResult(ok: false, dataJSON: .null, data2: nil, error: "Không tìm thấy script \(scriptName) trong plugin \(package.manifest.metadata.name).")
         }
         let expandedCode = preprocessLoads(rawCode, scripts: package.scripts)
@@ -535,17 +550,32 @@ enum VBookJSRuntime {
             }
 
             if method != "GET" && method != "HEAD" {
+                let cType = (req.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                 if let bodyStr = parsedOpts["body"] as? String {
                     req.httpBody = bodyStr.data(using: .utf8)
-                } else if let bodyDict = parsedOpts["body"] as? [String: Any] {
-                    let encoded = bodyDict.map { k, v in
-                        let ek = k.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? k
-                        let ev = "\(v)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "\(v)"
-                        return "\(ek)=\(ev)"
-                    }.joined(separator: "&")
-                    req.httpBody = encoded.data(using: .utf8)
-                    if req.value(forHTTPHeaderField: "Content-Type") == nil {
-                        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                } else if let bodyObj = parsedOpts["body"], !(bodyObj is NSNull) {
+                    if cType.contains("application/json"),
+                       JSONSerialization.isValidJSONObject(bodyObj),
+                       let jsonData = try? JSONSerialization.data(withJSONObject: bodyObj) {
+                        req.httpBody = jsonData
+                    } else if let bodyDict = bodyObj as? [String: Any] {
+                        var formAllowed = CharacterSet.alphanumerics
+                        formAllowed.insert(charactersIn: "-._~")
+                        let encoded = bodyDict.map { k, v in
+                            let ek = k.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? k
+                            let ev = "\(v)".addingPercentEncoding(withAllowedCharacters: formAllowed) ?? "\(v)"
+                            return "\(ek)=\(ev)"
+                        }.joined(separator: "&")
+                        req.httpBody = encoded.data(using: .utf8)
+                        if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                        }
+                    } else if JSONSerialization.isValidJSONObject(bodyObj),
+                              let jsonData = try? JSONSerialization.data(withJSONObject: bodyObj) {
+                        req.httpBody = jsonData
+                        if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                        }
                     }
                 }
             }
@@ -620,8 +650,11 @@ enum VBookJSRuntime {
         ctx.setObject(nativeEncodeBase64, forKeyedSubscript: "__encodeB64" as NSString)
 
         // 3) Native HTML DOM + CSS Selector bridge
-        let nativeParseHTML: @convention(block) (String) -> Int = { html in
-            domRegistry.register(HTMLParser.parse(html))
+        let defaultBaseURL = URL(string: baseHost)
+        let nativeParseHTML: @convention(block) (String, String) -> Int = { html, rawBase in
+            let trimmedBase = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsedBase = trimmedBase.isEmpty ? defaultBaseURL : (URL(string: trimmedBase) ?? defaultBaseURL)
+            return domRegistry.register(HTMLParser.parse(html, baseURL: parsedBase))
         }
         let nativeSelect: @convention(block) (Int, String) -> [Int] = { nodeID, selector in
             guard let node = domRegistry.node(for: nodeID) else { return [] }
@@ -629,6 +662,9 @@ enum VBookJSRuntime {
         }
         let nativeText: @convention(block) (Int) -> String = { nodeID in
             domRegistry.node(for: nodeID)?.text() ?? ""
+        }
+        let nativeData: @convention(block) (Int) -> String = { nodeID in
+            domRegistry.node(for: nodeID)?.rawDataText() ?? ""
         }
         let nativeHTML: @convention(block) (Int) -> String = { nodeID in
             domRegistry.node(for: nodeID)?.innerHTML() ?? ""
@@ -661,7 +697,33 @@ enum VBookJSRuntime {
         let nativeHasAttr: @convention(block) (Int, String) -> Bool = { nodeID, key in
             guard let node = domRegistry.node(for: nodeID) else { return false }
             let lower = key.lowercased()
+            if lower.hasPrefix("abs:") {
+                let stripped = String(lower.dropFirst(4))
+                return node.attributes.keys.contains { $0.lowercased() == stripped }
+            }
             return node.attributes.keys.contains { $0.lowercased() == lower }
+        }
+        let nativeParent: @convention(block) (Int) -> Int = { nodeID in
+            guard let p = domRegistry.node(for: nodeID)?.parent, p.isElement else { return 0 }
+            return domRegistry.register(p)
+        }
+        let nativeChildren: @convention(block) (Int) -> [Int] = { nodeID in
+            guard let node = domRegistry.node(for: nodeID) else { return [] }
+            return node.elementChildren.map { domRegistry.register($0) }
+        }
+        let nativeNext: @convention(block) (Int) -> Int = { nodeID in
+            guard let node = domRegistry.node(for: nodeID),
+                  let sibs = node.parent?.elementChildren,
+                  let idx = sibs.firstIndex(where: { $0 === node }),
+                  idx + 1 < sibs.count else { return 0 }
+            return domRegistry.register(sibs[idx + 1])
+        }
+        let nativePrev: @convention(block) (Int) -> Int = { nodeID in
+            guard let node = domRegistry.node(for: nodeID),
+                  let sibs = node.parent?.elementChildren,
+                  let idx = sibs.firstIndex(where: { $0 === node }),
+                  idx > 0 else { return 0 }
+            return domRegistry.register(sibs[idx - 1])
         }
         let nativeSleep: @convention(block) (Int) -> Void = { ms in
             let clamped = max(0, min(ms, 4000))
@@ -678,6 +740,7 @@ enum VBookJSRuntime {
         ctx.setObject(nativeParseHTML, forKeyedSubscript: "__htmlParse" as NSString)
         ctx.setObject(nativeSelect, forKeyedSubscript: "__htmlSelect" as NSString)
         ctx.setObject(nativeText, forKeyedSubscript: "__htmlText" as NSString)
+        ctx.setObject(nativeData, forKeyedSubscript: "__htmlData" as NSString)
         ctx.setObject(nativeHTML, forKeyedSubscript: "__htmlInner" as NSString)
         ctx.setObject(nativeOuterHTML, forKeyedSubscript: "__htmlOuter" as NSString)
         ctx.setObject(nativeAttr, forKeyedSubscript: "__htmlAttr" as NSString)
@@ -686,6 +749,10 @@ enum VBookJSRuntime {
         ctx.setObject(nativeOwnText, forKeyedSubscript: "__htmlOwnText" as NSString)
         ctx.setObject(nativeTagName, forKeyedSubscript: "__htmlTagName" as NSString)
         ctx.setObject(nativeHasAttr, forKeyedSubscript: "__htmlHasAttr" as NSString)
+        ctx.setObject(nativeParent, forKeyedSubscript: "__htmlParent" as NSString)
+        ctx.setObject(nativeChildren, forKeyedSubscript: "__htmlChildren" as NSString)
+        ctx.setObject(nativeNext, forKeyedSubscript: "__htmlNext" as NSString)
+        ctx.setObject(nativePrev, forKeyedSubscript: "__htmlPrev" as NSString)
         ctx.setObject(nativeSleep, forKeyedSubscript: "__sleep" as NSString)
         ctx.setObject(nativeHTMLClean, forKeyedSubscript: "__htmlClean" as NSString)
 
@@ -791,13 +858,41 @@ enum VBookJSRuntime {
     }
     __VElement.prototype.text = function() { return this._id ? __htmlText(this._id) : ""; };
     __VElement.prototype.ownText = function() { return this._id ? __htmlOwnText(this._id) : ""; };
+    __VElement.prototype.data = function() { return this._id ? __htmlData(this._id) : ""; };
     __VElement.prototype.tagName = function() { return this._id ? __htmlTagName(this._id) : ""; };
     __VElement.prototype.html = function() { return this._id ? __htmlInner(this._id) : ""; };
     __VElement.prototype.outerHtml = function() { return this._id ? __htmlOuter(this._id) : ""; };
     __VElement.prototype.attr = function(name) { return this._id ? __htmlAttr(this._id, String(name || "")) : ""; };
     __VElement.prototype.hasAttr = function(name) { return this._id ? !!__htmlHasAttr(this._id, String(name || "")) : false; };
+    __VElement.prototype.hasClass = function(cls) {
+        var c = this.attr("class");
+        if (!c || !cls) return false;
+        return (" " + c + " ").indexOf(" " + String(cls) + " ") >= 0;
+    };
+    __VElement.prototype.val = function() { return this.attr("value"); };
     __VElement.prototype.attributes = function() { return this._id ? __htmlAttrs(this._id) : {}; };
     __VElement.prototype.remove = function() { if (this._id) __htmlRemove(this._id); return this; };
+    __VElement.prototype.parent = function() {
+        var pid = this._id ? __htmlParent(this._id) : 0;
+        return new __VElement(pid);
+    };
+    __VElement.prototype.children = function() {
+        if (!this._id) return new __VElements([]);
+        var ids = __htmlChildren(this._id);
+        var arr = [];
+        for (var i = 0; i < ids.length; i++) arr.push(new __VElement(ids[i]));
+        return new __VElements(arr);
+    };
+    __VElement.prototype.nextElementSibling = function() {
+        var nid = this._id ? __htmlNext(this._id) : 0;
+        return new __VElement(nid);
+    };
+    __VElement.prototype.previousElementSibling = function() {
+        var pid = this._id ? __htmlPrev(this._id) : 0;
+        return new __VElement(pid);
+    };
+    __VElement.prototype.next = __VElement.prototype.nextElementSibling;
+    __VElement.prototype.prev = __VElement.prototype.previousElementSibling;
     __VElement.prototype.select = function(sel) {
         if (!this._id) return new __VElements([]);
         var ids = __htmlSelect(this._id, String(sel || ""));
@@ -835,6 +930,30 @@ enum VBookJSRuntime {
             for (var j = 0; j < this._list.length; j++) {
                 if (this._list[j].select(pred).size() > 0) out.push(this._list[j]);
             }
+        }
+        return new __VElements(out);
+    };
+    __VElements.prototype.not = function(sel) {
+        var out = [];
+        if (typeof sel === "function") {
+            for (var i = 0; i < this._list.length; i++) {
+                if (!sel(this._list[i], i)) out.push(this._list[i]);
+            }
+        } else {
+            var excluded = {};
+            if (typeof sel === "string" && sel) {
+                for (var j = 0; j < this._list.length; j++) {
+                    var el = this._list[j];
+                    var p = el.parent();
+                    var hits = (p && p._id) ? p.select(sel) : el.select(sel);
+                    var matched = false;
+                    for (var k = 0; k < hits._list.length; k++) {
+                        if (hits._list[k]._id === el._id) { matched = true; break; }
+                    }
+                    if (!matched) out.push(el);
+                }
+            }
+            return new __VElements(out);
         }
         return new __VElements(out);
     };
@@ -877,8 +996,8 @@ enum VBookJSRuntime {
     };
 
     var Html = {
-        parse: function(str) {
-            return new __VElement(__htmlParse(String(str || "")));
+        parse: function(str, baseUrl) {
+            return new __VElement(__htmlParse(String(str || ""), String(baseUrl || __baseHost || "")));
         },
         clean: function(str, tags) {
             var cleaned = __htmlClean(String(str || ""));
@@ -896,7 +1015,7 @@ enum VBookJSRuntime {
                     _url = String(url || "");
                     var res = fetch(_url, { method: "GET", timeout: timeout || 10000 });
                     _html = res.text("utf-8") || "";
-                    _doc = Html.parse(_html);
+                    _doc = Html.parse(_html, res.url || _url);
                     return this;
                 },
                 launchAsync: function(url) { return this.launch(url, 10000); },
@@ -913,11 +1032,12 @@ enum VBookJSRuntime {
         var opts = options || {};
         var rawJSON = __nativeFetch(String(url || ""), JSON.stringify(opts));
         var res = JSON.parse(rawJSON);
+        var resolvedPageUrl = res.url || String(url || "");
         return {
             ok: !!res.ok,
             status: res.status || 0,
             statusText: res.statusText || "",
-            url: res.url || "",
+            url: resolvedPageUrl,
             headers: res.headers || {},
             request: { url: String(url || ""), headers: opts.headers || {} },
             header: function(k) {
@@ -927,7 +1047,7 @@ enum VBookJSRuntime {
             base64: function() { return res.bodyBase64 || ""; },
             text: function(charset) { return __decodeB64(res.bodyBase64 || "", charset || "utf-8"); },
             json: function() { return JSON.parse(__decodeB64(res.bodyBase64 || "", "utf-8")); },
-            html: function(charset) { return Html.parse(__decodeB64(res.bodyBase64 || "", charset || "utf-8")); }
+            html: function(charset) { return Html.parse(__decodeB64(res.bodyBase64 || "", charset || "utf-8"), resolvedPageUrl); }
         };
     }
 
@@ -936,16 +1056,28 @@ enum VBookJSRuntime {
         this._url = url;
         this._headers = {};
         this._queries = {};
+        this._params = {};
         this._body = undefined;
         this._timeout = 12000;
     }
     __HttpReq.prototype.headers = function(h) { this._headers = h || {}; return this; };
-    __HttpReq.prototype.params = function(q) { this._queries = q || {}; return this; };
+    __HttpReq.prototype.params = function(q) { this._params = q || {}; return this; };
     __HttpReq.prototype.queries = function(q) { this._queries = q || {}; return this; };
     __HttpReq.prototype.body = function(b) { this._body = b; return this; };
     __HttpReq.prototype.timeout = function(t) { this._timeout = t || 12000; return this; };
     __HttpReq.prototype._exec = function() {
-        return fetch(this._url, { method: this._method, headers: this._headers, queries: this._queries, body: this._body, timeout: this._timeout });
+        var isGetLike = (this._method === "GET" || this._method === "HEAD");
+        var mergedQueries = {};
+        for (var k in this._queries) mergedQueries[k] = this._queries[k];
+        var postBody = this._body;
+        if (isGetLike) {
+            for (var p in this._params) {
+                if (mergedQueries[p] === undefined) mergedQueries[p] = this._params[p];
+            }
+        } else if (postBody === undefined && this._params && Object.keys(this._params).length > 0) {
+            postBody = this._params;
+        }
+        return fetch(this._url, { method: this._method, headers: this._headers, queries: mergedQueries, body: postBody, timeout: this._timeout });
     };
     __HttpReq.prototype.string = function(charset) { return this._exec().text(charset); };
     __HttpReq.prototype.html = function(charset) { return this._exec().html(charset); };
@@ -970,7 +1102,13 @@ private actor VBookHomeTabCache {
         let tabs: [JSONValue]
         let expiresAt: Date
     }
+    private struct GenreEntry {
+        let genres: [SourceGenre]
+        let expiresAt: Date
+    }
     private var cache: [String: Entry] = [:]
+    private var genreCache: [String: GenreEntry] = [:]
+    private var cursors: [String: String] = [:]
 
     func tabs(for pluginID: String) -> [JSONValue]? {
         guard let hit = cache[pluginID] else { return nil }
@@ -984,9 +1122,79 @@ private actor VBookHomeTabCache {
     func store(_ tabs: [JSONValue], for pluginID: String) {
         cache[pluginID] = Entry(tabs: tabs, expiresAt: Date().addingTimeInterval(600))
     }
+
+    func cachedGenres(for pluginID: String) -> [SourceGenre]? {
+        guard let hit = genreCache[pluginID] else { return nil }
+        if Date() >= hit.expiresAt {
+            genreCache.removeValue(forKey: pluginID)
+            return nil
+        }
+        return hit.genres
+    }
+
+    func storeGenres(_ genres: [SourceGenre], for pluginID: String) {
+        genreCache[pluginID] = GenreEntry(genres: genres, expiresAt: Date().addingTimeInterval(600))
+    }
+
+    func cursor(pluginID: String, scope: String, page: Int) -> String? {
+        cursors["\(pluginID)|\(scope)|\(page)"]
+    }
+
+    func storeCursor(_ token: String?, pluginID: String, scope: String, page: Int) {
+        guard let token, !token.isEmpty else { return }
+        if cursors.count >= 400 { cursors.removeAll() }
+        cursors["\(pluginID)|\(scope)|\(page)"] = token
+    }
 }
 
 enum VBookUpstreamEngine {
+    private static func originPrefix(for urlString: String) -> String? {
+        guard let u = URL(string: urlString),
+              let scheme = u.scheme, let host = u.host else { return nil }
+        if let port = u.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
+    private static func registerImageHostHeaders(_ urls: [String], refererBase: String) {
+        let cleanRef = refererBase.hasSuffix("/") ? refererBase : (refererBase + "/")
+        let hdrs: [String: String] = [
+            "Referer": cleanRef,
+            "User-Agent": LiveMangaSourceEngine.browserUA
+        ]
+        var seenHosts = Set<String>()
+        for raw in urls {
+            guard let u = URL(string: raw),
+                  let host = u.host?.lowercased(),
+                  seenHosts.insert(host).inserted else { continue }
+            CloudHTTPAuthRegistry.shared.register(
+                host: host,
+                headers: hdrs,
+                allowHTTP: u.scheme?.lowercased() == "http"
+            )
+        }
+    }
+
+    private static func cachedOrFetchedGenres(for pkg: LoadedVBookPackage) async -> [SourceGenre] {
+        if let cached = await VBookHomeTabCache.shared.cachedGenres(for: pkg.pluginID) {
+            return cached
+        }
+        guard let genreFile = pkg.manifest.script["genre"] else { return [] }
+        let res = await VBookJSRuntime.executeScript(named: genreFile, in: pkg)
+        guard res.ok, let arr = res.dataJSON.array else { return [] }
+        let mapped: [SourceGenre] = arr.compactMap { row in
+            guard let title = row["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
+            let script = row["script"]?.string ?? "gen.js"
+            let input = row["input"]?.string ?? ""
+            return SourceGenre(id: "\(script)|\(input)", name: title, slug: "\(script)|\(input)")
+        }
+        if !mapped.isEmpty {
+            await VBookHomeTabCache.shared.storeGenres(mapped, for: pkg.pluginID)
+        }
+        return mapped
+    }
+
     static func fetchCatalogPage(
         upstreamID: String,
         config: JSONValue,
@@ -1011,16 +1219,49 @@ enum VBookUpstreamEngine {
         let origin = URL(string: pkg.baseHost)
         let kind = pkg.mediaKind
 
-        // 1) Genre script if selected
-        if let genre, !genre.slug.isEmpty {
-            let parts = genre.slug.split(separator: "|", maxSplits: 1).map(String.init)
-            if parts.count == 2 {
-                let scriptFile = parts[0]
-                let inputArg = parts[1]
-                let res = await VBookJSRuntime.executeScript(named: scriptFile, in: pkg, arguments: [inputArg, "\(page)"])
-                let items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, defaultKind: kind), zipURL: zipURL)
-                return CatalogPageResult(items: items, hasNextPage: (res.data2?.isEmpty == false), nextPage: page + 1, error: res.ok ? nil : res.error)
+        // 1) Strict per-plugin Genre script if genre selected (NEVER cross-contaminate hosts or silently dump home page!)
+        if let genre, !genre.name.isEmpty {
+            let pluginGenres = await cachedOrFetchedGenres(for: pkg)
+            var matchedScript: String? = nil
+            var matchedInput: String? = nil
+
+            let directParts = genre.slug.split(separator: "|", maxSplits: 1).map(String.init)
+            if directParts.count == 2 {
+                let sFile = directParts[0]
+                let iArg = directParts[1]
+                let belongsToHost: Bool = {
+                    if let u = URL(string: iArg), let h = u.host?.lowercased(), let baseH = origin?.host?.lowercased() {
+                        return h == baseH || h.hasSuffix("." + baseH) || baseH.hasSuffix("." + h)
+                    }
+                    return pluginGenres.contains(where: { $0.slug == genre.slug }) || pkg.manifest.script["genre"] == nil
+                }()
+                if belongsToHost {
+                    matchedScript = sFile
+                    matchedInput = iArg
+                }
             }
+            if matchedScript == nil {
+                if let matched = pluginGenres.first(where: { GenreSlugHelper.matches($0, selected: genre) }) {
+                    let parts = matched.slug.split(separator: "|", maxSplits: 1).map(String.init)
+                    if parts.count == 2 {
+                        matchedScript = parts[0]
+                        matchedInput = parts[1]
+                    }
+                }
+            }
+            guard let scriptFile = matchedScript, let inputArg = matchedInput else {
+                return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: nil)
+            }
+            let scope = "genre|\(scriptFile)|\(inputArg)"
+            let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(pluginID: pkg.pluginID, scope: scope, page: page - 1) {
+                prevCursor
+            } else {
+                "\(page)"
+            }
+            let res = await VBookJSRuntime.executeScript(named: scriptFile, in: pkg, arguments: [inputArg, pageArg])
+            await VBookHomeTabCache.shared.storeCursor(res.data2, pluginID: pkg.pluginID, scope: scope, page: page)
+            let items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, defaultKind: kind), zipURL: zipURL)
+            return CatalogPageResult(items: items, hasNextPage: (res.data2?.isEmpty == false) && !items.isEmpty, nextPage: page + 1, error: res.ok ? nil : res.error)
         }
 
         // 2) Explore script if declared (page 1)
@@ -1071,7 +1312,14 @@ enum VBookUpstreamEngine {
                 }()
                 let tabScript = chosenTab["script"]?.string ?? "gen.js"
                 let tabInput = chosenTab["input"]?.string ?? ""
-                let listRes = await VBookJSRuntime.executeScript(named: tabScript, in: pkg, arguments: [tabInput, "\(page)"])
+                let scope = "home|\(tabScript)|\(tabInput)"
+                let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(pluginID: pkg.pluginID, scope: scope, page: page - 1) {
+                    prevCursor
+                } else {
+                    "\(page)"
+                }
+                let listRes = await VBookJSRuntime.executeScript(named: tabScript, in: pkg, arguments: [tabInput, pageArg])
+                await VBookHomeTabCache.shared.storeCursor(listRes.data2, pluginID: pkg.pluginID, scope: scope, page: page)
                 let items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, defaultKind: kind), zipURL: zipURL)
                 return CatalogPageResult(
                     items: items,
@@ -1084,9 +1332,16 @@ enum VBookUpstreamEngine {
 
         // 4) Direct gen.js fallback
         if pkg.scripts["gen.js"] != nil {
-            let listRes = await VBookJSRuntime.executeScript(named: "gen.js", in: pkg, arguments: ["", "\(page)"])
+            let scope = "gen"
+            let pageArg: String = if page > 1, let prevCursor = await VBookHomeTabCache.shared.cursor(pluginID: pkg.pluginID, scope: scope, page: page - 1) {
+                prevCursor
+            } else {
+                "\(page)"
+            }
+            let listRes = await VBookJSRuntime.executeScript(named: "gen.js", in: pkg, arguments: ["", pageArg])
+            await VBookHomeTabCache.shared.storeCursor(listRes.data2, pluginID: pkg.pluginID, scope: scope, page: page)
             let items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, defaultKind: kind), zipURL: zipURL)
-            return CatalogPageResult(items: items, hasNextPage: (listRes.data2?.isEmpty == false), nextPage: page + 1, error: listRes.error)
+            return CatalogPageResult(items: items, hasNextPage: (listRes.data2?.isEmpty == false) && !items.isEmpty, nextPage: page + 1, error: listRes.error)
         }
 
         return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Plugin vBook chưa khai báo home/explore.")
@@ -1105,18 +1360,10 @@ enum VBookUpstreamEngine {
 
     static func fetchGenres(config: JSONValue) async -> [SourceGenre] {
         guard let zipURL = config["pluginZipURL"]?.string ?? config["url"]?.string,
-              let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL),
-              let genreFile = pkg.manifest.script["genre"] else {
+              let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else {
             return []
         }
-        let res = await VBookJSRuntime.executeScript(named: genreFile, in: pkg)
-        guard res.ok, let arr = res.dataJSON.array else { return [] }
-        return arr.compactMap { row in
-            guard let title = row["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
-            let script = row["script"]?.string ?? "gen.js"
-            let input = row["input"]?.string ?? ""
-            return SourceGenre(id: "\(script)|\(input)", name: title, slug: "\(script)|\(input)")
-        }
+        return await cachedOrFetchedGenres(for: pkg)
     }
 
     static func fetchWorkDetail(work: CatalogWork, detailSchemeURL: String, source: SourceManifest) async -> CatalogWork? {
@@ -1125,8 +1372,9 @@ enum VBookUpstreamEngine {
         let parts = stripped.split(separator: "|", maxSplits: 2).map(String.init)
         guard parts.count == 3, parts[0] == "detail" else { return nil }
         let zipURL = parts[1]
-        let bookURL = parts[2].trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else { return nil }
+        let bookURL = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bookURL.isEmpty,
+              let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else { return nil }
         let origin = URL(string: pkg.baseHost)
 
         var updated = work
@@ -1152,17 +1400,17 @@ enum VBookUpstreamEngine {
             }
         }
 
-        // Resolve TOC pages (`page.js` optional -> `toc.js`) in bounded parallel waves of 4 (up to 16 pages / 2,000 chapters)
+        // Resolve TOC pages (`page.js` optional -> `toc.js`) in bounded parallel waves of 4
         var tocURLs = [bookURL]
         if let pageFile = pkg.manifest.script["page"] {
             let pageRes = await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL])
             if pageRes.ok, let arr = pageRes.dataJSON.array {
                 let urls = arr.compactMap(\.string).filter { !$0.isEmpty }
-                if !urls.isEmpty { tocURLs = Array(urls.prefix(16)) }
+                if !urls.isEmpty { tocURLs = Array(urls.prefix(40)) }
             }
         }
 
-        guard let tocFile = pkg.manifest.script["toc"] else { return updated }
+        guard let tocFile = pkg.manifest.script["toc"] else { return nil }
         var pageResults: [(pageIdx: Int, rows: [JSONValue])] = []
         pageResults.reserveCapacity(tocURLs.count)
 
@@ -1215,13 +1463,12 @@ enum VBookUpstreamEngine {
                     detailURL: chapScheme
                 ))
                 chIdx += 1
-                if chapters.count >= 2_000 { break }
+                if chapters.count >= 3_500 { break }
             }
-            if chapters.count >= 2_000 { break }
+            if chapters.count >= 3_500 { break }
         }
-        if !chapters.isEmpty {
-            updated.episodes = chapters
-        }
+        guard !chapters.isEmpty else { return nil }
+        updated.episodes = chapters
         return updated
     }
 
@@ -1230,16 +1477,24 @@ enum VBookUpstreamEngine {
         guard let (pkg, chapURL) = await unpackChapScheme(detailSchemeURL),
               let chapFile = pkg.manifest.script["chap"] else { return [] }
         let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL])
-        guard res.ok, let arr = res.dataJSON.array else { return [] }
-        let origin = URL(string: pkg.baseHost)
+        guard res.ok else { return [] }
+        let origin = URL(string: chapURL).flatMap { URL(string: originPrefix(for: $0.absoluteString) ?? "") } ?? URL(string: pkg.baseHost)
         var out: [String] = []
-        for entry in arr {
-            let rawLink = entry.string ?? entry["link"]?.string
-            guard let rawLink, !rawLink.isEmpty else { continue }
-            let cleanLink = rawLink.components(separatedBy: "#").first ?? rawLink
-            if let resolved = DynamicAPIMapper.resolveAssetURL(cleanLink, baseURL: nil, fallbackOrigin: origin) {
-                out.append(resolved)
+        if let arr = res.dataJSON.array {
+            for entry in arr {
+                let rawLink = entry.string ?? entry["link"]?.string ?? entry["url"]?.string ?? entry["src"]?.string
+                guard let rawLink, !rawLink.isEmpty else { continue }
+                let cleanLink = rawLink.components(separatedBy: "#").first ?? rawLink
+                if let resolved = DynamicAPIMapper.resolveAssetURL(cleanLink, baseURL: origin, fallbackOrigin: origin) {
+                    out.append(resolved)
+                }
             }
+        } else if let htmlOrText = res.dataJSON.string, !htmlOrText.isEmpty, let pageOrigin = origin {
+            let doc = HTMLParser.parse(htmlOrText, baseURL: pageOrigin)
+            out = CSSWebScraperEngine.extractChapterImages(doc: doc, originURL: pageOrigin, selector: "")
+        }
+        if !out.isEmpty {
+            registerImageHostHeaders(out, refererBase: pkg.baseHost)
         }
         return out
     }
@@ -1260,33 +1515,55 @@ enum VBookUpstreamEngine {
         guard let (pkg, chapURL) = await unpackChapScheme(detailSchemeURL),
               let chapFile = pkg.manifest.script["chap"] else { return nil }
         let chapRes = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL])
-        guard chapRes.ok, let tracks = chapRes.dataJSON.array, !tracks.isEmpty else { return nil }
+        guard chapRes.ok else { return nil }
+
+        let tracks: [JSONValue] = {
+            if let arr = chapRes.dataJSON.array, !arr.isEmpty { return arr }
+            if chapRes.dataJSON != .null { return [chapRes.dataJSON] }
+            return []
+        }()
+        guard !tracks.isEmpty else { return nil }
 
         let trackFile = pkg.manifest.script["track"]
         var resolvedURLs: [String] = []
         var firstHeaders: [String: String] = [:]
 
         for tr in tracks.prefix(4) {
-            let trackData = tr["data"]?.string ?? tr.string ?? ""
+            let directTrackURL = tr["url"]?.string ?? tr["file"]?.string ?? tr["src"]?.string ?? tr["data"]?.string ?? tr.string ?? ""
+            let trackData = tr["data"]?.string ?? tr.string ?? directTrackURL
             guard !trackData.isEmpty else { continue }
-            if let trackFile {
+            if let trackFile, !trackData.hasSuffix(".m3u8") && !trackData.hasSuffix(".mp4") {
                 let trRes = await VBookJSRuntime.executeScript(named: trackFile, in: pkg, arguments: [trackData])
-                if trRes.ok, case .object(let obj) = trRes.dataJSON,
-                   let stream = obj["data"]?.string, stream.hasPrefix("http") {
-                    if resolvedURLs.isEmpty, let hdrs = obj["headers"]?.object {
-                        for (k, v) in hdrs {
-                            if let s = v.stringified { firstHeaders[k] = s }
+                if trRes.ok {
+                    if case .object(let obj) = trRes.dataJSON,
+                       let stream = obj["data"]?.string ?? obj["url"]?.string ?? obj["file"]?.string ?? obj["src"]?.string,
+                       stream.hasPrefix("http") {
+                        if resolvedURLs.isEmpty, let hdrs = obj["headers"]?.object {
+                            for (k, v) in hdrs {
+                                if let s = v.stringified { firstHeaders[k] = s }
+                            }
                         }
+                        resolvedURLs.append(stream)
+                    } else if let stream = trRes.dataJSON.string, stream.hasPrefix("http") {
+                        resolvedURLs.append(stream)
                     }
-                    resolvedURLs.append(stream)
                 }
-            } else if trackData.hasPrefix("http") {
-                resolvedURLs.append(trackData)
+            } else if directTrackURL.hasPrefix("http") {
+                if resolvedURLs.isEmpty, let hdrs = tr["headers"]?.object {
+                    for (k, v) in hdrs {
+                        if let s = v.stringified { firstHeaders[k] = s }
+                    }
+                }
+                resolvedURLs.append(directTrackURL)
             }
         }
         guard let first = resolvedURLs.first else { return nil }
         if !firstHeaders.isEmpty {
-            CloudHTTPAuthRegistry.shared.register(urlPrefix: first, headers: firstHeaders)
+            let prefix = originPrefix(for: first) ?? first
+            CloudHTTPAuthRegistry.shared.register(urlPrefix: prefix, headers: firstHeaders)
+            if prefix != first {
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: first, headers: firstHeaders)
+            }
         }
         return (first, firstHeaders, Array(resolvedURLs.dropFirst()))
     }
@@ -1325,6 +1602,9 @@ enum VBookUpstreamEngine {
                 if row["type"]?.string?.lowercased() == "short" { return .shorts }
                 return defaultKind
             }()
+            let rowGenres: [String] = (row["genres"]?.array ?? row["tags"]?.array ?? []).compactMap {
+                $0.string ?? $0["title"]?.string ?? $0["name"]?.string
+            }
             let hash = String(StableHash.sha256Hex(of: resolvedLink).prefix(10))
             // Keep zipURL pointer in detailURL so WorkDetailView can execute detail/toc/chap cleanly
             let zipPointer = pkg.manifest.metadata.source ?? zipKey
@@ -1338,6 +1618,7 @@ enum VBookUpstreamEngine {
                 streamURL: nil,
                 coverURL: resolvedCover,
                 synopsis: row["description"]?.string,
+                genres: rowGenres,
                 badge: row["tag"]?.string,
                 seriesID: "\(upstreamID)-\(hash)",
                 seriesTitle: name,

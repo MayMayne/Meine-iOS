@@ -1314,7 +1314,7 @@ struct SheetFeedbackBanner: View {
 
     var body: some View {
         if let errorText = app.persistentErrorBanner {
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(app.theme.warningColor)
                 Text(errorText)
@@ -1327,48 +1327,57 @@ struct SheetFeedbackBanner: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 44, minHeight: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Đóng thông báo lỗi")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(app.theme.warningColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
         } else if let hud = app.hudMessage {
-            Text(hud)
-                .font(.footnote.weight(.medium))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .liquidGlassCapsule()
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Text(hud)
+                    .font(.footnote.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
+                Spacer(minLength: 0)
+            }
         }
     }
 }
 
-// MARK: - Zero-Lag Instant Interaction System (Dynamic Animations Disabled)
+// MARK: - GPU-Friendly Motion Tokens (Crisp Springs & Reduced-Motion Safe)
 
 enum MeineMotion {
-    static let revealCurve = Animation.linear(duration: 0.01)
-    static let quickState = Animation.linear(duration: 0.01)
-    static let drawerSpring = Animation.linear(duration: 0.01)
-    static let pillSpring = Animation.linear(duration: 0.01)
-    static let cardPress = Animation.linear(duration: 0.01)
-    static let reducedFade = Animation.linear(duration: 0.01)
+    static let revealCurve = Animation.easeOut(duration: 0.18)
+    static let quickState = Animation.easeOut(duration: 0.16)
+    static let drawerSpring = Animation.spring(duration: 0.26, bounce: 0)
+    static let pillSpring = Animation.spring(duration: 0.22, bounce: 0)
+    static let cardPress = Animation.spring(duration: 0.22, bounce: 0)
+    static let reducedFade = Animation.easeOut(duration: 0.12)
 
     static func staggerDelay(for index: Int) -> Double {
         0
     }
 }
 
-/// Crisp zero-animation card press style (instant opacity feedback, zero spring/scale overhead).
+/// Tactile card press style with GPU-friendly scale & opacity feedback.
 struct TactileCardButtonStyle: ButtonStyle {
-    var pressScale: CGFloat = 1.0
+    var pressScale: CGFloat = 0.97
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let scale: CGFloat = reduceMotion ? 1.0 : (configuration.isPressed ? pressScale : 1.0)
         configuration.label
-            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .scaleEffect(scale)
+            .opacity(configuration.isPressed ? 0.90 : 1.0)
+            .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.cardPress, value: configuration.isPressed)
     }
 }
 
@@ -3015,7 +3024,60 @@ enum MeineSafeArea {
     }
 }
 
-// MARK: - Icon-First Button with Liquid Glass Tooltip (HIG 44x44pt, Theme-Cohesive Accent)
+// MARK: - Optical Icon Alignment & Shared Badges (HIG 44x44pt, Theme-Cohesive Accent)
+
+enum MeineOpticalIconOffset {
+    static func x(for symbol: String, size: CGFloat = 18) -> CGFloat {
+        switch symbol {
+        case "play.fill", "play", "play.circle":
+            return max(1.0, min(2.5, size * 0.09))
+        case "forward.fill":
+            return 0.5
+        case "backward.fill":
+            return -0.5
+        default:
+            return 0
+        }
+    }
+}
+
+struct MeineIconBadge: View {
+    var systemName: String
+    var tint: Color
+    var size: CGFloat = 34
+    var cornerRadius: CGFloat = 10
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: round(size * 0.46), weight: .semibold))
+            .foregroundStyle(tint)
+            .offset(x: MeineOpticalIconOffset.x(for: systemName, size: size * 0.46))
+            .frame(width: size, height: size)
+            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(tint.opacity(0.20), lineWidth: 0.75)
+            )
+    }
+}
+
+struct MeineToolbarIconLabel: View {
+    var systemName: String
+    var tint: Color = .primary
+    var isActive: Bool = false
+    var hierarchical: Bool = true
+    var fontSize: CGFloat = 18
+
+    var body: some View {
+        Image(systemName: systemName)
+            .symbolRenderingMode(isActive ? .palette : (hierarchical ? .hierarchical : .monochrome))
+            .foregroundStyle(tint)
+            .font(.system(size: fontSize, weight: .semibold))
+            .offset(x: MeineOpticalIconOffset.x(for: systemName, size: fontSize))
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+}
 
 struct IconButton: View {
     var systemName: String
@@ -3024,6 +3086,7 @@ struct IconButton: View {
     var hierarchical: Bool = true
     var activeColor: Color? = nil
     var foregroundColor: Color? = nil
+    var opticalOffset: CGFloat? = nil
     var onLongPress: (() -> Void)? = nil
     var action: () -> Void
 
@@ -3038,6 +3101,7 @@ struct IconButton: View {
         let resolvedActive = activeColor ?? app?.theme.filledAccentColor ?? Color(hex: "#219EBC")
         let resolvedIdle = foregroundColor ?? app?.theme.inkColor ?? .primary
         let weight: Font.Weight = (tpl == .neoBrutal || tpl == .cyberpunk) ? .bold : (tpl == .minimalInk ? .regular : .semibold)
+        let resolvedOffset = opticalOffset ?? MeineOpticalIconOffset.x(for: systemName, size: 18)
         Button {
             if suppressNextTap {
                 suppressNextTap = false
@@ -3050,7 +3114,9 @@ struct IconButton: View {
                 .symbolRenderingMode(isActive ? .palette : (hierarchical ? .hierarchical : .monochrome))
                 .foregroundStyle(isActive ? AnyShapeStyle(resolvedActive) : AnyShapeStyle(resolvedIdle))
                 .font(.system(.title3, design: tpl.labelFontDesign).weight(weight))
-                .frame(minWidth: 44, minHeight: 44)
+                .contentTransition(.symbolEffect(.replace))
+                .offset(x: resolvedOffset)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(TactileIconButtonStyle(reduceMotion: reduceMotion))
@@ -3099,7 +3165,9 @@ private struct TactileIconButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.94 : 1.0))
             .opacity(configuration.isPressed ? 0.72 : 1.0)
+            .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: configuration.isPressed)
     }
 }
 
@@ -3137,7 +3205,7 @@ struct DrawerChrome<C: View>: View {
             Color.clear.frame(height: 14)
 
             if let errorText = app.persistentErrorBanner {
-                HStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(app.theme.warningColor)
                     Text(errorText)
@@ -3150,25 +3218,31 @@ struct DrawerChrome<C: View>: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .frame(minWidth: 44, minHeight: 44)
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Đóng")
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(app.theme.warningColor.opacity(0.14), in: app.theme.controlShape())
                 .padding(.horizontal, 16)
                 .padding(.bottom, 6)
             } else if let hud = app.hudMessage {
-                Text(hud)
-                    .font(.footnote.weight(.medium))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .liquidGlassCapsule()
-                    .padding(.bottom, 6)
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    Text(hud)
+                        .font(.footnote.weight(.medium))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
             }
 
             ScrollView {

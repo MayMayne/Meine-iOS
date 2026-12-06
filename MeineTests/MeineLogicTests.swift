@@ -6430,5 +6430,76 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertNil(decoded.opticalCenterX)
         XCTAssertNil(decoded.fgR)
     }
+
+    func testV512HTMLAdFilterPreservesUploadsAndBlocksAds() {
+        XCTAssertFalse(
+            CSSWebScraperEngine.isProbableAdAssetURL("https://cdn.site.example/uploads/comics/ch01/001.jpg"),
+            "HTML DOM chapter extractor must never drop /uploads/ comic page images"
+        )
+        XCTAssertTrue(CSSWebScraperEngine.isProbableAdAssetURL("https://cdn.site.example/ads/promo.jpg"))
+        XCTAssertTrue(CSSWebScraperEngine.isProbableAdAssetURL("https://pagead2.googlesyndication.com/banner.png"))
+        XCTAssertTrue(CSSWebScraperEngine.isProbableAdAssetURL("https://site.example/logo.png"))
+    }
+
+    func testV512MangaPageDiskCacheRejectsErrorHTML() {
+        let htmlError = Data("<html><body>403 Forbidden</body></html>".utf8)
+        XCTAssertFalse(MangaPageDiskCache.isValidImageData(htmlError, contentType: "text/html"))
+
+        let tinyHeaderOnly = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        XCTAssertFalse(MangaPageDiskCache.isValidImageData(tinyHeaderOnly, contentType: "image/jpeg"))
+
+        var validJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        validJPEG.append(Data(repeating: 0x11, count: 160))
+        XCTAssertTrue(MangaPageDiskCache.isValidImageData(validJPEG, contentType: "image/jpeg"))
+
+        var validPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        validPNG.append(Data(repeating: 0x22, count: 160))
+        XCTAssertTrue(MangaPageDiskCache.isValidImageData(validPNG, contentType: "image/png"))
+    }
+
+    func testV512LocalHLSProxyDecodeUpstreamURL() throws {
+        let upstreamStr = "https://cdn.moviehost.example/ep1/index.m3u8?token=abc"
+        let encoded = Data(upstreamStr.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let proxyURL = try XCTUnwrap(URL(string: "http://127.0.0.1:42424/proxy.m3u8?u=\(encoded)"))
+        XCTAssertEqual(LocalHLSProxyServer.decodeUpstreamURL(from: proxyURL)?.absoluteString, upstreamStr)
+
+        let directURL = try XCTUnwrap(URL(string: upstreamStr))
+        XCTAssertNil(LocalHLSProxyServer.decodeUpstreamURL(from: directURL))
+    }
+
+    @MainActor
+    func testV512MultiSiteDefaultSingleUpstreamAndNonEmptyClamp() {
+        let app = AppModel()
+        let up1 = UpstreamDescriptor(id: "site1", kind: .webdav, config: .object([:]))
+        let up2 = UpstreamDescriptor(id: "site2", kind: .webdav, config: .object([:]))
+        let sid = SourceID(rawValue: "v512.multisite.\(UUID().uuidString.prefix(8))")
+        let manifest = SourceManifest(
+            id: sid,
+            name: "MultiSiteTest",
+            version: "1.0",
+            upstreams: [up1, up2]
+        )
+        app.importManifest(manifest)
+        defer { app.removeSource(sid) }
+
+        XCTAssertEqual(app.effectiveUpstreamIDs(for: manifest), Set(["site1"]))
+
+        app.setSelectedUpstreamIDs(Set(["site2"]), for: sid)
+        XCTAssertEqual(app.effectiveUpstreamIDs(for: manifest), Set(["site2"]))
+
+        app.setSelectedUpstreamIDs([], for: sid)
+        XCTAssertEqual(app.effectiveUpstreamIDs(for: manifest), Set(["site1"]))
+    }
+
+    func testV512PlayerReaderSettingsSectionsHaveNoAllTab() {
+        let titles = PlayerReaderSettingsView.SettingsSection.allCases.map(\.rawValue)
+        XCTAssertEqual(titles, ["Phim", "Nhạc", "Truyện", "Chữ"])
+        XCTAssertFalse(titles.contains("Tất cả"))
+    }
 }
+
 

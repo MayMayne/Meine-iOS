@@ -302,10 +302,32 @@ enum MangaPageDiskCache {
         try? Data(contentsOf: fileURL(for: urlString), options: .mappedIfSafe)
     }
 
+    static func isValidImageData(_ data: Data, contentType: String? = nil) -> Bool {
+        guard data.count >= 64 else { return false }
+        if let ct = contentType?.lowercased(), !ct.isEmpty {
+            if ct.contains("text/html") || ct.contains("text/plain")
+                || ct.contains("application/json") || ct.contains("application/xml") {
+                return false
+            }
+        }
+        let head = String(decoding: data.prefix(64), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if head.hasPrefix("<html") || head.hasPrefix("<!doc") || head.hasPrefix("<?xml")
+            || head.hasPrefix("{") || head.hasPrefix("[") {
+            return false
+        }
+        return true
+    }
+
     static func write(_ data: Data, for urlString: String) {
-        guard !data.isEmpty else { return }
+        guard isValidImageData(data) else { return }
         let url = fileURL(for: urlString)
         try? data.write(to: url, options: .atomic)
+    }
+
+    static func remove(for urlString: String) {
+        try? FileManager.default.removeItem(at: fileURL(for: urlString))
     }
 
     static func usageBytes() -> Int {

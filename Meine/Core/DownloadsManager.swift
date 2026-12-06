@@ -131,6 +131,7 @@ private struct QueuedDownloadRequest {
     var key: String
     var sourceID: SourceID
     var item: CatalogItem
+    var source: SourceManifest? = nil
     var onNotice: ((String) -> Void)?
 }
 
@@ -282,6 +283,7 @@ final class OfflineDownloadManager {
     @ObservationIgnored var activeLinkedProfileProvider: (() -> LinkedStorageProfile?)?
     @ObservationIgnored var linkedProfileLookup: ((String) -> LinkedStorageProfile?)?
     @ObservationIgnored var sourceNameLookup: ((SourceID) -> String)?
+    @ObservationIgnored var sourceLookup: ((SourceID) -> SourceManifest?)?
 
     @ObservationIgnored private var activeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeTokens: [String: UUID] = [:]
@@ -452,7 +454,7 @@ final class OfflineDownloadManager {
         }
     }
 
-    func download(sourceID: SourceID, item: CatalogItem, onNotice: ((String) -> Void)? = nil) {
+    func download(sourceID: SourceID, item: CatalogItem, source: SourceManifest? = nil, onNotice: ((String) -> Void)? = nil) {
         let key = Self.makeKey(sourceID: sourceID, itemID: item.id)
         if activeJobs[key] != nil { return }
         if isDownloaded(sourceID: sourceID, itemID: item.id) {
@@ -481,11 +483,11 @@ final class OfflineDownloadManager {
 
         if activeTasks.count >= maxConcurrentDownloads {
             queuedRequests.removeAll { $0.key == key }
-            queuedRequests.append(QueuedDownloadRequest(key: key, sourceID: sourceID, item: item, onNotice: onNotice))
+            queuedRequests.append(QueuedDownloadRequest(key: key, sourceID: sourceID, item: item, source: source, onNotice: onNotice))
             return
         }
 
-        startDownloadWorker(key: key, sourceID: sourceID, item: item, onNotice: onNotice)
+        startDownloadWorker(key: key, sourceID: sourceID, item: item, source: source, onNotice: onNotice)
     }
 
     private func pumpQueue() {
@@ -495,7 +497,7 @@ final class OfflineDownloadManager {
                 activeJobs.removeValue(forKey: next.key)
                 continue
             }
-            startDownloadWorker(key: next.key, sourceID: next.sourceID, item: next.item, onNotice: next.onNotice)
+            startDownloadWorker(key: next.key, sourceID: next.sourceID, item: next.item, source: next.source, onNotice: next.onNotice)
         }
     }
 
@@ -503,11 +505,13 @@ final class OfflineDownloadManager {
         key: String,
         sourceID: SourceID,
         item: CatalogItem,
+        source: SourceManifest?,
         onNotice: ((String) -> Void)?
     ) {
         let jobToken = UUID()
         activeTokens[key] = jobToken
 
+        let effectiveSource = source ?? sourceLookup?(sourceID)
         let hash = Self.safeHash(key)
         let filesDir = filesDirectory
         let primaryURL = item.streamURL.flatMap { MediaLocator.url(for: $0) }
@@ -559,19 +563,21 @@ final class OfflineDownloadManager {
             var succeeded = false
 
             if isMangaPagesMode {
-                // Manga Chapter -> resolve pages -> 4-way concurrent fetch -> pack standard .cbz via ZIPStoreWriter
+                // Manga Chapter -> resolve pages -> 4-way concurrent fetch + DRM unscramble -> pack standard .cbz
                 let resolvedPages = item.pageURLs.isEmpty
-                    ? await MangaChapterPageResolver.resolvePages(for: item)
+                    ? await MangaChapterPageResolver.resolvePages(for: item, source: effectiveSource)
                     : item.pageURLs
-                let pageURLs = resolvedPages.compactMap { MediaLocator.url(for: $0) }
-                guard !pageURLs.isEmpty else {
+                let rawPages = resolvedPages.filter {
+                    MediaLocator.url(for: CuuTruyenDRMDescrambler.splitURLAndDRM($0).0) != nil
+                }
+                guard !rawPages.isEmpty else {
                     self.failedMessages[key] = "Không tìm thấy trang truyện để tải"
                     onNotice?("Không lấy được danh sách trang của \(item.title)")
                     return
                 }
 
                 let packResult: Int64? = await Self.downloadMangaPagesToCBZ(
-                    urls: pageURLs,
+                    rawPages: rawPages,
                     destination: mediaDest
                 ) { [weak self] ratio in
                     Task { @MainActor [weak self] in
@@ -976,11 +982,11 @@ final class OfflineDownloadManager {
     }
 
     private nonisolated static func downloadMangaPagesToCBZ(
-        urls: [URL],
+        rawPages: [String],
         destination: URL,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async -> Int64? {
-        let total = urls.count
+        let total = rawPages.count
         guard total > 0 else { return nil }
 
         let downloadedPages: [(Int, String, Data)] = await withTaskGroup(of: (Int, String, Data)?.self) { group in
@@ -990,36 +996,71 @@ final class OfflineDownloadManager {
             let maxParallel = min(4, total)
 
             func enqueue(_ idx: Int, into group: inout TaskGroup<(Int, String, Data)?>) {
-                let url = urls[idx]
+                let rawPage = rawPages[idx]
                 group.addTask {
                     guard !Task.isCancelled else { return nil }
+                    let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawPage)
+                    guard let url = MediaLocator.url(for: cleanURLString) else { return nil }
+
                     let extRaw = url.pathExtension.lowercased()
-                    let ext = ["jpg", "jpeg", "png", "webp", "heic", "avif"].contains(extRaw) ? extRaw : "jpg"
+                    let ext = (drmToken != nil) ? "jpg" : (["jpg", "jpeg", "png", "webp", "heic", "avif"].contains(extRaw) ? extRaw : "jpg")
                     let entryName = String(format: "%04d.%@", idx + 1, ext)
+
+                    func maybeUnscramble(_ data: Data) -> Data? {
+                        guard let drmToken, !drmToken.isEmpty else { return data }
+                        let cfData = data as CFData
+                        guard let src = CGImageSourceCreateWithData(cfData, [kCGImageSourceShouldCache: false] as CFDictionary),
+                              let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: false] as CFDictionary),
+                              let unscrambled = CuuTruyenDRMDescrambler.unscramble(image: cg, drmDataBase64: drmToken, maxPixelWidth: 1600),
+                              let jpg = UIImage(cgImage: unscrambled).jpegData(compressionQuality: 0.90) else {
+                            return nil
+                        }
+                        return jpg
+                    }
 
                     if url.isFileURL {
                         let accessed = url.startAccessingSecurityScopedResource()
                         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-                        return (idx, entryName, data)
+                        guard let data = try? Data(contentsOf: url), !data.isEmpty,
+                              let finalData = maybeUnscramble(data) else { return nil }
+                        return (idx, entryName, finalData)
                     }
-                    if let cached = MangaPageDiskCache.read(for: url.absoluteString), !cached.isEmpty {
-                        return (idx, entryName, cached)
+                    if let drmToken, !drmToken.isEmpty,
+                       let unscrambledCached = MangaPageDiskCache.read(for: cleanURLString + "#unscrambled"),
+                       !unscrambledCached.isEmpty {
+                        return (idx, entryName, unscrambledCached)
+                    }
+                    if let cached = MangaPageDiskCache.read(for: cleanURLString),
+                       MangaPageDiskCache.isValidImageData(cached),
+                       let finalData = maybeUnscramble(cached) {
+                        return (idx, entryName, finalData)
                     }
                     var req = URLRequest(url: url)
                     req.timeoutInterval = 20
-                    req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                    if let host = url.host?.lowercased(), !host.contains("mangadex") {
+                    CloudHTTPAuthRegistry.shared.apply(to: &req)
+                    if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                    }
+                    if req.value(forHTTPHeaderField: "Referer") == nil,
+                       let host = url.host?.lowercased(), !host.contains("mangadex") {
                         req.setValue("https://\(host)/", forHTTPHeaderField: "Referer")
                     }
-                    CloudHTTPAuthRegistry.shared.apply(to: &req)
+                    if req.value(forHTTPHeaderField: "Accept") == nil {
+                        req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+                    }
                     guard let (data, resp) = try? await MeineNetwork.mangaPageSession.data(for: req),
-                          (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                          !data.isEmpty else {
+                          let http = resp as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode),
+                          MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")),
+                          let finalData = maybeUnscramble(data) else {
                         return nil
                     }
-                    MangaPageDiskCache.write(data, for: url.absoluteString)
-                    return (idx, entryName, data)
+                    if drmToken != nil {
+                        MangaPageDiskCache.write(finalData, for: cleanURLString + "#unscrambled")
+                    } else {
+                        MangaPageDiskCache.write(data, for: cleanURLString)
+                    }
+                    return (idx, entryName, finalData)
                 }
             }
 

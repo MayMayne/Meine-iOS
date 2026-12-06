@@ -41,7 +41,7 @@ struct NovelReaderView: View {
 
     // In-context unified drawer (single sheet to prevent sibling .sheet collisions)
     private enum NovelDrawer: String, Identifiable {
-        case chapters, display, translate, tts, ambient
+        case chapters, display, translate, tts, ambient, webView
         var id: String { rawValue }
     }
 
@@ -62,8 +62,8 @@ struct NovelReaderView: View {
     @State private var glossaryOriginal = ""
     @State private var glossaryTranslated = ""
     @State private var glossaryPronoun = ""
-    @State private var pronounRulesDraft = ""
     @State private var storySynopsisDraft = ""
+    @State private var pronounRulesDraft = ""
     @State private var customPromptDraft = ""
     @State private var negativeDraft = ""
     @State private var newPresetName = ""
@@ -87,6 +87,8 @@ struct NovelReaderView: View {
     @State private var scrollBox = NovelScrollOffsetBox()
     @State private var didRestore = false
     @State private var loadingRemoteNovel = false
+    @State private var remoteChapterError: String? = nil
+    @State private var requestedAppendChapterIndices: Set<Int> = []
     @State private var remoteCachedEPUBPath: String?
     @State private var epubEntries: [ZIPEntry]?
     @State private var showTTSTip = false
@@ -104,11 +106,13 @@ struct NovelReaderView: View {
             let isPortrait = geo.size.height >= geo.size.width
             let globalMinY = geo.frame(in: .global).minY
             let extraTop = (isPortrait && globalMinY < 10) ? hw.top : 0
+            let hPad = max(max(hw.leading, hw.trailing), 16)
+            let bPad = max(hw.bottom, 10)
             ZStack(alignment: .top) {
                 app.theme.backgroundColor.ignoresSafeArea()
                 readerStage
                 if chromeVisible {
-                    topBar
+                    topBar(horizontalPadding: hPad)
                         .padding(.top, extraTop)
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
@@ -149,7 +153,7 @@ struct NovelReaderView: View {
                 if chromeVisible && !chapters.isEmpty {
                     VStack {
                         Spacer()
-                        bottomBar
+                        bottomBar(horizontalPadding: hPad, bottomPadding: bPad)
                     }
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
@@ -168,19 +172,29 @@ struct NovelReaderView: View {
         .statusBarHidden(!chromeVisible)
         .persistentSystemOverlays(chromeVisible ? .automatic : .hidden)
         .sheet(item: $activeDrawer) { drawer in
-            DrawerChrome {
-                switch drawer {
-                case .chapters: chapterDrawer
-                case .display: displayDrawer
-                case .translate: translateDrawer
-                case .tts: ttsDrawer
-                case .ambient: ambientDrawer
+            switch drawer {
+            case .webView:
+                if let url = activeWebViewURL {
+                    SourceWebViewSheet(url: url, title: item.title) {
+                        retryRemoteNovelLoad()
+                    }
                 }
+            default:
+                DrawerChrome {
+                    switch drawer {
+                    case .chapters: chapterDrawer
+                    case .display: displayDrawer
+                    case .translate: translateDrawer
+                    case .tts: ttsDrawer
+                    case .ambient: ambientDrawer
+                    case .webView: EmptyView()
+                    }
+                }
+                .presentationDetents(drawer == .ambient ? [.medium] : [.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationBackground(.ultraThinMaterial)
             }
-            .presentationDetents(drawer == .ambient ? [.medium] : [.medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
-            .presentationBackground(.ultraThinMaterial)
         }
         .translationPresentation(isPresented: $showAppleSheet, text: appleText)
         .onAppear(perform: restore)
@@ -274,16 +288,13 @@ struct NovelReaderView: View {
 
     // MARK: - Floating Liquid Glass Chrome
 
-    private var topBar: some View {
+    private func topBar(horizontalPadding: CGFloat) -> some View {
         HStack(spacing: 4) {
             IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
                 persist()
                 dismiss()
             }
             Spacer(minLength: 4)
-            IconButton(systemName: "list.bullet.indent", tooltip: "Mục lục") {
-                activeDrawer = .chapters
-            }
             IconButton(systemName: "textformat.size", tooltip: "Hiển thị & Màu nền") {
                 activeDrawer = .display
             }
@@ -309,12 +320,12 @@ struct NovelReaderView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.72)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, horizontalPadding)
         .padding(.top, 8)
     }
 
-    private var bottomBar: some View {
-        HStack(spacing: 8) {
+    private func bottomBar(horizontalPadding: CGFloat, bottomPadding: CGFloat) -> some View {
+        HStack(spacing: 6) {
             IconButton(systemName: "chevron.left", tooltip: "Chương trước") {
                 if chapterIndex > 0 {
                     jumpToChapter(chapterIndex - 1)
@@ -322,6 +333,10 @@ struct NovelReaderView: View {
             }
             .disabled(chapterIndex == 0)
             .opacity(chapterIndex == 0 ? 0.35 : 1)
+
+            IconButton(systemName: "list.bullet.indent", tooltip: "Mục lục") {
+                activeDrawer = .chapters
+            }
 
             Button {
                 HapticTap.light()
@@ -358,11 +373,12 @@ struct NovelReaderView: View {
             .disabled(chapterIndex + 1 >= chapters.count)
             .opacity(chapterIndex + 1 >= chapters.count ? 0.35 : 1)
         }
+        .foregroundStyle(app.theme.hsbInkColor)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.72)
-        .padding(.horizontal, 16)
-        .padding(.bottom, 10)
+        .padding(.horizontal, horizontalPadding)
+        .padding(.bottom, bottomPadding)
     }
 
     // MARK: - Reading Stage (Wattpad Continuous Multi-Chapter Scroll + Paged Mode)
@@ -372,14 +388,30 @@ struct NovelReaderView: View {
         if chapters.isEmpty {
             VStack(spacing: 12) {
                 Spacer()
-                Image(systemName: "book.closed")
-                    .font(.system(size: 46, weight: .ultraLight))
-                    .foregroundStyle(app.theme.hsbSecondaryInkColor)
-                Text("Chưa có nội dung chương")
-                    .font(.subheadline)
-                    .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                if loadingRemoteNovel {
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(app.theme.filledAccentColor)
+                    Text(item.title)
+                        .font(.headline)
+                        .foregroundStyle(effectiveInk)
+                        .multilineTextAlignment(.center)
+                    Text("Đang tải nội dung truyện…")
+                        .font(.subheadline)
+                        .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                } else if let err = remoteChapterError {
+                    remoteChapterErrorView(message: err)
+                } else {
+                    Image(systemName: "book.closed")
+                        .font(.system(size: 46, weight: .ultraLight))
+                        .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                    Text("Chưa có nội dung chương")
+                        .font(.subheadline)
+                        .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                }
                 Spacer()
             }
+            .padding(.horizontal, 24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .onTapGesture {
@@ -392,6 +424,95 @@ struct NovelReaderView: View {
         } else {
             scrollReader
         }
+    }
+
+    private var activeWebViewURL: URL? {
+        if chapters.indices.contains(chapterIndex), let ref = chapters[chapterIndex].archiveEntryPath {
+            if ref.hasPrefix("vbook://chap|") {
+                let rest = ref.dropFirst("vbook://chap|".count)
+                let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
+                if let urlStr = parts.last, let u = MediaLocator.url(for: urlStr) {
+                    return u
+                }
+            } else if let u = MediaLocator.url(for: ref), !u.isFileURL {
+                return u
+            }
+        }
+        if let raw = item.streamURL ?? item.detailURL {
+            if raw.hasPrefix("vbook://chap|") {
+                let rest = raw.dropFirst("vbook://chap|".count)
+                let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
+                if let urlStr = parts.last, let u = MediaLocator.url(for: urlStr) {
+                    return u
+                }
+            } else if let u = MediaLocator.url(for: raw), !u.isFileURL {
+                return u
+            }
+        }
+        return app.source(byID: sourceID).flatMap { UpstreamRunner.webURL(forSource: $0) }
+    }
+
+    private func retryRemoteNovelLoad() {
+        remoteChapterError = nil
+        requestedAppendChapterIndices.removeAll()
+        if chapters.isEmpty {
+            didRestore = false
+            restore()
+        } else if chapters.indices.contains(chapterIndex) {
+            if bodies.indices.contains(chapterIndex) {
+                bodies[chapterIndex] = ""
+            }
+            inflateLazyChapterIfNeeded(index: chapterIndex)
+        }
+    }
+
+    private func remoteChapterErrorView(message: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title2)
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(effectiveInk)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 320)
+            HStack(spacing: 10) {
+                Button {
+                    HapticTap.selection()
+                    retryRemoteNovelLoad()
+                } label: {
+                    Label("Thử lại", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(app.theme.filledAccentInkColor)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(app.theme.filledAccentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if activeWebViewURL != nil {
+                    Button {
+                        HapticTap.light()
+                        activeDrawer = .webView
+                    } label: {
+                        Label("Mở WebView", systemImage: "globe")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.hsbInkColor)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(app.theme.chipUnselectedFill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(18)
+        .background(app.theme.elevatedSurfaceColor.opacity(0.65), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+        )
     }
 
     private var effectiveInk: Color {
@@ -483,38 +604,54 @@ struct NovelReaderView: View {
                                 }
                             }
 
-                            ForEach(Array(chapParagraphs.enumerated()), id: \.offset) { pIdx, paragraph in
-                                let anchor = NovelParagraphAnchor(chapterIndex: chapIdx, paragraphIndex: pIdx)
-                                let isSpeakingNow = ttsDriver.isSpeaking
-                                    && ttsDriver.activeChapterIndex == chapIdx
-                                    && ttsDriver.activeParagraph == pIdx
-                                Text(paragraph)
-                                    .font(effectiveFont)
-                                    .lineSpacing(lineSpacing)
-                                    .foregroundStyle(effectiveInk)
-                                    .opacity(paragraphOpacities[anchor] ?? 1.0)
-                                    .padding(.horizontal, isSpeakingNow ? 10 : 0)
-                                    .padding(.vertical, isSpeakingNow ? 6 : 0)
-                                    .background(
-                                        isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                    )
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(anchor.domID)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        chapterIndex = chapIdx
-                                        paragraphIndex = pIdx
-                                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                            chromeVisible.toggle()
+                            if chapParagraphs.isEmpty && chapIdx == chapterIndex {
+                                if loadingRemoteNovel {
+                                    HStack(spacing: 10) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Đang tải nội dung chương…")
+                                            .font(.subheadline)
+                                            .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 36)
+                                } else if let err = remoteChapterError {
+                                    remoteChapterErrorView(message: err)
+                                        .padding(.vertical, 24)
+                                }
+                            } else {
+                                ForEach(Array(chapParagraphs.enumerated()), id: \.offset) { pIdx, paragraph in
+                                    let anchor = NovelParagraphAnchor(chapterIndex: chapIdx, paragraphIndex: pIdx)
+                                    let isSpeakingNow = ttsDriver.isSpeaking
+                                        && ttsDriver.activeChapterIndex == chapIdx
+                                        && ttsDriver.activeParagraph == pIdx
+                                    Text(paragraph)
+                                        .font(effectiveFont)
+                                        .lineSpacing(lineSpacing)
+                                        .foregroundStyle(effectiveInk)
+                                        .opacity(paragraphOpacities[anchor] ?? 1.0)
+                                        .padding(.horizontal, isSpeakingNow ? 10 : 0)
+                                        .padding(.vertical, isSpeakingNow ? 6 : 0)
+                                        .background(
+                                            isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                        )
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .id(anchor.domID)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            chapterIndex = chapIdx
+                                            paragraphIndex = pIdx
+                                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                                chromeVisible.toggle()
+                                            }
                                         }
-                                    }
-                                    .onAppear {
-                                        handleParagraphAppear(anchor: anchor, chapterTotalParagraphs: chapParagraphs.count)
-                                    }
-                                    .onDisappear {
-                                        visibleAnchors.remove(anchor)
-                                    }
+                                        .onAppear {
+                                            handleParagraphAppear(anchor: anchor, chapterTotalParagraphs: chapParagraphs.count)
+                                        }
+                                        .onDisappear {
+                                            visibleAnchors.remove(anchor)
+                                        }
+                                }
                             }
 
                             // Wattpad-Style Inter-Chapter Transition Divider
@@ -529,10 +666,10 @@ struct NovelReaderView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollPosition($scrollPosition)
-            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                geo.contentOffset.y
-            } action: { _, newY in
-                scrollBox.y = newY
+            .onScrollGeometryChange(for: Int.self) { geo in
+                Int(geo.contentOffset.y / 16)
+            } action: { _, bucket in
+                scrollBox.y = CGFloat(bucket) * 16
             }
             .onChange(of: pendingScrollAnchor, initial: true) { _, target in
                 guard let target else { return }
@@ -588,6 +725,7 @@ struct NovelReaderView: View {
                 } else {
                     Button {
                         HapticTap.light()
+                        requestedAppendChapterIndices.remove(nextIdx)
                         Task { await appendNextChapterIfNeeded() }
                     } label: {
                         Label("Tải ngay chương tiếp", systemImage: "arrow.down.circle.fill")
@@ -619,7 +757,8 @@ struct NovelReaderView: View {
         )
         .padding(.vertical, 14)
         .onAppear {
-            if hasNext && !nextLoaded {
+            if hasNext && !nextLoaded && !appendingNextChapter && !requestedAppendChapterIndices.contains(nextIdx) {
+                requestedAppendChapterIndices.insert(nextIdx)
                 Task { await appendNextChapterIfNeeded() }
             }
         }
@@ -639,7 +778,10 @@ struct NovelReaderView: View {
         if let lastLoaded = loadedChapterIndices.last,
            anchor.chapterIndex == lastLoaded,
            anchor.paragraphIndex >= max(0, chapterTotalParagraphs - 3),
-           lastLoaded + 1 < chapters.count {
+           lastLoaded + 1 < chapters.count,
+           !appendingNextChapter,
+           !requestedAppendChapterIndices.contains(lastLoaded + 1) {
+            requestedAppendChapterIndices.insert(lastLoaded + 1)
             Task { await appendNextChapterIfNeeded() }
         }
     }
@@ -647,6 +789,8 @@ struct NovelReaderView: View {
     private func jumpToChapter(_ targetIndex: Int, startParagraph: Int = 0) {
         guard chapters.indices.contains(targetIndex) else { return }
         persist()
+        remoteChapterError = nil
+        requestedAppendChapterIndices.removeAll()
         inflateLazyChapterIfNeeded(index: targetIndex)
         let clampedP = max(0, min(startParagraph, max(paragraphsForChapter(targetIndex).count - 1, 0)))
         suppressTrackingUntil = Date().addingTimeInterval(0.50)
@@ -1178,6 +1322,8 @@ struct NovelReaderView: View {
                     Image(systemName: ttsDriver.isSpeaking ? "stop.fill" : "play.fill")
                         .font(.title2)
                         .foregroundStyle(app.theme.filledAccentInkColor)
+                        .offset(x: ttsDriver.isSpeaking ? 0 : 1.5)
+                        .contentTransition(.symbolEffect(.replace))
                         .frame(width: 56, height: 56)
                         .background(app.theme.filledAccentColor, in: Circle())
                 }
@@ -1699,6 +1845,8 @@ struct NovelReaderView: View {
     }
 
     private func restore() {
+        remoteChapterError = nil
+        requestedAppendChapterIndices.removeAll()
         if cachedSystemVoices.isEmpty {
             cachedSystemVoices = AVSpeechSynthesisVoice.speechVoices().sorted { lhs, rhs in
                 let lVi = lhs.language.hasPrefix("vi")
@@ -1732,15 +1880,18 @@ struct NovelReaderView: View {
                 loaded = DocumentTextExtractor.extractChapters(from: fileURL)
             }
         } else {
-            // Check multi-chapter vBook / Web Scraper hydrated episodes for seamless Wattpad continuous scrolling!
+            // Check multi-chapter vBook / Web Scraper / Drive hydrated episodes for seamless Wattpad continuous scrolling!
             let seriesEpisodes = app.hydratedEpisodes(forSeriesID: item.seriesID, sourceID: sourceID)
             let remoteEpisodes = seriesEpisodes.filter { ep in
                 let d = ep.detailURL ?? ""
+                let s = ep.streamURL ?? ""
                 return d.hasPrefix("vbook://chap|") || d.hasPrefix("http://") || d.hasPrefix("https://")
+                    || s.hasPrefix("http://") || s.hasPrefix("https://")
             }
             if !remoteEpisodes.isEmpty {
                 let mapped = remoteEpisodes.map { ep in
-                    TextChapter(id: ep.id, title: ep.title, body: "", archiveEntryPath: ep.detailURL)
+                    let ref = (ep.detailURL?.isEmpty == false ? ep.detailURL : nil) ?? ep.streamURL
+                    return TextChapter(id: ep.id, title: ep.title, body: "", archiveEntryPath: ref)
                 }
                 let startIdx = remoteEpisodes.firstIndex(where: { $0.id == item.id }) ?? 0
                 applyRestoredChapters(mapped, overrideStartChapterIndex: startIdx)
@@ -1772,9 +1923,13 @@ struct NovelReaderView: View {
                             epubEntries = parsed.1
                         }
                         loadingRemoteNovel = false
+                        if parsed.0.isEmpty {
+                            remoteChapterError = "Không giải nén được nội dung truyện từ kho lưu trữ."
+                        }
                         applyRestoredChapters(parsed.0)
                     } else {
                         loadingRemoteNovel = false
+                        remoteChapterError = "Không tải được tệp truyện từ nguồn từ xa."
                         applyRestoredChapters([])
                     }
                 }
@@ -1786,7 +1941,6 @@ struct NovelReaderView: View {
                 didRestore = true
                 loadingRemoteNovel = true
                 let fallbackTitle = item.title
-                let fallbackSubtitle = item.subtitle
                 let scraperConfig = app.source(byID: sourceID)?.upstreams.first(where: { $0.kind == .scraper })?.config
                 Task {
                     if let cfg = scraperConfig,
@@ -1802,9 +1956,9 @@ struct NovelReaderView: View {
                         remoteCachedEPUBPath = epubPath
                         epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: epubPath))
                     }
-                    var remoteLoaded = fetched.chapters
-                    if remoteLoaded.isEmpty && !fallbackSubtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        remoteLoaded = HeuristicChapterSplitter.split(fallbackSubtitle)
+                    let remoteLoaded = fetched.chapters
+                    if remoteLoaded.isEmpty {
+                        remoteChapterError = "Không tải được nội dung chương từ nguồn này."
                     }
                     applyRestoredChapters(remoteLoaded)
                 }
@@ -1868,13 +2022,18 @@ struct NovelReaderView: View {
             if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
                 let targetChapID = chapters[index].id
                 loadingRemoteNovel = true
+                remoteChapterError = nil
                 Task {
                     let fetched = await fetchDynamicChapterText(ref: entryPath)
                     loadingRemoteNovel = false
-                    guard let body = fetched, !body.isEmpty,
-                          chapters.indices.contains(index),
+                    guard chapters.indices.contains(index),
                           bodies.indices.contains(index),
                           chapters[index].id == targetChapID else { return }
+                    guard let body = fetched, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        remoteChapterError = "Không tải được nội dung \(chapters[index].title)."
+                        return
+                    }
+                    remoteChapterError = nil
                     chapters[index].body = body
                     let key = TranslationContinue.cacheKey(chapterID: targetChapID, original: body)
                     if let hit = app.translatedChapterText(for: key) {
@@ -1915,6 +2074,7 @@ struct NovelReaderView: View {
         guard !appendingNextChapter, let lastIdx = loadedChapterIndices.last else { return }
         let nextIdx = lastIdx + 1
         guard chapters.indices.contains(nextIdx), !loadedChapterIndices.contains(nextIdx) else { return }
+        requestedAppendChapterIndices.insert(nextIdx)
         appendingNextChapter = true
         defer { appendingNextChapter = false }
 
@@ -1953,7 +2113,10 @@ struct NovelReaderView: View {
                 }
             }
         }
-        guard chapters.indices.contains(nextIdx), !loadedChapterIndices.contains(nextIdx) else { return }
+        guard chapters.indices.contains(nextIdx),
+              bodies.indices.contains(nextIdx),
+              !bodies[nextIdx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !loadedChapterIndices.contains(nextIdx) else { return }
         updateMemoizedParagraphs(for: nextIdx)
         loadedChapterIndices.append(nextIdx)
     }
@@ -2384,7 +2547,15 @@ enum RemoteNovelTextLoader {
     }()
 
     static func load(from url: URL, fallbackTitle: String) async -> LoadResult {
-        await Task.detached(priority: .userInitiated) {
+        var effectiveURL = url
+        if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
+            let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: url, filenameHint: fallbackTitle)
+            if resolved.errorMessage != nil {
+                return LoadResult(chapters: [], cachedEPUBPath: nil)
+            }
+            effectiveURL = resolved.url
+        }
+        return await Task.detached(priority: .userInitiated) {
             let key = StableHash.sha256Hex(of: url.absoluteString)
             let epubCacheURL = cacheDir.appendingPathComponent("\(key).epub")
             if FileManager.default.fileExists(atPath: epubCacheURL.path),
@@ -2393,11 +2564,13 @@ enum RemoteNovelTextLoader {
             }
             let textCacheURL = cacheDir.appendingPathComponent("\(key).txt")
             if FileManager.default.fileExists(atPath: textCacheURL.path),
-               let cached = try? String(contentsOf: textCacheURL, encoding: .utf8), !cached.isEmpty {
+               let cached = try? String(contentsOf: textCacheURL, encoding: .utf8),
+               !cached.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !isProbableErrorPageText(cached) {
                 return LoadResult(chapters: HeuristicChapterSplitter.split(cached), cachedEPUBPath: nil)
             }
 
-            var req = URLRequest(url: url)
+            var req = URLRequest(url: effectiveURL)
             req.timeoutInterval = 25
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
             CloudHTTPAuthRegistry.shared.apply(to: &req)
@@ -2409,15 +2582,21 @@ enum RemoteNovelTextLoader {
 
             let contentType = ((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             let isZipMagic = data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04
-            if isZipMagic || contentType.contains("epub") || url.pathExtension.lowercased() == "epub" {
+            if isZipMagic || contentType.contains("epub") || effectiveURL.pathExtension.lowercased() == "epub" {
                 try? data.write(to: epubCacheURL, options: .atomic)
                 if let chs = try? EPUBTOCParser.lazyIndexChapters(at: epubCacheURL), !chs.isEmpty {
                     return LoadResult(chapters: chs, cachedEPUBPath: epubCacheURL.path)
                 }
             }
 
-            // JSON API chapter response fallback (`body`/`content`/`text` or `chapters[]`)
-            if contentType.contains("json"), let json = JSONValue.decodeFast(from: data) {
+            let decodedRaw = TextEncodingDecoder.decode(data)
+            let trimmedPrefix = decodedRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let looksJSON = contentType.contains("json")
+                || trimmedPrefix.hasPrefix("{")
+                || trimmedPrefix.hasPrefix("[")
+
+            // JSON API chapter response fallback (`body`/`content`/`text` or `chapters[]`) including text/plain JSON
+            if looksJSON, let json = JSONValue.decodeFast(from: data) {
                 if let chArr = json["chapters"]?.array ?? json["data"]?["chapters"]?.array, !chArr.isEmpty {
                     let mapped: [TextChapter] = chArr.enumerated().compactMap { idx, entry in
                         let title = entry["title"]?.string ?? entry["name"]?.string ?? "Chương \(idx + 1)"
@@ -2430,21 +2609,37 @@ enum RemoteNovelTextLoader {
                 if let body = json["body"]?.string ?? json["content"]?.string ?? json["data"]?["content"]?.string ?? json["text"]?.string,
                    !body.isEmpty {
                     let clean = stripHTMLIfNeeded(body)
+                    guard !clean.isEmpty else { return LoadResult(chapters: [], cachedEPUBPath: nil) }
                     try? clean.write(to: textCacheURL, atomically: true, encoding: .utf8)
                     return LoadResult(chapters: HeuristicChapterSplitter.split(clean), cachedEPUBPath: nil)
                 }
             }
 
-            guard let rawText = TextEncodingDecoder.decode(data) else {
+            guard let rawText = decodedRaw else {
                 return LoadResult(chapters: [], cachedEPUBPath: nil)
             }
+            let lowerHTML = rawText.lowercased()
+            let looksHTML = contentType.contains("html") || lowerHTML.contains("<html") || lowerHTML.contains("<body") || lowerHTML.contains("<p>")
+            if looksHTML && isProbableErrorOrChallengeHTML(lowerHTML) {
+                return LoadResult(chapters: [], cachedEPUBPath: nil)
+            }
+
             let cleaned: String
-            if contentType.contains("html") || rawText.lowercased().contains("<html") || rawText.lowercased().contains("<p>") {
-                cleaned = stripHTMLIfNeeded(rawText)
+            if looksHTML {
+                let doc = HTMLParser.parse(rawText, baseURL: effectiveURL)
+                let domExtracted = CSSWebScraperEngine.extractChapterText(doc: doc, selector: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !domExtracted.isEmpty && !isProbableErrorPageText(domExtracted) {
+                    cleaned = domExtracted
+                } else {
+                    cleaned = stripHTMLIfNeeded(rawText)
+                }
             } else {
                 cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            guard !cleaned.isEmpty else { return LoadResult(chapters: [], cachedEPUBPath: nil) }
+            guard !cleaned.isEmpty, !isProbableErrorPageText(cleaned) else {
+                return LoadResult(chapters: [], cachedEPUBPath: nil)
+            }
             try? cleaned.write(to: textCacheURL, atomically: true, encoding: .utf8)
             let split = HeuristicChapterSplitter.split(cleaned)
             if split.count == 1, split[0].title == "Chương 1", !fallbackTitle.isEmpty {
@@ -2452,6 +2647,35 @@ enum RemoteNovelTextLoader {
             }
             return LoadResult(chapters: split, cachedEPUBPath: nil)
         }.value
+    }
+
+    private static func isProbableErrorOrChallengeHTML(_ lowerHTML: String) -> Bool {
+        let markers = [
+            "cf-browser-verification",
+            "just a moment...",
+            "checking your browser",
+            "enable javascript and cookies",
+            "attention required! | cloudflare",
+            "access denied",
+            "403 forbidden",
+            "404 not found",
+            "google drive - quota exceeded",
+            "can't scan this file for viruses"
+        ]
+        if markers.contains(where: { lowerHTML.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    private static func isProbableErrorPageText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        if trimmed.count < 240 && (lower.contains("403 forbidden") || lower.contains("404 not found") || lower.contains("access denied") || lower.contains("just a moment") || lower.contains("checking your browser")) {
+            return true
+        }
+        return false
     }
 
     private static func stripHTMLIfNeeded(_ raw: String) -> String {

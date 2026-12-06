@@ -202,15 +202,8 @@ struct WorkDetailView: View {
                         Color.black.opacity(0.54),
                         Color.black.opacity(0.24),
                         sourceCanvasColor.opacity(0.84),
-                        sourceCanvasColor.opacity(0.0)
+                        sourceCanvasColor
                     ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .mask(
-                LinearGradient(
-                    colors: [.white, .white, .white.opacity(0.65), .clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -231,7 +224,10 @@ struct WorkDetailView: View {
                 }
                 .frame(width: 102, height: 148)
                 .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
-                .shadow(color: .black.opacity(0.32), radius: 14, y: 8)
+                .overlay(
+                    app.theme.controlShape()
+                        .strokeBorder(.white.opacity(0.16), lineWidth: 0.7)
+                )
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text(work.title)
@@ -287,7 +283,6 @@ struct WorkDetailView: View {
 
         let downloadTarget = resumeTarget.item
         let canDownload = app.downloads.isDownloadable(downloadTarget)
-        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: downloadTarget.id)
 
         return HStack(spacing: 10) {
             Button {
@@ -314,6 +309,7 @@ struct WorkDetailView: View {
                 Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(isBookmarked ? sourceAccent : .primary)
+                    .contentTransition(.symbolEffect(.replace))
                     .frame(width: 48, height: 48)
                     .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
             }
@@ -321,39 +317,12 @@ struct WorkDetailView: View {
             .accessibilityLabel(isBookmarked ? "Bỏ lưu" : "Lưu vào Kho")
 
             if canDownload {
-                Button {
-                    HapticTap.light()
-                    switch dlStatus {
-                    case .completed:
-                        app.showHUD("Đã tải sẵn trên máy")
-                    case .downloading:
-                        app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: downloadTarget.id))
-                        app.showHUD("Đã hủy tải")
-                    case .idle, .failed:
-                        app.downloads.download(sourceID: sourceID, item: downloadTarget) { msg in
-                            app.showHUD(msg)
-                        }
-                    }
-                } label: {
-                    Group {
-                        switch dlStatus {
-                        case .downloading(let prog):
-                            DownloadProgressRing(progress: prog, tint: sourceAccent, size: 22, lineWidth: 2.5)
-                        case .completed:
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(app.theme.successColor)
-                        default:
-                            Image(systemName: "arrow.down.circle")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                    .frame(width: 48, height: 48)
-                    .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
-                }
-                .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
-                .accessibilityLabel(dlStatus == .completed ? "Đã tải về" : "Tải về offline")
+                PrimaryWorkDownloadButton(
+                    sourceID: sourceID,
+                    item: downloadTarget,
+                    source: source,
+                    accent: sourceAccent
+                )
             }
         }
     }
@@ -504,7 +473,7 @@ struct WorkDetailView: View {
                     .buttonStyle(.plain)
                 }
             }
-        } else if work.episodes.count > 1 {
+        } else if work.episodes.count > 1 || (hydratedWork != nil && !work.episodes.isEmpty) {
             let seasons = Array(Set(work.episodes.compactMap(\.season))).sorted()
             let activeSeason = selectedSeason ?? seasons.first
             let filteredEpisodes: [CatalogItem] = {
@@ -574,8 +543,9 @@ struct WorkDetailView: View {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: sortAscending ? "arrow.up.arrow.down" : "arrow.down.to.line")
+                    Image(systemName: sortAscending ? "arrow.up" : "arrow.down")
                         .font(.caption.weight(.semibold))
+                        .contentTransition(.symbolEffect(.replace))
                     Text(sortAscending ? "Cũ → Mới" : "Mới → Cũ")
                         .font(.caption.weight(.medium))
                 }
@@ -631,7 +601,6 @@ struct WorkDetailView: View {
             return low.contains("ngoại truyện") || low.contains("movie") || low.contains("ova") || low.contains("special") || low.contains("sp")
         }()
         let canDownload = app.downloads.isDownloadable(ep)
-        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: ep.id)
 
         return HStack(spacing: 6) {
             Button {
@@ -666,6 +635,8 @@ struct WorkDetailView: View {
                             if let epNumber {
                                 Text(epNumber)
                                     .font(.caption.weight(.bold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.72)
                             } else if isSpecialTitle {
                                 Text("SP")
                                     .font(.caption2.weight(.bold))
@@ -675,8 +646,7 @@ struct WorkDetailView: View {
                             }
                         }
                         .foregroundStyle(frac > 0.02 ? sourceAccentInk : sourceAccent)
-                        .frame(minWidth: 34, minHeight: 34)
-                        .padding(.horizontal, 4)
+                        .frame(width: 38, height: 34)
                         .background(frac > 0.02 ? sourceAccent : sourceAccent.opacity(0.14), in: app.theme.pillShape())
                     }
 
@@ -711,6 +681,7 @@ struct WorkDetailView: View {
                         Image(systemName: work.kind == .cinema || work.kind == .shortFilm ? "play.circle.fill" : "chevron.right")
                             .font(work.kind == .cinema || work.kind == .shortFilm ? .title3 : .caption.weight(.semibold))
                             .foregroundStyle(work.kind == .cinema || work.kind == .shortFilm ? sourceAccent : Color.secondary)
+                            .frame(width: 28, height: 28)
                     }
                 }
                 .contentShape(Rectangle())
@@ -718,42 +689,17 @@ struct WorkDetailView: View {
             .buttonStyle(.plain)
 
             if canDownload {
-                Button {
-                    HapticTap.light()
-                    switch dlStatus {
-                    case .completed:
-                        app.showHUD("Đã có bản offline")
-                    case .downloading:
-                        app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: ep.id))
-                    case .idle, .failed:
-                        app.downloads.download(sourceID: sourceID, item: ep) { msg in
-                            app.showHUD(msg)
-                        }
-                    }
-                } label: {
-                    Group {
-                        switch dlStatus {
-                        case .downloading(let prog):
-                            DownloadProgressRing(progress: prog, tint: sourceAccent, size: 18, lineWidth: 2.2)
-                        case .completed:
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(app.theme.successColor)
-                        default:
-                            Image(systemName: "arrow.down.circle")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(width: 40, height: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Tải \(displayTitle)")
+                EpisodeDownloadButton(
+                    sourceID: sourceID,
+                    item: ep,
+                    source: source,
+                    accent: sourceAccent,
+                    displayTitle: displayTitle
+                )
             }
         }
         .padding(.leading, 12)
-        .padding(.trailing, canDownload ? 4 : 12)
+        .padding(.trailing, canDownload ? 8 : 12)
         .padding(.vertical, 10)
         .frame(minHeight: 54)
         .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
@@ -787,9 +733,20 @@ struct WorkDetailView: View {
 
     private func hydrateIfNeeded(force: Bool = false) async {
         guard let src = source, let current = baseWork else { return }
-        let needsDetail = (current.detailURL != nil) || src.upstreams.contains(where: {
-            DynamicAPIConfig.parse(from: $0.config).detailURL?.isEmpty == false
-        })
+        let owningUp: UpstreamDescriptor? = src.upstreams.first { up in
+            current.primaryItem.tags.contains("up:\(up.id)")
+                || current.primaryItem.id.hasPrefix("\(up.id)-")
+                || current.primaryItem.id.hasPrefix("\(up.id):")
+        }
+        let upstreamHasDetailTpl: Bool = {
+            if let owningUp {
+                return DynamicAPIConfig.parse(from: owningUp.config).detailURL?.isEmpty == false
+            }
+            return src.upstreams.contains {
+                DynamicAPIConfig.parse(from: $0.config).detailURL?.isEmpty == false
+            }
+        }()
+        let needsDetail = (current.detailURL != nil) || upstreamHasDetailTpl
         if needsDetail {
             detailLoadFailed = false
             loadingDetail = true
@@ -811,11 +768,104 @@ struct WorkDetailView: View {
             }
         } else if current.kind == .manga {
             let targetChapter = resolveResumeTarget(for: current).item
-            let src = app.source(byID: sourceID)
             Task.detached(priority: .utility) {
                 let pages = await MangaChapterPageResolver.resolvePages(for: targetChapter, source: src)
                 MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 2)
             }
         }
+    }
+}
+
+private struct PrimaryWorkDownloadButton: View {
+    @Environment(AppModel.self) private var app
+    let sourceID: SourceID
+    let item: CatalogItem
+    let source: SourceManifest?
+    let accent: Color
+
+    var body: some View {
+        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: item.id)
+        Button {
+            HapticTap.light()
+            switch dlStatus {
+            case .completed:
+                app.showHUD("Đã có bản offline")
+            case .downloading:
+                app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: item.id))
+                app.showHUD("Đã hủy tải")
+            case .idle, .failed:
+                app.downloads.download(sourceID: sourceID, item: item, source: source) { msg in
+                    app.showHUD(msg)
+                }
+            }
+        } label: {
+            Group {
+                switch dlStatus {
+                case .downloading(let prog):
+                    DownloadProgressRing(progress: prog, tint: accent, size: 22, lineWidth: 2.5)
+                case .completed:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(app.theme.successColor)
+                        .contentTransition(.symbolEffect(.replace))
+                default:
+                    Image(systemName: "arrow.down.circle")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .contentTransition(.symbolEffect(.replace))
+                }
+            }
+            .frame(width: 48, height: 48)
+            .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
+        }
+        .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
+        .accessibilityLabel(dlStatus == .completed ? "Đã tải về" : "Tải về offline")
+    }
+}
+
+private struct EpisodeDownloadButton: View {
+    @Environment(AppModel.self) private var app
+    let sourceID: SourceID
+    let item: CatalogItem
+    let source: SourceManifest?
+    let accent: Color
+    let displayTitle: String
+
+    var body: some View {
+        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: item.id)
+        Button {
+            HapticTap.light()
+            switch dlStatus {
+            case .completed:
+                app.showHUD("Đã có bản offline")
+            case .downloading:
+                app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: item.id))
+            case .idle, .failed:
+                app.downloads.download(sourceID: sourceID, item: item, source: source) { msg in
+                    app.showHUD(msg)
+                }
+            }
+        } label: {
+            Group {
+                switch dlStatus {
+                case .downloading(let prog):
+                    DownloadProgressRing(progress: prog, tint: accent, size: 18, lineWidth: 2.2)
+                case .completed:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(app.theme.successColor)
+                        .contentTransition(.symbolEffect(.replace))
+                default:
+                    Image(systemName: "arrow.down.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.symbolEffect(.replace))
+                }
+            }
+            .frame(width: 36, height: 36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Tải \(displayTitle)")
     }
 }

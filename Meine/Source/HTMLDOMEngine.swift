@@ -14,13 +14,15 @@ final class HTMLNode: @unchecked Sendable {
     var attributes: [String: String]
     weak var parent: HTMLNode?
     var children: [HTMLNode]
+    var baseURL: URL?
     var isRemoved: Bool = false
 
-    init(kind: NodeKind, attributes: [String: String] = [:], parent: HTMLNode? = nil, children: [HTMLNode] = []) {
+    init(kind: NodeKind, attributes: [String: String] = [:], parent: HTMLNode? = nil, children: [HTMLNode] = [], baseURL: URL? = nil) {
         self.kind = kind
         self.attributes = attributes
         self.parent = parent
         self.children = children
+        self.baseURL = baseURL
     }
 
     var tagName: String {
@@ -37,13 +39,45 @@ final class HTMLNode: @unchecked Sendable {
         children.filter { $0.isElement }
     }
 
+    var resolvedBaseURL: URL? {
+        if let baseURL { return baseURL }
+        var cur = parent
+        while let p = cur {
+            if let b = p.baseURL { return b }
+            cur = p.parent
+        }
+        return nil
+    }
+
     func attr(_ name: String) -> String {
         let lower = name.lowercased()
+        if lower.hasPrefix("abs:") {
+            let stripped = String(lower.dropFirst(4))
+            let raw = attr(stripped).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return "" }
+            if let base = resolvedBaseURL,
+               let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: base, fallbackOrigin: base) {
+                return resolved
+            }
+            return raw
+        }
         if let v = attributes[lower] { return v }
         for (k, v) in attributes where k.lowercased() == lower {
             return v
         }
         return ""
+    }
+
+    func rawDataText() -> String {
+        guard !isRemoved else { return "" }
+        var out = ""
+        for child in children where !child.isRemoved {
+            switch child.kind {
+            case .text(let s): out.append(s)
+            case .element, .document: out.append(child.rawDataText())
+            }
+        }
+        return out
     }
 
     func remove() {
@@ -143,10 +177,10 @@ enum HTMLParser {
         "meta", "param", "source", "track", "wbr"
     ]
 
-    private static let autoCloseSameTags: Set<String> = ["p", "li", "dt", "dd", "option", "tr", "td", "th"]
+    private static let autoCloseSameTags: Set<String> = ["a", "p", "li", "dt", "dd", "option", "tr", "td", "th"]
 
-    static func parse(_ html: String) -> HTMLNode {
-        let root = HTMLNode(kind: .document)
+    static func parse(_ html: String, baseURL: URL? = nil) -> HTMLNode {
+        let root = HTMLNode(kind: .document, baseURL: baseURL)
         guard !html.isEmpty else { return root }
 
         var stack: [HTMLNode] = [root]
@@ -480,7 +514,11 @@ enum CSSSelectorEngine {
     private enum PseudoCheck {
         case firstChild
         case lastChild
+        case firstOfType
+        case lastOfType
         case nthChild(Int)
+        case nthChildModulo(step: Int, offset: Int)
+        case nthOfType(Int)
         case containsText(String)
         case notSimple(SimpleSelector)
     }
@@ -523,8 +561,29 @@ enum CSSSelectorEngine {
                     guard let sibs = node.parent?.elementChildren, sibs.first === node else { return false }
                 case .lastChild:
                     guard let sibs = node.parent?.elementChildren, sibs.last === node else { return false }
+                case .firstOfType:
+                    guard let sibs = node.parent?.elementChildren.filter({ $0.tagName == node.tagName }),
+                          sibs.first === node else { return false }
+                case .lastOfType:
+                    guard let sibs = node.parent?.elementChildren.filter({ $0.tagName == node.tagName }),
+                          sibs.last === node else { return false }
                 case .nthChild(let n):
                     guard n >= 1, let sibs = node.parent?.elementChildren, n <= sibs.count, sibs[n - 1] === node else { return false }
+                case .nthChildModulo(let step, let offset):
+                    guard let sibs = node.parent?.elementChildren,
+                          let idx = sibs.firstIndex(where: { $0 === node }) else { return false }
+                    let pos = idx + 1
+                    if step == 0 {
+                        if pos != offset { return false }
+                    } else {
+                        let diff = pos - offset
+                        if diff < 0 || diff % step != 0 { return false }
+                    }
+                case .nthOfType(let n):
+                    guard n >= 1,
+                          let sibs = node.parent?.elementChildren.filter({ $0.tagName == node.tagName }),
+                          n <= sibs.count,
+                          sibs[n - 1] === node else { return false }
                 case .containsText(let needle):
                     if !node.text().localizedCaseInsensitiveContains(needle) { return false }
                 case .notSimple(let inner):
@@ -580,14 +639,18 @@ enum CSSSelectorEngine {
     ) -> Bool {
         let current = parts[index]
         guard current.simple.matches(node) else { return false }
-        if index == 0 { return true }
+        if index == 0 {
+            if current.combinator == .child {
+                return node.parent === stopAt
+            }
+            return true
+        }
         guard let comb = current.combinator else { return true }
 
         switch comb {
         case .child:
-            guard let parent = node.parent, parent !== stopAt || stopAt.isElement else {
-                return node.parent === stopAt && index == 0
-            }
+            guard let parent = node.parent else { return false }
+            if parent === stopAt && !stopAt.isElement { return false }
             return matchStep(node: parent, index: index - 1, parts: parts, stopAt: stopAt)
 
         case .descendant:
@@ -714,7 +777,8 @@ enum CSSSelectorEngine {
             let token = String(chars[start..<i])
             guard !token.isEmpty else { break }
             let simple = parseSimpleSelector(token)
-            parts.append((combinator: parts.isEmpty ? nil : (pendingCombinator ?? .descendant), simple: simple))
+            let comb: Combinator? = parts.isEmpty ? (pendingCombinator == .child ? .child : nil) : (pendingCombinator ?? .descendant)
+            parts.append((combinator: comb, simple: simple))
             pendingCombinator = nil
         }
 
@@ -728,16 +792,20 @@ enum CSSSelectorEngine {
         var i = 0
 
         func readIdent() -> String {
-            let s = i
+            var out = ""
             while i < n {
                 let c = chars[i]
-                if c.isLetter || c.isNumber || c == "-" || c == "_" || c == "*" {
+                if c == "\\", i + 1 < n {
+                    out.append(chars[i + 1])
+                    i += 2
+                } else if c.isLetter || c.isNumber || c == "-" || c == "_" || c == "*" {
+                    out.append(c)
                     i += 1
                 } else {
                     break
                 }
             }
-            return String(chars[s..<i])
+            return out
         }
 
         // Optional leading tag name or '*'
@@ -794,13 +862,39 @@ enum CSSSelectorEngine {
                     if i < n && chars[i] == ")" { i += 1 }
                 }
                 switch pName {
-                case "first-child", "first-of-type":
+                case "first-child", "first":
                     sel.pseudos.append(.firstChild)
-                case "last-child", "last-of-type":
+                case "last-child", "last":
                     sel.pseudos.append(.lastChild)
-                case "nth-child", "nth-of-type":
+                case "first-of-type":
+                    sel.pseudos.append(.firstOfType)
+                case "last-of-type":
+                    sel.pseudos.append(.lastOfType)
+                case "nth-child":
+                    if let arg = pArg?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                        if arg == "odd" {
+                            sel.pseudos.append(.nthChildModulo(step: 2, offset: 1))
+                        } else if arg == "even" {
+                            sel.pseudos.append(.nthChildModulo(step: 2, offset: 0))
+                        } else if let num = Int(arg) {
+                            sel.pseudos.append(.nthChild(num))
+                        } else if let nRange = arg.range(of: "n") {
+                            let aPart = arg[..<nRange.lowerBound].trimmingCharacters(in: .whitespaces)
+                            let bPart = arg[nRange.upperBound...].replacingOccurrences(of: " ", with: "")
+                            let step = aPart.isEmpty ? 1 : (Int(aPart) ?? 1)
+                            let off = bPart.isEmpty ? 0 : (Int(bPart) ?? 0)
+                            if step > 0 {
+                                sel.pseudos.append(.nthChildModulo(step: step, offset: off))
+                            }
+                        }
+                    }
+                case "nth-of-type":
                     if let arg = pArg, let num = Int(arg) {
-                        sel.pseudos.append(.nthChild(num))
+                        sel.pseudos.append(.nthOfType(num))
+                    }
+                case "eq":
+                    if let arg = pArg, let idx = Int(arg), idx >= 0 {
+                        sel.pseudos.append(.nthChild(idx + 1))
                     }
                 case "contains", "containsown":
                     if let arg = pArg {
@@ -861,7 +955,7 @@ enum CSSWebScraperEngine {
         config: JSONValue,
         defaultKind: MediaKind
     ) -> [CatalogItem] {
-        let doc = HTMLParser.parse(html)
+        let doc = HTMLParser.parse(html, baseURL: originURL)
         let itemSelector = (config["itemSelector"]?.string ?? config["cssItem"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let titleSelector = (config["titleSelector"]?.string ?? config["cssTitle"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let linkSelector = (config["linkSelector"]?.string ?? config["cssLink"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -869,6 +963,7 @@ enum CSSWebScraperEngine {
         let coverAttr = (config["coverAttr"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let synopsisSelector = (config["synopsisSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let badgeSelector = (config["badgeSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let genreSelector = (config["genreSelector"]?.string ?? config["cssGenre"]?.string ?? ".genres a, .genre a, .tags a, .category a").trimmingCharacters(in: .whitespacesAndNewlines)
         let detailMode = config["detailURLMode"]?.bool ?? true
 
         let nodes: [HTMLNode]
@@ -890,7 +985,7 @@ enum CSSWebScraperEngine {
             guard !rawHref.isEmpty,
                   !rawHref.hasPrefix("#"),
                   !rawHref.lowercased().hasPrefix("javascript:"),
-                  let resolvedHref = DynamicAPIMapper.resolveAssetURL(rawHref, baseURL: nil, fallbackOrigin: originURL) else {
+                  let resolvedHref = DynamicAPIMapper.resolveAssetURL(rawHref, baseURL: originURL, fallbackOrigin: originURL) else {
                 continue
             }
             guard seenLinks.insert(resolvedHref).inserted else { continue }
@@ -920,10 +1015,14 @@ enum CSSWebScraperEngine {
                 ? (card.tagName == "img" ? card : card.selectFirst("img"))
                 : card.selectFirst(coverSelector)
             let rawCover = resolveImageSrc(from: imgNode, preferredAttr: coverAttr)
-            let resolvedCover = DynamicAPIMapper.resolveAssetURL(rawCover, baseURL: nil, fallbackOrigin: originURL)
+            let resolvedCover = DynamicAPIMapper.resolveAssetURL(rawCover, baseURL: originURL, fallbackOrigin: originURL)
 
             let synopsis = synopsisSelector.isEmpty ? nil : card.selectFirst(synopsisSelector)?.text()
             let badge = badgeSelector.isEmpty ? nil : card.selectFirst(badgeSelector)?.text()
+            let rawGenres: [String] = genreSelector.isEmpty ? [] : card.select(genreSelector)
+                .map { $0.text().trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.count >= 2 && $0.count <= 26 }
+            let cardGenres = rawGenres.isEmpty ? [] : MovieGenreNormalizer.enrichCinemaGenres(baseGenres: rawGenres, kind: defaultKind)
             let isDirectStream = isDirectPlayableMediaURL(resolvedHref)
             let useDetail = detailMode && !isDirectStream
             let hash = String(StableHash.sha256Hex(of: resolvedHref).prefix(10))
@@ -937,6 +1036,7 @@ enum CSSWebScraperEngine {
                 streamURL: useDetail ? nil : resolvedHref,
                 coverURL: resolvedCover,
                 synopsis: (synopsis?.isEmpty == false) ? synopsis : nil,
+                genres: cardGenres,
                 badge: (badge?.isEmpty == false) ? String(badge!.prefix(18)) : nil,
                 seriesID: useDetail ? "\(upstreamID)-\(hash)" : nil,
                 seriesTitle: useDetail ? rawTitle : nil,
@@ -948,6 +1048,58 @@ enum CSSWebScraperEngine {
         return items
     }
 
+    private static func originString(for url: URL) -> String? {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        comps.path = ""
+        comps.query = nil
+        comps.fragment = nil
+        return comps.url?.absoluteString
+    }
+
+    private static func configuredWebRequest(url: URL, config: JSONValue, refererURL: URL? = nil) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 14
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        if let hdrObj = config["headers"]?.object {
+            for (k, v) in hdrObj {
+                if let s = v.stringified, !s.isEmpty { req.setValue(s, forHTTPHeaderField: k) }
+            }
+        }
+        if req.value(forHTTPHeaderField: "Referer") == nil,
+           let origin = originString(for: refererURL ?? url) {
+            req.setValue(origin + "/", forHTTPHeaderField: "Referer")
+        }
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        return req
+    }
+
+    private static func registerImageHeaders(for imageURLs: [String], originURL: URL, config: JSONValue) {
+        guard let origin = originString(for: originURL) else { return }
+        var hdrs: [String: String] = [
+            "Referer": origin + "/",
+            "User-Agent": LiveMangaSourceEngine.browserUA
+        ]
+        if let hdrObj = config["headers"]?.object {
+            for (k, v) in hdrObj {
+                if let s = v.stringified, !s.isEmpty {
+                    hdrs[k] = s
+                }
+            }
+        }
+        var registeredHosts = Set<String>()
+        for raw in imageURLs {
+            guard let imgURL = URL(string: raw),
+                  let host = imgURL.host?.lowercased(),
+                  registeredHosts.insert(host).inserted else { continue }
+            CloudHTTPAuthRegistry.shared.register(
+                host: host,
+                headers: hdrs,
+                allowHTTP: imgURL.scheme?.lowercased() == "http"
+            )
+        }
+    }
+
     /// Resolves detail page (synopsis, genres, chapter/episode list, or direct video/audio streams) from a Web HTML page!
     static func fetchWebWorkDetail(
         work: CatalogWork,
@@ -955,16 +1107,7 @@ enum CSSWebScraperEngine {
         config: JSONValue,
         sourceName: String
     ) async -> CatalogWork? {
-        var req = URLRequest(url: detailURL)
-        req.timeoutInterval = 12
-        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        if let hdrObj = config["headers"]?.object {
-            for (k, v) in hdrObj {
-                if let s = v.stringified { req.setValue(s, forHTTPHeaderField: k) }
-            }
-        }
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        let req = configuredWebRequest(url: detailURL, config: config, refererURL: detailURL)
 
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
@@ -972,8 +1115,9 @@ enum CSSWebScraperEngine {
             return nil
         }
 
-        let doc = HTMLParser.parse(html)
+        let doc = HTMLParser.parse(html, baseURL: detailURL)
         var updated = work
+        var didHydrateContent = false
 
         // Synopsis
         let synSel = config["detailSynopsisSelector"]?.string ?? ".description, .desc-text, .synopsis, .summary, .film-content, .story-detail-info, [itemprop=description], meta[name=description]"
@@ -999,6 +1143,7 @@ enum CSSWebScraperEngine {
                 ep.synopsis = updated.synopsis ?? ep.synopsis
                 ep.genres = updated.genres.isEmpty ? ep.genres : updated.genres
                 updated.episodes = [ep]
+                didHydrateContent = true
                 // Continue scanning episode list below in case this is a series page!
             }
         }
@@ -1006,7 +1151,7 @@ enum CSSWebScraperEngine {
         // Chapters / Episodes list
         let chapSel = (config["chapterSelector"]?.string ?? config["detailChapterSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveChapSel = chapSel.isEmpty
-            ? ".chapter-list a[href], #list-chapter a[href], .list-chapter a[href], .episode-list a[href], .list-episode a[href], .wp-manga-chapter a[href], ul.chapters a[href], .episodes a[href]"
+            ? ".chapter-list a[href], #list-chapter a[href], .list-chapter a[href], .episode-list a[href], .list-episode a[href], .wp-manga-chapter a[href], ul.version-chap a[href], #nt_listchapter a[href], .clstyle a[href], ul.chapters a[href], .episodes a[href]"
             : chapSel
 
         let chapLinks = doc.select(effectiveChapSel)
@@ -1016,7 +1161,8 @@ enum CSSWebScraperEngine {
             let href = a.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !href.isEmpty,
                   !href.hasPrefix("#"),
-                  let resolved = DynamicAPIMapper.resolveAssetURL(href, baseURL: nil, fallbackOrigin: detailURL),
+                  !href.lowercased().hasPrefix("javascript:"),
+                  let resolved = DynamicAPIMapper.resolveAssetURL(href, baseURL: detailURL, fallbackOrigin: detailURL),
                   seenChap.insert(resolved).inserted else { continue }
             let chTitle = a.text().isEmpty ? "Chương \(idx + 1)" : a.text()
             let hash = String(StableHash.sha256Hex(of: resolved).prefix(10))
@@ -1037,60 +1183,63 @@ enum CSSWebScraperEngine {
                 episodeTotal: chapLinks.count,
                 detailURL: resolved
             ))
-            if episodes.count >= 500 { break }
+            if episodes.count >= 800 { break }
         }
 
         if !episodes.isEmpty {
             updated.episodes = episodes
+            didHydrateContent = true
         } else if work.kind == .novel {
             // Single-page web article / chapter text
             let bodySel = (config["chapterTextSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let bodyText = extractChapterText(doc: doc, selector: bodySel)
-            if !bodyText.isEmpty {
+            if bodyText.count >= 24 {
                 var single = updated.primaryItem
                 single.chapters = [TextChapter(id: "\(work.id)-web-1", title: updated.title, body: bodyText)]
                 updated.episodes = [single]
+                didHydrateContent = true
             }
         } else if work.kind == .manga {
             let imgSel = (config["chapterImageSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let pages = extractChapterImages(doc: doc, originURL: detailURL, selector: imgSel)
             if !pages.isEmpty {
+                registerImageHeaders(for: pages, originURL: detailURL, config: config)
                 var single = updated.primaryItem
                 single.pageURLs = pages
                 updated.episodes = [single]
+                didHydrateContent = true
             }
         }
 
+        guard didHydrateContent else { return nil }
         return updated
     }
 
     /// Fetches chapter images (Manga) OR chapter prose (Novel) OR video stream (Cinema) from an arbitrary chapter HTML page.
     static func fetchWebChapterImages(url: URL, config: JSONValue) async -> [String] {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 12
-        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        let req = configuredWebRequest(url: url, config: config, refererURL: url)
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
               let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             return []
         }
-        let doc = HTMLParser.parse(html)
+        let doc = HTMLParser.parse(html, baseURL: url)
         let sel = (config["chapterImageSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return extractChapterImages(doc: doc, originURL: url, selector: sel)
+        let pages = extractChapterImages(doc: doc, originURL: url, selector: sel)
+        if !pages.isEmpty {
+            registerImageHeaders(for: pages, originURL: url, config: config)
+        }
+        return pages
     }
 
     static func fetchWebChapterText(url: URL, config: JSONValue) async -> String? {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 12
-        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        let req = configuredWebRequest(url: url, config: config, refererURL: url)
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
               let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             return nil
         }
-        let doc = HTMLParser.parse(html)
+        let doc = HTMLParser.parse(html, baseURL: url)
         let sel = (config["chapterTextSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let text = extractChapterText(doc: doc, selector: sel)
         return text.isEmpty ? nil : text
@@ -1127,7 +1276,7 @@ enum CSSWebScraperEngine {
                 return WebScrapeTestResult(statusCode: code, pageTitle: "", items: [], suggestedItemSelector: nil, suggestedTitleSelector: nil, suggestedLinkSelector: nil, suggestedCoverSelector: nil, detectedStreams: [], errorMessage: "Không giải mã được nội dung HTML.")
             }
 
-            let doc = HTMLParser.parse(html)
+            let doc = HTMLParser.parse(html, baseURL: url)
             let title = doc.selectFirst("title")?.text() ?? (url.host ?? "")
             let suggested = suggestSelectors(in: doc)
             let streams = extractEmbeddedMediaStreams(html: html, doc: doc, originURL: url)
@@ -1163,18 +1312,80 @@ enum CSSWebScraperEngine {
 
     // MARK: - Smart HTML Heuristics
 
+    private static func bestURLFromSrcset(_ rawSrcset: String) -> String? {
+        let entries = rawSrcset.split(separator: ",")
+        var bestURL: String? = nil
+        var bestScore = -1
+        for entry in entries {
+            let parts = entry.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isWhitespace)
+            guard let urlToken = parts.first else { continue }
+            let u = String(urlToken)
+            guard !u.isEmpty, !isPlaceholderImageToken(u) else { continue }
+            var score = 0
+            if parts.count >= 2 {
+                let desc = String(parts[1]).lowercased()
+                if desc.hasSuffix("w"), let w = Int(desc.dropLast()) {
+                    score = w
+                } else if desc.hasSuffix("x"), let x = Double(desc.dropLast()) {
+                    score = Int(x * 1000)
+                }
+            }
+            if bestURL == nil || score >= bestScore {
+                bestURL = u
+                bestScore = score
+            }
+        }
+        return bestURL
+    }
+
+    private static func isPlaceholderImageToken(_ val: String) -> Bool {
+        let lower = val.lowercased()
+        return lower.hasPrefix("data:image/gif")
+            || lower.hasPrefix("data:image/svg")
+            || lower.contains("blank.gif")
+            || lower.contains("loading.gif")
+            || lower.contains("placeholder.")
+            || lower.hasSuffix("/loading.png")
+            || lower.hasSuffix("/blank.png")
+    }
+
     static func resolveImageSrc(from img: HTMLNode?, preferredAttr: String = "") -> String? {
         guard let img else { return nil }
         let candidates = (preferredAttr.isEmpty ? [] : [preferredAttr]) + [
-            "data-src", "data-original", "data-lazy-src", "data-echo", "data-url", "data-bg", "src"
+            "data-src", "data-original", "data-lazy-src", "data-lazy",
+            "data-srcset", "srcset", "data-cdn", "data-sv1", "data-cfsrc",
+            "data-echo", "data-url", "data-bg", "src"
         ]
         for attr in candidates {
-            let val = img.attr(attr).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !val.isEmpty && !val.hasPrefix("data:image/gif") && !val.hasPrefix("data:image/svg") {
-                return val
+            let raw = img.attr(attr).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { continue }
+            if attr == "srcset" || attr == "data-srcset" {
+                if let best = bestURLFromSrcset(raw) { return best }
+                continue
+            }
+            if !isPlaceholderImageToken(raw) {
+                return raw
             }
         }
         return nil
+    }
+
+    static func isProbableAdAssetURL(_ lowercasedURL: String) -> Bool {
+        if lowercasedURL.contains("googlesyndication")
+            || lowercasedURL.contains("doubleclick")
+            || lowercasedURL.contains("banner-ad")
+            || lowercasedURL.contains("adserver")
+            || lowercasedURL.contains("popads")
+            || lowercasedURL.contains("/ads/")
+            || lowercasedURL.contains("/ad/")
+            || lowercasedURL.contains("/advert")
+            || lowercasedURL.contains("/sponsor/") {
+            return true
+        }
+        return lowercasedURL.contains("logo")
+            || lowercasedURL.contains("avatar")
+            || lowercasedURL.contains("icon")
+            || lowercasedURL.contains("banner")
     }
 
     static func isDirectPlayableMediaURL(_ raw: String) -> Bool {
@@ -1188,7 +1399,7 @@ enum CSSWebScraperEngine {
         var seen = Set<String>()
         func add(_ raw: String?) {
             guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
-                  let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: nil, fallbackOrigin: originURL),
+                  let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: originURL, fallbackOrigin: originURL),
                   seen.insert(resolved).inserted else { return }
             found.append(resolved)
         }
@@ -1198,7 +1409,7 @@ enum CSSWebScraperEngine {
         }
 
         // Scan inline scripts for .m3u8 / .mp4 / .mp3 direct URLs
-        if let rx = try? NSRegularExpression(pattern: #"https?:\\?/\\?/[^\s"'<>\\]+\.(?:m3u8|mp4|mp3|flac|m4a)(?:\?[^\s"'<>\\]*)?"#, options: [.caseInsensitive]) {
+        if let rx = try? NSRegularExpression(pattern: #"(?:https?:)?\\?/\\?/[^\s"'<>\\]+\.(?:m3u8|mp4|mp3|flac|m4a)(?:\?[^\s"'<>\\]*)?"#, options: [.caseInsensitive]) {
             let ns = html as NSString
             for m in rx.matches(in: html, range: NSRange(location: 0, length: min(ns.length, 300_000))) {
                 let raw = ns.substring(with: m.range).replacingOccurrences(of: "\\/", with: "/")
@@ -1209,21 +1420,20 @@ enum CSSWebScraperEngine {
         return found
     }
 
-    private static func extractChapterImages(doc: HTMLNode, originURL: URL, selector: String) -> [String] {
+    static func extractChapterImages(doc: HTMLNode, originURL: URL, selector: String) -> [String] {
         let imgNodes: [HTMLNode]
         if !selector.isEmpty {
             imgNodes = doc.select(selector)
         } else {
-            let containers = doc.select(".reading-content img, .chapter-content img, .page-break img, .reader-area img, .comic-content img, #chapter-content img, article img")
+            let containers = doc.select(".reading-content img, .chapter-content img, .page-break img, .reader-area img, .comic-content img, .list-image-detail img, #chapter-content img, #image-list img, img.wp-manga-chapter-img, img.ts-main-image, article img")
             imgNodes = containers.isEmpty ? doc.select("img") : containers
         }
         var out: [String] = []
         var seen = Set<String>()
         for img in imgNodes {
             guard let raw = resolveImageSrc(from: img),
-                  let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: nil, fallbackOrigin: originURL) else { continue }
-            let lower = resolved.lowercased()
-            if lower.contains("logo") || lower.contains("avatar") || lower.contains("icon") || lower.contains("banner") || lower.contains("ads") {
+                  let resolved = DynamicAPIMapper.resolveAssetURL(raw, baseURL: originURL, fallbackOrigin: originURL) else { continue }
+            if isProbableAdAssetURL(resolved.lowercased()) {
                 continue
             }
             if seen.insert(resolved).inserted {
@@ -1233,7 +1443,7 @@ enum CSSWebScraperEngine {
         return out
     }
 
-    private static func extractChapterText(doc: HTMLNode, selector: String) -> String {
+    static func extractChapterText(doc: HTMLNode, selector: String) -> String {
         for ad in doc.select("script, style, .ads, .advertisement, .chapter-nav, nav, footer") {
             ad.remove()
         }

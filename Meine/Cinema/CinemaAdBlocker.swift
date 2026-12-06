@@ -573,6 +573,15 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         return makeProxyURL(upstream: upstreamURL, port: port)
     }
 
+    static func decodeUpstreamURL(from proxyURL: URL) -> URL? {
+        guard proxyURL.path.contains("proxy.m3u8"),
+              let comps = URLComponents(url: proxyURL, resolvingAgainstBaseURL: false),
+              let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value else {
+            return nil
+        }
+        return decodeBase64URLString(encoded)
+    }
+
     private func makeProxyURL(upstream: URL, port: UInt16) -> URL {
         let encoded = Data(upstream.absoluteString.utf8)
             .base64EncodedString()
@@ -582,7 +591,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         return URL(string: "http://127.0.0.1:\(port)/proxy.m3u8?u=\(encoded)") ?? upstream
     }
 
-    private func decodeBase64URL(_ raw: String) -> URL? {
+    private static func decodeBase64URLString(_ raw: String) -> URL? {
         var b64 = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         let rem = b64.count % 4
         if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
@@ -713,7 +722,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             guard parts.count >= 2,
                   let comps = URLComponents(string: "http://127.0.0.1\(parts[1])"),
                   let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
-                  let upstream = self.decodeBase64URL(encoded) else {
+                  let upstream = Self.decodeBase64URLString(encoded) else {
                 self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data())
                 return
             }
@@ -735,12 +744,24 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
-              let raw = String(data: data, encoding: .utf8) else {
+              let raw = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             sendResponse(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data())
             return
         }
 
         let effectiveBase = resp.url ?? upstream
+        if let upHost = upstream.host?.lowercased(),
+           let effHost = effectiveBase.host?.lowercased(),
+           upHost != effHost {
+            let inherited = CloudHTTPAuthRegistry.shared.headers(for: upstream)
+            if !inherited.isEmpty {
+                CloudHTTPAuthRegistry.shared.register(
+                    host: effHost,
+                    headers: inherited,
+                    allowHTTP: effectiveBase.scheme?.lowercased() == "http"
+                )
+            }
+        }
         stateLock.lock()
         let port = listeningPort
         let hostKey = effectiveBase.host?.lowercased() ?? "default"

@@ -60,7 +60,14 @@ struct MangaReaderView: View {
         let cache: MangaRingBufferCache
         var resolvedPageCount: Int
         var id: String { item.id }
-        var pageCount: Int { resolvedPageCount > 0 ? resolvedPageCount : MangaPageSynth.placeholderCount }
+        var isRemoteChapter: Bool {
+            item.detailURL != nil || (item.streamURL?.isEmpty == false) || !item.pageURLs.isEmpty
+        }
+        var loadFailed: Bool { resolvedPageCount == 0 && isRemoteChapter }
+        var pageCount: Int {
+            if resolvedPageCount > 0 { return resolvedPageCount }
+            return isRemoteChapter ? 0 : MangaPageSynth.placeholderCount
+        }
         var hasExternalMedia: Bool { resolvedPageCount > 0 }
     }
 
@@ -87,6 +94,7 @@ struct MangaReaderView: View {
     @State private var seriesChapters: [CatalogItem] = []
     @State private var activeChapterIndex = 0
     @State private var loadedChapters: [LoadedMangaChapter] = []
+    @State private var isLoadingChapter = false
     @State private var appendingNextChapter = false
     @State private var chapterStreamGeneration = 0
     @State private var chapterListDescending = false
@@ -184,7 +192,7 @@ struct MangaReaderView: View {
     }
 
     private var pageCount: Int {
-        activeChapter?.pageCount ?? MangaPageSynth.placeholderCount
+        activeChapter?.pageCount ?? 0
     }
 
     private var hasPreviousChapter: Bool {
@@ -554,7 +562,22 @@ struct MangaReaderView: View {
     @ViewBuilder
     private func stage(in size: CGSize, insets: EdgeInsets) -> some View {
         let dual = mode == .dualPage && size.width > 640
-        if mode == .webtoon {
+        if isLoadingChapter || loadedChapters.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .tint(.white)
+                Text("Đang tải trang truyện…")
+                    .font(.subheadline)
+                    .foregroundStyle(readerBackground.prefersDarkStatusBarText ? Color(hex: "#14161B").opacity(0.75) : Color.white.opacity(0.78))
+            }
+            .frame(width: size.width, height: size.height)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                toggleChrome()
+            }
+        } else if let chap = activeChapter, chap.loadFailed, mode != .webtoon {
+            remoteChapterErrorCard(for: chap, size: size)
+        } else if mode == .webtoon {
             webtoonStage(size: size, insets: insets)
         } else if let chap = activeChapter {
             if dual {
@@ -564,9 +587,64 @@ struct MangaReaderView: View {
             } else {
                 horizontalPagerStage(chapter: chap, size: size)
             }
-        } else {
-            ProgressView()
-                .frame(width: size.width, height: size.height)
+        }
+    }
+
+    @ViewBuilder
+    private func remoteChapterErrorCard(for chapter: LoadedMangaChapter, size: CGSize) -> some View {
+        let inkPrimary: Color = readerBackground.prefersDarkStatusBarText ? Color(hex: "#14161B") : .white
+        let inkSecondary: Color = inkPrimary.opacity(0.68)
+        let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
+        let chapterWebURL = UpstreamRunner.webURL(forChapter: chapter.item, in: activeSource)
+
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 38, weight: .light))
+                .foregroundStyle(.orange)
+            Text(chapter.item.title)
+                .font(.headline)
+                .foregroundStyle(inkPrimary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+            Text("Không thể tải trang chương này.")
+                .font(.subheadline)
+                .foregroundStyle(inkSecondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                Button {
+                    HapticTap.selection()
+                    Task { await reloadActiveChapter(forceRefresh: true) }
+                } label: {
+                    Label("Thử lại", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(activeCyan, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if let chapterWebURL {
+                    Button {
+                        HapticTap.light()
+                        activeModal = .webView(chapterWebURL)
+                    } label: {
+                        Label("Mở WebView", systemImage: "globe")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(inkPrimary)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(inkPrimary.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, minHeight: max(320, size.height * 0.7))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            toggleChrome()
         }
     }
 
@@ -621,13 +699,17 @@ struct MangaReaderView: View {
                     }
 
                     ForEach(loadedChapters) { chapter in
-                        ForEach(0..<chapter.pageCount, id: \.self) { index in
-                            let slotID = MangaChapterPageID(chapterID: chapter.item.id, pageIndex: index)
-                            pageSlot(chapter: chapter, index: index, width: contentWidth, height: nil, stageSize: size)
-                                .id(slotID)
-                                .onAppear {
-                                    handleWebtoonPageAppear(chapter: chapter, pageIndex: index)
-                                }
+                        if chapter.loadFailed {
+                            remoteChapterErrorCard(for: chapter, size: size)
+                        } else {
+                            ForEach(0..<chapter.pageCount, id: \.self) { index in
+                                let slotID = MangaChapterPageID(chapterID: chapter.item.id, pageIndex: index)
+                                pageSlot(chapter: chapter, index: index, width: contentWidth, height: nil, stageSize: size)
+                                    .id(slotID)
+                                    .onAppear {
+                                        handleWebtoonPageAppear(chapter: chapter, pageIndex: index)
+                                    }
+                            }
                         }
 
                         tachimangaChapterDivider(after: chapter)
@@ -637,10 +719,10 @@ struct MangaReaderView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollPosition($scrollPosition)
-            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                geo.contentOffset.y
-            } action: { _, newY in
-                let clampedY = max(0, newY)
+            .onScrollGeometryChange(for: Int.self) { geo in
+                Int(max(0, geo.contentOffset.y) / 16.0)
+            } action: { _, bucket in
+                let clampedY = CGFloat(bucket) * 16.0
                 scrollBox.offset = clampedY
                 // Auto-hide HUD naturally after scrolling down > 48pt in Webtoon mode
                 if chromeVisible && !isScrubbing && Date() >= suppressWebtoonAppearUntil {
@@ -1237,16 +1319,6 @@ struct MangaReaderView: View {
                         ) {
                             activeModal = .translate
                         }
-                        IconButton(
-                            systemName: "timer",
-                            tooltip: "Tự cuộn & Hẹn giờ tắt",
-                            isActive: autoscroll,
-                            hierarchical: false,
-                            activeColor: activeCyan,
-                            foregroundColor: .white
-                        ) {
-                            activeModal = .scroll
-                        }
 
                         Spacer(minLength: 4)
 
@@ -1277,12 +1349,15 @@ struct MangaReaderView: View {
 
                         Spacer(minLength: 4)
 
-                        if activeItem.localArchivePath != nil {
-                            Image(systemName: "doc.zipper")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(activeCyan)
-                                .padding(.trailing, 2)
-                                .accessibilityLabel("Đọc stream không giải nén")
+                        IconButton(
+                            systemName: "timer",
+                            tooltip: "Tự cuộn & Hẹn giờ tắt",
+                            isActive: autoscroll,
+                            hierarchical: false,
+                            activeColor: activeCyan,
+                            foregroundColor: .white
+                        ) {
+                            activeModal = .scroll
                         }
                         IconButton(
                             systemName: app.inVault(sourceID: sourceID, item: activeItem) ? "bookmark.fill" : "bookmark",
@@ -1299,15 +1374,16 @@ struct MangaReaderView: View {
                     .padding(.bottom, 4)
                     .padding(.top, (pageCount > 1 || seriesChapters.count > 1) ? 0 : 4)
                 }
-                .background(
-                    app.theme.uiTemplate.cardShape()
+                .background {
+                    let hudCardShape = app.theme.uiTemplate.cardShape()
+                    hudCardShape
                         .fill(hudSurface)
-                        .background(.ultraThinMaterial, in: app.theme.uiTemplate.cardShape())
+                        .background(.ultraThinMaterial, in: hudCardShape)
                         .overlay(
-                            app.theme.uiTemplate.cardShape()
+                            hudCardShape
                                 .strokeBorder(hudStroke, lineWidth: 0.9)
                         )
-                )
+                }
                 .shadow(color: .black.opacity(0.45), radius: 16, y: 6)
                 .padding(.horizontal, max(safeInsets.leading, safeInsets.trailing, 14))
                 .padding(.bottom, max(safeInsets.bottom, 12) + 4)
@@ -2132,7 +2208,65 @@ struct MangaReaderView: View {
         await firstChap.cache.updateWindow(around: pageIndex, autoCrop: autoCrop)
     }
 
-    private func loadChapterModel(at index: Int) async -> LoadedMangaChapter {
+    private func downloadRemoteComicArchiveIfNeeded(rawStream: String) async -> String? {
+        guard let initialURL = MediaLocator.url(for: rawStream) else { return nil }
+        if initialURL.isFileURL {
+            return initialURL.path
+        }
+        let lowerExt = initialURL.pathExtension.lowercased()
+        let isArchiveOrPDF = ["cbz", "zip", "pdf"].contains(lowerExt)
+        let isDrive = DrivePublicResolver.isGoogleDriveDownloadURL(initialURL)
+        guard isArchiveOrPDF || isDrive else { return nil }
+
+        let fallbackExt = isArchiveOrPDF ? lowerExt : "cbz"
+        let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = cachesDir.appendingPathComponent("MeineMangaArchives", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        for candidateExt in (isArchiveOrPDF ? [lowerExt] : ["pdf", "cbz"]) {
+            let existing = dir.appendingPathComponent("\(StableHash.sha256Hex(of: rawStream)).\(candidateExt)")
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: existing.path),
+               let sz = attrs[.size] as? Int64, sz > 512 {
+                return existing.path
+            }
+        }
+
+        var fetchURL = initialURL
+        if isDrive {
+            let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: initialURL)
+            guard resolved.errorMessage == nil else { return nil }
+            fetchURL = resolved.url
+        }
+
+        var req = URLRequest(url: fetchURL)
+        req.timeoutInterval = 35
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        }
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              data.count > 256 else {
+            return nil
+        }
+
+        let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if ct.contains("text/html") { return nil }
+        let isPDF = ct.contains("pdf") || data.prefix(4) == Data("%PDF".utf8)
+        let isZIP = ct.contains("zip") || ct.contains("cbz") || data.prefix(2) == Data([0x50, 0x4B])
+        let finalExt = isPDF ? "pdf" : (isZIP ? "cbz" : fallbackExt)
+        let dest = dir.appendingPathComponent("\(StableHash.sha256Hex(of: rawStream)).\(finalExt)")
+        do {
+            try data.write(to: dest, options: .atomic)
+            return dest.path
+        } catch {
+            return nil
+        }
+    }
+
+    private func loadChapterModel(at index: Int, forceRefresh: Bool = false) async -> LoadedMangaChapter {
         var target = seriesChapters[index]
         // Prefer offline downloaded `.cbz` archive if available!
         if target.localArchivePath == nil,
@@ -2145,8 +2279,25 @@ struct MangaReaderView: View {
            let extractedArchive = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: rawZip) {
             target.localArchivePath = extractedArchive.path
         }
-        if target.pageURLs.isEmpty && target.localArchivePath == nil && target.detailURL != nil {
-            let resolvedPages = await MangaChapterPageResolver.resolvePages(for: target, source: app.source(byID: sourceID))
+        if target.localArchivePath == nil,
+           target.pageURLs.isEmpty,
+           let rawStream = target.streamURL, !rawStream.isEmpty,
+           let remoteArchivePath = await downloadRemoteComicArchiveIfNeeded(rawStream: rawStream) {
+            target.localArchivePath = remoteArchivePath
+            if seriesChapters.indices.contains(index) {
+                seriesChapters[index] = target
+            }
+        }
+        if (forceRefresh || target.pageURLs.isEmpty) && target.localArchivePath == nil && target.detailURL != nil {
+            if forceRefresh, let detail = target.detailURL {
+                await MangaChapterPageCache.shared.invalidate(detail)
+                target.pageURLs = []
+            }
+            let resolvedPages = await MangaChapterPageResolver.resolvePages(
+                for: target,
+                source: app.source(byID: sourceID),
+                forceRefresh: forceRefresh
+            )
             if !resolvedPages.isEmpty {
                 target.pageURLs = resolvedPages
                 if seriesChapters.indices.contains(index) {
@@ -2165,11 +2316,25 @@ struct MangaReaderView: View {
         return LoadedMangaChapter(chapterIndex: index, item: target, cache: cache, resolvedPageCount: count)
     }
 
-    private func reloadActiveChapterAfterWebView() async {
+    private func reloadActiveChapter(forceRefresh: Bool = true) async {
         guard seriesChapters.indices.contains(activeChapterIndex) else { return }
-        await MangaChapterPageCache.shared.clearAll()
+        if forceRefresh, let d = seriesChapters[activeChapterIndex].detailURL {
+            await MangaChapterPageCache.shared.invalidate(d)
+        }
+        if forceRefresh {
+            for u in seriesChapters[activeChapterIndex].pageURLs {
+                let (clean, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(u)
+                MangaPageDiskCache.remove(for: clean)
+                MangaPageDiskCache.remove(for: clean + "#unscrambled")
+            }
+        }
         seriesChapters[activeChapterIndex].pageURLs = []
-        await switchToChapter(activeChapterIndex, startAtLastPage: false)
+        await switchToChapter(activeChapterIndex, startAtLastPage: false, forceRefresh: forceRefresh)
+    }
+
+    private func reloadActiveChapterAfterWebView() async {
+        await MangaChapterPageCache.shared.clearAll()
+        await reloadActiveChapter(forceRefresh: true)
     }
 
     private func triggerLookaheadTranslation(in chapter: LoadedMangaChapter, nextPageIndex: Int) {
@@ -2413,7 +2578,7 @@ struct MangaReaderView: View {
         await nextChap.cache.updateWindow(around: 0, autoCrop: autoCrop)
     }
 
-    private func switchToChapter(_ targetIndex: Int, startAtLastPage: Bool) async {
+    private func switchToChapter(_ targetIndex: Int, startAtLastPage: Bool, forceRefresh: Bool = false) async {
         guard seriesChapters.indices.contains(targetIndex) else { return }
         persist()
         lookaheadTask?.cancel()
@@ -2421,12 +2586,14 @@ struct MangaReaderView: View {
         chapterStreamGeneration &+= 1
         let gen = chapterStreamGeneration
         suppressWebtoonAppearUntil = Date().addingTimeInterval(0.45)
+        isLoadingChapter = true
+        defer { isLoadingChapter = false }
 
         for chap in loadedChapters {
             await chap.cache.clearDecodedImages()
         }
 
-        let targetChap = await loadChapterModel(at: targetIndex)
+        let targetChap = await loadChapterModel(at: targetIndex, forceRefresh: forceRefresh)
         guard chapterStreamGeneration == gen else {
             await targetChap.cache.clearDecodedImages()
             return
@@ -2438,7 +2605,7 @@ struct MangaReaderView: View {
         scrollBox.offset = 0
         scrollBox.anchorAtChromeShow = 0
         await targetChap.cache.updateWindow(around: startPage, autoCrop: autoCrop)
-        if mode == .webtoon {
+        if mode == .webtoon && targetChap.pageCount > 0 {
             webtoonJumpID = MangaChapterPageID(chapterID: targetChap.item.id, pageIndex: startPage)
         }
         app.showHUD(targetChap.item.title)

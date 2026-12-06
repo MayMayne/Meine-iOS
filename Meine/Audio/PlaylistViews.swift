@@ -212,6 +212,7 @@ struct MusicPlaylistShelfView: View {
                                     } label: {
                                         Image(systemName: "play.fill")
                                             .font(.subheadline.weight(.bold))
+                                            .offset(x: MeineOpticalIconOffset.x(for: "play.fill", size: 15))
                                             .foregroundStyle(app.theme.filledAccentInkColor)
                                             .frame(maxWidth: .infinity, minHeight: 44)
                                             .background(app.theme.filledAccentColor, in: controlShape)

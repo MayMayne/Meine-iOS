@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import ImageIO
 import MediaPlayer
 import PhotosUI
@@ -107,6 +108,8 @@ struct AudioPlayerView: View {
     @State private var lyricsBlurMatchesPlayer: Bool = true
     @State private var customBackdropGlobal: Bool = false
     @State private var artworkImage: UIImage?
+    @State private var preblurredBackdrop: UIImage?
+    @State private var preblurredBackdropKey: String = ""
     @State private var meshColors: [Color] = ArtworkColorExtractor.deterministicPalette(for: "meine")
     @State private var backdropLuminance: Double = 0.22
     @State private var showQueue = false
@@ -156,6 +159,12 @@ struct AudioPlayerView: View {
     private var displayedArtwork: UIImage? { customCoverImage ?? artworkImage }
     /// Song background artwork (uses dedicated custom backdrop first, never overwritten when changing only cover art if original art exists).
     private var displayedBackdropImage: UIImage? { customBackdropImage ?? artworkImage ?? customCoverImage }
+    private var backdropBlurCacheKey: String {
+        let blurBucket = Int(round(effectiveBackdropBlurRadius))
+        let sourceTag = customBackdropImage != nil ? "custom" : (artworkImage != nil ? "art" : "cover")
+        let imgPtr = displayedBackdropImage.map { ObjectIdentifier($0).hashValue } ?? 0
+        return "\(current.id)|\(sourceTag)|\(imgPtr)|\(blurBucket)"
+    }
     private var queue: [CatalogItem] { queueEntries.map(\.item) }
     private var currentSourceID: SourceID {
         guard queueEntries.indices.contains(queueIndex) else { return sourceID }
@@ -181,18 +190,22 @@ struct AudioPlayerView: View {
                     let fsStyle = activeLyricEffect
                     ZStack(alignment: .bottom) {
                         if fsStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
-                            centerSpotlightLyricsStage(fullScreen: true)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .contentShape(Rectangle())
-                                .onTapGesture { closeFullLyrics() }
+                            AudioLiveObserverLeaf {
+                                centerSpotlightLyricsStage(fullScreen: true)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { closeFullLyrics() }
+                            }
                         } else {
-                            dynamicLyricsList(
-                                centered: fsStyle.isCenteredStyle,
-                                fullScreenFlow: true,
-                                viewportHeight: max(geo.size.height - 16, 360),
-                                displayStyle: fsStyle
-                            )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            AudioLiveObserverLeaf {
+                                dynamicLyricsList(
+                                    centered: fsStyle.isCenteredStyle,
+                                    fullScreenFlow: true,
+                                    viewportHeight: max(geo.size.height - 16, 360),
+                                    displayStyle: fsStyle
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
                         }
 
                         if showFullScreenExitHint {
@@ -262,15 +275,19 @@ struct AudioPlayerView: View {
                             }
 
                             if effectStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
-                                centerSpotlightLyricsStage(fullScreen: false)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                AudioLiveObserverLeaf {
+                                    centerSpotlightLyricsStage(fullScreen: false)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
                             } else {
-                                dynamicLyricsList(
-                                    centered: effectStyle.isCenteredStyle,
-                                    fullScreenFlow: false,
-                                    displayStyle: effectStyle
-                                )
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                AudioLiveObserverLeaf {
+                                    dynamicLyricsList(
+                                        centered: effectStyle.isCenteredStyle,
+                                        fullScreenFlow: false,
+                                        displayStyle: effectStyle
+                                    )
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
                             }
 
                             lyricsPinnedBottomBar
@@ -289,7 +306,7 @@ struct AudioPlayerView: View {
                         }
                     }
                     .padding(.horizontal, 22)
-                    .padding(.top, max(safe.top, 10))
+                    .padding(.top, max(safe.top, 12) + 6)
                     .padding(.bottom, max(safe.bottom, 10))
                     .transition(.opacity)
                 }
@@ -328,6 +345,26 @@ struct AudioPlayerView: View {
             boot()
         }
         .task { await playbackPollLoop() }
+        .task(id: backdropBlurCacheKey) {
+            let key = backdropBlurCacheKey
+            let radius = effectiveBackdropBlurRadius
+            guard radius >= 0.5, let sourceImage = displayedBackdropImage else {
+                preblurredBackdrop = nil
+                preblurredBackdropKey = ""
+                return
+            }
+            if let hit = AudioBlurredBackdropCache.shared.cached(for: key) {
+                preblurredBackdrop = hit
+                preblurredBackdropKey = key
+                return
+            }
+            let blurred = await Task.detached(priority: .userInitiated) {
+                AudioBlurredBackdropCache.shared.blur(sourceImage, radius: radius, key: key)
+            }.value
+            guard !Task.isCancelled, backdropBlurCacheKey == key else { return }
+            preblurredBackdrop = blurred
+            preblurredBackdropKey = key
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive { persist() }
         }
@@ -733,24 +770,14 @@ struct AudioPlayerView: View {
 
             // LAYER 1: Ultra-thin glowing progress hairline when HUD is tucked away
             if !showHUD {
-                VStack {
-                    Spacer()
-                    GeometryReader { g in
-                        let dur = max(engine.duration, 1)
-                        let frac = min(max((scrubPreview ?? engine.effectiveAudioSeconds) / dur, 0), 1)
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(stageInk.opacity(0.14)).frame(height: 2.5)
-                            Capsule()
-                                .fill(lyricHighlightAccent)
-                                .frame(width: max(4, g.size.width * CGFloat(frac)), height: 2.5)
-                        }
-                    }
-                    .frame(height: 3)
-                    .padding(.horizontal, sideInset + 8)
-                    .padding(.bottom, max(safeInsets.bottom * 0.55, 8))
-                }
-                .allowsHitTesting(false)
-                .transition(.opacity)
+                AudioLandscapeProgressHairline(
+                    engine: engine,
+                    scrubPreview: scrubPreview,
+                    accent: lyricHighlightAccent,
+                    stageInk: stageInk,
+                    sideInset: sideInset,
+                    bottomPadding: max(safeInsets.bottom * 0.55, 8)
+                )
             }
 
             // LAYER 2: Auto-Hiding Floating Fullscreen Glass HUD (Top Header + Bottom Unified Dock)
@@ -1050,6 +1077,8 @@ struct AudioPlayerView: View {
             } label: {
                 Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                     .font(.title3.weight(.bold))
+                    .contentTransition(.symbolEffect(.replace))
+                    .offset(x: engine.playing ? 0 : 1.5)
                     .foregroundStyle(stageInverseInk)
                     .frame(width: 48, height: 48)
                     .background(stageInk, in: app.theme.uiTemplate.playOrbShape())
@@ -1125,15 +1154,19 @@ struct AudioPlayerView: View {
                     queuePanel
                         .padding(.vertical, max(topInset + 38, 48))
                 } else if inlineStyle == .centerSpotlight && lyricsAreSynced && !lines.isEmpty {
-                    centerSpotlightLyricsStage(fullScreen: true)
+                    AudioLiveObserverLeaf {
+                        centerSpotlightLyricsStage(fullScreen: true)
+                    }
                 } else {
-                    dynamicLyricsList(
-                        centered: inlineStyle.isCenteredStyle,
-                        fullScreenFlow: true,
-                        viewportHeight: max(size.height - 24, 240),
-                        displayStyle: inlineStyle,
-                        onTapBackground: { toggleLandscapeChrome() }
-                    )
+                    AudioLiveObserverLeaf {
+                        dynamicLyricsList(
+                            centered: inlineStyle.isCenteredStyle,
+                            fullScreenFlow: true,
+                            viewportHeight: max(size.height - 24, 240),
+                            displayStyle: inlineStyle,
+                            onTapBackground: { toggleLandscapeChrome() }
+                        )
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1174,17 +1207,21 @@ struct AudioPlayerView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if inlineStyle == .centerSpotlight && lyricsAreSynced {
-                    centerSpotlightLyricsStage(fullScreen: true)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    AudioLiveObserverLeaf {
+                        centerSpotlightLyricsStage(fullScreen: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 } else {
-                    dynamicLyricsList(
-                        centered: true,
-                        fullScreenFlow: true,
-                        viewportHeight: max(size.height - 20, 240),
-                        displayStyle: inlineStyle,
-                        onTapBackground: { toggleLandscapeChrome() }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    AudioLiveObserverLeaf {
+                        dynamicLyricsList(
+                            centered: true,
+                            fullScreenFlow: true,
+                            viewportHeight: max(size.height - 20, 240),
+                            displayStyle: inlineStyle,
+                            onTapBackground: { toggleLandscapeChrome() }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             }
             .padding(.horizontal, sideInset + 18)
@@ -1695,21 +1732,26 @@ struct AudioPlayerView: View {
             let c2 = meshColors.indices.contains(2) ? meshColors[2] : Color(hex: "#0D1B2A")
             let hasCustomBG = customBackdropImage != nil
             let effectiveBlur = effectiveBackdropBlurRadius
-            let overscan = effectiveBlur > 0.5 ? (1.0 + min(effectiveBlur * 0.008, 0.24)) : 1.0
+            let blurKey = backdropBlurCacheKey
+            let resolvedBackdrop: UIImage? = {
+                guard let bgArt = displayedBackdropImage else { return nil }
+                if effectiveBlur < 0.5 { return bgArt }
+                if preblurredBackdropKey == blurKey, let preblurredBackdrop {
+                    return preblurredBackdrop
+                }
+                return AudioBlurredBackdropCache.shared.cached(for: blurKey) ?? bgArt
+            }()
             ZStack {
                 LinearGradient(colors: [c0, c1.opacity(0.65), c2], startPoint: .topLeading, endPoint: .bottomTrailing)
 
-                if let bgArt = displayedBackdropImage {
+                if let renderedBG = resolvedBackdrop {
                     Color.clear
                         .overlay {
-                            Image(uiImage: bgArt)
+                            Image(uiImage: renderedBG)
                                 .resizable()
                                 .scaledToFill()
-                                .scaleEffect(overscan)
-                                .blur(radius: effectiveBlur, opaque: false)
                                 .saturation(hasCustomBG ? 1.06 : 1.16)
-                                .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: current.id)
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: effectiveBlur)
+                                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: blurKey)
                         }
                         .clipped()
                 }
@@ -2065,13 +2107,16 @@ struct AudioPlayerView: View {
                     engine.toggle()
                     updateNowPlaying()
                 } label: {
+                    let orbShape = app.theme.uiTemplate.playOrbShape()
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                         .font(.headline.weight(.bold))
+                        .contentTransition(.symbolEffect(.replace))
+                        .offset(x: engine.playing ? 0 : 1.5)
                         .foregroundStyle(stageInk)
                         .frame(width: 46, height: 46)
-                        .background(stageInk.opacity(0.18), in: Circle())
+                        .background(stageInk.opacity(0.18), in: orbShape)
                         .overlay(
-                            Circle()
+                            orbShape
                                 .strokeBorder(
                                     LinearGradient(
                                         colors: [stageInk.opacity(0.45), stageInk.opacity(0.12)],
@@ -2113,7 +2158,7 @@ struct AudioPlayerView: View {
                 .frame(width: 36, height: 4.5)
                 .accessibilityHidden(true)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
                     HapticTap.light()
                     persist()
@@ -2125,55 +2170,11 @@ struct AudioPlayerView: View {
                         .frame(width: 40, height: 40)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Thu gọn trình phát")
-
-                Spacer(minLength: 4)
-
-                Menu {
-                    Section("Phong cách trình phát") {
-                        ForEach(AudioPlayerTemplate.allCases) { tpl in
-                            Button {
-                                HapticTap.selection()
-                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                    playerTemplate = tpl
-                                }
-                                app.audioPlayerTemplate = tpl
-                                app.persistSoon()
-                            } label: {
-                                if playerTemplate == tpl {
-                                    Label(tpl.title, systemImage: "checkmark")
-                                } else {
-                                    Label(tpl.title, systemImage: tpl.symbol)
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button {
-                        activeModal = .style
-                    } label: {
-                        Label("Nền động & Ảnh bìa", systemImage: "paintbrush.pointed")
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: playerTemplate.symbol)
-                            .font(.caption.weight(.semibold))
-                        Text(playerTemplate.shortName)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .opacity(0.72)
-                    }
-                    .foregroundStyle(stageInk)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
-                }
-                .accessibilityLabel("Đổi mẫu trình phát nhạc")
 
                 Spacer(minLength: 4)
 
@@ -2186,6 +2187,8 @@ struct AudioPlayerView: View {
                         .frame(width: 40, height: 40)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Xoay ngang toàn màn hình")
@@ -2294,8 +2297,56 @@ struct AudioPlayerView: View {
                         .frame(width: 40, height: 40)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Tuỳ chọn trình phát nhạc")
+            }
+            .overlay(alignment: .center) {
+                Menu {
+                    Section("Phong cách trình phát") {
+                        ForEach(AudioPlayerTemplate.allCases) { tpl in
+                            Button {
+                                HapticTap.selection()
+                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                    playerTemplate = tpl
+                                }
+                                app.audioPlayerTemplate = tpl
+                                app.persistSoon()
+                            } label: {
+                                if playerTemplate == tpl {
+                                    Label(tpl.title, systemImage: "checkmark")
+                                } else {
+                                    Label(tpl.title, systemImage: tpl.symbol)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        activeModal = .style
+                    } label: {
+                        Label("Nền động & Ảnh bìa", systemImage: "paintbrush.pointed")
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: playerTemplate.symbol)
+                            .font(.caption.weight(.semibold))
+                        Text(playerTemplate.shortName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .opacity(0.72)
+                    }
+                    .foregroundStyle(stageInk)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 38)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                }
+                .accessibilityLabel("Đổi mẫu trình phát nhạc")
             }
         }
         .foregroundStyle(stageInk)
@@ -2519,49 +2570,53 @@ struct AudioPlayerView: View {
                         }
 
                     case .musicPlayer:
-                        MusicPlayerDAPStageView(
-                            title: embeddedTitle ?? current.title,
-                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                            statusText: playbackStatusText,
-                            artwork: displayedArtwork,
-                            fallbackSymbol: current.symbol,
-                            palette: meshColors,
-                            isPlaying: engine.playing,
-                            progress: playbackProgress,
-                            stageInk: stageInk,
-                            secondaryInk: stageSecondaryInk,
-                            accent: Color(hex: app.theme.darkFilledAccentHex),
-                            availableWidth: availableWidth,
-                            onTogglePlay: {
-                                engine.toggle()
-                                updateNowPlaying()
-                            },
-                            onPrevious: { skip(-1) },
-                            onNext: { advance(automatic: false) },
-                            onOpenCustomize: { activeModal = .style },
-                            onOpenLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
-                        )
+                        AudioLiveObserverLeaf {
+                            MusicPlayerDAPStageView(
+                                title: embeddedTitle ?? current.title,
+                                subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                                statusText: playbackStatusText,
+                                artwork: displayedArtwork,
+                                fallbackSymbol: current.symbol,
+                                palette: meshColors,
+                                isPlaying: engine.playing,
+                                progress: playbackProgress,
+                                stageInk: stageInk,
+                                secondaryInk: stageSecondaryInk,
+                                accent: Color(hex: app.theme.darkFilledAccentHex),
+                                availableWidth: availableWidth,
+                                onTogglePlay: {
+                                    engine.toggle()
+                                    updateNowPlaying()
+                                },
+                                onPrevious: { skip(-1) },
+                                onNext: { advance(automatic: false) },
+                                onOpenCustomize: { activeModal = .style },
+                                onOpenLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
+                            )
+                        }
 
                     case .cassette:
-                        CassetteDeckStageView(
-                            title: embeddedTitle ?? current.title,
-                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                            statusText: playbackStatusText,
-                            artwork: displayedArtwork,
-                            fallbackSymbol: current.symbol,
-                            palette: meshColors,
-                            isPlaying: engine.playing,
-                            speedRate: engine.effectiveVarispeedRate,
-                            progress: playbackProgress,
-                            rotationClock: vinylClock,
-                            stageInk: stageInk,
-                            secondaryInk: stageSecondaryInk,
-                            accent: stageAccent,
-                            accentInk: stageAccentInk,
-                            reduceMotion: reduceMotion,
-                            availableWidth: availableWidth
-                        ) {
-                            openLyrics(style: app.audioLyricDisplayStyle)
+                        AudioLiveObserverLeaf {
+                            CassetteDeckStageView(
+                                title: embeddedTitle ?? current.title,
+                                subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                                statusText: playbackStatusText,
+                                artwork: displayedArtwork,
+                                fallbackSymbol: current.symbol,
+                                palette: meshColors,
+                                isPlaying: engine.playing,
+                                speedRate: engine.effectiveVarispeedRate,
+                                progress: playbackProgress,
+                                rotationClock: vinylClock,
+                                stageInk: stageInk,
+                                secondaryInk: stageSecondaryInk,
+                                accent: stageAccent,
+                                accentInk: stageAccentInk,
+                                reduceMotion: reduceMotion,
+                                availableWidth: availableWidth
+                            ) {
+                                openLyrics(style: app.audioLyricDisplayStyle)
+                            }
                         }
 
                     case .hifiSpeaker:
@@ -2584,46 +2639,50 @@ struct AudioPlayerView: View {
                         }
 
                     case .spotify:
-                        SpotifyStageView(
-                            title: embeddedTitle ?? current.title,
-                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                            statusText: playbackStatusText,
-                            artwork: displayedArtwork,
-                            fallbackSymbol: current.symbol,
-                            palette: meshColors,
-                            isBookmarked: app.inVault(sourceID: currentSourceID, item: current),
-                            currentLyric: currentLyricText,
-                            nextLyric: nextLyricText,
-                            activeLineID: activeLine,
-                            isSynced: lyricsAreSynced,
-                            unsyncedPreview: unsyncedLyricPreview,
-                            lyricBadge: lines.isEmpty ? nil : lyricFormat.badge,
-                            stageInk: stageInk,
-                            secondaryInk: stageSecondaryInk,
-                            accent: stageAccent,
-                            reduceMotion: reduceMotion,
-                            availableWidth: availableWidth,
-                            availableHeight: availableHeight,
-                            onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
-                            onOpenFullLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
-                        )
+                        AudioLiveObserverLeaf {
+                            SpotifyStageView(
+                                title: embeddedTitle ?? current.title,
+                                subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                                statusText: playbackStatusText,
+                                artwork: displayedArtwork,
+                                fallbackSymbol: current.symbol,
+                                palette: meshColors,
+                                isBookmarked: app.inVault(sourceID: currentSourceID, item: current),
+                                currentLyric: currentLyricText,
+                                nextLyric: nextLyricText,
+                                activeLineID: activeLine,
+                                isSynced: lyricsAreSynced,
+                                unsyncedPreview: unsyncedLyricPreview,
+                                lyricBadge: lines.isEmpty ? nil : lyricFormat.badge,
+                                stageInk: stageInk,
+                                secondaryInk: stageSecondaryInk,
+                                accent: stageAccent,
+                                reduceMotion: reduceMotion,
+                                availableWidth: availableWidth,
+                                availableHeight: availableHeight,
+                                onToggleBookmark: { app.toggleVault(sourceID: currentSourceID, item: current) },
+                                onOpenFullLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
+                            )
+                        }
 
                     case .lmp:
-                        LMPMinimalStageView(
-                            title: embeddedTitle ?? current.title,
-                            subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
-                            statusText: playbackStatusText,
-                            currentLyric: lyricsAreSynced ? currentLyricText : unsyncedLyricPreview,
-                            artwork: displayedArtwork,
-                            fallbackSymbol: current.symbol,
-                            palette: meshColors,
-                            stageInk: stageInk,
-                            secondaryInk: stageSecondaryInk,
-                            accent: stageAccent,
-                            availableWidth: availableWidth,
-                            availableHeight: availableHeight,
-                            onOpenFullLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
-                        )
+                        AudioLiveObserverLeaf {
+                            LMPMinimalStageView(
+                                title: embeddedTitle ?? current.title,
+                                subtitle: embeddedArtist ?? current.artist ?? current.subtitle,
+                                statusText: playbackStatusText,
+                                currentLyric: lyricsAreSynced ? currentLyricText : unsyncedLyricPreview,
+                                artwork: displayedArtwork,
+                                fallbackSymbol: current.symbol,
+                                palette: meshColors,
+                                stageInk: stageInk,
+                                secondaryInk: stageSecondaryInk,
+                                accent: stageAccent,
+                                availableWidth: availableWidth,
+                                availableHeight: availableHeight,
+                                onOpenFullLyrics: { openLyrics(style: app.audioLyricDisplayStyle) }
+                            )
+                        }
 
                     case .everPlay:
                         EverPlayStudioStageView(
@@ -3568,14 +3627,16 @@ struct AudioPlayerView: View {
                     engine.toggle()
                     updateNowPlaying()
                 } label: {
+                    let orbShape = app.theme.uiTemplate.playOrbShape()
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                         .font(.system(size: 26, weight: .bold))
+                        .contentTransition(.symbolEffect(.replace))
                         .offset(x: engine.playing ? 0 : 2)
                         .foregroundStyle(stageInk)
                         .frame(width: 68, height: 68)
-                        .background(stageInk.opacity(0.20), in: Circle())
+                        .background(stageInk.opacity(0.20), in: orbShape)
                         .overlay(
-                            Circle()
+                            orbShape
                                 .strokeBorder(
                                     LinearGradient(
                                         colors: [stageInk.opacity(0.52), stageInk.opacity(0.14)],
@@ -3712,14 +3773,14 @@ struct AudioPlayerView: View {
                 HStack {
                     Text("Chuyển bài mượt")
                     Spacer()
-                    Text("\(Int(crossfade))s").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(crossfade <= 0.1 ? "Tắt" : "\(Int(crossfade))s").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Slider(
                     value: Binding(
                         get: { crossfade },
                         set: { crossfade = $0; app.audioCrossfade = $0 }
                     ),
-                    in: 1...12,
+                    in: 0...12,
                     step: 1
                 )
                 .tint(app.theme.filledAccentColor)
@@ -8748,6 +8809,101 @@ private struct ActiveLyricGlassCardModifier: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+private final class AudioBlurredBackdropCache: @unchecked Sendable {
+    nonisolated static let shared = AudioBlurredBackdropCache()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 18
+        c.totalCostLimit = 28 * 1024 * 1024
+        return c
+    }()
+
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    private init() {}
+
+    nonisolated func cached(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    nonisolated func blur(_ image: UIImage, radius: CGFloat, key: String) -> UIImage? {
+        if let hit = cache.object(forKey: key as NSString) {
+            return hit
+        }
+        let maxSide: CGFloat = 240
+        let srcSize = image.size
+        guard srcSize.width > 1, srcSize.height > 1 else { return nil }
+        let scale = min(1.0, maxSide / max(srcSize.width, srcSize.height))
+        let targetSize = CGSize(
+            width: max(8, (srcSize.width * scale).rounded()),
+            height: max(8, (srcSize.height * scale).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        format.opaque = true
+        let downsampled = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        guard let inputCI = CIImage(image: downsampled) else { return downsampled }
+        let ciRadius = max(0.5, min(28.0, Double(radius) * 0.45))
+        let clamped = inputCI.clampedToExtent()
+        guard let filter = CIFilter(name: "CIGaussianBlur") else { return downsampled }
+        filter.setValue(clamped, forKey: kCIInputImageKey)
+        filter.setValue(ciRadius, forKey: kCIInputRadiusKey)
+        guard let outputCI = filter.outputImage?.cropped(to: inputCI.extent),
+              let cg = ciContext.createCGImage(outputCI, from: inputCI.extent) else {
+            return downsampled
+        }
+        let result = UIImage(cgImage: cg)
+        let cost = Int(targetSize.width * targetSize.height * 4)
+        cache.setObject(result, forKey: key as NSString, cost: cost)
+        return result
+    }
+}
+
+private struct AudioLiveObserverLeaf<Content: View>: View {
+    let render: () -> Content
+
+    init(@ViewBuilder render: @escaping () -> Content) {
+        self.render = render
+    }
+
+    var body: some View {
+        render()
+    }
+}
+
+private struct AudioLandscapeProgressHairline: View {
+    var engine: AudioPlaybackEngine
+    var scrubPreview: Double?
+    var accent: Color
+    var stageInk: Color
+    var sideInset: CGFloat
+    var bottomPadding: CGFloat
+
+    var body: some View {
+        VStack {
+            Spacer()
+            GeometryReader { g in
+                let dur = max(engine.duration, 1)
+                let frac = min(max((scrubPreview ?? engine.effectiveAudioSeconds) / dur, 0), 1)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(stageInk.opacity(0.14)).frame(height: 2.5)
+                    Capsule()
+                        .fill(accent)
+                        .frame(width: max(4, g.size.width * CGFloat(frac)), height: 2.5)
+                }
+            }
+            .frame(height: 3)
+            .padding(.horizontal, sideInset + 8)
+            .padding(.bottom, bottomPadding)
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
     }
 }
 

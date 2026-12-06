@@ -369,9 +369,16 @@ actor MangaRingBufferCache {
                         var req = URLRequest(url: url)
                         req.timeoutInterval = 12
                         CloudHTTPAuthRegistry.shared.apply(to: &req)
+                        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                        }
+                        if req.value(forHTTPHeaderField: "Accept") == nil {
+                            req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+                        }
                         if let (data, resp) = try? await MeineNetwork.mangaPageSession.data(for: req),
-                           (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                           !data.isEmpty {
+                           let http = resp as? HTTPURLResponse,
+                           (200..<300).contains(http.statusCode),
+                           MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")) {
                             MangaPageDiskCache.write(data, for: cleanURLString)
                         }
                     }
@@ -452,7 +459,7 @@ actor MangaRingBufferCache {
                 inFlight.removeValue(forKey: index)
             }
             let token = UUID()
-            let task = makeDecodeTask(for: index, autoCrop: autoCrop, highPriority: true)
+            let task = makeDecodeTask(for: index, autoCrop: autoCrop, highPriority: true, bypassDiskCache: forceReload)
             inFlight[index] = (token, task, autoCrop)
             alreadyCropped = autoCrop
             loaded = await task.value
@@ -574,7 +581,7 @@ actor MangaRingBufferCache {
         }
     }
 
-    private func makeDecodeTask(for index: Int, autoCrop: Bool, highPriority: Bool) -> Task<UIImage?, Never> {
+    private func makeDecodeTask(for index: Int, autoCrop: Bool, highPriority: Bool, bypassDiskCache: Bool = false) -> Task<UIImage?, Never> {
         let pdfFileURL = pdfURL
         let pdfCount = pdfPageCount
         let archURL = archiveURL
@@ -590,10 +597,16 @@ actor MangaRingBufferCache {
             var effectiveDRM: String? = nil
             var cacheKeyToWrite: String? = nil
             var writeUnscrambled = false
+            var writeVerifiedRawKey: String? = nil
+            var readFromDiskKey: String? = nil
 
             if let rawURL, pdfFileURL == nil, archURL == nil {
                 let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
                 let unscrambledKey = cleanURLString + "#unscrambled"
+                if bypassDiskCache {
+                    MangaPageDiskCache.remove(for: cleanURLString)
+                    MangaPageDiskCache.remove(for: unscrambledKey)
+                }
                 if LazyZIPArchiveEngine.isLazyZIPURL(cleanURLString),
                    let localZipEntryURL = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: cleanURLString) {
                     fetchedBytes = try? Data(contentsOf: localZipEntryURL, options: .mappedIfSafe)
@@ -603,13 +616,16 @@ actor MangaRingBufferCache {
                         _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 10)
                         fetchedBytes = try? Data(contentsOf: url, options: .mappedIfSafe)
                         effectiveDRM = drmToken
-                    } else if drmToken != nil, let unscrambledData = MangaPageDiskCache.read(for: unscrambledKey) {
+                    } else if !bypassDiskCache, drmToken != nil, let unscrambledData = MangaPageDiskCache.read(for: unscrambledKey) {
                         // Already unscrambled on disk -> zero re-unscrambling cost!
                         fetchedBytes = unscrambledData
                         effectiveDRM = nil
-                    } else if let diskData = MangaPageDiskCache.read(for: cleanURLString) {
+                        readFromDiskKey = unscrambledKey
+                    } else if !bypassDiskCache, let diskData = MangaPageDiskCache.read(for: cleanURLString),
+                              MangaPageDiskCache.isValidImageData(diskData) {
                         fetchedBytes = diskData
                         effectiveDRM = drmToken
+                        readFromDiskKey = cleanURLString
                         if drmToken != nil {
                             cacheKeyToWrite = unscrambledKey
                             writeUnscrambled = true
@@ -618,9 +634,16 @@ actor MangaRingBufferCache {
                         var req = URLRequest(url: url)
                         req.timeoutInterval = 18
                         CloudHTTPAuthRegistry.shared.apply(to: &req)
+                        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                        }
+                        if req.value(forHTTPHeaderField: "Accept") == nil {
+                            req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+                        }
                         if let (data, response) = try? await MeineNetwork.mangaPageSession.data(for: req),
-                           (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
-                           !data.isEmpty,
+                           let http = response as? HTTPURLResponse,
+                           (200..<300).contains(http.statusCode),
+                           MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")),
                            !Task.isCancelled {
                             fetchedBytes = data
                             effectiveDRM = drmToken
@@ -628,10 +651,7 @@ actor MangaRingBufferCache {
                                 cacheKeyToWrite = unscrambledKey
                                 writeUnscrambled = true
                             } else {
-                                cacheKeyToWrite = cleanURLString
-                                Task.detached(priority: .utility) {
-                                    MangaPageDiskCache.write(data, for: cleanURLString)
-                                }
+                                writeVerifiedRawKey = cleanURLString
                             }
                         }
                     }
@@ -654,11 +674,18 @@ actor MangaRingBufferCache {
                 }
             } else if let bytes = fetchedBytes {
                 rawImg = Self.decodeWidthAware(data: bytes, maxPixelWidth: maxW, cuuTruyenDRM: effectiveDRM)
+                if rawImg == nil, let staleDiskKey = readFromDiskKey {
+                    MangaPageDiskCache.remove(for: staleDiskKey)
+                }
                 if writeUnscrambled, let unscrambledImg = rawImg, let saveKey = cacheKeyToWrite {
                     Task.detached(priority: .utility) {
                         if let jpg = unscrambledImg.jpegData(compressionQuality: 0.90) {
                             MangaPageDiskCache.write(jpg, for: saveKey)
                         }
+                    }
+                } else if rawImg != nil, let rawSaveKey = writeVerifiedRawKey {
+                    Task.detached(priority: .utility) {
+                        MangaPageDiskCache.write(bytes, for: rawSaveKey)
                     }
                 }
             }

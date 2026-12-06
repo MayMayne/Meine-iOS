@@ -13,7 +13,6 @@ enum SettingsRoute: Hashable {
     case cache
     case backup
     case linkedStorage
-    case liveTV
 }
 
 struct SettingsRootView: View {
@@ -64,7 +63,7 @@ struct SettingsRootView: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
-            .contentMargins(.bottom, 92, for: .scrollContent)
+            .contentMargins(.bottom, app.audioEngine.current != nil ? 156 : 96, for: .scrollContent)
             .trackTabBarScroll()
             .onScrollPhaseChange { _, phase in
                 ScrollMotionGate.shared.isScrolling = phase.isScrolling
@@ -91,9 +90,6 @@ struct SettingsRootView: View {
                     BackupRestoreView()
                 case .linkedStorage:
                     LinkedStorageSettingsView()
-                case .liveTV:
-                    LiveTVHubView(isEmbeddedInNavigation: true)
-                        .hidesMeineTabBar()
                 }
             }
         }
@@ -106,16 +102,14 @@ struct SettingsRootView: View {
         title: String,
         detail: String
     ) -> some View {
-        let iconShape = app.theme.controlShape()
-        return NavigationLink(value: route) {
+        NavigationLink(value: route) {
             HStack(spacing: 14) {
-                Image(systemName: symbol)
-                    .symbolRenderingMode(.hierarchical)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(app.theme.filledAccentColor)
-                    .frame(width: 38, height: 38)
-                    .background(app.theme.chipUnselectedFill, in: iconShape)
-                    .overlay(iconShape.strokeBorder(app.theme.chipBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
+                MeineIconBadge(
+                    systemName: symbol,
+                    tint: app.theme.filledAccentColor,
+                    size: 36,
+                    cornerRadius: app.theme.controlCornerRadius
+                )
 
                 Text(title)
                     .font(.system(.body, design: app.theme.uiTemplate.labelFontDesign).weight(.medium))
@@ -148,11 +142,6 @@ struct SourceManagerView: View {
     @State private var activeSheet: SourceManagerSheet?
     @State private var updatingAll = false
     @State private var updatingSourceIDs: Set<String> = []
-    @State private var expandedSubSites: Set<String> = []
-    @State private var swapSourceID: SourceID? = nil
-    @State private var swapUpstreamID: String? = nil
-    @State private var swapURLDraft: String = ""
-    @State private var showQuickSwapAlert = false
 
     private func healthColor(for rec: SourceRuntimeRecord) -> Color {
         if rec.isPaused { return .secondary }
@@ -216,7 +205,6 @@ struct SourceManagerView: View {
                     }()
                     let accentHex = source.design?.accentHex ?? "#177A94"
                     let iconSym = source.design?.iconSymbol ?? source.upstreams.first?.kind.symbol ?? "antenna.radiowaves.left.and.right"
-                    let isExpanded = expandedSubSites.contains(source.id.rawValue)
 
                     VStack(alignment: .leading, spacing: 6) {
                         NavigationLink(value: SettingsRoute.sourceDetail(source.id)) {
@@ -295,101 +283,6 @@ struct SourceManagerView: View {
                             .padding(.vertical, 3)
                         }
 
-                        if !source.upstreams.isEmpty {
-                            Button {
-                                HapticTap.selection()
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    if isExpanded {
-                                        expandedSubSites.remove(source.id.rawValue)
-                                    } else {
-                                        expandedSubSites.insert(source.id.rawValue)
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(isExpanded ? "Thu gọn trang web & API" : "Quản lý nhanh \(source.upstreams.count) trang web / API")
-                                        .font(.caption2.weight(.semibold))
-                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                        .font(.caption2)
-                                }
-                                .foregroundStyle(app.theme.filledAccentColor)
-                                .padding(.leading, 50)
-                                .padding(.vertical, 2)
-                            }
-                            .buttonStyle(.borderless)
-
-                            if isExpanded {
-                                VStack(spacing: 6) {
-                                    ForEach(source.upstreams, id: \.id) { up in
-                                        HStack(spacing: 8) {
-                                            Toggle("", isOn: Binding(
-                                                get: { up.enabled },
-                                                set: { val in
-                                                    app.toggleUpstreamEnabled(sourceID: source.id, upstreamID: up.id, enabled: val)
-                                                }
-                                            ))
-                                            .labelsHidden()
-                                            .scaleEffect(0.8)
-                                            .tint(app.theme.filledAccentColor)
-
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                HStack(spacing: 4) {
-                                                    Text(up.displayTitle)
-                                                        .font(.caption.weight(.semibold))
-                                                        .foregroundStyle(up.enabled ? .primary : .secondary)
-                                                        .lineLimit(1)
-                                                    if up.isNSFW {
-                                                        Text("18+")
-                                                            .font(.system(size: 9, weight: .bold))
-                                                            .foregroundStyle(.red)
-                                                            .padding(.horizontal, 4)
-                                                            .background(Color.red.opacity(0.12), in: Capsule())
-                                                    }
-                                                }
-                                                if let u = up.primaryEndpointURL {
-                                                    Text(URL(string: u.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host ?? u)
-                                                        .font(.caption2.monospaced())
-                                                        .foregroundStyle(.secondary)
-                                                        .lineLimit(1)
-                                                }
-                                            }
-
-                                            Spacer()
-
-                                            if let currentURL = up.primaryEndpointURL {
-                                                Button {
-                                                    swapSourceID = source.id
-                                                    swapUpstreamID = up.id
-                                                    swapURLDraft = currentURL
-                                                    showQuickSwapAlert = true
-                                                } label: {
-                                                    Text("Đổi link")
-                                                        .font(.caption2.weight(.semibold))
-                                                        .padding(.horizontal, 8)
-                                                        .padding(.vertical, 4)
-                                                        .background(app.theme.chipUnselectedFill, in: Capsule())
-                                                }
-                                                .buttonStyle(.borderless)
-                                            }
-
-                                            Button(role: .destructive) {
-                                                app.removeUpstream(sourceID: source.id, upstreamID: up.id)
-                                            } label: {
-                                                Image(systemName: "trash")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.red)
-                                            }
-                                            .buttonStyle(.borderless)
-                                        }
-                                        .padding(.vertical, 3)
-                                        .padding(.horizontal, 8)
-                                        .background(app.theme.chipUnselectedFill.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    }
-                                }
-                                .padding(.leading, 44)
-                                .padding(.bottom, 4)
-                            }
-                        }
                     }
                 }
             } header: {
@@ -442,19 +335,6 @@ struct SourceManagerView: View {
         .hidesMeineTabBar()
         .refreshable {
             _ = await app.syncDocumentsLibrarySources(force: true)
-        }
-        .alert("Đổi link trang web / API", isPresented: $showQuickSwapAlert) {
-            TextField("https://tenmienmoi.com", text: $swapURLDraft)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Lưu link mới") {
-                if let sid = swapSourceID, let uid = swapUpstreamID {
-                    app.updateUpstreamURL(sourceID: sid, upstreamID: uid, newURL: swapURLDraft)
-                }
-            }
-            Button("Hủy", role: .cancel) {}
-        } message: {
-            Text("Chỉ cần dán tên miền hoặc link mới, toàn bộ đường dẫn tìm kiếm và chi tiết sẽ tự động đổi theo.")
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -1617,7 +1497,7 @@ struct SourceDetailManagementView: View {
 
 struct PlayerReaderSettingsView: View {
     @Environment(AppModel.self) private var app
-    @State private var selectedSection: SettingsSection = .all
+    @State private var selectedSection: SettingsSection = .cinema
     @State private var showFontStudio = false
     @State private var confirmReset = false
 
@@ -1629,7 +1509,6 @@ struct PlayerReaderSettingsView: View {
     @State private var didLoadTorr = false
 
     enum SettingsSection: String, CaseIterable, Identifiable {
-        case all = "Tất cả"
         case cinema = "Phim"
         case audio = "Nhạc"
         case manga = "Truyện"
@@ -1652,7 +1531,7 @@ struct PlayerReaderSettingsView: View {
             }
 
             // 1) Cinema & IPTV Defaults
-            if selectedSection == .all || selectedSection == .cinema {
+            if selectedSection == .cinema {
                 Section {
                     Picker("Động cơ phát video", selection: $app.cinemaDefaults.engineMode) {
                         ForEach(CinemaEngineMode.allCases) { mode in
@@ -1678,16 +1557,10 @@ struct PlayerReaderSettingsView: View {
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Khuếch đại âm lượng")
-                            Spacer()
-                            Text("\(Int(app.cinemaVolumeBoost * 100))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                    Picker("Chế độ phụ đề", selection: $app.cinemaDefaults.subtitleDisplayModeRaw) {
+                        ForEach(SubtitleDisplayMode.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
                         }
-                        Slider(value: $app.cinemaVolumeBoost, in: 1.0...2.0, step: 0.1)
-                            .tint(app.theme.filledAccentColor)
                     }
 
                     Toggle("Lọc quảng cáo HLS tự động (VOD)", isOn: $app.cinemaHLSAdBlockEnabled)
@@ -1696,39 +1569,52 @@ struct PlayerReaderSettingsView: View {
                     Toggle("Tự bỏ qua Intro & chuyển tập", isOn: $app.cinemaDefaults.smartSkipEnabled)
                         .tint(app.theme.filledAccentColor)
 
-                    Toggle("Ưu tiên VLC cho kênh IPTV Live", isOn: $app.cinemaDefaults.iptvPreferVLCForLive)
-                        .tint(app.theme.filledAccentColor)
-
-                    Toggle("Tự kết nối lại IPTV khi mất luồng", isOn: $app.cinemaDefaults.iptvAutoReconnect)
-                        .tint(app.theme.filledAccentColor)
-
-                    Picker("Chế độ phụ đề", selection: $app.cinemaDefaults.subtitleDisplayModeRaw) {
-                        ForEach(SubtitleDisplayMode.allCases) { mode in
-                            Text(mode.title).tag(mode.rawValue)
+                    DisclosureGroup("Tuỳ chỉnh phụ đề, IPTV & nâng cao") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Khuếch đại âm lượng")
+                                Spacer()
+                                Text("\(Int(app.cinemaVolumeBoost * 100))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.cinemaVolumeBoost, in: 1.0...2.0, step: 0.1)
+                                .tint(app.theme.filledAccentColor)
                         }
-                    }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Cỡ chữ phụ đề")
-                            Spacer()
-                            Text("\(Int(app.cinemaDefaults.subtitleFontSize)) pt")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $app.cinemaDefaults.subtitleFontSize, in: 12...34, step: 1)
+                        Toggle("Ưu tiên VLC cho kênh IPTV Live", isOn: $app.cinemaDefaults.iptvPreferVLCForLive)
                             .tint(app.theme.filledAccentColor)
-                    }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Độ mờ nền hộp phụ đề")
-                            Spacer()
-                            Text("\(Int(app.cinemaDefaults.subtitleBoxOpacity * 100))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                        Toggle("Tự kết nối lại IPTV khi mất luồng", isOn: $app.cinemaDefaults.iptvAutoReconnect)
+                            .tint(app.theme.filledAccentColor)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Cỡ chữ phụ đề")
+                                Spacer()
+                                Text("\(Int(app.cinemaDefaults.subtitleFontSize)) pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.cinemaDefaults.subtitleFontSize, in: 12...34, step: 1)
+                                .tint(app.theme.filledAccentColor)
                         }
-                        Slider(value: $app.cinemaDefaults.subtitleBoxOpacity, in: 0.0...0.95, step: 0.05)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Độ mờ nền hộp phụ đề")
+                                Spacer()
+                                Text("\(Int(app.cinemaDefaults.subtitleBoxOpacity * 100))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.cinemaDefaults.subtitleBoxOpacity, in: 0.0...0.95, step: 0.05)
+                                .tint(app.theme.filledAccentColor)
+                        }
+
+                        Toggle("Shorts: Tự chuyển video kế tiếp", isOn: $app.shortsDefaults.autoScrollNext)
+                            .tint(app.theme.filledAccentColor)
+                        Toggle("Shorts: Chế độ xem tối giản", isOn: $app.shortsDefaults.cleanMode)
                             .tint(app.theme.filledAccentColor)
                     }
                 } header: {
@@ -1746,101 +1632,94 @@ struct PlayerReaderSettingsView: View {
                         Text("Giọng AI").tag(true)
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Tốc độ thuyết minh")
-                            Spacer()
-                            Text(String(format: "%.2fx", app.cinemaDefaults.subtitleDubbingRate))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                    DisclosureGroup("Nâng cao thuyết minh (TTS)") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Tốc độ thuyết minh")
+                                Spacer()
+                                Text(String(format: "%.2fx", app.cinemaDefaults.subtitleDubbingRate))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.cinemaDefaults.subtitleDubbingRate, in: 0.7...1.8, step: 0.05)
+                                .tint(app.theme.filledAccentColor)
                         }
-                        Slider(value: $app.cinemaDefaults.subtitleDubbingRate, in: 0.7...1.8, step: 0.05)
-                            .tint(app.theme.filledAccentColor)
-                    }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Giảm nền phim khi đọc (Ducking)")
-                            Spacer()
-                            Text("\(Int(app.cinemaDefaults.subtitleDubbingDuckingVolume * 100))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Giảm nền phim khi đọc (Ducking)")
+                                Spacer()
+                                Text("\(Int(app.cinemaDefaults.subtitleDubbingDuckingVolume * 100))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.cinemaDefaults.subtitleDubbingDuckingVolume, in: 0.05...0.85, step: 0.05)
+                                .tint(app.theme.filledAccentColor)
                         }
-                        Slider(value: $app.cinemaDefaults.subtitleDubbingDuckingVolume, in: 0.05...0.85, step: 0.05)
-                            .tint(app.theme.filledAccentColor)
                     }
                 } header: {
                     Label("Thuyết minh Phụ đề (TTS)", systemImage: "waveform.and.mic")
                 }
 
                 Section {
-                    TextField("http://192.168.1.10:8090", text: $torrURLDraft)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.system(.subheadline, design: .monospaced))
+                    DisclosureGroup("TorrServer P2P") {
+                        TextField("http://192.168.1.10:8090", text: $torrURLDraft)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.subheadline, design: .monospaced))
 
-                    TextField("Tên đăng nhập (tuỳ chọn)", text: $torrUserDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                        TextField("Tên đăng nhập (tuỳ chọn)", text: $torrUserDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
 
-                    SecureField("Mật khẩu (tuỳ chọn)", text: $torrPassDraft)
+                        SecureField("Mật khẩu (tuỳ chọn)", text: $torrPassDraft)
 
-                    Toggle("Tự nạp trước buffer P2P", isOn: $app.torrServerConfig.autoPreload)
-                        .tint(app.theme.filledAccentColor)
+                        Toggle("Tự nạp trước buffer P2P", isOn: $app.torrServerConfig.autoPreload)
+                            .tint(app.theme.filledAccentColor)
 
-                    Toggle("Tự mở luồng torrent qua VLC", isOn: $app.torrServerConfig.preferVLC)
-                        .tint(app.theme.filledAccentColor)
+                        Toggle("Tự mở luồng torrent qua VLC", isOn: $app.torrServerConfig.preferVLC)
+                            .tint(app.theme.filledAccentColor)
 
-                    HStack(spacing: 12) {
-                        Button {
-                            testTorrServerConnection()
-                        } label: {
-                            if torrTesting {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Đang kiểm tra…")
+                        HStack(spacing: 12) {
+                            Button {
+                                testTorrServerConnection()
+                            } label: {
+                                if torrTesting {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Đang kiểm tra…")
+                                    }
+                                } else {
+                                    Label("Kiểm tra kết nối", systemImage: "antenna.radiowaves.left.and.right")
                                 }
-                            } else {
-                                Label("Kiểm tra kết nối", systemImage: "antenna.radiowaves.left.and.right")
                             }
+                            .disabled(torrTesting || torrURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            Spacer()
+
+                            Button {
+                                saveTorrServerSettings()
+                            } label: {
+                                Label("Lưu cấu hình", systemImage: "checkmark.circle.fill")
+                                    .fontWeight(.semibold)
+                            }
+                            .tint(app.theme.filledAccentColor)
                         }
-                        .disabled(torrTesting || torrURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                        Spacer()
-
-                        Button {
-                            saveTorrServerSettings()
-                        } label: {
-                            Label("Lưu cấu hình", systemImage: "checkmark.circle.fill")
-                                .fontWeight(.semibold)
+                        if let torrTestStatus, !torrTestStatus.isEmpty {
+                            Text(torrTestStatus)
+                                .font(.caption)
+                                .foregroundStyle(torrTestStatus.hasPrefix("Lỗi") ? .red : .green)
                         }
-                        .tint(app.theme.filledAccentColor)
                     }
-
-                    if let torrTestStatus, !torrTestStatus.isEmpty {
-                        Text(torrTestStatus)
-                            .font(.caption)
-                            .foregroundStyle(torrTestStatus.hasPrefix("Lỗi") ? .red : .green)
-                    }
-                } header: {
-                    Label("TorrServer P2P", systemImage: "externaldrive.connected.to.line.below")
                 } footer: {
-                    Text("Dùng chung cho các nguồn torrent / magnet và Stremio / Nuvio P2P. Mật khẩu được mã hoá trong Keychain iOS.")
-                }
-
-                Section {
-                    Toggle("Tự chuyển video ngắn kế tiếp", isOn: $app.shortsDefaults.autoScrollNext)
-                        .tint(app.theme.filledAccentColor)
-                    Toggle("Chế độ xem tối giản (ẩn nút phụ)", isOn: $app.shortsDefaults.cleanMode)
-                        .tint(app.theme.filledAccentColor)
-                } header: {
-                    Label("Phim ngắn (Shorts)", systemImage: "play.rectangle.on.rectangle.angled")
+                    Text("Dùng chung cho nguồn torrent / magnet và Stremio / Nuvio P2P. Mật khẩu mã hoá trong Keychain.")
                 }
             }
 
             // 2) Music & Lyrics Defaults
-            if selectedSection == .all || selectedSection == .audio {
+            if selectedSection == .audio {
                 Section {
                     Picker("Giao diện phát dọc", selection: $app.audioPlayerTemplate) {
                         ForEach(AudioPlayerTemplate.allCases) { tpl in
@@ -1887,27 +1766,29 @@ struct PlayerReaderSettingsView: View {
                     Toggle("AutoMix chuyển nhịp thông minh", isOn: $app.audioAutomixEnabled)
                         .tint(app.theme.filledAccentColor)
 
-                    Picker("Hiệu ứng lời bài hát", selection: $app.audioLyricDisplayStyle) {
-                        ForEach(LyricDisplayStyle.effectStyles) { style in
-                            Text(style.title).tag(style)
+                    DisclosureGroup("Tuỳ chỉnh lời bài hát") {
+                        Picker("Hiệu ứng lời bài hát", selection: $app.audioLyricDisplayStyle) {
+                            ForEach(LyricDisplayStyle.effectStyles) { style in
+                                Text(style.title).tag(style)
+                            }
                         }
-                    }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Cỡ chữ lời bài hát")
-                            Spacer()
-                            Text(String(format: "%.0f%%", app.audioLyricFontScale * 100))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Cỡ chữ lời bài hát")
+                                Spacer()
+                                Text(String(format: "%.0f%%", app.audioLyricFontScale * 100))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.audioLyricFontScale, in: 0.85...1.35, step: 0.05)
+                                .tint(app.theme.filledAccentColor)
                         }
-                        Slider(value: $app.audioLyricFontScale, in: 0.85...1.35, step: 0.05)
-                            .tint(app.theme.filledAccentColor)
-                    }
 
-                    Picker("Ngôn ngữ dịch lời bài hát", selection: $app.lyricTranslationLanguage) {
-                        ForEach(LyricTranslationLanguage.allCases) { lang in
-                            Text(lang.title).tag(lang)
+                        Picker("Ngôn ngữ dịch lời bài hát", selection: $app.lyricTranslationLanguage) {
+                            ForEach(LyricTranslationLanguage.allCases) { lang in
+                                Text(lang.title).tag(lang)
+                            }
                         }
                     }
                 } header: {
@@ -1916,7 +1797,7 @@ struct PlayerReaderSettingsView: View {
             }
 
             // 3) Manga Reader & OCR Translation Defaults
-            if selectedSection == .all || selectedSection == .manga {
+            if selectedSection == .manga {
                 Section {
                     Picker("Kiểu đọc mặc định", selection: $app.mangaReaderDefaults.readingMode) {
                         ForEach(ReadingMode.allCases, id: \.self) { mode in
@@ -1952,49 +1833,51 @@ struct PlayerReaderSettingsView: View {
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Khoảng cách trang Webtoon")
-                            Spacer()
-                            Text("\(Int(app.mangaReaderDefaults.webtoonGap)) pt")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                    DisclosureGroup("Nâng cao hiển thị & tự cuộn") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Khoảng cách trang Webtoon")
+                                Spacer()
+                                Text("\(Int(app.mangaReaderDefaults.webtoonGap)) pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.mangaReaderDefaults.webtoonGap, in: 0...24, step: 2)
+                                .tint(app.theme.filledAccentColor)
                         }
-                        Slider(value: $app.mangaReaderDefaults.webtoonGap, in: 0...24, step: 2)
-                            .tint(app.theme.filledAccentColor)
-                    }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Lề hai bên trang")
-                            Spacer()
-                            Text("\(Int(app.mangaReaderDefaults.horizontalPadding)) pt")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Lề hai bên trang")
+                                Spacer()
+                                Text("\(Int(app.mangaReaderDefaults.horizontalPadding)) pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.mangaReaderDefaults.horizontalPadding, in: 0...48, step: 2)
+                                .tint(app.theme.filledAccentColor)
                         }
-                        Slider(value: $app.mangaReaderDefaults.horizontalPadding, in: 0...48, step: 2)
+
+                        Toggle("Đảo màu thông minh ban đêm", isOn: $app.mangaReaderDefaults.smartInvert)
                             .tint(app.theme.filledAccentColor)
-                    }
+                        Toggle("Làm nét ảnh truyện (Unsharp)", isOn: $app.mangaReaderDefaults.enhanceUnsharp)
+                            .tint(app.theme.filledAccentColor)
+                        Toggle("Tự cắt viền trắng", isOn: $app.mangaReaderDefaults.autoCrop)
+                            .tint(app.theme.filledAccentColor)
+                        Toggle("Giữ màn hình luôn sáng khi đọc", isOn: $app.mangaReaderDefaults.keepScreenAwake)
+                            .tint(app.theme.filledAccentColor)
 
-                    Toggle("Đảo màu thông minh ban đêm", isOn: $app.mangaReaderDefaults.smartInvert)
-                        .tint(app.theme.filledAccentColor)
-                    Toggle("Làm nét ảnh truyện (Unsharp)", isOn: $app.mangaReaderDefaults.enhanceUnsharp)
-                        .tint(app.theme.filledAccentColor)
-                    Toggle("Tự cắt viền trắng", isOn: $app.mangaReaderDefaults.autoCrop)
-                        .tint(app.theme.filledAccentColor)
-                    Toggle("Giữ màn hình luôn sáng khi đọc", isOn: $app.mangaReaderDefaults.keepScreenAwake)
-                        .tint(app.theme.filledAccentColor)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Tốc độ tự cuộn truyện tranh")
-                            Spacer()
-                            Text("\(Int(app.mangaReaderDefaults.autoScrollSpeed)) pt/s")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Tốc độ tự cuộn truyện tranh")
+                                Spacer()
+                                Text("\(Int(app.mangaReaderDefaults.autoScrollSpeed)) pt/s")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.mangaReaderDefaults.autoScrollSpeed, in: 20...180, step: 5)
+                                .tint(app.theme.filledAccentColor)
                         }
-                        Slider(value: $app.mangaReaderDefaults.autoScrollSpeed, in: 20...180, step: 5)
-                            .tint(app.theme.filledAccentColor)
                     }
                 } header: {
                     Label("Trình đọc Truyện tranh", systemImage: "book.pages")
@@ -2020,60 +1903,62 @@ struct PlayerReaderSettingsView: View {
                         }
                     }
 
-                    Picker("Kiểu che chữ thoại", selection: $app.mangaTranslationSettings.maskStyle) {
-                        ForEach(MangaMaskStyle.uiChoices) { style in
-                            Text(style.label).tag(style)
-                        }
-                    }
-
-                    if app.mangaTranslationSettings.maskStyle == .tightTextFit {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Độ mở rộng viền che chữ")
-                                Spacer()
-                                Text(String(format: "+%.1f px", app.mangaTranslationSettings.maskBorderPaddingPx))
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                            }
-                            Slider(value: $app.mangaTranslationSettings.maskBorderPaddingPx, in: 1.0...4.0, step: 0.5)
-                                .tint(app.theme.filledAccentColor)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Cỡ chữ bản dịch")
-                            Spacer()
-                            Text(String(format: "%.0f%%", app.mangaTranslationSettings.fontSizeScale * 100))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $app.mangaTranslationSettings.fontSizeScale, in: 0.75...1.30, step: 0.05)
-                            .tint(app.theme.filledAccentColor)
-                    }
-
-                    Toggle("AI tự chọn Font theo ngữ cảnh thoại", isOn: $app.mangaTranslationSettings.autoSelectRoleFonts)
-                        .tint(app.theme.filledAccentColor)
-                    Toggle("Dịch trước 2 trang kế tiếp", isOn: $app.mangaTranslationSettings.lookaheadEnabled)
-                        .tint(app.theme.filledAccentColor)
-                    Toggle("Hiển thị dịch hiệu ứng âm thanh (SFX)", isOn: $app.mangaTranslationSettings.showSFX)
-                        .tint(app.theme.filledAccentColor)
-
                     Button {
                         HapticTap.light()
                         showFontStudio = true
                     } label: {
                         Label("Quản lý Font chữ & Vai trò thoại", systemImage: "textformat.abc")
                     }
+
+                    DisclosureGroup("Chi tiết OCR & Che chữ") {
+                        Picker("Kiểu che chữ thoại", selection: $app.mangaTranslationSettings.maskStyle) {
+                            ForEach(MangaMaskStyle.uiChoices) { style in
+                                Text(style.label).tag(style)
+                            }
+                        }
+
+                        if app.mangaTranslationSettings.maskStyle == .tightTextFit {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("Độ mở rộng viền che chữ")
+                                    Spacer()
+                                    Text(String(format: "+%.1f px", app.mangaTranslationSettings.maskBorderPaddingPx))
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                }
+                                Slider(value: $app.mangaTranslationSettings.maskBorderPaddingPx, in: 1.0...4.0, step: 0.5)
+                                    .tint(app.theme.filledAccentColor)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Cỡ chữ bản dịch")
+                                Spacer()
+                                Text(String(format: "%.0f%%", app.mangaTranslationSettings.fontSizeScale * 100))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.mangaTranslationSettings.fontSizeScale, in: 0.75...1.30, step: 0.05)
+                                .tint(app.theme.filledAccentColor)
+                        }
+
+                        Toggle("AI tự chọn Font theo ngữ cảnh thoại", isOn: $app.mangaTranslationSettings.autoSelectRoleFonts)
+                            .tint(app.theme.filledAccentColor)
+                        Toggle("Dịch trước 2 trang kế tiếp", isOn: $app.mangaTranslationSettings.lookaheadEnabled)
+                            .tint(app.theme.filledAccentColor)
+                        Toggle("Hiển thị dịch hiệu ứng âm thanh (SFX)", isOn: $app.mangaTranslationSettings.showSFX)
+                            .tint(app.theme.filledAccentColor)
+                    }
                 } header: {
                     Label("Dịch Truyện tranh OCR & Font AI", systemImage: "character.bubble")
                 } footer: {
-                    Text("Chế độ Che sát chữ +1–2px chỉ phủ gọn đúng vùng chữ OCR mà không làm mất tranh nền. Bảng tên & Bảng sửa lỗi nhân vật lưu riêng theo từng bộ truyện ngay trong thanh công cụ dịch.")
+                    Text("Chế độ Che sát chữ +1–2px chỉ phủ gọn đúng vùng chữ OCR mà không làm mất tranh nền.")
                 }
             }
 
             // 4) Novel Reader & TTS Defaults
-            if selectedSection == .all || selectedSection == .novel {
+            if selectedSection == .novel {
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -2087,44 +1972,8 @@ struct PlayerReaderSettingsView: View {
                             .tint(app.theme.filledAccentColor)
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Giãn dòng")
-                            Spacer()
-                            Text("\(Int(app.novelReaderDefaults.lineSpacing)) pt")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $app.novelReaderDefaults.lineSpacing, in: 2...22, step: 1)
-                            .tint(app.theme.filledAccentColor)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Độ đậm văn bản")
-                            Spacer()
-                            Text("\(Int(app.novelReaderDefaults.textOpacity * 100))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $app.novelReaderDefaults.textOpacity, in: 0.55...1.0, step: 0.05)
-                            .tint(app.theme.filledAccentColor)
-                    }
-
                     Toggle("Lật trang ngang (tắt = Cuộn liên tục Wattpad)", isOn: $app.novelReaderDefaults.pageMode)
                         .tint(app.theme.filledAccentColor)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Tốc độ tự cuộn truyện chữ")
-                            Spacer()
-                            Text("\(Int(app.novelReaderDefaults.autoScrollSpeed)) pt/s")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $app.novelReaderDefaults.autoScrollSpeed, in: 12...160, step: 4)
-                            .tint(app.theme.filledAccentColor)
-                    }
 
                     Picker("Công cụ dịch mặc định", selection: $app.novelReaderDefaults.translateEngineRaw) {
                         Text("AI Gateway").tag("aiGateway")
@@ -2133,118 +1982,96 @@ struct PlayerReaderSettingsView: View {
                         Text("Apple Offline").tag("appleOffline")
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Tốc độ đọc giọng nói (TTS)")
-                            Spacer()
-                            Text(String(format: "%.2fx", app.novelReaderDefaults.ttsSpeed))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $app.novelReaderDefaults.ttsSpeed, in: 0.5...2.2, step: 0.05)
-                            .tint(app.theme.filledAccentColor)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Cao độ giọng đọc (TTS Pitch)")
-                            Spacer()
-                            Text(String(format: "%.2fx", app.novelReaderDefaults.ttsPitch))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $app.novelReaderDefaults.ttsPitch, in: 0.6...1.5, step: 0.05)
-                            .tint(app.theme.filledAccentColor)
-                    }
-
-                    Toggle("Tự biến điệu giọng khi đọc lời thoại", isOn: $app.novelReaderDefaults.ttsDialogueModulation)
-                        .tint(app.theme.filledAccentColor)
-                    Toggle("Trộn nhạc nền khi đọc TTS", isOn: $app.novelReaderDefaults.ttsMixMusic)
-                        .tint(app.theme.filledAccentColor)
-                    Toggle("Ưu tiên giọng đọc AI Cloud (TTS)", isOn: $app.novelReaderDefaults.ttsUseGateway)
-                        .tint(app.theme.filledAccentColor)
-
                     Picker("Âm thanh môi trường khi đọc", selection: $app.novelAmbientSound) {
                         ForEach(NovelAmbientSound.allCases) { amb in
                             Text(amb.title).tag(amb)
                         }
+                    }
+
+                    DisclosureGroup("Giãn dòng, độ đậm & tự cuộn") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Giãn dòng")
+                                Spacer()
+                                Text("\(Int(app.novelReaderDefaults.lineSpacing)) pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.novelReaderDefaults.lineSpacing, in: 2...22, step: 1)
+                                .tint(app.theme.filledAccentColor)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Độ đậm văn bản")
+                                Spacer()
+                                Text("\(Int(app.novelReaderDefaults.textOpacity * 100))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.novelReaderDefaults.textOpacity, in: 0.55...1.0, step: 0.05)
+                                .tint(app.theme.filledAccentColor)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Tốc độ tự cuộn truyện chữ")
+                                Spacer()
+                                Text("\(Int(app.novelReaderDefaults.autoScrollSpeed)) pt/s")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.novelReaderDefaults.autoScrollSpeed, in: 12...160, step: 4)
+                                .tint(app.theme.filledAccentColor)
+                        }
+                    }
+
+                    DisclosureGroup("Nâng cao giọng đọc (TTS)") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Tốc độ đọc giọng nói (TTS)")
+                                Spacer()
+                                Text(String(format: "%.2fx", app.novelReaderDefaults.ttsSpeed))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.novelReaderDefaults.ttsSpeed, in: 0.5...2.2, step: 0.05)
+                                .tint(app.theme.filledAccentColor)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Cao độ giọng đọc (TTS Pitch)")
+                                Spacer()
+                                Text(String(format: "%.2fx", app.novelReaderDefaults.ttsPitch))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.novelReaderDefaults.ttsPitch, in: 0.6...1.5, step: 0.05)
+                                .tint(app.theme.filledAccentColor)
+                        }
+
+                        Toggle("Tự biến điệu giọng khi đọc lời thoại", isOn: $app.novelReaderDefaults.ttsDialogueModulation)
+                            .tint(app.theme.filledAccentColor)
+                        Toggle("Trộn nhạc nền khi đọc TTS", isOn: $app.novelReaderDefaults.ttsMixMusic)
+                            .tint(app.theme.filledAccentColor)
+                        Toggle("Ưu tiên giọng đọc AI Cloud (TTS)", isOn: $app.novelReaderDefaults.ttsUseGateway)
+                            .tint(app.theme.filledAccentColor)
                     }
                 } header: {
                     Label("Trình đọc Truyện chữ & Giọng đọc TTS", systemImage: "text.book.closed")
                 }
             }
 
-            // 4.5) AI Dịch & Giọng đọc (TTS) Defaults
-            if selectedSection == .all {
-                Section {
-                    if app.textCapableAIProviders.isEmpty {
-                        NavigationLink(value: SettingsRoute.ai) {
-                            Label("Chưa có AI dịch — chạm để thêm AI Provider", systemImage: "sparkles")
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Picker("AI dịch văn bản mặc định", selection: Binding(
-                            get: {
-                                app.textCapableAIProviders.first(where: { $0.id == app.activeAIProviderID })?.id
-                                    ?? app.textCapableAIProviders.first?.id
-                                    ?? ""
-                            },
-                            set: { app.selectActiveAIProvider($0) }
-                        )) {
-                            ForEach(app.textCapableAIProviders) { prov in
-                                Text("\(prov.label) · \(prov.effectiveTextModel)").tag(prov.id)
-                            }
-                        }
-                    }
-
-                    if app.ttsCapableAIProviders.isEmpty {
-                        NavigationLink(value: SettingsRoute.ai) {
-                            Label("Chưa có AI TTS — chạm để thêm model giọng đọc", systemImage: "waveform")
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Picker("AI giọng đọc (TTS) mặc định", selection: Binding(
-                            get: { app.activeTTSProviderInstance?.id ?? app.ttsCapableAIProviders.first?.id ?? "" },
-                            set: { app.selectActiveTTSProvider($0) }
-                        )) {
-                            ForEach(app.ttsCapableAIProviders) { prov in
-                                Text("\(prov.label) · \(prov.effectiveSpeechModel)").tag(prov.id)
-                            }
-                        }
-                    }
-
-                    let offlineVoices = AppModel.availableOfflineVoices()
-                    Picker("Giọng Offline (iOS)", selection: $app.offlineTTSVoiceID) {
-                        Text("Tự động (Tiếng Việt)").tag("")
-                        ForEach(offlineVoices, id: \.identifier) { voice in
-                            Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
-                        }
-                    }
-                } header: {
-                    Label("AI Dịch & Giọng đọc (TTS)", systemImage: "sparkles.rectangle.stack")
-                } footer: {
-                    Text("Chọn nhanh AI dịch văn bản / phụ đề / lời nhạc và giọng đọc AI hoặc Offline mặc định cho toàn ứng dụng.")
-                }
-            }
-
-            // 5) Explicit Save & Reset Controls
+            // 5) Reset Controls (Mọi thay đổi tự động lưu tức thì)
             Section {
-                Button {
-                    HapticTap.success()
-                    app.persistSoon(immediate: true)
-                    app.showHUD("Đã lưu toàn bộ cài đặt trình phát & trình đọc")
-                } label: {
-                    Label("Lưu ngay cài đặt trình phát & trình đọc", systemImage: "checkmark.seal.fill")
-                        .font(.subheadline.weight(.semibold))
-                }
-
                 Button(role: .destructive) {
                     confirmReset = true
                 } label: {
                     Label("Khôi phục mặc định tất cả trình phát", systemImage: "arrow.counterclockwise")
                 }
             } footer: {
-                Text("Mọi thay đổi đều tự động lưu vào bộ nhớ thiết bị và đồng bộ ngay cho lần mở trình phát/trình đọc tiếp theo.")
+                Text("Mọi thay đổi tự động lưu tức thì. Chọn AI mặc định và TTS tại mục AI & Giọng nói.")
             }
         }
         .scrollContentBackground(.hidden)
@@ -2448,16 +2275,6 @@ struct CacheQuotaView: View {
                         app.showHUD("Đã dọn sạch toàn bộ bộ nhớ đệm")
                     }
                 }
-            }
-
-            Section("Dịch chạy ngầm") {
-                Toggle("Tiếp tục dịch khi tắt màn hình", isOn: $app.allowBackgroundTranslate)
-                    .tint(app.theme.filledAccentColor)
-                    .onChange(of: app.allowBackgroundTranslate) { _, on in
-                        app.persistSoon()
-                        BackgroundTranslateScheduler.syncPolicy(enabled: on)
-                        app.showHUD(on ? "Đã bật dịch chạy ngầm" : "Đã tắt dịch chạy ngầm")
-                    }
             }
         }
         .scrollContentBackground(.hidden)

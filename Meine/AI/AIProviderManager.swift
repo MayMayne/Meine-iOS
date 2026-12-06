@@ -2572,7 +2572,64 @@ struct ManageProvidersView: View {
     ]
 
     var body: some View {
+        @Bindable var app = app
         List {
+            Section {
+                if app.textCapableAIProviders.isEmpty {
+                    Label("Chưa có AI dịch — kết nối nhanh bên dưới hoặc thêm API Key", systemImage: "sparkles")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Picker("AI dịch mặc định", selection: Binding(
+                        get: {
+                            app.textCapableAIProviders.first(where: { $0.id == app.activeAIProviderID })?.id
+                                ?? app.textCapableAIProviders.first?.id
+                                ?? ""
+                        },
+                        set: { app.selectActiveAIProvider($0) }
+                    )) {
+                        ForEach(app.textCapableAIProviders) { prov in
+                            Text("\(prov.label) · \(prov.effectiveTextModel)").tag(prov.id)
+                        }
+                    }
+                }
+
+                if app.ttsCapableAIProviders.isEmpty {
+                    Label("Chưa có AI TTS — thêm model giọng đọc hoặc dùng giọng Offline", systemImage: "waveform")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Picker("AI giọng đọc (TTS) mặc định", selection: Binding(
+                        get: { app.activeTTSProviderInstance?.id ?? app.ttsCapableAIProviders.first?.id ?? "" },
+                        set: { app.selectActiveTTSProvider($0) }
+                    )) {
+                        ForEach(app.ttsCapableAIProviders) { prov in
+                            Text("\(prov.label) · \(prov.effectiveSpeechModel)").tag(prov.id)
+                        }
+                    }
+                }
+
+                let offlineVoices = AppModel.availableOfflineVoices()
+                Picker("Giọng Offline (iOS)", selection: $app.offlineTTSVoiceID) {
+                    Text("Tự động (Tiếng Việt)").tag("")
+                    ForEach(offlineVoices, id: \.identifier) { voice in
+                        Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
+                    }
+                }
+
+                Toggle("Tiếp tục dịch khi tắt màn hình", isOn: $app.allowBackgroundTranslate)
+                    .tint(app.theme.filledAccentColor)
+                    .onChange(of: app.allowBackgroundTranslate) { _, on in
+                        app.persistSoon()
+                        BackgroundTranslateScheduler.syncPolicy(enabled: on)
+                        app.showHUD(on ? "Đã bật dịch chạy ngầm" : "Đã tắt dịch chạy ngầm")
+                    }
+            } header: {
+                Text("Mặc định đang dùng")
+            } footer: {
+                Text("Áp dụng đồng bộ cho dịch truyện, dịch phụ đề phim, dịch lời nhạc và giọng đọc AI/Offline.")
+            }
+
             Section {
                 LazyVGrid(
                     columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
