@@ -802,7 +802,7 @@ final class ThemeStore {
     init(
         uiTemplate: AppUIStyleTemplate = .liquidGlass,
         background: HSBColor = .snowWhite,
-        metallicFinish: MetallicFinish = .pearlOpal,
+        metallicFinish: MetallicFinish = .none,
         homeBackdropMode: HomeBackdropMode = .metallicSilk,
         homeEffectPalette: AudioEffectPalette = .matrixEmerald,
         homeWallpaperBlur: Double = 0.0,
@@ -834,7 +834,7 @@ final class ThemeStore {
         glassTintHex = nil
         switch template {
         case .liquidGlass:
-            metallicFinish = .liquidSilver
+            metallicFinish = .none
             homeBackdropMode = .metallicSilk
             background = .snowWhite
             glassOpacity = 0.58
@@ -1248,6 +1248,19 @@ enum HapticTap {
     static func medium() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
     static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
     static func warning() { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+
+    static func forTemplate(_ template: AppUIStyleTemplate) {
+        switch template {
+        case .liquidGlass, .frutigerAero:
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        case .neoBrutal, .hiFiStudio, .cyberpunk:
+            UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+        case .minimalInk, .cinemaOLED:
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        case .artDeco, .retroCRT, .y3kChrome:
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+    }
 }
 
 // MARK: - Native iOS Interactive Pop Gesture Enabler (Restores Left-Edge Swipe Back)
@@ -1459,17 +1472,53 @@ struct MetallicCanvasBackground: View {
             }
             .ignoresSafeArea()
         case .hiFiStudio:
-            LinearGradient(
-                colors: dark
-                    ? [srcColor ?? Color(hex: "#161A23"), Color(hex: "#0F1219"), Color(hex: "#191E28")]
-                    : [srcColor ?? Color(hex: "#ECEEF2"), Color(hex: "#DFE3EA"), Color(hex: "#ECEEF2")],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+            let baseCol = dark ? (srcColor ?? Color(hex: "#161A23")) : (srcColor ?? Color(hex: "#E5E8EE"))
+            let sheenCol = dark ? Color.white.opacity(0.28) : Color.white.opacity(0.68)
+            Group {
+                if !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    Rectangle()
+                        .fill(baseCol)
+                        .visualEffect { content, proxy in
+                            content.colorEffect(
+                                ShaderLibrary.meineBrushedAluminum(
+                                    .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                    .color(baseCol),
+                                    .color(sheenCol)
+                                )
+                            )
+                        }
+                } else {
+                    LinearGradient(
+                        colors: dark
+                            ? [srcColor ?? Color(hex: "#161A23"), Color(hex: "#0F1219"), Color(hex: "#191E28")]
+                            : [srcColor ?? Color(hex: "#ECEEF2"), Color(hex: "#DFE3EA"), Color(hex: "#ECEEF2")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+            }
             .ignoresSafeArea()
         case .minimalInk:
-            (dark ? (srcColor ?? Color(hex: "#121317")) : (srcColor ?? Color(hex: "#F7F5F0")))
-                .ignoresSafeArea()
+            let paperCol = dark ? (srcColor ?? Color(hex: "#121317")) : (srcColor ?? Color(hex: "#F7F5F0"))
+            let fiberCol = dark ? Color.white.opacity(0.45) : Color(hex: "#6B5E4C")
+            Group {
+                if !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    Rectangle()
+                        .fill(paperCol)
+                        .visualEffect { content, proxy in
+                            content.colorEffect(
+                                ShaderLibrary.meinePaperGrain(
+                                    .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                    .color(paperCol),
+                                    .color(fiberCol)
+                                )
+                            )
+                        }
+                } else {
+                    paperCol
+                }
+            }
+            .ignoresSafeArea()
         case .cyberpunk:
             LinearGradient(
                 colors: dark
@@ -1727,7 +1776,7 @@ struct AppUITemplatePickerView: View {
                     ForEach(AppUIStyleTemplate.allCases) { tpl in
                         let picked = app.theme.uiTemplate == tpl
                         Button {
-                            HapticTap.selection()
+                            HapticTap.forTemplate(tpl)
                             withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
                                 app.theme.applyUITemplate(tpl)
                             }
@@ -2588,8 +2637,9 @@ private struct MeineSurfaceModifier: ViewModifier {
 
         let materialAlpha: Double = {
             if isScrollFast { return 0.0 }
+            guard tpl.usesGlassMaterial else { return 0.0 }
             if minBackdropOpacity > 0 { return max(0.75, opacity) }
-            guard tpl.usesGlassMaterial, frost.material != nil, opacity >= 0.08 else { return 0.0 }
+            guard frost.material != nil, opacity >= 0.08 else { return 0.0 }
             return min(1.0, opacity)
         }()
 
@@ -2599,7 +2649,8 @@ private struct MeineSurfaceModifier: ViewModifier {
         content
             .background {
                 ZStack {
-                    if let mat = (minBackdropOpacity > 0 ? (frost.material ?? .ultraThinMaterial) : frost.material),
+                    if tpl.usesGlassMaterial,
+                       let mat = (minBackdropOpacity > 0 ? (frost.material ?? .ultraThinMaterial) : frost.material),
                        materialAlpha > 0.01 {
                         shape
                             .fill(mat)
@@ -2812,15 +2863,33 @@ private struct MeineSurfaceModifier: ViewModifier {
                 } else {
                     let edgeHighlight: Color = hasCustomTint
                         ? baseTint.opacity(0.22 + opacity * 0.42)
-                        : (dark ? Color.white.opacity(0.22 + opacity * 0.16) : Color.white.opacity(0.76))
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [edgeHighlight, border.opacity(0.40 + opacity * 0.28), edgeHighlight.opacity(0.35)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: hasCustomTint ? 0.95 : tpl.borderWidth
-                    )
+                        : (dark ? Color.white.opacity(0.32 + opacity * 0.16) : Color.white.opacity(0.86))
+                    ZStack {
+                        if tpl == .liquidGlass && !hasCustomTint {
+                            shape.inset(by: 1.0).strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color(hex: "#7DD3FC").opacity(dark ? 0.24 : 0.30),
+                                        .clear,
+                                        Color.white.opacity(dark ? 0.16 : 0.45)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.75
+                            )
+                        }
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: tpl == .liquidGlass && !hasCustomTint
+                                    ? [edgeHighlight, Color(hex: "#7DD3FC").opacity(dark ? 0.34 : 0.42), edgeHighlight.opacity(0.38)]
+                                    : [edgeHighlight, border.opacity(0.40 + opacity * 0.28), edgeHighlight.opacity(0.35)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: hasCustomTint ? 0.95 : tpl.borderWidth
+                        )
+                    }
                 }
             }
             .shadow(
@@ -3140,7 +3209,7 @@ struct IconButton: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
                 .presentationCompactAdaptation(.popover)
-                .presentationBackground(.ultraThinMaterial)
+                .meineSheetPresentation()
         }
     }
 
@@ -3179,7 +3248,46 @@ struct GlassBackground: ViewModifier {
     }
 }
 
+private struct MeineSheetPresentationModifier: ViewModifier {
+    @Environment(AppModel.self) private var app: AppModel?
+    var cornerRadius: CGFloat?
+
+    func body(content: Content) -> some View {
+        let tpl = app?.theme.uiTemplate ?? .liquidGlass
+        let resolvedCorner: CGFloat = cornerRadius ?? (tpl == .neoBrutal ? 6 : 28)
+        if tpl.usesGlassMaterial {
+            content
+                .presentationCornerRadius(resolvedCorner)
+                .presentationBackground(.ultraThinMaterial)
+        } else {
+            content
+                .presentationCornerRadius(resolvedCorner)
+                .presentationBackground(app?.theme.elevatedSurfaceColor ?? Color(hex: "#F7F5F0"))
+        }
+    }
+}
+
 extension View {
+    func meineSheetPresentation(cornerRadius: CGFloat? = nil) -> some View {
+        modifier(MeineSheetPresentationModifier(cornerRadius: cornerRadius))
+    }
+
+    func meineSheetPresentation(for theme: AppTheme, cornerRadius: CGFloat? = nil) -> some View {
+        let tpl = theme.uiTemplate
+        let resolvedCorner: CGFloat = cornerRadius ?? (tpl == .neoBrutal ? 6 : 28)
+        return Group {
+            if tpl.usesGlassMaterial {
+                self
+                    .presentationCornerRadius(resolvedCorner)
+                    .presentationBackground(.ultraThinMaterial)
+            } else {
+                self
+                    .presentationCornerRadius(resolvedCorner)
+                    .presentationBackground(theme.elevatedSurfaceColor)
+            }
+        }
+    }
+
     func contextualDrawer<C: View>(
         isPresented: Binding<Bool>,
         detents: Set<PresentationDetent> = [.medium, .large],
@@ -3189,8 +3297,7 @@ extension View {
             DrawerChrome(content: content)
                 .presentationDetents(detents)
                 .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-                .presentationBackground(.ultraThinMaterial)
+                .meineSheetPresentation()
         }
     }
 }
@@ -4453,6 +4560,13 @@ enum MediaLocator {
         if trimmed.hasPrefix("/") {
             guard allowLocalFile else { return nil }
             return URL(fileURLWithPath: trimmed)
+        }
+        if lower.hasPrefix("meine-cloud://") {
+            let host = URL(string: trimmed)?.host?.lowercased() ?? ""
+            if host == "dropbox" || host == "pcloud" || host == "mediafire" {
+                return URL(string: trimmed)
+            }
+            return nil
         }
         // Reject dangerous or non-media schemes (javascript:, data:, tel:, mailto:, etc.)
         if let colonIdx = trimmed.firstIndex(of: ":") {

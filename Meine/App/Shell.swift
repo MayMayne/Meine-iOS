@@ -193,6 +193,9 @@ struct RootTabView: View {
         .overlay(alignment: .bottom) {
             BottomChromeOverlay(selection: $tab)
         }
+        .overlay {
+            VideoMiniPlayerOverlay()
+        }
         .overlay(alignment: .top) {
             TopBannersOverlay()
         }
@@ -206,6 +209,7 @@ struct RootTabView: View {
             tabBarChrome.resetScroll()
         }
         .onChange(of: scenePhase) { _, phase in
+            app.cinemaSession.handleScenePhase(phase)
             if phase == .active {
                 detectClipboard()
                 Task(priority: .utility) {
@@ -222,11 +226,18 @@ struct RootTabView: View {
                 }
             }
         }
+        .fullScreenCover(isPresented: $app.cinemaSession.isFullscreenPresented) {
+            if let sid = app.cinemaSession.activeSourceID, let item = app.cinemaSession.activeItem {
+                NavigationStack {
+                    CinemaPlayerView(sourceID: sid, item: item)
+                }
+            }
+        }
     }
 
     private func detectClipboard() {
         // Never interrupt when the user is actively pasting inside SourceImportSheet, picking a folder, signing in via OAuth, or watching/listening full-screen
-        guard !app.isSourceImportSheetPresented, !app.isPresentingSystemPicker, !app.isOAuthSheetPresented, !app.isInMediaPlayer, !app.presentMiniPlayer else { return }
+        guard !app.isSourceImportSheetPresented, !app.isPresentingSystemPicker, !app.isOAuthSheetPresented, !app.isInMediaPlayer, !app.presentMiniPlayer, !app.cinemaSession.isFullscreenPresented else { return }
         let pb = UIPasteboard.general
         let currentCount = pb.changeCount
         guard currentCount != lastClipboardChangeCount else { return }
@@ -256,7 +267,7 @@ private struct BottomChromeOverlay: View {
     @Binding var selection: Int
 
     var body: some View {
-        let shouldHide = app.isInMediaPlayer || app.presentMiniPlayer || tabBarChrome.isHidden
+        let shouldHide = app.isInMediaPlayer || app.presentMiniPlayer || app.cinemaSession.isFullscreenPresented || tabBarChrome.isHidden
         let collapsed = tabBarChrome.isCollapsed
         VStack(spacing: 6) {
             if !shouldHide {
@@ -562,7 +573,7 @@ struct NowPlayingMiniBarSlot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if !app.isInMediaPlayer, !app.presentMiniPlayer,
+        if !app.isInMediaPlayer, !app.presentMiniPlayer, !app.cinemaSession.isMiniPlayerActive,
            let track = app.activeAudioItem,
            (app.audioEngine.playing || app.audioEngine.hasActiveSession) {
             let sid = app.activeAudioSourceID
@@ -873,8 +884,7 @@ struct HomeView: View {
                         .presentationDetents([.medium, .large])
                         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                         .presentationDragIndicator(.visible)
-                        .presentationCornerRadius(28)
-                        .presentationBackground(.ultraThinMaterial)
+                        .meineSheetPresentation()
                 case .sitePicker(let sid):
                     let currentUps = app.source(byID: sid).map { src in
                         let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))

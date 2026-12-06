@@ -1015,6 +1015,24 @@ actor AIGatewayClient {
         return cleaned
     }
 
+    func completePrompt(
+        system: String,
+        user: String,
+        using cfg: AIGatewayConfig? = nil,
+        jsonMode: Bool = false,
+        timeoutSeconds: TimeInterval = 45
+    ) async throws -> String {
+        try await completeRaw(
+            system: system,
+            user: user,
+            using: cfg ?? config,
+            jsonMode: jsonMode,
+            timeoutSeconds: timeoutSeconds,
+            relaxedParams: false,
+            allowAuthRefresh: true
+        )
+    }
+
     private func completeRaw(
         system: String,
         user: String,

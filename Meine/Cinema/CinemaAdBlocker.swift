@@ -820,6 +820,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         let taskID: Int
         let method: String
         let upstream: URL
+        let rangeHeader: String?
+        let filenameHint: String?
+        let badgeHint: String?
+        let didRetryDrive: Bool
         let conn: NWConnection
         weak var task: URLSessionDataTask?
         let lock = NSLock()
@@ -827,16 +831,33 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         var finished = false
         var inFlightBytes = 0
         var isSuspended = false
+        var isInspectingHTMLOrError = false
+        var responseHTTP: HTTPURLResponse?
+        var errorHTMLBuffer = Data()
 
-        init(taskID: Int, method: String, upstream: URL, conn: NWConnection) {
+        init(
+            taskID: Int,
+            method: String,
+            upstream: URL,
+            rangeHeader: String?,
+            filenameHint: String?,
+            badgeHint: String?,
+            didRetryDrive: Bool,
+            conn: NWConnection
+        ) {
             self.taskID = taskID
             self.method = method
             self.upstream = upstream
+            self.rangeHeader = rangeHeader
+            self.filenameHint = filenameHint
+            self.badgeHint = badgeHint
+            self.didRetryDrive = didRetryDrive
             self.conn = conn
         }
     }
 
     private final class RelaySessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        weak var owner: LocalMediaHeaderProxy?
         private let lock = NSLock()
         private var relays: [Int: ActiveRelay] = [:]
 
@@ -907,37 +928,35 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
 
             let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let isHTMLOrAuthError = (ctype.contains("text/html") && (200..<300).contains(http.statusCode)) || http.statusCode == 403
+            if isHTMLOrAuthError && !relay.didRetryDrive && DrivePublicResolver.isGoogleDriveDownloadURL(relay.upstream) {
+                relay.lock.lock()
+                relay.isInspectingHTMLOrError = true
+                relay.responseHTTP = http
+                relay.lock.unlock()
+                completionHandler(.allow)
+                return
+            }
             if ctype.contains("text/html") && (200..<300).contains(http.statusCode) {
-                // Reject Google Drive HTML error / confirm pages instead of feeding HTML text into VLC!
                 _ = remove(dataTask.taskIdentifier)
                 LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
                 completionHandler(.cancel)
                 return
             }
 
-            let statusReason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-            var headerLines = ["HTTP/1.1 \(http.statusCode) \(statusReason)"]
-            let forwardHeaders = ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]
-            var hasAcceptRanges = false
-            for key in forwardHeaders {
-                if let val = http.value(forHTTPHeaderField: key), !val.isEmpty {
-                    headerLines.append("\(key): \(val)")
-                    if key.lowercased() == "accept-ranges" { hasAcceptRanges = true }
-                }
-            }
-            if !hasAcceptRanges {
-                headerLines.append("Accept-Ranges: bytes")
-            }
-            headerLines.append("Connection: close")
-            let headerBlob = Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-
+            let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let needsSniff = relay.method == "GET" && (rawCT.isEmpty || rawCT.contains("octet-stream") || rawCT.contains("force-download"))
             relay.lock.lock()
+            relay.responseHTTP = http
+            if needsSniff {
+                relay.lock.unlock()
+                completionHandler(.allow)
+                return
+            }
             let alreadyFinished = relay.finished
             if !alreadyFinished {
                 relay.headersSent = true
-                if relay.method == "HEAD" {
-                    relay.finished = true
-                }
+                if relay.method == "HEAD" { relay.finished = true }
             }
             relay.lock.unlock()
             if alreadyFinished {
@@ -945,10 +964,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return
             }
 
+            let headerBlob = buildHTTPHeaderBlob(from: http, relay: relay, sniffBytes: nil)
             if relay.method == "HEAD" {
                 _ = remove(relay.taskID)
             }
-
             relay.conn.send(content: headerBlob, completion: .contentProcessed { [weak self, weak relay] err in
                 guard let self, let relay else { return }
                 if err != nil {
@@ -968,6 +987,42 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             completionHandler(relay.method == "HEAD" ? .cancel : .allow)
         }
 
+        private func buildHTTPHeaderBlob(from http: HTTPURLResponse, relay: ActiveRelay, sniffBytes: Data?) -> Data {
+            let statusReason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            var headerLines = ["HTTP/1.1 \(http.statusCode) \(statusReason)"]
+            let disp = http.value(forHTTPHeaderField: "Content-Disposition")
+            let rawCT = http.value(forHTTPHeaderField: "Content-Type")
+            let sniffed = CloudMediaTypeSniffer.infer(
+                dataPrefix: sniffBytes,
+                serverContentType: rawCT,
+                contentDisposition: disp,
+                filenameHint: relay.filenameHint,
+                badgeHint: relay.badgeHint,
+                upstreamURL: relay.upstream
+            )
+            if let mime = sniffed?.mimeType {
+                headerLines.append("Content-Type: \(mime)")
+            } else if let rawCT, !rawCT.isEmpty {
+                headerLines.append("Content-Type: \(rawCT)")
+            } else {
+                headerLines.append("Content-Type: video/mp4")
+            }
+
+            let forwardHeaders = ["Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]
+            var hasAcceptRanges = false
+            for key in forwardHeaders {
+                if let val = http.value(forHTTPHeaderField: key), !val.isEmpty {
+                    headerLines.append("\(key): \(val)")
+                    if key.lowercased() == "accept-ranges" { hasAcceptRanges = true }
+                }
+            }
+            if !hasAcceptRanges {
+                headerLines.append("Accept-Ranges: bytes")
+            }
+            headerLines.append("Connection: close")
+            return Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        }
+
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             guard !data.isEmpty, let relay = lookup(dataTask.taskIdentifier) else { return }
             relay.lock.lock()
@@ -975,6 +1030,21 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 relay.lock.unlock()
                 dataTask.cancel()
                 return
+            }
+            if relay.isInspectingHTMLOrError {
+                if relay.errorHTMLBuffer.count < 131_072 {
+                    relay.errorHTMLBuffer.append(data.prefix(131_072 - relay.errorHTMLBuffer.count))
+                }
+                let full = relay.errorHTMLBuffer.count >= 131_072
+                relay.lock.unlock()
+                if full { dataTask.cancel() }
+                return
+            }
+
+            var prefixBlobToSend: Data? = nil
+            if !relay.headersSent, let http = relay.responseHTTP {
+                relay.headersSent = true
+                prefixBlobToSend = buildHTTPHeaderBlob(from: http, relay: relay, sniffBytes: data)
             }
             relay.inFlightBytes += data.count
             let shouldSuspend = relay.inFlightBytes > 4_194_304 && !relay.isSuspended
@@ -984,7 +1054,16 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 dataTask.suspend()
             }
 
-            relay.conn.send(content: data, completion: .contentProcessed { [weak self, weak relay] err in
+            let chunkPayload: Data
+            if let prefixBlobToSend {
+                var combined = prefixBlobToSend
+                combined.append(data)
+                chunkPayload = combined
+            } else {
+                chunkPayload = data
+            }
+
+            relay.conn.send(content: chunkPayload, completion: .contentProcessed { [weak self, weak relay] err in
                 guard let self, let relay else { return }
                 if let err {
                     _ = err
@@ -1007,13 +1086,32 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             guard let relay = remove(task.taskIdentifier) else { return }
             relay.lock.lock()
+            let inspecting = relay.isInspectingHTMLOrError
+            let htmlData = relay.errorHTMLBuffer
             let sentHeaders = relay.headersSent
             let wasFinished = relay.finished
-            relay.finished = true
+            let httpResp = relay.responseHTTP
+            if !inspecting {
+                relay.finished = true
+            }
             relay.lock.unlock()
+
+            if inspecting && !wasFinished, let owner {
+                let html = String(data: htmlData, encoding: .utf8) ?? ""
+                owner.recoverDriveRelayAndRetry(relay: relay, html: html)
+                return
+            }
+
             guard !wasFinished else { return }
             if !sentHeaders {
-                LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                if let httpResp, relay.method == "GET", error == nil {
+                    let blob = buildHTTPHeaderBlob(from: httpResp, relay: relay, sniffBytes: nil)
+                    relay.conn.send(content: blob, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                        relay.conn.cancel()
+                    })
+                } else {
+                    LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                }
             } else {
                 relay.conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                     relay.conn.cancel()
@@ -1042,19 +1140,24 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         cfg.waitsForConnectivity = false
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.media.header.proxy.session"
-        opQueue.maxConcurrentOperationCount = 8
+        opQueue.maxConcurrentOperationCount = 1
         return URLSession(configuration: cfg, delegate: relayDelegate, delegateQueue: opQueue)
     }()
 
-    private init() {}
+    private init() {
+        relayDelegate.owner = self
+    }
 
     /// Returns `true` when the URL requires custom HTTP headers (`Authorization: Bearer`, `Cookie`, `Origin`, etc.)
-    /// that VLCKit 4's media options cannot reliably transmit.
+    /// or is a Google Drive / Cloud stream needing virus-confirm/MIME handling inside VLCKit 4.
     static func needsRelay(for url: URL, headers: [String: String]) -> Bool {
         guard !url.isFileURL,
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return false }
         if url.host == "127.0.0.1" || url.host == "localhost" { return false }
+        if CloudMediaTypeSniffer.isCloudHost(url) {
+            return true
+        }
         for (k, v) in headers {
             let lower = k.lowercased()
             if lower == "cookie" || lower == "origin" || lower == "x-api-key" || lower == "x-goog-api-key" {
@@ -1067,38 +1170,68 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return true
             }
         }
-        // Also check shared cookie jar for Google Drive / SharePoint / Dropbox / Gofile session cookies
         if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
-            let host = (url.host ?? "").lowercased()
-            if host.contains("google.com") || host.contains("googleusercontent.com") || host.contains("sharepoint.com") || host.contains("dropbox") || host.contains("gofile.io") {
-                return true
-            }
+            return true
         }
         return false
     }
 
-    func relayedURL(for upstreamURL: URL) async -> URL {
+    func relayedURL(for upstreamURL: URL, filenameHint: String? = nil, badgeHint: String? = nil) async -> URL {
         guard let scheme = upstreamURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               upstreamURL.host != "127.0.0.1" else { return upstreamURL }
         let port = await ensureStarted()
         guard port > 0 else { return upstreamURL }
-        let encoded = Data(upstreamURL.absoluteString.utf8)
+        let encoded = Self.encodeBase64URL(upstreamURL.absoluteString)
+        let ext = CloudMediaTypeSniffer.infer(
+            filenameHint: filenameHint,
+            badgeHint: badgeHint,
+            upstreamURL: upstreamURL
+        )?.fileExtension ?? (upstreamURL.pathExtension.isEmpty ? "mp4" : upstreamURL.pathExtension)
+
+        var query = "u=\(encoded)"
+        if let filenameHint, !filenameHint.isEmpty {
+            query += "&fn=\(Self.encodeBase64URL(filenameHint))"
+        }
+        if let badgeHint, !badgeHint.isEmpty {
+            query += "&bg=\(Self.encodeBase64URL(badgeHint))"
+        }
+        return URL(string: "http://127.0.0.1:\(port)/relay.\(ext)?\(query)") ?? upstreamURL
+    }
+
+    static func decodeUpstreamURL(from proxyURL: URL) -> URL? {
+        guard proxyURL.host == "127.0.0.1" || proxyURL.host == "localhost",
+              proxyURL.path.hasPrefix("/relay"),
+              let comps = URLComponents(url: proxyURL, resolvingAgainstBaseURL: false),
+              let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value else {
+            return nil
+        }
+        return Self.decodeBase64URL(encoded)
+    }
+
+    private static func encodeBase64URL(_ raw: String) -> String {
+        Data(raw.utf8)
             .base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        let ext = upstreamURL.pathExtension.isEmpty ? "" : ".\(upstreamURL.pathExtension)"
-        return URL(string: "http://127.0.0.1:\(port)/relay\(ext)?u=\(encoded)") ?? upstreamURL
     }
 
-    private func decodeBase64URL(_ raw: String) -> URL? {
+    private static func decodeBase64URL(_ raw: String) -> URL? {
         var b64 = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         let rem = b64.count % 4
         if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
         guard let data = Data(base64Encoded: b64),
               let str = String(data: data, encoding: .utf8) else { return nil }
         return URL(string: str)
+    }
+
+    private static func decodeBase64String(_ raw: String) -> String? {
+        var b64 = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     private func finishPendingStarts(port: UInt16) {
@@ -1168,7 +1301,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                             if self.startToken == token { self.listeningPort = port }
                             self.stateLock.unlock()
                             self.finishPendingStarts(port: port)
-                        case .waiting, .failed, .cancelled:
+                        case .failed, .cancelled:
                             self.tearDown(expectedToken: token)
                         default:
                             break
@@ -1202,10 +1335,18 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     }
 
     private func receiveHTTPHeaders(on conn: NWConnection, accumulated: Data) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, _ in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
+            if error != nil {
+                conn.cancel()
+                return
+            }
             var buffer = accumulated
             if let data { buffer.append(data) }
+            if buffer.isEmpty && isComplete {
+                conn.cancel()
+                return
+            }
             if buffer.count > 32_768 {
                 Self.sendSimple(conn: conn, status: "400 Bad Request")
                 return
@@ -1237,10 +1378,14 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             guard method == "GET" || method == "HEAD",
                   let comps = URLComponents(string: "http://127.0.0.1\(parts[1])"),
                   let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
-                  let upstream = self.decodeBase64URL(encoded) else {
+                  let upstream = Self.decodeBase64URL(encoded) else {
                 Self.sendSimple(conn: conn, status: "400 Bad Request")
                 return
             }
+            let fnHint = comps.queryItems?.first(where: { $0.name == "fn" })?.value
+                .flatMap { Self.decodeBase64String($0) }
+            let bgHint = comps.queryItems?.first(where: { $0.name == "bg" })?.value
+                .flatMap { Self.decodeBase64String($0) }
 
             var clientRange: String?
             for line in lines.dropFirst() {
@@ -1253,11 +1398,64 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
             }
 
-            self.startDelegateRelay(upstream: upstream, method: method, rangeHeader: clientRange, conn: conn)
+            self.startDelegateRelay(
+                upstream: upstream,
+                method: method,
+                rangeHeader: clientRange,
+                filenameHint: fnHint,
+                badgeHint: bgHint,
+                didRetryDrive: false,
+                conn: conn
+            )
         }
     }
 
-    private func startDelegateRelay(upstream: URL, method: String, rangeHeader: String?, conn: NWConnection) {
+    fileprivate func recoverDriveRelayAndRetry(relay: ActiveRelay, html: String) {
+        let orig = relay.upstream
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else {
+                relay.conn.cancel()
+                return
+            }
+            await DrivePublicResolver.invalidateCachedDirectURL(for: orig.absoluteString)
+            let rk = DrivePublicResolver.resourceKey(from: orig.absoluteString)
+            let fid = DrivePublicResolver.extractFileID(from: orig)
+            let targetURL: URL
+            if let confirmed = DrivePublicResolver.parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fid, resourceKey: rk) {
+                targetURL = confirmed
+            } else {
+                let refreshed = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: orig,
+                    filenameHint: relay.filenameHint,
+                    badgeHint: relay.badgeHint
+                )
+                guard refreshed.errorMessage == nil else {
+                    Self.sendSimple(conn: relay.conn, status: "403 Forbidden")
+                    return
+                }
+                targetURL = refreshed.url
+            }
+            self.startDelegateRelay(
+                upstream: targetURL,
+                method: relay.method,
+                rangeHeader: relay.rangeHeader,
+                filenameHint: relay.filenameHint,
+                badgeHint: relay.badgeHint,
+                didRetryDrive: true,
+                conn: relay.conn
+            )
+        }
+    }
+
+    private func startDelegateRelay(
+        upstream: URL,
+        method: String,
+        rangeHeader: String?,
+        filenameHint: String?,
+        badgeHint: String?,
+        didRetryDrive: Bool,
+        conn: NWConnection
+    ) {
         var req = URLRequest(url: upstream)
         req.httpMethod = method
         req.timeoutInterval = 30
@@ -1271,7 +1469,16 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
         let task = relaySession.dataTask(with: req)
         let taskID = task.taskIdentifier
-        let relay = ActiveRelay(taskID: taskID, method: method, upstream: upstream, conn: conn)
+        let relay = ActiveRelay(
+            taskID: taskID,
+            method: method,
+            upstream: upstream,
+            rangeHeader: rangeHeader,
+            filenameHint: filenameHint,
+            badgeHint: badgeHint,
+            didRetryDrive: didRetryDrive,
+            conn: conn
+        )
         relay.task = task
         relayDelegate.register(relay)
         conn.stateUpdateHandler = { [weak self] state in

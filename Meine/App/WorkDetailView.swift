@@ -158,7 +158,8 @@ struct WorkDetailView: View {
                     } label: {
                         Image(systemName: "globe")
                             .font(.subheadline.weight(.semibold))
-                            .frame(width: 36, height: 36)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Circle())
                             .background(.ultraThinMaterial, in: Circle())
                     }
                     .accessibilityLabel("Mở trang gốc trong WebView")

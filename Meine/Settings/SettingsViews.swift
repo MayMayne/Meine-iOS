@@ -350,11 +350,13 @@ struct SourceManagerView: View {
 private enum SourceDetailModal: Identifiable {
     case webView(URL)
     case jsonEditor
+    case apiPicker
 
     var id: String {
         switch self {
         case .webView(let u): return "web:\(u.absoluteString)"
         case .jsonEditor: return "jsonEditor"
+        case .apiPicker: return "apiPicker"
         }
     }
 }
@@ -451,7 +453,9 @@ private struct EditableUpstreamDraft: Identifiable {
 
         // IPTV / Xtream / Direct Media / TorrServer
         self.epgURL = cfg["epgURL"]?.string ?? ""
-        let creds = CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDRaw)
+        let scopedKey = cfg["authKeychainID"]?.string ?? (sourceIDRaw.isEmpty ? "" : "\(sourceIDRaw)::\(upstream.id)")
+        let creds = (scopedKey.isEmpty ? nil : CloudHTTPAuthRegistry.loadCredentials(forKey: scopedKey))
+            ?? (sourceIDRaw.isEmpty ? nil : CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDRaw))
         self.xtreamUsername = (cfg["username"]?.string?.isEmpty == false ? cfg["username"]?.string : creds?.username) ?? ""
         self.xtreamPassword = (cfg["password"]?.string?.isEmpty == false ? cfg["password"]?.string : creds?.password) ?? ""
         self.xtreamIncludeVOD = cfg["includeVOD"]?.bool ?? true
@@ -545,9 +549,10 @@ private struct EditableUpstreamDraft: Identifiable {
             let u = xtreamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
             let p = xtreamPassword.trimmingCharacters(in: .whitespacesAndNewlines)
             if !sourceIDRaw.isEmpty && (!u.isEmpty || !p.isEmpty) {
+                let scopedKey = "\(sourceIDRaw)::\(id)"
                 CloudHTTPAuthRegistry.saveCredentials(
                     CloudAuthCredentials(username: u.isEmpty ? nil : u, password: p.isEmpty ? nil : p),
-                    forKey: sourceIDRaw
+                    forKey: scopedKey
                 )
             }
 
@@ -576,13 +581,14 @@ private struct EditableUpstreamDraft: Identifiable {
                 let p = cloudPassword.trimmingCharacters(in: .whitespacesAndNewlines)
                 let t = cloudToken.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !sourceIDRaw.isEmpty && (!u.isEmpty || !p.isEmpty || !t.isEmpty) {
+                    let scopedKey = "\(sourceIDRaw)::\(id)"
                     CloudHTTPAuthRegistry.saveCredentials(
                         CloudAuthCredentials(
                             username: u.isEmpty ? nil : u,
                             password: p.isEmpty ? nil : p,
                             token: t.isEmpty ? nil : t
                         ),
-                        forKey: sourceIDRaw
+                        forKey: scopedKey
                     )
                 }
             } else {
@@ -750,6 +756,16 @@ struct SourceDetailManagementView: View {
                 }
             case .jsonEditor:
                 rawJSONEditorSheet
+            case .apiPicker:
+                if let src = source {
+                    AddOrEditAPISheetView(source: src, app: app) {
+                        if let updated = self.source {
+                            didLoadFields = false
+                            loadFields(from: updated)
+                            didLoadFields = true
+                        }
+                    }
+                }
             }
         }
         .alert("Đổi link trang web / API", isPresented: $showLinkSwapAlert) {
@@ -860,6 +876,20 @@ struct SourceDetailManagementView: View {
 
             // 2) Simple Quick Controls
             Section("Điều khiển nhanh") {
+                Button {
+                    HapticTap.medium()
+                    activeModal = .apiPicker
+                } label: {
+                    HStack {
+                        Label("Thêm / Đổi API", systemImage: "plus.app.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Button {
                     guard !updating else { return }
                     HapticTap.medium()
@@ -2741,3 +2771,363 @@ struct BackupRestoreView: View {
         }
     }
 }
+
+// MARK: - Promoted Thêm / Đổi API Sheet (Zero-Typing JSON Key-Picker + Scoped Keychain Credentials)
+
+private struct AddOrEditAPISheetView: View {
+    let source: SourceManifest
+    let app: AppModel
+    var onApplied: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedUpstreamID: String = "__new__"
+    @State private var upstreamName = ""
+    @State private var upstreamCategory = ""
+    @State private var defaultKind: MediaKind = .cinema
+    @State private var endpointURL = ""
+    @State private var searchURL = ""
+    @State private var itemsPath = ""
+    @State private var titleKey = "name|title"
+    @State private var coverKey = "poster_url|cover|thumb_url"
+    @State private var streamKey = "url|stream_url|link_m3u8"
+    @State private var detailKey = "slug|detail_url"
+    @State private var bearerToken = ""
+    @State private var customHeaderLine = ""
+    @State private var coverBaseURL = ""
+    @State private var probing = false
+    @State private var probeResult: DynamicAPIProbeResult? = nil
+    @State private var didSeed = false
+
+    private var restUpstreams: [UpstreamDescriptor] {
+        source.upstreams.filter { $0.kind == .rest || $0.kind == .graphql }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !restUpstreams.isEmpty {
+                    Section("Chế độ") {
+                        Picker("Mục tiêu API", selection: $selectedUpstreamID) {
+                            Text("Thêm API mới vào nguồn này").tag("__new__")
+                            ForEach(restUpstreams, id: \.id) { up in
+                                Text("Đổi: \(up.displayTitle)").tag(up.id)
+                            }
+                        }
+                        .onChange(of: selectedUpstreamID) { _, nextID in
+                            loadUpstream(id: nextID)
+                        }
+                    }
+                }
+
+                Section("Điểm cuối JSON / REST API") {
+                    TextField("Tên hiển thị (ví dụ: KKPhim / API Dự phòng)", text: $upstreamName)
+                    TextField("Nhóm mục (ví dụ: Phim · Truyện tranh · Nhạc)", text: $upstreamCategory)
+                    Picker("Loại nội dung mặc định", selection: $defaultKind) {
+                        ForEach(MediaKind.allCases) { k in
+                            Text(k.label).tag(k)
+                        }
+                    }
+                    TextField("List URL (https://api.example.com/list?page={page})", text: $endpointURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .font(.system(.caption, design: .monospaced))
+                    TextField("Search URL (tùy chọn · hỗ trợ {query})", text: $searchURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                    TextField("Cover Base URL (tùy chọn · https://cdn...)", text: $coverBaseURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+
+                    Button {
+                        runProbe()
+                    } label: {
+                        HStack {
+                            Label(probing ? "Đang dò cấu trúc JSON…" : "Kiểm tra & Gợi ý khóa JSON", systemImage: "wand.and.stars")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if probing { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .disabled(probing || endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let probe = probeResult {
+                    Section("Kết quả dò API") {
+                        if let err = probe.errorMessage {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        } else {
+                            HStack {
+                                Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                                Text("HTTP \(probe.httpStatus) · Nhận diện \(probe.sampleCount) mục mẫu")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+
+                        if !probe.detectedTopKeys.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Chọn khóa danh sách (itemsPath)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(probe.detectedTopKeys, id: \.self) { key in
+                                            keyChip(key, isSelected: itemsPath == key) {
+                                                itemsPath = key
+                                                runProbe(usingPath: key)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !probe.detectedItemKeys.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                chipPickerRow(label: "Tiêu đề (title)", keys: probe.detectedItemKeys, selection: $titleKey)
+                                chipPickerRow(label: "Ảnh bìa (coverURL)", keys: probe.detectedItemKeys, selection: $coverKey)
+                                chipPickerRow(label: "Link phát (streamURL)", keys: probe.detectedItemKeys, selection: $streamKey)
+                                chipPickerRow(label: "Trang chi tiết (detailURL)", keys: probe.detectedItemKeys, selection: $detailKey)
+                            }
+                        }
+                    }
+                }
+
+                Section("Ánh xạ trường dữ liệu") {
+                    TextField("itemsPath (ví dụ: data.items)", text: $itemsPath)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                    TextField("title (ví dụ: name|title)", text: $titleKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                    TextField("coverURL", text: $coverKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                    TextField("streamURL", text: $streamKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                    TextField("detailURL", text: $detailKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                }
+
+                Section("Xác thực riêng cho API này (Keychain)") {
+                    SecureField("Bearer Token / API Key (lưu riêng theo nguồn & API)", text: $bearerToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Header tùy chỉnh (Authorization: Bearer ...)", text: $customHeaderLine)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.caption, design: .monospaced))
+                }
+            }
+            .navigationTitle("Thêm / Đổi API")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu & Tải") {
+                        applyAndHydrate()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                guard !didSeed else { return }
+                didSeed = true
+                defaultKind = source.catalog.first?.kind ?? .cinema
+                upstreamCategory = defaultKind.label
+                if let firstRest = restUpstreams.first {
+                    selectedUpstreamID = firstRest.id
+                    loadUpstream(id: firstRest.id)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func keyChip(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            HapticTap.selection()
+            action()
+        } label: {
+            Text(title)
+                .font(.caption2.monospaced().weight(isSelected ? .bold : .medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .foregroundStyle(isSelected ? .white : .primary)
+                .background(
+                    isSelected ? AnyShapeStyle(app.theme.filledAccentColor) : AnyShapeStyle(Color.secondary.opacity(0.14)),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func chipPickerRow(label: String, keys: [String], selection: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(keys, id: \.self) { k in
+                        keyChip(k, isSelected: selection.wrappedValue == k) {
+                            selection.wrappedValue = k
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadUpstream(id: String) {
+        guard id != "__new__", let up = source.upstreams.first(where: { $0.id == id }) else {
+            upstreamName = ""
+            endpointURL = ""
+            searchURL = ""
+            itemsPath = ""
+            bearerToken = ""
+            return
+        }
+        let cfg = up.config.object ?? [:]
+        upstreamName = up.name ?? cfg["name"]?.string ?? ""
+        upstreamCategory = up.category ?? cfg["category"]?.string ?? defaultKind.label
+        endpointURL = cfg["listURL"]?.string ?? cfg["baseURL"]?.string ?? cfg["url"]?.string ?? ""
+        searchURL = cfg["searchURL"]?.string ?? ""
+        itemsPath = cfg["itemsPath"]?.string ?? ""
+        coverBaseURL = cfg["coverBaseURL"]?.string ?? ""
+        if let dk = cfg["defaultKind"]?.string.flatMap(MediaKind.parseFlexible) {
+            defaultKind = dk
+        }
+        if let m = cfg["mapping"]?.object {
+            titleKey = m["title"]?.string ?? titleKey
+            coverKey = m["coverURL"]?.string ?? coverKey
+            streamKey = m["streamURL"]?.string ?? streamKey
+            detailKey = m["detailURL"]?.string ?? detailKey
+        }
+        let scoped = CloudHTTPAuthRegistry.loadCredentials(forKey: "\(source.id.rawValue)::\(up.id)")
+        bearerToken = scoped?.token ?? ""
+    }
+
+    private func parsedHeaders() -> [String: String] {
+        var hdrs: [String: String] = [:]
+        let tok = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tok.isEmpty {
+            hdrs["Authorization"] = tok.lowercased().hasPrefix("bearer ") ? tok : "Bearer \(tok)"
+        }
+        for line in customHeaderLine.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard let idx = trimmed.firstIndex(of: ":") else { continue }
+            let k = String(trimmed[..<idx]).trimmingCharacters(in: .whitespaces)
+            let v = String(trimmed[trimmed.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty && !v.isEmpty { hdrs[k] = v }
+        }
+        return hdrs
+    }
+
+    private func runProbe(usingPath overridePath: String? = nil) {
+        let raw = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        probing = true
+        let hdrs = parsedHeaders()
+        Task {
+            let res = await DynamicAPIMapper.probeEndpoint(urlString: raw, headers: hdrs, preferredItemsPath: overridePath)
+            await MainActor.run {
+                probing = false
+                probeResult = res
+                if overridePath == nil, let suggested = res.suggestedItemsPath, itemsPath.isEmpty {
+                    itemsPath = suggested
+                }
+            }
+        }
+    }
+
+    private func applyAndHydrate() {
+        let cleanEndpoint = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEndpoint.isEmpty else { return }
+        let upID = (selectedUpstreamID == "__new__")
+            ? "api-\(UUID().uuidString.prefix(6).lowercased())"
+            : selectedUpstreamID
+        let hostTitle = URL(string: cleanEndpoint.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host ?? "Custom API"
+        let displayName = upstreamName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? hostTitle : upstreamName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cat = upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultKind.label : upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var cfg: [String: JSONValue] = [
+            "name": .string(displayName),
+            "category": .string(cat),
+            "listURL": .string(cleanEndpoint),
+            "defaultKind": .string(defaultKind.rawValue),
+            "authKeychainID": .string("\(source.id.rawValue)::\(upID)"),
+            "mapping": .object([
+                "id": .string("slug|id|_id"),
+                "title": .string(titleKey.trimmingCharacters(in: .whitespacesAndNewlines)),
+                "coverURL": .string(coverKey.trimmingCharacters(in: .whitespacesAndNewlines)),
+                "streamURL": .string(streamKey.trimmingCharacters(in: .whitespacesAndNewlines)),
+                "detailURL": .string(detailKey.trimmingCharacters(in: .whitespacesAndNewlines))
+            ])
+        ]
+        let cleanItems = itemsPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanItems.isEmpty { cfg["itemsPath"] = .string(cleanItems) }
+        let cleanSearch = searchURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSearch.isEmpty { cfg["searchURL"] = .string(cleanSearch) }
+        let cleanCoverBase = coverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanCoverBase.isEmpty { cfg["coverBaseURL"] = .string(cleanCoverBase) }
+
+        let hdrs = parsedHeaders()
+        let tok = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tok.isEmpty || !hdrs.isEmpty {
+            let scopedKey = "\(source.id.rawValue)::\(upID)"
+            let extraHdrs = hdrs.filter { $0.key.lowercased() != "authorization" }
+            CloudHTTPAuthRegistry.saveCredentials(
+                CloudAuthCredentials(
+                    token: tok.isEmpty ? nil : tok,
+                    customHeaders: extraHdrs.isEmpty ? nil : extraHdrs
+                ),
+                forKey: scopedKey
+            )
+            if !extraHdrs.isEmpty {
+                cfg["headers"] = .object(extraHdrs.mapValues { .string($0) })
+            }
+        }
+
+        let descriptor = UpstreamDescriptor(
+            id: upID,
+            kind: .rest,
+            config: .object(cfg),
+            name: displayName,
+            category: cat,
+            isNSFW: false,
+            enabled: true
+        )
+
+        var updatedSource = source
+        if let idx = updatedSource.upstreams.firstIndex(where: { $0.id == upID }) {
+            updatedSource.upstreams[idx] = descriptor
+        } else {
+            updatedSource.upstreams.append(descriptor)
+        }
+        app.updateSourceManifest(updatedSource)
+        HapticTap.success()
+        dismiss()
+        onApplied()
+        Task {
+            await app.rehydrateSource(updatedSource.id, force: true, upstreamIDs: Set([upID]))
+        }
+    }
+}
+

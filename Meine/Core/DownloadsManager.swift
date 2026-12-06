@@ -530,6 +530,11 @@ final class OfflineDownloadManager {
                 let pathExt = primaryURL.pathExtension.lowercased()
                 if !pathExt.isEmpty && pathExt.count <= 5 { return pathExt }
             }
+            let titleExt = (item.title as NSString).pathExtension.lowercased()
+            if !titleExt.isEmpty && titleExt.count <= 5 {
+                let allowedExts: Set<String> = ["mp4", "mkv", "mov", "m4v", "webm", "avi", "ts", "flv", "mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "cbz", "zip", "epub", "txt"]
+                if allowedExts.contains(titleExt) { return titleExt }
+            }
             switch item.kind {
             case .cinema, .shortFilm, .shorts: return "mp4"
             case .manga: return "cbz"
@@ -662,7 +667,32 @@ final class OfflineDownloadManager {
                 } else {
                     for candidate in candidates {
                         guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
-                        var req = URLRequest(url: candidate)
+                        var effectiveCandidate = candidate
+                        if CloudDriveResolver.isDeferredCloudURL(effectiveCandidate) {
+                            let resolvedDeferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(
+                                effectiveCandidate,
+                                sourceIDKey: sourceID.rawValue
+                            )
+                            guard resolvedDeferred.errorMessage == nil else {
+                                self.failedMessages[key] = resolvedDeferred.errorMessage
+                                continue
+                            }
+                            effectiveCandidate = resolvedDeferred.url
+                        }
+                        if DrivePublicResolver.isGoogleDriveDownloadURL(effectiveCandidate) {
+                            let resolvedDrive = await DrivePublicResolver.resolveDirectPlayableURL(
+                                for: effectiveCandidate,
+                                filenameHint: item.title,
+                                badgeHint: item.badge
+                            )
+                            guard resolvedDrive.errorMessage == nil else {
+                                self.failedMessages[key] = resolvedDrive.errorMessage
+                                continue
+                            }
+                            effectiveCandidate = resolvedDrive.url
+                        }
+                        guard !Task.isCancelled, self.activeTokens[key] == jobToken else { return }
+                        var req = URLRequest(url: effectiveCandidate)
                         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                         CloudHTTPAuthRegistry.shared.apply(to: &req)
                         let delegate = DownloadProgressDelegate { [weak self] progress in

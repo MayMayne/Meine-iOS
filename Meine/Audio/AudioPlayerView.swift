@@ -117,10 +117,19 @@ struct AudioPlayerView: View {
     @State private var suppressPlayTap = false
     @State private var vinylClock = VinylRotationClock()
 
+    private struct LyricGlossSheetItem: Identifiable {
+        let id = UUID()
+        let line: String
+        let explanation: String
+    }
+
     // Single Unified Modal Router (guarantees ZERO sibling .sheet collisions on iOS!)
     @State private var activeModal: AudioPlayerModal?
     @State private var pendingModal: AudioPlayerModal?
     @State private var activeLyricsSubSheet: LyricsSettingsSubSheet?
+    @State private var lyricLoopRange: (start: Double, end: Double, label: String)? = nil
+    @State private var glossSheetText: LyricGlossSheetItem? = nil
+    @State private var isLoadingGloss = false
 
     // Real-time DSP & Automix state (mirrored to AppModel for background continuity)
     @State private var bands: [Float] = Array(repeating: 0, count: 10)
@@ -470,41 +479,35 @@ struct AudioPlayerView: View {
                 DrawerChrome { audioModeDrawer }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
             case .eq:
                 DrawerChrome { eqDrawer }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
             case .style:
                 DrawerChrome { styleDrawer }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
                     .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             case .lyricsSettings:
                 DrawerChrome { lyricsSettingsDrawer }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
                     .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             case .lyricColor:
                 DrawerChrome { lyricEffectColorDrawer }
                     .presentationDetents([.height(270), .medium])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
                     .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             case .sleep:
                 DrawerChrome { sleepDrawer }
                     .presentationDetents([.medium])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
             case .share:
                 shareCardSheet
             case .mixStudio:
@@ -528,6 +531,33 @@ struct AudioPlayerView: View {
             case .addToPlaylist:
                 AddToPlaylistSheet(sourceID: currentSourceID, item: current)
             }
+        }
+        .sheet(item: $glossSheetText) { gloss in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(gloss.line)
+                            .font(.headline)
+                            .foregroundStyle(app.theme.inkColor)
+                        Divider()
+                        Text(gloss.explanation)
+                            .font(.body)
+                            .foregroundStyle(app.theme.inkColor.opacity(0.92))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(18)
+                }
+                .navigationTitle("Giải thích & Dịch nghĩa")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Đóng") { glossSheetText = nil }
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+            .meineSheetPresentation()
         }
     }
 
@@ -564,13 +594,20 @@ struct AudioPlayerView: View {
                 triggerLocalDSPFallbackUpgrade()
             }
 
+            // F3: A–B Phrase Loop wraps cleanly and suspends Automix while active
+            if let loop = lyricLoopRange {
+                if engine.playing && engine.effectiveAudioSeconds >= loop.end - 0.08 {
+                    engine.seek(to: loop.start)
+                }
+            }
+
             // DJ Automix orchestration: handle completion unconditionally, and arm crossfade + bass-swap before EOF!
             let automixDone = engine.consumeAutomixCompleted()
             if automixDone.completed {
                 let plannedIdx = app.activeAutomixNextIndex
                 app.activeAutomixNextIndex = nil
                 automixArmedTrackID = nil
-                if app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack,
+                if lyricLoopRange == nil && app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack,
                    let nextIdx = plannedIdx ?? nextIndex(forward: true),
                    queueEntries.indices.contains(nextIdx) {
                     queueIndex = nextIdx
@@ -578,7 +615,7 @@ struct AudioPlayerView: View {
                 } else {
                     engine.cancelAutomix()
                 }
-            } else if app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack && engine.playing && !engine.isAutomixing {
+            } else if lyricLoopRange == nil && app.audioAutomixEnabled && repeatMode != .one && !app.sleepTimer.endOfTrack && engine.playing && !engine.isAutomixing {
                 let remaining = engine.duration - engine.seconds
                 let mixDur = min(max(3.5, app.audioAutomixDuration), max(3.5, engine.duration * 0.25))
                 if engine.duration > 18 && remaining <= mixDur && remaining > 1.2 && automixArmedTrackID != current.id {
@@ -3110,6 +3147,34 @@ struct AudioPlayerView: View {
                             }
                         }
 
+                        if let loop = lyricLoopRange {
+                            HStack(spacing: 8) {
+                                Image(systemName: "repeat")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(lyricHighlightAccent)
+                                Text("Lặp A–B · \(loop.label)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(stageInk)
+                                    .lineLimit(1)
+                                Button {
+                                    HapticTap.light()
+                                    lyricLoopRange = nil
+                                } label: {
+                                    Text("Dừng")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(stageInverseInk)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(lyricHighlightAccent, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(stageInk.opacity(0.10), in: Capsule())
+                            .frame(maxWidth: .infinity, alignment: effectiveCentered ? .center : .leading)
+                        }
+
                         if lyricsAreSynced && currentActive < 0 {
                             HStack(spacing: 8) {
                                 ForEach(0..<3, id: \.self) { _ in
@@ -3123,25 +3188,33 @@ struct AudioPlayerView: View {
                             .id(-1)
                         }
 
-                        ForEach(lines) { line in
+                        let allAgents = lines.compactMap(\.agent)
+                        let hasDuet = Set(allAgents).count > 1
+                        let primaryAgent = allAgents.first
+
+                        ForEach(Array(lines.enumerated()), id: \.element.id) { idx, line in
                             let isActive = lyricsAreSynced ? (line.id == currentActive) : true
+                            let nextTime = (idx + 1 < lines.count) ? lines[idx + 1].time : nil
+                            let isSecondaryDuet = hasDuet && line.agent != nil && line.agent != primaryAgent
                             let signedDistance = lyricsAreSynced ? (line.id - max(0, currentActive)) : 0
                             let distance = abs(signedDistance)
                             let lineOpacity: Double = !lyricsAreSynced
                                 ? 0.92
                                 : (isActive ? 1.0 : max(fullScreenFlow ? 0.24 : 0.30, (displayStyle == .bilingualFocus ? 0.66 : 0.58) - Double(distance) * 0.11))
 
-                            // Active line uses crisp 1.0 scale (NEVER > 1.0!) so text NEVER overflows or clips horizontally at screen edges!
+                            // Active line uses isolated 60Hz TimelineView + Chibi rail while non-active rows stay 0Hz!
                             lyricRowView(
                                 line: line,
+                                nextLineTime: nextTime,
                                 isActive: isActive && lyricsAreSynced,
                                 centered: effectiveCentered,
                                 fullScreenFlow: fullScreenFlow,
-                                displayStyle: displayStyle
+                                displayStyle: displayStyle,
+                                isSecondaryDuetAgent: isSecondaryDuet
                             )
                             .padding(.horizontal, fullScreenFlow ? 10 : 4)
                             .opacity(lineOpacity)
-                            .frame(maxWidth: .infinity, alignment: effectiveCentered ? .center : .leading)
+                            .frame(maxWidth: .infinity, alignment: isSecondaryDuet ? .trailing : (effectiveCentered ? .center : .leading))
                             .id(line.id)
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -3157,6 +3230,27 @@ struct AudioPlayerView: View {
                                 } else if lyricsAreSynced {
                                     HapticTap.light()
                                     seekTrack(to: max(0, line.time - lyricTimeOffset))
+                                }
+                            }
+                            .contextMenu {
+                                if lyricsAreSynced {
+                                    Button {
+                                        toggleLyricLoop(line: line, nextLineTime: nextTime)
+                                    } label: {
+                                        let isThisLoop = lyricLoopRange.map { abs($0.start - max(0, line.time - lyricTimeOffset)) < 0.1 } ?? false
+                                        Label(isThisLoop ? "Tắt lặp câu (A–B)" : "Lặp câu này (A–B)", systemImage: "repeat")
+                                    }
+                                }
+                                Button {
+                                    requestAILyricGloss(line: line)
+                                } label: {
+                                    Label("Giải thích & dịch nghĩa AI", systemImage: "sparkles")
+                                }
+                                Button {
+                                    sharePicks = [line.id]
+                                    transitionModal(to: .share)
+                                } label: {
+                                    Label("Chia sẻ thẻ lời", systemImage: "square.and.arrow.up")
                                 }
                             }
                         }
@@ -3198,10 +3292,12 @@ struct AudioPlayerView: View {
     @ViewBuilder
     private func lyricRowView(
         line: LyricLine,
+        nextLineTime: Double? = nil,
         isActive: Bool,
         centered: Bool,
         fullScreenFlow: Bool,
-        displayStyle: LyricDisplayStyle = .standard
+        displayStyle: LyricDisplayStyle = .standard,
+        isSecondaryDuetAgent: Bool = false
     ) -> some View {
         let baseSize: Double = fullScreenFlow
             ? (isActive ? 29 : 21)
@@ -3211,234 +3307,75 @@ struct AudioPlayerView: View {
         let font = CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: scaledSize, fallbackDesign: fallbackDesign)
         let translation = effectiveTranslation(for: line)
 
-        switch displayStyle {
-        case .karaokeSweep:
-            VStack(alignment: .center, spacing: 7) {
-                if isActive {
-                    karaokeSweepText(line: line, font: font, centered: true, showGlowBar: true)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.medium))
-                        .foregroundStyle(stageInk.opacity(0.68))
-                        .fixedSize(horizontal: false, vertical: true)
+        if isActive && lyricsAreSynced {
+            let coreActive = ActiveKineticLyricRowView(
+                line: line,
+                nextLineTime: nextLineTime,
+                translation: translation,
+                displayStyle: displayStyle,
+                syncMode: lyricSyncMode,
+                chibi: app.audioLyricChibi,
+                isPlaying: engine.playing,
+                accent: lyricHighlightAccent,
+                stageInk: stageInk,
+                secondaryInk: stageSecondaryInk,
+                fontName: app.theme.lyricFontName,
+                fontSize: scaledSize,
+                centered: centered,
+                isSecondaryDuetAgent: isSecondaryDuetAgent,
+                liveTimeProvider: { date in
+                    (scrubPreview ?? engine.currentLiveSeconds(at: date)) + lyricTimeOffset
                 }
-                if let trans = translation, !trans.isEmpty {
-                    Text(trans)
-                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .medium : .regular))
-                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.72))
-                        .fixedSize(horizontal: false, vertical: true)
+            )
+
+            switch displayStyle {
+            case .bilingualFocus:
+                coreActive
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .modifier(ActiveLyricGlassCardModifier(active: true, accent: lyricHighlightAccent))
+            case .editorialWave:
+                HStack(alignment: .top, spacing: 12) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(LinearGradient(colors: [lyricHighlightAccent, stageInk.opacity(0.85)], startPoint: .top, endPoint: .bottom))
+                        .frame(width: 3.5)
+                        .padding(.vertical, 3)
+                    coreActive
+                        .padding(.leading, 4)
                 }
+            default:
+                coreActive
+                    .padding(.vertical, 4)
             }
-            .multilineTextAlignment(.center)
-            .padding(.vertical, isActive ? 4 : 0)
+        } else {
+            let inactiveAlign: HorizontalAlignment = isSecondaryDuetAgent ? .trailing : (centered && displayStyle != .editorialWave && displayStyle != .bilingualFocus ? .center : .leading)
+            let inactiveTextAlign: TextAlignment = isSecondaryDuetAgent ? .trailing : (centered && displayStyle != .editorialWave && displayStyle != .bilingualFocus ? .center : .leading)
 
-        case .waveRipple:
-            VStack(alignment: .center, spacing: 7) {
-                if isActive {
-                    waveRippleText(line: line, font: font)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.medium))
-                        .foregroundStyle(stageInk.opacity(0.64))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let trans = translation, !trans.isEmpty {
-                    Text(trans)
-                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .medium : .regular))
-                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.72))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .multilineTextAlignment(.center)
-            .padding(.vertical, isActive ? 6 : 0)
+            VStack(alignment: inactiveAlign, spacing: 6) {
+                Text(line.text)
+                    .font(font.weight(displayStyle == .bilingualFocus || displayStyle == .kineticFlip ? .semibold : .medium))
+                    .foregroundStyle(stageInk.opacity(0.66))
+                    .fixedSize(horizontal: false, vertical: true)
 
-        case .typewriterGlow:
-            VStack(alignment: .center, spacing: 7) {
-                if isActive {
-                    typewriterGlowText(line: line, font: font)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.medium))
-                        .foregroundStyle(stageInk.opacity(0.58))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let trans = translation, !trans.isEmpty {
-                    Text(trans)
-                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .medium : .regular))
-                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.70))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .multilineTextAlignment(.center)
-            .padding(.vertical, isActive ? 5 : 0)
-
-        case .cometSweep:
-            VStack(alignment: .center, spacing: 8) {
-                if isActive {
-                    cometSweepText(line: line, font: font)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.medium))
-                        .foregroundStyle(stageInk.opacity(0.62))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let trans = translation, !trans.isEmpty {
-                    Text(trans)
-                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .medium : .regular))
-                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.70))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .multilineTextAlignment(.center)
-            .padding(.vertical, isActive ? 5 : 0)
-
-        case .kineticFlip:
-            VStack(alignment: .center, spacing: 7) {
-                if isActive {
-                    karaokeSweepText(line: line, font: font, centered: true, showGlowBar: false)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(stageInk.opacity(0.09))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                        .strokeBorder(lyricHighlightAccent.opacity(0.32), lineWidth: 0.9)
-                                )
-                        )
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.semibold))
-                        .foregroundStyle(stageInk.opacity(0.66))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let trans = translation, !trans.isEmpty {
-                    Text(trans)
-                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .semibold : .regular))
-                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.72))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .multilineTextAlignment(.center)
-
-        case .liquidPulse:
-            VStack(alignment: .center, spacing: 8) {
-                if isActive {
-                    liquidPulseText(line: line, font: font)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.medium))
-                        .foregroundStyle(stageInk.opacity(0.62))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let trans = translation, !trans.isEmpty {
-                    Text(trans)
-                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default).weight(isActive ? .medium : .regular))
-                        .foregroundStyle(isActive ? lyricHighlightAccent.opacity(0.92) : stageSecondaryInk.opacity(0.70))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .multilineTextAlignment(.center)
-            .padding(.vertical, isActive ? 5 : 0)
-
-        case .editorialWave:
-            HStack(alignment: .top, spacing: 12) {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(
-                        isActive
-                        ? LinearGradient(colors: [lyricHighlightAccent, stageInk.opacity(0.85)], startPoint: .top, endPoint: .bottom)
-                        : LinearGradient(colors: [stageInk.opacity(0.16), stageInk.opacity(0.08)], startPoint: .top, endPoint: .bottom)
-                    )
-                    .frame(width: isActive ? 3.5 : 1.5)
-                    .padding(.vertical, 3)
-
-                VStack(alignment: .leading, spacing: 5) {
-                    if isActive && lyricsAreSynced {
-                        Text(TimeCodes.format(line.time))
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(lyricHighlightAccent)
-                            .tracking(1.1)
-                    }
-
-                    if lyricSyncMode == .wordSynced && isActive && !line.words.isEmpty {
-                        let liveNow = (scrubPreview ?? engine.seconds) + lyricTimeOffset
-                        wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: lyricHighlightAccent)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        Text(line.text)
-                            .font(font.weight(isActive ? .bold : .regular))
-                            .foregroundStyle(stageInk)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if let trans = translation, !trans.isEmpty {
-                        Text(trans)
-                            .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .serif).italic())
-                            .foregroundStyle(isActive ? stageInk.opacity(0.84) : stageSecondaryInk.opacity(0.70))
+                if !line.backgroundLines.isEmpty {
+                    ForEach(line.backgroundLines) { bg in
+                        Text("(\(bg.text))")
+                            .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(11, scaledSize * 0.72), fallbackDesign: .default).italic())
+                            .foregroundStyle(stageSecondaryInk.opacity(0.62))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(.leading, isActive ? 4 : 0)
-            }
-            .multilineTextAlignment(.leading)
-
-        case .bilingualFocus:
-            VStack(alignment: .leading, spacing: 8) {
-                if lyricSyncMode == .wordSynced && isActive && !line.words.isEmpty {
-                    let liveNow = (scrubPreview ?? engine.seconds) + lyricTimeOffset
-                    wordSyncedText(words: line.words, now: liveNow, font: font, highlightColor: lyricHighlightAccent)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(isActive ? .bold : .semibold))
-                        .foregroundStyle(stageInk)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
 
                 if let trans = translation, !trans.isEmpty {
-                    if isActive {
-                        Rectangle()
-                            .fill(stageInk.opacity(0.16))
-                            .frame(height: 0.7)
-                    }
                     Text(trans)
-                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(13, scaledSize * 0.72), fallbackDesign: .default).weight(isActive ? .semibold : .regular))
-                        .foregroundStyle(isActive ? lyricHighlightAccent : stageSecondaryInk.opacity(0.84))
+                        .font(CustomFontManager.resolvedFont(choice: app.theme.lyricFontName, size: max(12, scaledSize * 0.64), fallbackDesign: .default))
+                        .foregroundStyle(stageSecondaryInk.opacity(0.72))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, isActive ? 16 : 10)
-            .padding(.vertical, isActive ? 14 : 6)
-            .modifier(ActiveLyricGlassCardModifier(active: isActive, accent: lyricHighlightAccent))
-
-        case .standard, .fullScreenFlow, .centerSpotlight:
-            VStack(alignment: centered ? .center : .leading, spacing: 6) {
-                if lyricSyncMode == .wordSynced && isActive && !line.words.isEmpty {
-                    let liveNow = (scrubPreview ?? engine.seconds) + lyricTimeOffset
-                    wordSyncedText(words: line.words, now: liveNow, font: font)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(isActive ? .bold : .medium))
-                        .foregroundColor(stageInk)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if let trans = translation, !trans.isEmpty {
-                    let subFont = CustomFontManager.resolvedFont(
-                        choice: app.theme.lyricFontName,
-                        size: max(12, scaledSize * 0.66),
-                        fallbackDesign: .default
-                    )
-                    Text(trans)
-                        .font(subFont.weight(isActive ? .medium : .regular))
-                        .foregroundStyle(isActive ? stageInk.opacity(0.86) : stageSecondaryInk.opacity(0.74))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .multilineTextAlignment(centered ? .center : .leading)
+            .multilineTextAlignment(inactiveTextAlign)
+            .padding(.horizontal, displayStyle == .bilingualFocus ? 10 : 0)
+            .padding(.vertical, displayStyle == .bilingualFocus ? 6 : 0)
         }
     }
 
@@ -3666,7 +3603,7 @@ struct AudioPlayerView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
                         .presentationCompactAdaptation(.popover)
-                        .presentationBackground(.ultraThinMaterial)
+                        .meineSheetPresentation()
                 }
                 IconButton(
                     systemName: "forward.fill",
@@ -4215,10 +4152,32 @@ struct AudioPlayerView: View {
                     .background(app.theme.chipUnselectedFill, in: pillShape)
             }
 
-            // 1. 10 Kinetic Lyric Effects
+            // 1. Format-Matched Kinetic Lyric Effects + Chibi Companion
+            let recommendedSet = Set(LyricDisplayStyle.recommendedStyles(for: lyricFormat, syncMode: lyricSyncMode))
+            let bestSuggested = LyricDisplayStyle.defaultStyle(for: lyricFormat, syncMode: lyricSyncMode)
             VStack(alignment: .leading, spacing: 10) {
-                Text("Hiệu ứng chạy lời")
-                    .font(.subheadline.weight(.semibold))
+                HStack {
+                    Text("Hiệu ứng chạy lời")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if activeLyricEffect != bestSuggested {
+                        Button {
+                            HapticTap.selection()
+                            lyricViewStyle = bestSuggested
+                            app.audioLyricDisplayStyle = bestSuggested
+                            app.persistSoon()
+                        } label: {
+                            Label("Dùng gợi ý \(lyricFormat.badge)", systemImage: "wand.and.stars")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text("Phù hợp \(lyricFormat.badge)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                    }
+                }
 
                 LazyVGrid(
                     columns: [
@@ -4229,28 +4188,90 @@ struct AudioPlayerView: View {
                 ) {
                     ForEach(LyricDisplayStyle.effectStyles) { style in
                         let selected = activeLyricEffect == style
+                        let isRecommended = recommendedSet.contains(style)
                         Button {
                             HapticTap.selection()
                             lyricViewStyle = style
                             app.audioLyricDisplayStyle = style
                             app.persistSoon()
                         } label: {
-                            Label(style.title, systemImage: style.symbol)
-                                .font(.caption.weight(selected ? .semibold : .medium))
-                                .lineLimit(1)
-                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                                .padding(.horizontal, 10)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(
-                                    selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                    in: controlShape
-                                )
-                                .overlay(
-                                    controlShape
-                                        .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
-                                )
+                            HStack(spacing: 4) {
+                                Label(style.title, systemImage: style.symbol)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                if isRecommended {
+                                    Text("Hợp")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            (selected ? Color.white.opacity(0.24) : app.theme.filledAccentColor.opacity(0.16)),
+                                            in: Capsule()
+                                        )
+                                }
+                            }
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                            .padding(.horizontal, 10)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(
+                                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                in: controlShape
+                            )
+                            .overlay(
+                                controlShape
+                                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
+                            )
                         }
                         .buttonStyle(.plain)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Nhân vật Chibi nhảy trên chữ")
+                        .font(.subheadline.weight(.semibold))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(LyricChibiMascot.allCases) { mascot in
+                                let picked = app.audioLyricChibi == mascot
+                                Button {
+                                    HapticTap.selection()
+                                    app.audioLyricChibi = mascot
+                                    app.persistSoon()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if mascot != .none {
+                                            LyricChibiSpriteView(
+                                                mascot: mascot,
+                                                phase: 0.25,
+                                                hopHeight: 0,
+                                                reduceMotion: true
+                                            )
+                                            .scaleEffect(0.8)
+                                            .frame(width: 22, height: 22)
+                                        } else {
+                                            Image(systemName: "eye.slash")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        Text(mascot.title)
+                                            .font(.caption.weight(picked ? .bold : .medium))
+                                    }
+                                    .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 44)
+                                    .background(
+                                        picked ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                        in: pillShape
+                                    )
+                                    .overlay(
+                                        pillShape.strokeBorder(
+                                            picked ? app.theme.filledAccentColor : app.theme.hairlineBorderColor,
+                                            lineWidth: picked ? 1 : 0.65
+                                        )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                 }
 
@@ -5619,6 +5640,51 @@ struct AudioPlayerView: View {
         }
     }
 
+    private func toggleLyricLoop(line: LyricLine, nextLineTime: Double?) {
+        HapticTap.selection()
+        let start = max(0, line.time - lyricTimeOffset)
+        if let existing = lyricLoopRange, abs(existing.start - start) < 0.1 {
+            lyricLoopRange = nil
+            app.showHUD("Đã tắt lặp câu (A–B)")
+            return
+        }
+        let rawEnd = line.endTime ?? nextLineTime ?? (line.time + 5.0)
+        let end = max(start + 0.8, rawEnd - lyricTimeOffset)
+        automixPrepTask?.cancel()
+        automixPrepTask = nil
+        automixArmedTrackID = nil
+        app.activeAutomixNextIndex = nil
+        engine.cancelAutomix()
+        lyricLoopRange = (start: start, end: end, label: line.text)
+        seekTrack(to: start)
+        app.showHUD("Đang lặp câu A–B")
+    }
+
+    private func requestAILyricGloss(line: LyricLine) {
+        guard !isLoadingGloss else { return }
+        let lineText = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lineText.isEmpty else { return }
+        HapticTap.light()
+        isLoadingGloss = true
+        let title = embeddedTitle ?? current.title
+        let artist = embeddedArtist ?? current.artist
+        let cfg = app.activeAIGatewayConfig()
+        Task {
+            defer { isLoadingGloss = false }
+            let sys = "Bạn là trợ lý ngôn ngữ & dịch thuật âm nhạc ngắn gọn bằng tiếng Việt."
+            let usr = "Bài hát: \"\(title)\"\(artist.map { " — \($0)" } ?? "")\nCâu hát: \"\(lineText)\"\n\nHãy giải thích ngắn gọn (2–4 câu) nghĩa tiếng Việt tự nhiên, từ khóa/thành ngữ đáng chú ý (nếu có) và sắc thái cảm xúc."
+            do {
+                let answer = try await AIGatewayClient.shared.completePrompt(system: sys, user: usr, using: cfg, timeoutSeconds: 25)
+                let cleaned = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    glossSheetText = LyricGlossSheetItem(line: lineText, explanation: cleaned)
+                }
+            } catch {
+                app.showError("Không tải được giải thích AI: \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func translateCurrentLyricsWithAI(force: Bool) {
         let snapshotLines = lines
         guard !snapshotLines.isEmpty else {
@@ -6440,6 +6506,7 @@ struct AudioPlayerView: View {
 
     private func playCurrent(seek: Double) {
         playTask?.cancel()
+        lyricLoopRange = nil
         scrubPreview = nil
         dspCacheTask?.cancel()
         dspCacheTask = nil
@@ -6501,16 +6568,31 @@ struct AudioPlayerView: View {
             }
             if !Task.isCancelled,
                let raw = playableItem.streamURL,
-               let url = MediaLocator.url(for: raw),
-               !url.isFileURL,
-               DrivePublicResolver.isGoogleDriveDownloadURL(url) {
-                let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(for: url)
-                guard !Task.isCancelled, current.id == trackID else { return }
-                if let err = driveRes.errorMessage {
-                    app.showHUD(err)
-                    return
+               var url = MediaLocator.url(for: raw),
+               !url.isFileURL {
+                if CloudDriveResolver.isDeferredCloudURL(url) {
+                    let deferredRes = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url, sourceIDKey: sid.rawValue)
+                    guard !Task.isCancelled, current.id == trackID else { return }
+                    if let err = deferredRes.errorMessage {
+                        app.showHUD(err)
+                        return
+                    }
+                    url = deferredRes.url
+                    playableItem.streamURL = url.absoluteString
                 }
-                playableItem.streamURL = driveRes.url.absoluteString
+                if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
+                    let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(
+                        for: url,
+                        filenameHint: playableItem.title,
+                        badgeHint: playableItem.badge
+                    )
+                    guard !Task.isCancelled, current.id == trackID else { return }
+                    if let err = driveRes.errorMessage {
+                        app.showHUD(err)
+                        return
+                    }
+                    playableItem.streamURL = driveRes.url.absoluteString
+                }
             }
             guard !Task.isCancelled, current.id == trackID else { return }
             engine.apply(bands: bands, bass: bassBoost)
@@ -6521,7 +6603,7 @@ struct AudioPlayerView: View {
                 ambientLayer: ambientLayer,
                 ambientLevel: ambientLevel
             )
-            engine.play(item: playableItem, seek: seek, bands: bands, bass: bassBoost, replayGain: replayGainEnabled) { msg in
+            engine.play(item: playableItem, seek: seek, bands: bands, bass: bassBoost, replayGain: replayGainEnabled, sourceIDKey: sid.rawValue) { msg in
                 app.showHUD(msg)
             }
             updateNowPlaying()
@@ -7435,6 +7517,7 @@ final class AudioPlaybackEngine {
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
     @ObservationIgnored private var tapAttachTask: Task<Void, Never>?
     @ObservationIgnored private var localEngineStartTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredResolveTask: Task<Void, Never>?
 
     @ObservationIgnored private var remainingMirrors: [URL] = []
     @ObservationIgnored private var originalStreamURL: URL?
@@ -7453,6 +7536,8 @@ final class AudioPlaybackEngine {
     private var lastBass: Float = 0
     @ObservationIgnored private var lastReplayGain = true
     @ObservationIgnored private var lastBadge: String?
+    @ObservationIgnored private var lastTitle: String?
+    @ObservationIgnored private var lastSourceIDKey: String?
     @ObservationIgnored private var lastSeek: Double = 0
     @ObservationIgnored private var lastAppliedVolume: Float = -1
 
@@ -7923,6 +8008,7 @@ final class AudioPlaybackEngine {
         bands: [Float],
         bass: Float,
         replayGain: Bool,
+        sourceIDKey: String? = nil,
         hud: (String) -> Void
     ) {
         stop()
@@ -7939,6 +8025,8 @@ final class AudioPlaybackEngine {
         self.lastBass = bass
         self.lastReplayGain = replayGain
         self.lastBadge = item.badge
+        self.lastTitle = item.title
+        self.lastSourceIDKey = sourceIDKey
         self.lastSeek = seek
         self.lastAppliedVolume = -1
         self.remainingMirrors = item.mirrors.compactMap(MediaLocator.url)
@@ -7956,8 +8044,92 @@ final class AudioPlaybackEngine {
         self.originalStreamURL = url
         log("PLAY", "Start '\(item.title)' seek=\(String(format: "%.1f", seek))s scheme=\(url?.scheme ?? "none")")
 
+        if let url,
+           !url.isFileURL,
+           (CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url)) {
+            let gen = streamGeneration
+            let targetItemID = item.id
+            let targetTitle = item.title
+            let targetBadge = item.badge
+            let srcKey = sourceIDKey
+            let bandsCopy = self.lastBands
+            let bassCopy = self.lastBass
+            self.isBuffering = true
+            self.playing = true
+            deferredResolveTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                var resolvedURL = url
+                if CloudDriveResolver.isDeferredCloudURL(resolvedURL) {
+                    let res = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(resolvedURL, sourceIDKey: srcKey)
+                    guard !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
+                    if let err = res.errorMessage {
+                        self.isBuffering = false
+                        self.playing = false
+                        self.log("STREAM_ERR", err)
+                        return
+                    }
+                    resolvedURL = res.url
+                }
+                if DrivePublicResolver.isGoogleDriveDownloadURL(resolvedURL) {
+                    let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(
+                        for: resolvedURL,
+                        filenameHint: targetTitle,
+                        badgeHint: targetBadge
+                    )
+                    guard !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
+                    if let err = driveRes.errorMessage {
+                        self.isBuffering = false
+                        self.playing = false
+                        self.log("STREAM_ERR", err)
+                        return
+                    }
+                    resolvedURL = driveRes.url
+                }
+                self.originalStreamURL = resolvedURL
+                #if canImport(VLCKitSPM)
+                if AudioFormatSupport.requiresExtendedDecoder(badge: targetBadge, url: resolvedURL) {
+                    var vlcURL = resolvedURL
+                    let hdrs = CloudHTTPAuthRegistry.shared.headers(for: vlcURL)
+                    if LocalMediaHeaderProxy.needsRelay(for: vlcURL, headers: hdrs) {
+                        vlcURL = await LocalMediaHeaderProxy.shared.relayedURL(
+                            for: vlcURL,
+                            filenameHint: targetTitle,
+                            badgeHint: targetBadge
+                        )
+                        guard !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
+                    }
+                    self.startVLC(url: vlcURL, seek: seek, bands: bandsCopy, bass: bassCopy)
+                    return
+                }
+                #endif
+                self.startFastStreaming(url: resolvedURL, badge: targetBadge, seek: seek)
+            }
+            return
+        }
+
         #if canImport(VLCKitSPM)
         if let url, AudioFormatSupport.requiresExtendedDecoder(badge: item.badge, url: url) {
+            let hdrs = CloudHTTPAuthRegistry.shared.headers(for: url)
+            if !url.isFileURL && LocalMediaHeaderProxy.needsRelay(for: url, headers: hdrs) {
+                let gen = streamGeneration
+                let targetItemID = item.id
+                let targetTitle = item.title
+                let targetBadge = item.badge
+                let bandsCopy = self.lastBands
+                let bassCopy = self.lastBass
+                self.isBuffering = true
+                self.playing = true
+                deferredResolveTask = Task { @MainActor [weak self] in
+                    let relayed = await LocalMediaHeaderProxy.shared.relayedURL(
+                        for: url,
+                        filenameHint: targetTitle,
+                        badgeHint: targetBadge
+                    )
+                    guard let self, !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
+                    self.startVLC(url: relayed, seek: seek, bands: bandsCopy, bass: bassCopy)
+                }
+                return
+            }
             startVLC(url: url, seek: seek, bands: bands, bass: bass)
             return
         }
@@ -8033,31 +8205,50 @@ final class AudioPlaybackEngine {
         }
         syncDSPParameters()
 
-        var baseOptions: [String: Any] = [
-            AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-        ]
-        if let mime = AudioFormatSupport.mimeType(forBadge: badge, url: url) {
-            baseOptions[AVURLAssetOverrideMIMETypeKey] = mime
-        }
-        var collectedCookies: [HTTPCookie] = HTTPCookieStorage.shared.cookies(for: url) ?? []
-        let lowerHost = (url.host ?? "").lowercased()
-        if lowerHost.contains("google") || lowerHost.contains("googleusercontent") {
-            for extraStr in ["https://drive.google.com", "https://drive.usercontent.google.com"] {
-                if let extraURL = URL(string: extraStr),
-                   let extraCookies = HTTPCookieStorage.shared.cookies(for: extraURL) {
-                    for c in extraCookies where !collectedCookies.contains(where: {
-                        $0.name == c.name && $0.domain == c.domain && $0.path == c.path
-                    }) {
-                        collectedCookies.append(c)
+        let useResourceLoader = CloudStreamResourceLoader.shouldUseResourceLoader(
+            for: url,
+            isLive: false,
+            isHLS: HLSAdCleaner.isHLSURL(url)
+        )
+        let asset: AVURLAsset
+        if useResourceLoader {
+            let loaderURL = CloudStreamResourceLoader.resourceLoaderURL(
+                for: url,
+                filenameHint: lastTitle,
+                badgeHint: badge
+            )
+            asset = AVURLAsset(url: loaderURL, options: nil)
+            asset.resourceLoader.setDelegate(
+                CloudStreamResourceLoader.shared,
+                queue: CloudStreamResourceLoader.shared.loaderQueue
+            )
+        } else {
+            var baseOptions: [String: Any] = [
+                AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+            ]
+            if let mime = AudioFormatSupport.mimeType(forBadge: badge, url: url) {
+                baseOptions[AVURLAssetOverrideMIMETypeKey] = mime
+            }
+            var collectedCookies: [HTTPCookie] = HTTPCookieStorage.shared.cookies(for: url) ?? []
+            let lowerHost = (url.host ?? "").lowercased()
+            if lowerHost.contains("google") || lowerHost.contains("googleusercontent") {
+                for extraStr in ["https://drive.google.com", "https://drive.usercontent.google.com"] {
+                    if let extraURL = URL(string: extraStr),
+                       let extraCookies = HTTPCookieStorage.shared.cookies(for: extraURL) {
+                        for c in extraCookies where !collectedCookies.contains(where: {
+                            $0.name == c.name && $0.domain == c.domain && $0.path == c.path
+                        }) {
+                            collectedCookies.append(c)
+                        }
                     }
                 }
             }
+            if !collectedCookies.isEmpty {
+                baseOptions[AVURLAssetHTTPCookiesKey] = collectedCookies
+            }
+            let options = CloudHTTPAuthRegistry.shared.avAssetOptions(for: url, base: baseOptions)
+            asset = AVURLAsset(url: url, options: options)
         }
-        if !collectedCookies.isEmpty {
-            baseOptions[AVURLAssetHTTPCookiesKey] = collectedCookies
-        }
-        let options = CloudHTTPAuthRegistry.shared.avAssetOptions(for: url, base: baseOptions)
-        let asset = AVURLAsset(url: url, options: options)
         self.activeURLAsset = asset
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.preferredForwardBufferDuration = 12.0
@@ -8125,7 +8316,7 @@ final class AudioPlaybackEngine {
                     }
                 case .failed:
                     self.log("STREAM_ERR", "AVPlayer failed: \(errDesc ?? "unknown")")
-                    self.handleStreamFailure(failedURL: url, generation: gen)
+                    self.handleStreamFailure(failedURL: url, error: item.error, generation: gen)
                 default:
                     break
                 }
@@ -8172,7 +8363,7 @@ final class AudioPlaybackEngine {
         activeURLAsset = nil
     }
 
-    private func handleStreamFailure(failedURL: URL, generation: UInt64) {
+    private func handleStreamFailure(failedURL: URL, error: Error? = nil, generation: UInt64) {
         guard streamGeneration == generation else { return }
         clearStreamPlayerAndObservers()
         if let nextMirror = remainingMirrors.first {
@@ -8181,23 +8372,54 @@ final class AudioPlaybackEngine {
             startFastStreaming(url: nextMirror, badge: lastBadge, seek: lastSeek)
             return
         }
+        if let nsErr = error as NSError? {
+            let status = (nsErr.userInfo["httpStatus"] as? Int)
+                ?? (nsErr.domain == "app.meine.cloudstream" ? nsErr.code : nil)
+            if let status, [401, 403, 404, 429].contains(status) {
+                log("FAILOVER_STOP", "HTTP \(status) terminal cloud error — skipping VLC fallback: \(nsErr.localizedDescription)")
+                isBuffering = false
+                preparingLocalDSP = false
+                playing = false
+                return
+            }
+        }
         #if canImport(VLCKitSPM)
         log("FAILOVER", "Falling back to VLCKit decoder")
-        let targetURL = originalStreamURL ?? failedURL
+        let targetURL = originalStreamURL ?? CloudStreamResourceLoader.decodeOriginalURL(from: failedURL) ?? failedURL
         let seekSec = lastSeek
         let bandsCopy = lastBands
         let bassCopy = lastBass
+        let titleHint = lastTitle
+        let badgeHint = lastBadge
+        let srcKey = lastSourceIDKey
         Task { @MainActor [weak self] in
             guard let self, self.streamGeneration == generation else { return }
             var finalURL = targetURL
+            if CloudDriveResolver.isDeferredCloudURL(finalURL) {
+                let deferredRes = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(finalURL, sourceIDKey: srcKey)
+                guard self.streamGeneration == generation, deferredRes.errorMessage == nil else {
+                    self.isBuffering = false
+                    self.playing = false
+                    return
+                }
+                finalURL = deferredRes.url
+            }
             if DrivePublicResolver.isGoogleDriveDownloadURL(finalURL) {
-                let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: finalURL)
+                let resolved = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: finalURL,
+                    filenameHint: titleHint,
+                    badgeHint: badgeHint
+                )
                 guard self.streamGeneration == generation else { return }
                 finalURL = resolved.url
             }
             let hdrs = CloudHTTPAuthRegistry.shared.headers(for: finalURL)
             if LocalMediaHeaderProxy.needsRelay(for: finalURL, headers: hdrs) {
-                finalURL = await LocalMediaHeaderProxy.shared.relayedURL(for: finalURL)
+                finalURL = await LocalMediaHeaderProxy.shared.relayedURL(
+                    for: finalURL,
+                    filenameHint: titleHint,
+                    badgeHint: badgeHint
+                )
                 guard self.streamGeneration == generation else { return }
             }
             self.startVLC(url: finalURL, seek: seekSec, bands: bandsCopy, bass: bassCopy)
@@ -8323,6 +8545,9 @@ final class AudioPlaybackEngine {
         wasPlayingBeforeInterruption = false
         localEngineStartTask?.cancel()
         localEngineStartTask = nil
+        deferredResolveTask?.cancel()
+        deferredResolveTask = nil
+        lastTitle = nil
         clearStreamPlayerAndObservers()
         if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
         configChangeObserver = nil

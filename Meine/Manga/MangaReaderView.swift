@@ -131,6 +131,7 @@ struct MangaReaderView: View {
     @State private var lookaheadTask: Task<Void, Never>?
     @State private var turboUI = MangaTurboUIState()
     @State private var turboTask: Task<Void, Never>? = nil
+    @State private var inspectedBubble: TranslatedBubble? = nil
 
     private var bubbleTranslateEnabled: Bool {
         get { app.mangaTranslationSettings.enabled }
@@ -334,7 +335,8 @@ struct MangaReaderView: View {
                                 Image(systemName: "xmark")
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(.white.opacity(0.8))
-                                    .frame(width: 28, height: 28)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -428,32 +430,27 @@ struct MangaReaderView: View {
                 DrawerChrome { modeDrawerContent }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
             case .zone:
                 DrawerChrome { zoneDrawerContent }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
             case .filter:
                 DrawerChrome { filterDrawerContent }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
             case .scroll:
                 DrawerChrome { scrollDrawerContent }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
             case .translate:
                 DrawerChrome { translateDrawerContent }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
+                    .meineSheetPresentation()
             case .fontStudio:
                 MangaFontRoleStudioSheet()
                     .environment(app)
@@ -491,6 +488,122 @@ struct MangaReaderView: View {
                     Task { await reloadActiveChapterAfterWebView() }
                 }
             }
+        }
+        .sheet(item: $inspectedBubble) { bubble in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 8) {
+                            Text(bubble.role.label)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(app.theme.chipSelectedFill, in: Capsule())
+                                .foregroundStyle(app.theme.filledAccentInkColor)
+                            if let fid = bubble.customFontID {
+                                let fName = app.customFonts.first(where: { $0.postScriptName == fid })?.displayName ?? fid
+                                Text(fName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Văn bản gốc (OCR)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    HapticTap.light()
+                                    UIPasteboard.general.string = bubble.originalText
+                                    app.showHUD("Đã chép chữ gốc")
+                                } label: {
+                                    Label("Chép", systemImage: "doc.on.doc")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                            Text(bubble.originalText.isEmpty ? "(Trống)" : bubble.originalText)
+                                .font(.callout)
+                                .textSelection(.enabled)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    app.theme.chipUnselectedFill,
+                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                )
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Bản dịch")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    HapticTap.light()
+                                    UIPasteboard.general.string = bubble.translatedText
+                                    app.showHUD("Đã chép bản dịch")
+                                } label: {
+                                    Label("Chép", systemImage: "doc.on.doc")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                            Text(bubble.translatedText.isEmpty ? "(Chưa dịch)" : bubble.translatedText)
+                                .font(.body)
+                                .textSelection(.enabled)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    app.theme.chipUnselectedFill,
+                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                )
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Chuyển nhanh kiểu che chữ (không dịch lại)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                ForEach(MangaMaskStyle.uiChoices) { mStyle in
+                                    let isSelected = app.mangaTranslationSettings.maskStyle == mStyle
+                                    let title = (mStyle == .tightTextFit) ? "Chế độ 1: +1–2px" : "Chế độ 2: Lấp ô"
+                                    Button {
+                                        HapticTap.selection()
+                                        app.mangaTranslationSettings.maskStyle = mStyle
+                                        app.persistSoon()
+                                    } label: {
+                                        Text(title)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(isSelected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                            .frame(maxWidth: .infinity, minHeight: 40)
+                                            .background(
+                                                isSelected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+                .navigationTitle("Soi khung thoại")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Đóng") { inspectedBubble = nil }
+                    }
+                }
+            }
+            .meineSheetPresentation()
         }
         .task { await bootstrap() }
         .task { await periodicAutosave() }
@@ -979,6 +1092,9 @@ struct MangaReaderView: View {
                     },
                     refreshAIConfig: {
                         await app.ensureFreshActiveAIConfig()
+                    },
+                    onLongPressBubble: { bubble in
+                        inspectedBubble = bubble
                     }
                 )
             } else {
@@ -1792,10 +1908,10 @@ struct MangaReaderView: View {
                         let selected = model.mangaTranslationSettings.maskStyle == mStyle
                         let shortTitle: String = {
                             switch mStyle {
-                            case .tightTextFit: return "Che kín + viền 1–2px"
-                            case .adaptive: return "Che kín khớp màu"
+                            case .tightTextFit: return "Chế độ 1: Che chữ +1–2px"
+                            case .adaptive: return "Chế độ 2: Lấp ô thoại"
                             case .cleanWhite: return "Che kín trắng sạch"
-                            case .translucent: return "Che kín khớp màu"
+                            case .translucent: return "Chế độ 2: Lấp ô thoại"
                             }
                         }()
                         Button {
@@ -1858,11 +1974,37 @@ struct MangaReaderView: View {
                 .tint(app.theme.filledAccentColor)
             }
 
-            Toggle("Hiển thị hiệu ứng âm thanh (SFX)", isOn: Binding(
-                get: { model.mangaTranslationSettings.showSFX },
-                set: { model.mangaTranslationSettings.showSFX = $0; model.persistSoon() }
-            ))
-            .tint(app.theme.filledAccentColor)
+            HStack(spacing: 8) {
+                Image(systemName: "waveform.slash")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("Tự động bỏ qua SFX (chỉ dịch lời thoại)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Máy chủ OCR Colab / LAN (tuỳ chọn)")
+                    .font(.subheadline.weight(.semibold))
+                TextField(
+                    "URL máy chủ OCR Colab / LAN (tuỳ chọn)",
+                    text: Binding(
+                        get: { model.mangaTranslationSettings.colabOCRServerURL },
+                        set: { model.mangaTranslationSettings.colabOCRServerURL = $0; model.persistSoon() }
+                    )
+                )
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .keyboardType(.URL)
+                .font(.caption.monospaced())
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    app.theme.chipUnselectedFill,
+                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                )
+            }
 
             Toggle("Dịch trước 2 trang tiếp theo", isOn: Binding(
                 get: { model.mangaTranslationSettings.lookaheadEnabled },
@@ -2350,6 +2492,7 @@ struct MangaReaderView: View {
         let appModel = app
         let crop = autoCrop
         let ctx = activeMangaContext
+        let colabURL = app.mangaTranslationSettings.colabOCRServerURL
         let pageCount = chapter.pageCount
         let fontHints: [(id: String, role: String, name: String)] = app.customFonts
             .filter { $0.supportsVietnamese }
@@ -2362,31 +2505,40 @@ struct MangaReaderView: View {
             await Task.detached(priority: .userInitiated) {
                 let targets = (0..<3).map { nextPageIndex + $0 }.filter { $0 >= 0 && $0 < pageCount }
                 guard !targets.isEmpty else { return }
-                // Prefetch & translate next 3 pages concurrently so turning pages renders instantly!
-                await withTaskGroup(of: Void.self) { group in
+                var batchPages: [(index: Int, pageKey: String, image: UIImage)] = []
+                batchPages.reserveCapacity(targets.count)
+                await withTaskGroup(of: (Int, String, UIImage)?.self) { group in
                     for targetIdx in targets {
                         group.addTask {
-                            guard !Task.isCancelled else { return }
-                            guard let nextImg = await cache.image(at: targetIdx, autoCrop: crop) else { return }
-                            guard !Task.isCancelled else { return }
+                            guard !Task.isCancelled else { return nil }
+                            guard let nextImg = await cache.image(at: targetIdx, autoCrop: crop) else { return nil }
+                            guard !Task.isCancelled else { return nil }
                             let key = await cache.pageCacheKey(at: targetIdx)
-                            _ = try? await MangaBubbleTranslationEngine.shared.translatePage(
-                                image: nextImg,
-                                pageKey: key,
-                                seriesTitle: title,
-                                targetLanguage: lang,
-                                backend: backend,
-                                ocrSpeed: speed,
-                                sourceLanguage: srcLang,
-                                autoCrop: crop,
-                                isRTLPage: isRTL,
-                                storyContext: ctx,
-                                customFontHints: fontHints,
-                                aiConfig: freshAICfg
-                            )
+                            return (targetIdx, key, nextImg)
                         }
                     }
+                    for await entry in group {
+                        if let entry { batchPages.append(entry) }
+                    }
                 }
+                batchPages.sort { $0.index < $1.index }
+                guard !Task.isCancelled, !batchPages.isEmpty else { return }
+                _ = await MangaBubbleTranslationEngine.shared.translatePagesTurboBatch(
+                    pages: batchPages,
+                    startIndex: nextPageIndex,
+                    seriesTitle: title,
+                    targetLanguage: lang,
+                    backend: backend,
+                    ocrSpeed: speed,
+                    sourceLanguage: srcLang,
+                    autoCrop: crop,
+                    isRTLPage: isRTL,
+                    storyContext: ctx,
+                    customFontHints: fontHints,
+                    aiConfig: freshAICfg,
+                    colabOCRServerURL: colabURL,
+                    onProgress: { _ in }
+                )
             }.value
         }
     }
@@ -2408,6 +2560,7 @@ struct MangaReaderView: View {
         let appModel = app
         let crop = autoCrop
         let ctx = activeMangaContext
+        let colabURL = app.mangaTranslationSettings.colabOCRServerURL
         let startIdx = pageIndex
         let fontHints: [(id: String, role: String, name: String)] = app.customFonts
             .filter { $0.supportsVietnamese }
@@ -2500,6 +2653,7 @@ struct MangaReaderView: View {
                         storyContext: ctx,
                         customFontHints: fontHints,
                         aiConfig: freshAICfg,
+                        colabOCRServerURL: colabURL,
                         onProgress: { waveProg in
                             let overallDone = min(totalCount, baseCompleted + waveProg.completedPages)
                             let overallHits = baseHits + waveProg.cacheHits
@@ -2752,6 +2906,7 @@ private struct MangaCachedPageView: View {
     var aiConfig: AIGatewayConfig
     var onTranslateError: (String) -> Void
     var refreshAIConfig: (@MainActor @Sendable () async -> AIGatewayConfig)? = nil
+    var onLongPressBubble: ((TranslatedBubble) -> Void)? = nil
 
     @State private var uiImage: UIImage?
     @State private var aspectHint: CGFloat = 1.42
@@ -2786,7 +2941,8 @@ private struct MangaCachedPageView: View {
                                     settings: translationSettings,
                                     customFonts: customFonts,
                                     pageImage: displayedImage,
-                                    pageKey: cachedPageKey
+                                    pageKey: cachedPageKey,
+                                    onLongPressBubble: onLongPressBubble
                                 )
                             }
                         }
@@ -2916,7 +3072,8 @@ private struct MangaCachedPageView: View {
                     isRTLPage: isRTLPage,
                     storyContext: storyContext,
                     customFontHints: fontHints,
-                    aiConfig: effectiveAIConfig
+                    aiConfig: effectiveAIConfig,
+                    colabOCRServerURL: translationSettings.colabOCRServerURL
                 )
                 guard !Task.isCancelled else { return }
                 bubbles = translated

@@ -364,7 +364,12 @@ struct VinylTurntableStageView: View {
     var body: some View {
         VStack(spacing: 14) {
             ZStack(alignment: .topTrailing) {
-                vinylPlatter
+                let activeSpin = isPlaying && !reduceMotion && scenePhase == .active
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
+                    let angle = rotationClock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
+                    vinylPlatter
+                        .rotationEffect(.degrees(angle))
+                }
                 .onTapGesture {
                     HapticTap.selection()
                     onTapDisc()
@@ -375,6 +380,7 @@ struct VinylTurntableStageView: View {
                 // Sleek animated metallic tonearm pivoting onto the record
                 tonearmView
                     .offset(x: discSize * 0.08, y: -discSize * 0.04)
+                    .animation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.45), value: isPlaying)
                     .allowsHitTesting(false)
             }
             .frame(width: discSize + 18, height: discSize + 6)
@@ -920,7 +926,12 @@ struct CDCrystalStageView: View {
                             )
                     )
 
-                crystalDisc(size: clampedDisc)
+                let activeSpin = isPlaying && !reduceMotion && scenePhase == .active
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
+                    let angle = rotationClock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
+                    crystalDisc(size: clampedDisc)
+                        .rotationEffect(.degrees(angle))
+                }
                 .onTapGesture {
                     HapticTap.selection()
                     onTapDisc()
@@ -1496,9 +1507,13 @@ struct CassetteDeckStageView: View {
                                     .strokeBorder(.white.opacity(0.18), lineWidth: 1)
                             )
 
-                        HStack(spacing: deckW * 0.16) {
-                            cassetteReel(tapeDiameter: leftTapeSize, angle: 0)
-                            cassetteReel(tapeDiameter: rightTapeSize, angle: 18)
+                        let activeSpin = isPlaying && !reduceMotion && scenePhase == .active
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
+                            let angle = rotationClock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
+                            HStack(spacing: deckW * 0.16) {
+                                cassetteReel(tapeDiameter: leftTapeSize, angle: angle)
+                                cassetteReel(tapeDiameter: rightTapeSize, angle: angle * 1.18 + 18)
+                            }
                         }
                         .clipped()
 

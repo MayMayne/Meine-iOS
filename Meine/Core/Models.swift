@@ -1077,15 +1077,13 @@ enum MangaMaskStyle: String, CaseIterable, Identifiable, Codable, Hashable, Send
 
     var id: String { rawValue }
 
-    /// Active user-selectable redraw modes (legacy `.translucent` is excluded so masks are always 100% opaque).
-    static let uiChoices: [MangaMaskStyle] = [.tightTextFit, .adaptive, .cleanWhite]
+    /// Two clean pixel-space redraw modes (legacy cases kept for Codable backward compatibility).
+    static let uiChoices: [MangaMaskStyle] = [.tightTextFit, .adaptive]
 
     var label: String {
         switch self {
-        case .tightTextFit: return "Tự động (Che kín khung · +1–2px ngoài khung)"
-        case .adaptive: return "Khớp màu kín khung thoại"
-        case .cleanWhite: return "Trắng kín khung thoại"
-        case .translucent: return "Khớp màu kín khung thoại"
+        case .tightTextFit: return "Chế độ 1: Che chữ gốc (+1–2px) & đè bản dịch"
+        case .adaptive, .cleanWhite, .translucent: return "Chế độ 2: Lấp ô thoại theo màu nền & đè bản dịch"
         }
     }
 }
@@ -1097,15 +1095,16 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
     var sourceLanguage: MangaSourceLanguage = .auto
     var targetLanguageCode: String = "vi"
     var lookaheadEnabled: Bool = true
-    var showSFX: Bool = true
+    var showSFX: Bool = false
     var maskStyle: MangaMaskStyle = .tightTextFit
-    /// Pixel/point margin added around exact OCR text lines in `.tightTextFit` mode (1.0...4.0, default 1.5).
+    /// Pixel/point margin added around exact OCR text lines in Mode 1 (`.tightTextFit`, 1.0...4.0, default 1.5).
     var maskBorderPaddingPx: Double = 1.5
     var autoSelectRoleFonts: Bool = true
     /// Maps `MangaFontRole.rawValue` -> PostScript font name (bundled or user-imported).
     var roleFontMap: [String: String] = [:]
     var singleOverrideFontPSName: String? = nil
     var fontSizeScale: Double = 1.0
+    var colabOCRServerURL: String = ""
 
     init(
         enabled: Bool = false,
@@ -1114,13 +1113,14 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
         sourceLanguage: MangaSourceLanguage = .auto,
         targetLanguageCode: String = "vi",
         lookaheadEnabled: Bool = true,
-        showSFX: Bool = true,
+        showSFX: Bool = false,
         maskStyle: MangaMaskStyle = .tightTextFit,
         maskBorderPaddingPx: Double = 1.5,
         autoSelectRoleFonts: Bool = true,
         roleFontMap: [String: String] = [:],
         singleOverrideFontPSName: String? = nil,
-        fontSizeScale: Double = 1.0
+        fontSizeScale: Double = 1.0,
+        colabOCRServerURL: String = ""
     ) {
         self.enabled = enabled
         self.backendRaw = backendRaw
@@ -1135,12 +1135,13 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
         self.roleFontMap = roleFontMap
         self.singleOverrideFontPSName = singleOverrideFontPSName
         self.fontSizeScale = fontSizeScale
+        self.colabOCRServerURL = colabOCRServerURL
     }
 
     enum CodingKeys: String, CodingKey {
         case enabled, backendRaw, ocrSpeedRaw, sourceLanguage, targetLanguageCode
         case lookaheadEnabled, showSFX, maskStyle, maskBorderPaddingPx
-        case autoSelectRoleFonts, roleFontMap, singleOverrideFontPSName, fontSizeScale
+        case autoSelectRoleFonts, roleFontMap, singleOverrideFontPSName, fontSizeScale, colabOCRServerURL
     }
 
     init(from decoder: Decoder) throws {
@@ -1151,13 +1152,14 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
         sourceLanguage = try c.decodeIfPresent(MangaSourceLanguage.self, forKey: .sourceLanguage) ?? .auto
         targetLanguageCode = try c.decodeIfPresent(String.self, forKey: .targetLanguageCode) ?? "vi"
         lookaheadEnabled = try c.decodeIfPresent(Bool.self, forKey: .lookaheadEnabled) ?? true
-        showSFX = try c.decodeIfPresent(Bool.self, forKey: .showSFX) ?? true
+        showSFX = try c.decodeIfPresent(Bool.self, forKey: .showSFX) ?? false
         maskStyle = try c.decodeIfPresent(MangaMaskStyle.self, forKey: .maskStyle) ?? .tightTextFit
         maskBorderPaddingPx = min(max(try c.decodeIfPresent(Double.self, forKey: .maskBorderPaddingPx) ?? 1.5, 1.0), 4.0)
         autoSelectRoleFonts = try c.decodeIfPresent(Bool.self, forKey: .autoSelectRoleFonts) ?? true
         roleFontMap = try c.decodeIfPresent([String: String].self, forKey: .roleFontMap) ?? [:]
         singleOverrideFontPSName = try c.decodeIfPresent(String.self, forKey: .singleOverrideFontPSName)
         fontSizeScale = try c.decodeIfPresent(Double.self, forKey: .fontSizeScale) ?? 1.0
+        colabOCRServerURL = try c.decodeIfPresent(String.self, forKey: .colabOCRServerURL) ?? ""
     }
 
     func assignedFontPSName(for role: MangaFontRole) -> String? {

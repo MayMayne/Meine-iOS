@@ -348,39 +348,36 @@ enum CustomFontManager {
         }
         guard !pool.isEmpty else { return defaultBundledComicFont(for: role) }
 
-        // STRICT ROLE GATE: always match within the semantic role's candidates first so
-        // Shout never renders in Cute Chibi, and System/Narration/Horror never lose to Dialogue!
-        let rolePool = pool.filter { $0.suggestedRole == role }
-        let candidates = rolePool.isEmpty ? pool : rolePool
+        // Visual-first matching across ALL Vietnamese-capable fonts (soft +18 affinity for semantic role, never hard-locked)
+        let candidates = pool
 
         var bestRecord: CustomFontRecord? = nil
         var bestScore = Int.min
         for rec in candidates {
             let p = visualProfile(for: rec)
             var score = 0
-            if rec.suggestedRole == role { score += 100 }
+            if rec.suggestedRole == role { score += 18 }
             if p.strokeStyle == originalProfile.strokeStyle {
-                score += 24
+                score += 32
             } else if (p.strokeStyle == .brush && originalProfile.strokeStyle == .horror)
                         || (p.strokeStyle == .horror && originalProfile.strokeStyle == .brush)
                         || (p.strokeStyle == .handwritten && originalProfile.strokeStyle == .sans)
                         || (p.strokeStyle == .sans && originalProfile.strokeStyle == .handwritten) {
-                score += 8
+                score += 12
             }
 
             let wDiff = abs(p.weight.rank - originalProfile.weight.rank)
             if wDiff == 0 {
-                score += 14
+                score += 16
             } else if wDiff == 1 {
-                score += 6
+                score += 7
             }
 
-            if p.isItalic == originalProfile.isItalic { score += 12 }
+            if p.isItalic == originalProfile.isItalic { score += 14 }
             if p.isAllCaps == originalProfile.isAllCaps || rec.isAllCapsOnly == originalProfile.isAllCaps {
-                score += 8
+                score += 10
             }
-            // Prefer true mixed-case fonts for Vietnamese prose narration/dialogue/cute unless original is clearly all-caps
-            if !originalProfile.isAllCaps && !rec.isAllCapsOnly && (role == .dialogue || role == .narration || role == .thought || role == .cute) {
+            if !originalProfile.isAllCaps && !rec.isAllCapsOnly {
                 score += 14
             }
             if !rec.isBundled { score += 6 }

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 // MARK: - Tuned High-Throughput Network Pools & Cloud Drive Auth Registry
 
@@ -409,6 +410,10 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         lock.lock()
         credentialsCache[key] = creds
         registeredFingerprints.removeValue(forKey: key)
+        if let sep = key.range(of: "::") {
+            let parentSourceID = String(key[..<sep.lowerBound])
+            registeredFingerprints.removeValue(forKey: parentSourceID)
+        }
         lock.unlock()
     }
 
@@ -427,7 +432,13 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
             hasher.combine(up.config["listURL"]?.string)
             hasher.combine(up.config["serverURL"]?.string)
             hasher.combine(up.config["torrServerURL"]?.string)
-            hasher.combine(up.config["authKeychainID"]?.string)
+            let scopedKey = up.config["authKeychainID"]?.string ?? "\(srcID)::\(up.id)"
+            hasher.combine(scopedKey)
+            if let creds = Self.loadCredentials(forKey: scopedKey) {
+                hasher.combine(creds.username)
+                hasher.combine(creds.token)
+                hasher.combine(creds.password)
+            }
             if let hdrObj = up.config["headers"]?.object {
                 for k in hdrObj.keys.sorted() {
                     hasher.combine(k)
@@ -455,7 +466,8 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
             "genreURL", "genresURL", "coverBaseURL", "streamBaseURL", "webURL", "serverURL", "torrServerURL", "sourceURL"
         ]
         for up in source.upstreams where up.kind != .local {
-            let creds = Self.resolveCredentials(from: up.config, fallbackKey: srcID)
+            let scopedKey = up.config["authKeychainID"]?.string ?? "\(srcID)::\(up.id)"
+            let creds = Self.resolveCredentials(from: up.config, fallbackKey: scopedKey, secondaryFallbackKey: srcID)
             var hdrs = creds.resolvedHTTPHeaders(preferBearer: up.kind != .alist)
             // Synthesize Nextcloud public share Basic Auth (`token:password`) on startup so cached streams never 401 after restart
             if up.kind == .nextcloudPublic, hdrs["Authorization"] == nil,
@@ -524,10 +536,18 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
         lock.unlock()
     }
 
-    static func resolveCredentials(from config: JSONValue, fallbackKey: String? = nil) -> CloudAuthCredentials {
+    static func resolveCredentials(
+        from config: JSONValue,
+        fallbackKey: String? = nil,
+        secondaryFallbackKey: String? = nil
+    ) -> CloudAuthCredentials {
         var creds = CloudAuthCredentials()
-        if let key = config["authKeychainID"]?.string ?? fallbackKey,
-           let stored = loadCredentials(forKey: key) {
+        if let explicitKey = config["authKeychainID"]?.string, !explicitKey.isEmpty,
+           let stored = loadCredentials(forKey: explicitKey) {
+            creds = stored
+        } else if let key = fallbackKey, !key.isEmpty, let stored = loadCredentials(forKey: key) {
+            creds = stored
+        } else if let sec = secondaryFallbackKey, !sec.isEmpty, let stored = loadCredentials(forKey: sec) {
             creds = stored
         }
         if let u = config["username"]?.string ?? config["user"]?.string, !u.isEmpty { creds.username = u }
@@ -2440,6 +2460,105 @@ enum MediaFolderGrouper {
         return allItems
     }
 
+    /// Incremental O(bucket) grouper used during recursive cloud/Drive scans so each completed subfolder
+    /// re-groups ONLY its dirty bucket instead of re-parsing and hashing all accumulated files repeatedly.
+    struct IncrementalSession: Sendable {
+        let seriesID: String
+        let sourceLabel: String
+        private var buckets: [String: [RemoteFileEntry]] = [:]
+        private var groupedByBucket: [String: [CatalogItem]] = [:]
+        private var dirtyBuckets: Set<String> = []
+        private var rootFolderCover: RemoteFileEntry? = nil
+
+        init(seriesID: String, sourceLabel: String) {
+            self.seriesID = seriesID
+            self.sourceLabel = sourceLabel
+        }
+
+        mutating func ingest(_ rawEntries: [RemoteFileEntry]) -> Bool {
+            var changed = false
+            for rawEntry in rawEntries {
+                var entry = rawEntry
+                entry.filename = MediaFolderGrouper.decodeHTMLEntities(rawEntry.filename)
+                let ext = (entry.filename as NSString).pathExtension.lowercased()
+                var folderKey = MediaFolderGrouper.normalizeSubfolderPath(entry.subfolder)
+                let isSidecar = MediaFolderGrouper.lyricSidecarExts.contains(ext)
+                    || MediaFolderGrouper.subtitleSidecarExts.contains(ext)
+                    || MediaFolderGrouper.coverSidecarExts.contains(ext)
+                    || ext == "txt"
+                if isSidecar && MediaFolderGrouper.isSidecarOnlyFolder(folderKey) {
+                    folderKey = MediaFolderGrouper.parentFolderPath(folderKey)
+                }
+
+                var list = buckets[folderKey] ?? []
+                if let existingIdx = list.firstIndex(where: { $0.id == entry.id }) {
+                    let existing = list[existingIdx]
+                    if entry.filename.count > existing.filename.count || (existing.subfolder == nil && entry.subfolder != nil) {
+                        list[existingIdx] = entry
+                        buckets[folderKey] = list
+                        dirtyBuckets.insert(folderKey)
+                        changed = true
+                    }
+                } else {
+                    list.append(entry)
+                    buckets[folderKey] = list
+                    dirtyBuckets.insert(folderKey)
+                    changed = true
+                }
+
+                if folderKey.isEmpty && MediaFolderGrouper.coverSidecarExts.contains(ext) {
+                    let stem = MediaFolderGrouper.normalizedStem(entry.filename)
+                    if stem == "cover" || stem == "folder" || stem == "poster" || stem == "artwork" || stem == "front" {
+                        if rootFolderCover == nil {
+                            rootFolderCover = entry
+                            // Refresh non-root buckets lazily when a root poster appears
+                            for k in buckets.keys where !k.isEmpty {
+                                dirtyBuckets.insert(k)
+                            }
+                        }
+                    }
+                }
+            }
+            return changed
+        }
+
+        mutating func flushGroupedItems() -> [CatalogItem] {
+            if !dirtyBuckets.isEmpty {
+                let toProcess = dirtyBuckets
+                dirtyBuckets.removeAll()
+                for folderKey in toProcess {
+                    guard let bucketEntries = buckets[folderKey], !bucketEntries.isEmpty else {
+                        groupedByBucket.removeValue(forKey: folderKey)
+                        continue
+                    }
+                    let leafName = MediaFolderGrouper.leafFolderName(folderKey)
+                    let parentPath = MediaFolderGrouper.parentFolderPath(folderKey)
+                    let parentName = MediaFolderGrouper.leafFolderName(parentPath)
+                    groupedByBucket[folderKey] = MediaFolderGrouper.groupSingleBucket(
+                        entries: bucketEntries,
+                        folderKey: folderKey,
+                        leafFolderName: leafName,
+                        parentFolderName: parentName,
+                        rootSeriesID: seriesID,
+                        sourceLabel: sourceLabel,
+                        fallbackCover: folderKey.isEmpty ? nil : rootFolderCover
+                    )
+                }
+            }
+            let sortedKeys = groupedByBucket.keys.sorted { lhs, rhs in
+                if lhs.isEmpty != rhs.isEmpty { return lhs.isEmpty }
+                return lhs.localizedStandardCompare(rhs) == .orderedAscending
+            }
+            var out: [CatalogItem] = []
+            for key in sortedKeys {
+                if let chunk = groupedByBucket[key] {
+                    out.append(contentsOf: chunk)
+                }
+            }
+            return out
+        }
+    }
+
     private static func groupSingleBucket(
         entries: [RemoteFileEntry],
         folderKey: String,
@@ -3002,6 +3121,32 @@ enum DrivePublicResolver {
                 let now = Date()
                 cache = cache.filter { $0.value.expiresAt > now }
             }
+        }
+
+        func invalidate(for key: String) {
+            cache.removeValue(forKey: key)
+        }
+    }
+
+    static func invalidateCachedDirectURL(for key: String) async {
+        await DriveDirectURLCache.shared.invalidate(for: key)
+    }
+
+    /// Lazily pre-warms ONLY the first `limit` (default 2) visible video/audio Drive links when opening a folder,
+    /// avoiding Google 429 rate-limits and cancelling cleanly when the caller cancels.
+    static func prewarmFirstItems(_ items: [CatalogItem], limit: Int = 2) async {
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        var warmed = 0
+        for item in items {
+            if Task.isCancelled || warmed >= limit { break }
+            guard item.kind == .cinema || item.kind == .shortFilm || item.kind == .shorts || item.kind == .music,
+                  let raw = item.streamURL,
+                  let url = URL(string: raw),
+                  isGoogleDriveDownloadURL(url) else {
+                continue
+            }
+            warmed += 1
+            _ = await resolveDirectPlayableURL(for: url, filenameHint: item.title, badgeHint: item.badge)
         }
     }
 
@@ -3622,16 +3767,17 @@ enum DrivePublicResolver {
         folderID: String,
         resourceKey: String? = nil,
         apiToken: String? = nil
-    ) async -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolders: [DriveSubfolder]) {
+    ) async -> (files: [MediaFolderGrouper.RemoteFileEntry], subfolders: [DriveSubfolder], rateLimited: Bool) {
         // Fast path: Google Drive API v3 (supports 1000+ items/folder, pagination, and private OAuth folders!)
         if let token = apiToken, !token.isEmpty,
            let apiRes = await fetchSingleFolderViaAPIv3(folderID: folderID, resourceKey: resourceKey, token: token) {
-            return apiRes
+            return (apiRes.files, apiRes.subfolders, false)
         }
 
         var filesByID: [String: MediaFolderGrouper.RemoteFileEntry] = [:]
         var subfoldersByID: [String: DriveSubfolder] = [:]
         var subfolderOrder: [String] = []
+        var sawRateLimit = false
 
         func merge(_ parsed: (files: [MediaFolderGrouper.RemoteFileEntry], subfolders: [DriveSubfolder])) {
             for f in parsed.files {
@@ -3655,6 +3801,35 @@ enum DrivePublicResolver {
             }
         }
 
+        func fetchHTMLWithAIMDRetry(url: URL, timeout: TimeInterval) async -> String? {
+            for attempt in 0..<2 {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = timeout
+                req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                guard let (data, response) = try? await MeineNetwork.apiSession.data(for: req),
+                      let http = response as? HTTPURLResponse else {
+                    if attempt == 0 {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        continue
+                    }
+                    return nil
+                }
+                if http.statusCode == 429 || http.statusCode == 503 {
+                    sawRateLimit = true
+                    if attempt == 0 {
+                        let jitterMs = Int.random(in: 380...760)
+                        try? await Task.sleep(for: .milliseconds(jitterMs))
+                        continue
+                    }
+                    return nil
+                }
+                guard (200..<300).contains(http.statusCode) else { return nil }
+                return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+            }
+            return nil
+        }
+
         let rkQuery: String = {
             guard let rk = resourceKey, !rk.isEmpty,
                   let enc = rk.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return "" }
@@ -3662,41 +3837,26 @@ enum DrivePublicResolver {
         }()
 
         // Pass 1: Fast lightweight `embeddedfolderview` (~20 KB).
-        if let embedURL = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)\(rkQuery)#list") {
-            var req = URLRequest(url: embedURL)
-            req.timeoutInterval = 8
-            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            CloudHTTPAuthRegistry.shared.apply(to: &req)
-            if let (data, response) = try? await MeineNetwork.apiSession.data(for: req),
-               (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
-               let html1 = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-                merge(parseEmbeddedFolderHTMLDetailed(html1))
-            }
+        if let embedURL = URL(string: "https://drive.google.com/embeddedfolderview?id=\(folderID)\(rkQuery)#list"),
+           let html1 = await fetchHTMLWithAIMDRetry(url: embedURL, timeout: 8) {
+            merge(parseEmbeddedFolderHTMLDetailed(html1))
         }
 
-        // Pass 2: `/drive/folders/` fallback ONLY when pass 1 is empty or near the 50-item cap.
+        // Pass 2: `/drive/folders/` fallback ONLY when pass 1 is empty or near Google's 50-item embedded cap (`>= 45`).
         let totalFound = filesByID.count + subfoldersByID.count
         let pageRK = rkQuery.isEmpty ? "" : "?\(rkQuery.dropFirst())"
         if totalFound == 0 || totalFound >= 45,
-           let pageURL = URL(string: "https://drive.google.com/drive/folders/\(folderID)\(pageRK)") {
-            var req = URLRequest(url: pageURL)
-            req.timeoutInterval = 10
-            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            CloudHTTPAuthRegistry.shared.apply(to: &req)
-            if let (data, response) = try? await MeineNetwork.apiSession.data(for: req),
-               (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
-               let html2 = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-                merge(parseDriveFolderPageHTMLDetailed(html2))
-            }
+           let pageURL = URL(string: "https://drive.google.com/drive/folders/\(folderID)\(pageRK)"),
+           let html2 = await fetchHTMLWithAIMDRetry(url: pageURL, timeout: 10) {
+            merge(parseDriveFolderPageHTMLDetailed(html2))
         }
 
         let orderedSubs = subfolderOrder.compactMap { subfoldersByID[$0] }
-        return (Array(filesByID.values), orderedSubs)
+        return (Array(filesByID.values), orderedSubs, sawRateLimit)
     }
 
-    /// Resolves public/authenticated Google Drive folder entries (including nested subfolders up to depth 4 / 96 folders),
-    /// preserving every subfolder's exact name/path so each movie/series/album subfolder renders as its own work,
-    /// with 8-worker sliding concurrency and throttled `onBatch` streaming for sub-second first content.
+    /// Resolves public/authenticated Google Drive folder entries (including nested subfolders up to depth 4 / 96 folders)
+    /// using AIMD concurrency (`6–8`) and O(bucket) incremental grouping for instant sub-second first content.
     static func fetchPublicFolderItems(
         folderID: String,
         resourceKey: String? = nil,
@@ -3712,11 +3872,12 @@ enum DrivePublicResolver {
             let path: [String]
             let files: [MediaFolderGrouper.RemoteFileEntry]
             let subfolders: [DriveSubfolder]
+            let rateLimited: Bool
         }
 
         let apiToken = creds?.token?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rootSeriesID = "gdrive-folder-\(folderID)"
-        var allFilesByID: [String: MediaFolderGrouper.RemoteFileEntry] = [:]
+        var incremental = MediaFolderGrouper.IncrementalSession(seriesID: rootSeriesID, sourceLabel: "Google Drive")
         var visitedFolders: Set<String> = [folderID]
         var frontier: [FrontierNode] = [FrontierNode(id: folderID, resourceKey: resourceKey, path: [])]
         let maxDepth = 4
@@ -3726,6 +3887,7 @@ enum DrivePublicResolver {
         var completedSinceEmit = 0
         var dirtySinceEmit = false
         var lastBatchEmit = Date.distantPast
+        var targetConcurrency = 8
 
         for depth in 0...maxDepth {
             guard !frontier.isEmpty, scannedCount < maxFoldersToScan else { break }
@@ -3734,46 +3896,58 @@ enum DrivePublicResolver {
             scannedCount += levelNodes.count
 
             var nextFrontier: [FrontierNode] = []
-            let maxConcurrent = 8
 
             await withTaskGroup(of: FolderFetchResult.self) { group in
                 var nextPos = 0
-                func enqueueNext() {
-                    guard nextPos < levelNodes.count, !Task.isCancelled else { return }
-                    let node = levelNodes[nextPos]
-                    nextPos += 1
-                    group.addTask {
-                        let raw = await fetchSingleFolderRaw(
-                            folderID: node.id,
-                            resourceKey: node.resourceKey,
-                            apiToken: apiToken
-                        )
-                        return FolderFetchResult(path: node.path, files: raw.files, subfolders: raw.subfolders)
+                var inFlight = 0
+                func pumpQueue() {
+                    while inFlight < targetConcurrency && nextPos < levelNodes.count && !Task.isCancelled {
+                        let node = levelNodes[nextPos]
+                        nextPos += 1
+                        inFlight += 1
+                        group.addTask {
+                            let raw = await fetchSingleFolderRaw(
+                                folderID: node.id,
+                                resourceKey: node.resourceKey,
+                                apiToken: apiToken
+                            )
+                            return FolderFetchResult(
+                                path: node.path,
+                                files: raw.files,
+                                subfolders: raw.subfolders,
+                                rateLimited: raw.rateLimited
+                            )
+                        }
                     }
                 }
 
-                for _ in 0..<min(maxConcurrent, levelNodes.count) {
-                    enqueueNext()
-                }
+                pumpQueue()
 
                 var completedInLevel = 0
                 for await res in group {
+                    inFlight = max(0, inFlight - 1)
                     completedInLevel += 1
                     completedSinceEmit += 1
+
+                    if res.rateLimited {
+                        targetConcurrency = max(2, targetConcurrency / 2)
+                    } else if targetConcurrency < 8 {
+                        targetConcurrency += 1
+                    }
+
                     let subPathString = res.path.isEmpty ? nil : res.path.joined(separator: "/")
-                    for rawFile in res.files {
-                        var file = rawFile
-                        file.subfolder = subPathString
-                        if let existing = allFilesByID[file.id] {
-                            if file.filename.count > existing.filename.count || (existing.subfolder == nil && file.subfolder != nil) {
-                                allFilesByID[file.id] = file
-                                dirtySinceEmit = true
-                            }
-                        } else {
-                            allFilesByID[file.id] = file
+                    if !res.files.isEmpty {
+                        var tagged: [MediaFolderGrouper.RemoteFileEntry] = []
+                        tagged.reserveCapacity(res.files.count)
+                        for var file in res.files {
+                            file.subfolder = subPathString
+                            tagged.append(file)
+                        }
+                        if incremental.ingest(tagged) {
                             dirtySinceEmit = true
                         }
                     }
+
                     if depth < maxDepth {
                         for sub in res.subfolders where visitedFolders.insert(sub.id).inserted {
                             let cleanSubName = sub.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3785,21 +3959,17 @@ enum DrivePublicResolver {
                         }
                     }
 
-                    enqueueNext()
+                    pumpQueue()
 
                     let hasMoreWork = (completedInLevel < levelNodes.count) || !nextFrontier.isEmpty
                     let elapsed = Date().timeIntervalSince(lastBatchEmit)
-                    let shouldEmit = !emittedFirstBatch || elapsed >= 0.50 || completedSinceEmit >= 6
-                    if dirtySinceEmit, hasMoreWork, shouldEmit, let onBatch, !allFilesByID.isEmpty {
+                    let shouldEmit = !emittedFirstBatch || elapsed >= 0.45 || completedSinceEmit >= 6
+                    if dirtySinceEmit, hasMoreWork, shouldEmit, let onBatch {
                         emittedFirstBatch = true
                         completedSinceEmit = 0
                         dirtySinceEmit = false
                         lastBatchEmit = Date()
-                        let partial = MediaFolderGrouper.group(
-                            entries: Array(allFilesByID.values),
-                            seriesID: rootSeriesID,
-                            sourceLabel: "Google Drive"
-                        )
+                        let partial = incremental.flushGroupedItems()
                         if !partial.isEmpty {
                             await onBatch(partial)
                         }
@@ -3809,11 +3979,7 @@ enum DrivePublicResolver {
             frontier = nextFrontier
         }
 
-        return MediaFolderGrouper.group(
-            entries: Array(allFilesByID.values),
-            seriesID: rootSeriesID,
-            sourceLabel: "Google Drive"
-        )
+        return incremental.flushGroupedItems()
     }
 }
 
@@ -4228,10 +4394,152 @@ enum CloudDriveResolver {
         return (diag.seriesPrefix, diag.items)
     }
 
+    private actor DeferredCloudURLCache {
+        static let shared = DeferredCloudURLCache()
+        private struct Entry {
+            let url: URL
+            let expiresAt: Date
+        }
+        private var cache: [String: Entry] = [:]
+        private var dropboxTokens: [String: String] = [:]
+
+        func setDropboxToken(_ token: String, forKey key: String) {
+            dropboxTokens[key] = token
+        }
+
+        func dropboxToken(forKey key: String) -> String? {
+            dropboxTokens[key]
+        }
+
+        func get(for key: String) -> URL? {
+            guard let hit = cache[key] else { return nil }
+            if Date() >= hit.expiresAt {
+                cache.removeValue(forKey: key)
+                return nil
+            }
+            return hit.url
+        }
+
+        func set(_ url: URL, for key: String, ttl: TimeInterval = 300) {
+            cache[key] = Entry(url: url, expiresAt: Date().addingTimeInterval(ttl))
+            if cache.count > 256 {
+                let now = Date()
+                cache = cache.filter { $0.value.expiresAt > now }
+            }
+        }
+    }
+
+    static func cacheDropboxToken(_ token: String, sourceIDKey: String?) async {
+        guard !token.isEmpty else { return }
+        await DeferredCloudURLCache.shared.setDropboxToken(token, forKey: sourceIDKey ?? "default")
+    }
+
+    static func isDeferredCloudURLString(_ raw: String) -> Bool {
+        raw.lowercased().hasPrefix("meine-cloud://")
+    }
+
+    static func isDeferredCloudURL(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "meine-cloud"
+    }
+
+    /// Resolves deferred cloud links (`meine-cloud://dropbox|pcloud|mediafire`) lazily at play or download time.
+    static func resolveDeferredPlayableURLIfNeeded(_ url: URL, sourceIDKey: String? = nil) async -> (url: URL, errorMessage: String?) {
+        guard isDeferredCloudURL(url),
+              let host = url.host?.lowercased(),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return (url, nil)
+        }
+        let cacheKey = url.absoluteString
+        if let cached = await DeferredCloudURLCache.shared.get(for: cacheKey) {
+            return (cached, nil)
+        }
+        let items = comps.queryItems ?? []
+        func q(_ name: String) -> String? { items.first(where: { $0.name == name })?.value }
+        func dec64(_ raw: String) -> String? {
+            var b64 = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            let rem = b64.count % 4
+            if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+            guard let d = Data(base64Encoded: b64) else { return nil }
+            return String(data: d, encoding: .utf8)
+        }
+
+        switch host {
+        case "pcloud":
+            guard let apiHost = q("host"),
+                  let codeRaw = q("code"),
+                  let fid = q("fid"),
+                  let codeEnc = codeRaw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                  let dlURL = URL(string: "https://\(apiHost)/getpublinkdownload?code=\(codeEnc)&fileid=\(fid)\(q("pass").flatMap { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) }.map { "&linkpassword=\($0)" } ?? "")") else {
+                return (url, "Liên kết pCloud không hợp lệ.")
+            }
+            guard let (d, r) = try? await MeineNetwork.apiSession.data(from: dlURL),
+                  (200..<300).contains((r as? HTTPURLResponse)?.statusCode ?? 0),
+                  let j = JSONValue.decodeFast(from: d),
+                  let hosts = j["hosts"]?.array?.compactMap(\.string), !hosts.isEmpty,
+                  let path = j["path"]?.string,
+                  let resolved = URL(string: "https://\(hosts[0])\(path)") else {
+                return (url, "Không lấy được link tải trực tiếp từ pCloud.")
+            }
+            await DeferredCloudURLCache.shared.set(resolved, for: cacheKey)
+            return (resolved, nil)
+
+        case "mediafire":
+            guard let pageEnc = q("page"),
+                  let pageURL = dec64(pageEnc),
+                  let direct = await resolveMediaFireDirectURL(pageURL: pageURL),
+                  let resolved = URL(string: direct) else {
+                return (url, "Không giải mã được link tải trực tiếp MediaFire.")
+            }
+            await DeferredCloudURLCache.shared.set(resolved, for: cacheKey)
+            return (resolved, nil)
+
+        case "dropbox":
+            guard let pathEnc = q("path"),
+                  let pathLower = dec64(pathEnc),
+                  let linkAPI = URL(string: "https://api.dropboxapi.com/2/files/get_temporary_link") else {
+                return (url, "Liên kết Dropbox không hợp lệ.")
+            }
+            let srcKey = q("src").flatMap(dec64) ?? sourceIDKey ?? "default"
+            let token = await DeferredCloudURLCache.shared.dropboxToken(forKey: srcKey)
+                ?? CloudHTTPAuthRegistry.loadCredentials(forKey: srcKey)?.token
+                ?? CloudHTTPAuthRegistry.loadCredentials(forKey: sourceIDKey ?? "")?.token
+            guard let token, !token.isEmpty else {
+                return (url, "Thiếu Access Token Dropbox để lấy link phát.")
+            }
+            var lreq = URLRequest(url: linkAPI)
+            lreq.httpMethod = "POST"
+            lreq.timeoutInterval = 10
+            lreq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            lreq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            lreq.httpBody = try? JSONSerialization.data(withJSONObject: ["path": pathLower])
+            guard let (ldata, lresp) = try? await MeineNetwork.apiSession.data(for: lreq),
+                  (200..<300).contains((lresp as? HTTPURLResponse)?.statusCode ?? 0),
+                  let lj = JSONValue.decodeFast(from: ldata),
+                  let tempLink = lj["link"]?.string,
+                  let resolved = URL(string: tempLink) else {
+                return (url, "Không lấy được liên kết tạm thời từ Dropbox.")
+            }
+            await DeferredCloudURLCache.shared.set(resolved, for: cacheKey, ttl: 3600)
+            return (resolved, nil)
+
+        default:
+            return (url, nil)
+        }
+    }
+
+    static func encodeDeferredBase64(_ raw: String) -> String {
+        Data(raw.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
     static func fetchItemsWithDiagnostics(
         kind: UpstreamKind,
         config: JSONValue,
         sourceIDKey: String? = nil,
+        upstreamIDKey: String? = nil,
         onBatch: (@Sendable ([CatalogItem]) async -> Void)? = nil
     ) async -> (seriesPrefix: String?, items: [CatalogItem], errorMessage: String?) {
         let rawURL = (config["url"]?.string ?? config["baseURL"]?.string ?? config["folderID"]?.string ?? "")
@@ -4242,7 +4550,14 @@ enum CloudDriveResolver {
             return (nil, [], unsupported)
         }
 
-        let creds = CloudHTTPAuthRegistry.resolveCredentials(from: config, fallbackKey: sourceIDKey)
+        let scopedFallback = (sourceIDKey?.isEmpty == false && upstreamIDKey?.isEmpty == false)
+            ? "\(sourceIDKey!)::\(upstreamIDKey!)"
+            : sourceIDKey
+        let creds = CloudHTTPAuthRegistry.resolveCredentials(
+            from: config,
+            fallbackKey: scopedFallback,
+            secondaryFallbackKey: sourceIDKey
+        )
         let maxDepth = min(max(config["maxDepth"]?.int ?? 3, 0), 4)
         let explicitSubpath = config["path"]?.string ?? config["prefix"]?.string
         let publicBaseURL = config["publicBaseURL"]?.string ?? config["cdnBaseURL"]?.string
@@ -4280,7 +4595,7 @@ enum CloudDriveResolver {
 
         case .dropbox:
             let prefix = seriesPrefix(kind: .dropbox, canonicalKey: rawURL)
-            let entries = await fetchDropboxEntries(urlString: rawURL, creds: creds, maxDepth: maxDepth) { partialEntries in
+            let entries = await fetchDropboxEntries(urlString: rawURL, creds: creds, sourceIDKey: sourceIDKey, maxDepth: maxDepth) { partialEntries in
                 guard let onBatch, !partialEntries.isEmpty else { return }
                 let grouped = MediaFolderGrouper.group(entries: partialEntries, seriesID: prefix, sourceLabel: "Dropbox")
                 if !grouped.isEmpty { await onBatch(grouped) }
@@ -5036,10 +5351,11 @@ enum CloudDriveResolver {
     private static func fetchDropboxEntries(
         urlString: String,
         creds: CloudAuthCredentials,
+        sourceIDKey: String? = nil,
         maxDepth: Int,
         onEntriesBatch: (@Sendable ([MediaFolderGrouper.RemoteFileEntry]) async -> Void)? = nil
     ) async -> [MediaFolderGrouper.RemoteFileEntry] {
-        // 1) Optional Dropbox API v2 when user supplies a Bearer access token (paginated + parallel temp-link waves of 6!)
+        // 1) Optional Dropbox API v2 when user supplies a Bearer access token (0 per-file temp-link RTTs; deferred at playback/download)
         if let token = creds.token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty,
            let apiURL = URL(string: "https://api.dropboxapi.com/2/files/list_folder") {
             var fileRows: [(id: String, name: String, pathLower: String, subfolder: String?)] = []
@@ -5085,47 +5401,25 @@ enum CloudDriveResolver {
                 }
             }
 
-            if !fileRows.isEmpty, let linkAPI = URL(string: "https://api.dropboxapi.com/2/files/get_temporary_link") {
+            if !fileRows.isEmpty {
+                await CloudDriveResolver.cacheDropboxToken(token, sourceIDKey: sourceIDKey)
+                let srcEncoded = encodeDeferredBase64(sourceIDKey ?? "default")
                 var out: [MediaFolderGrouper.RemoteFileEntry] = []
                 out.reserveCapacity(fileRows.count)
-                let authTok = token
-                var idx = 0
-                let limit = min(fileRows.count, 240)
-                while idx < limit {
-                    let chunk = Array(fileRows[idx..<min(idx + 6, limit)])
-                    idx += 6
-                    let batch = await withTaskGroup(of: MediaFolderGrouper.RemoteFileEntry?.self) { group in
-                        for item in chunk {
-                            group.addTask {
-                                var lreq = URLRequest(url: linkAPI)
-                                lreq.httpMethod = "POST"
-                                lreq.timeoutInterval = 10
-                                lreq.setValue("Bearer \(authTok)", forHTTPHeaderField: "Authorization")
-                                lreq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                                lreq.httpBody = try? JSONSerialization.data(withJSONObject: ["path": item.pathLower])
-                                guard let (ldata, lresp) = try? await MeineNetwork.apiSession.data(for: lreq),
-                                      (200..<300).contains((lresp as? HTTPURLResponse)?.statusCode ?? 0),
-                                      let lj = JSONValue.decodeFast(from: ldata),
-                                      let tempLink = lj["link"]?.string else { return nil }
-                                return MediaFolderGrouper.RemoteFileEntry(
-                                    id: item.id,
-                                    filename: item.name,
-                                    url: tempLink,
-                                    mirrorURL: nil,
-                                    subfolder: item.subfolder
-                                )
-                            }
-                        }
-                        var res: [MediaFolderGrouper.RemoteFileEntry] = []
-                        for await e in group { if let e { res.append(e) } }
-                        return res
-                    }
-                    out.append(contentsOf: batch)
-                    if idx == 6 && idx < limit && !out.isEmpty, let onEntriesBatch {
-                        await onEntriesBatch(out)
-                    }
+                for item in fileRows {
+                    let pathEncoded = encodeDeferredBase64(item.pathLower)
+                    out.append(MediaFolderGrouper.RemoteFileEntry(
+                        id: item.id,
+                        filename: item.name,
+                        url: "meine-cloud://dropbox?path=\(pathEncoded)&src=\(srcEncoded)",
+                        mirrorURL: nil,
+                        subfolder: item.subfolder
+                    ))
                 }
-                if !out.isEmpty { return out }
+                if !out.isEmpty {
+                    _ = onEntriesBatch
+                    return out
+                }
             }
         }
 
@@ -6064,36 +6358,21 @@ enum CloudDriveResolver {
         }
         walk(meta, subfolder: nil, depth: 0)
 
-        let resolvedHost = activeHost
+        _ = onEntriesBatch
+        let encodedCode = code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? code
+        let encodedHost = activeHost.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? activeHost
         var entries: [MediaFolderGrouper.RemoteFileEntry] = []
-        let chunkSize = 6
-        var idx = 0
-        let limit = min(filesToResolve.count, 160)
-        while idx < limit {
-            let chunk = Array(filesToResolve[idx..<min(idx + chunkSize, limit)])
-            idx += chunkSize
-            let batch = await withTaskGroup(of: MediaFolderGrouper.RemoteFileEntry?.self) { group in
-                for f in chunk {
-                    group.addTask {
-                        guard let dlAPI = URL(string: "https://\(resolvedHost)/getpublinkdownload?code=\(code)&fileid=\(f.id)\(passQuery)"),
-                              let (d, r) = try? await MeineNetwork.apiSession.data(from: dlAPI),
-                              (200..<300).contains((r as? HTTPURLResponse)?.statusCode ?? 0),
-                              let j = JSONValue.decodeFast(from: d),
-                              let hosts = j["hosts"]?.array?.compactMap(\.string), !hosts.isEmpty,
-                              let path = j["path"]?.string else { return nil }
-                        let primary = "https://\(hosts[0])\(path)"
-                        let mirror = hosts.count > 1 ? "https://\(hosts[1])\(path)" : nil
-                        return MediaFolderGrouper.RemoteFileEntry(id: "pcloud-\(f.id)", filename: f.name, url: primary, mirrorURL: mirror, subfolder: f.subfolder)
-                    }
-                }
-                var res: [MediaFolderGrouper.RemoteFileEntry] = []
-                for await item in group { if let item { res.append(item) } }
-                return res
-            }
-            entries.append(contentsOf: batch)
-            if idx == chunkSize && idx < limit && !entries.isEmpty, let onEntriesBatch {
-                await onEntriesBatch(entries)
-            }
+        entries.reserveCapacity(filesToResolve.count)
+        for f in filesToResolve {
+            let passParam = encodedPass.isEmpty ? "" : "&pass=\(encodedPass)"
+            let deferred = "meine-cloud://pcloud?host=\(encodedHost)&code=\(encodedCode)&fid=\(f.id)\(passParam)"
+            entries.append(MediaFolderGrouper.RemoteFileEntry(
+                id: "pcloud-\(f.id)",
+                filename: f.name,
+                url: deferred,
+                mirrorURL: nil,
+                subfolder: f.subfolder
+            ))
         }
         return entries
     }
@@ -6496,34 +6775,19 @@ enum CloudDriveResolver {
             frontier = nextFrontier
         }
 
-        // Resolve direct download links in bounded concurrency batches (6 concurrent) + progressive first batch
+        // Emit lazy `meine-cloud://mediafire?page=...` descriptors immediately (0 additional HTTP round trips).
+        _ = onEntriesBatch
         var entries: [MediaFolderGrouper.RemoteFileEntry] = []
-        let limit = min(filesToResolve.count, 80)
-        var idx = 0
-        while idx < limit {
-            let chunk = Array(filesToResolve[idx..<min(idx + 6, limit)])
-            idx += 6
-            let batch = await withTaskGroup(of: MediaFolderGrouper.RemoteFileEntry?.self) { group in
-                for item in chunk {
-                    group.addTask {
-                        guard let direct = await resolveMediaFireDirectURL(pageURL: item.pageURL) else { return nil }
-                        return MediaFolderGrouper.RemoteFileEntry(
-                            id: "mf-\(item.key)",
-                            filename: item.name,
-                            url: direct,
-                            mirrorURL: nil,
-                            subfolder: item.subfolder
-                        )
-                    }
-                }
-                var out: [MediaFolderGrouper.RemoteFileEntry] = []
-                for await e in group { if let e { out.append(e) } }
-                return out
-            }
-            entries.append(contentsOf: batch)
-            if idx == 6 && idx < limit && !entries.isEmpty, let onEntriesBatch {
-                await onEntriesBatch(entries)
-            }
+        entries.reserveCapacity(filesToResolve.count)
+        for item in filesToResolve {
+            let encodedPage = encodeDeferredBase64(item.pageURL)
+            entries.append(MediaFolderGrouper.RemoteFileEntry(
+                id: "mf-\(item.key)",
+                filename: item.name,
+                url: "meine-cloud://mediafire?page=\(encodedPage)",
+                mirrorURL: nil,
+                subfolder: item.subfolder
+            ))
         }
         return entries
     }
@@ -6578,12 +6842,15 @@ enum StreamResolver {
             return resolved.url
         }
         if mirrors.isEmpty { return preferred }
-        let chain = [preferred] + mirrors
+        let chain = await MirrorFailoverCache.shared.preferredOrder(primary: preferred, mirrors: mirrors)
         for candidate in chain {
             if candidate.isFileURL { return candidate }
             if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
                 let resolved = await DrivePublicResolver.resolveDirectPlayableURL(for: candidate)
-                if resolved.errorMessage == nil { return resolved.url }
+                if resolved.errorMessage == nil {
+                    await MirrorFailoverCache.shared.recordHealthy(candidate, forPrimary: preferred)
+                    return resolved.url
+                }
                 continue
             }
             var req = URLRequest(url: candidate)
@@ -6596,7 +6863,9 @@ enum StreamResolver {
                 let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                 let isHTML = ctype.contains("text/html")
                 if !isHTML && (http.statusCode == 200 || http.statusCode == 206 || (200..<400).contains(http.statusCode)) {
-                    return http.url ?? candidate
+                    let finalURL = http.url ?? candidate
+                    await MirrorFailoverCache.shared.recordHealthy(candidate, forPrimary: preferred)
+                    return finalURL
                 }
                 if http.statusCode == 400 || http.statusCode == 403 || http.statusCode == 405 || isHTML {
                     var getReq = URLRequest(url: candidate)
@@ -6608,10 +6877,13 @@ enum StreamResolver {
                        let getHTTP = getResp as? HTTPURLResponse,
                        (200..<400).contains(getHTTP.statusCode),
                        !(getHTTP.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/html") ?? false) {
-                        return getHTTP.url ?? candidate
+                        let finalURL = getHTTP.url ?? candidate
+                        await MirrorFailoverCache.shared.recordHealthy(candidate, forPrimary: preferred)
+                        return finalURL
                     }
                 }
             }
+            await MirrorFailoverCache.shared.invalidate(forPrimary: preferred)
         }
         return preferred
     }
@@ -7537,6 +7809,105 @@ enum DynamicAPIMapper {
     }
 }
 
+struct DynamicAPIProbeResult: Sendable, Equatable {
+    var detectedTopKeys: [String]
+    var detectedItemKeys: [String]
+    var suggestedItemsPath: String?
+    var sampleCount: Int
+    var httpStatus: Int
+    var errorMessage: String?
+}
+
+extension DynamicAPIMapper {
+    static func probeEndpoint(
+        urlString: String,
+        headers: [String: String] = [:],
+        preferredItemsPath: String? = nil
+    ) async -> DynamicAPIProbeResult {
+        guard let url = expandURLTemplate(urlString, query: "test", page: 1)
+            ?? URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return DynamicAPIProbeResult(detectedTopKeys: [], detectedItemKeys: [], suggestedItemsPath: nil, sampleCount: 0, httpStatus: 0, errorMessage: "URL API không hợp lệ.")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
+            return DynamicAPIProbeResult(detectedTopKeys: [], detectedItemKeys: [], suggestedItemsPath: nil, sampleCount: 0, httpStatus: 0, errorMessage: "Không kết nối được tới máy chủ API.")
+        }
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 200
+        guard (200..<300).contains(status) else {
+            return DynamicAPIProbeResult(detectedTopKeys: [], detectedItemKeys: [], suggestedItemsPath: nil, sampleCount: 0, httpStatus: status, errorMessage: "Máy chủ trả về HTTP \(status).")
+        }
+        guard let json = JSONValue.decodeFast(from: data) else {
+            return DynamicAPIProbeResult(detectedTopKeys: [], detectedItemKeys: [], suggestedItemsPath: nil, sampleCount: 0, httpStatus: status, errorMessage: "Phản hồi không phải JSON hợp lệ.")
+        }
+
+        var arrayPaths: [(path: String, array: [JSONValue])] = []
+        func collectArrayPaths(_ node: JSONValue, prefix: String, depth: Int) {
+            if depth > 2 { return }
+            if let arr = node.array {
+                let path = prefix.isEmpty ? "" : prefix
+                arrayPaths.append((path, arr))
+                return
+            }
+            if let obj = node.object {
+                for key in obj.keys.sorted() {
+                    let subPath = prefix.isEmpty ? key : "\(prefix).\(key)"
+                    if let child = obj[key] {
+                        if let arr = child.array {
+                            arrayPaths.append((subPath, arr))
+                        } else if child.object != nil {
+                            collectArrayPaths(child, prefix: subPath, depth: depth + 1)
+                        }
+                    }
+                }
+            }
+        }
+        collectArrayPaths(json, prefix: "", depth: 0)
+
+        let topKeys = arrayPaths.map(\.path).filter { !$0.isEmpty }
+        let preferred = preferredItemsPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenPair: (path: String, array: [JSONValue])? = {
+            if let preferred, !preferred.isEmpty,
+               let arr = JSONPathResolver.extractArray(from: json, path: preferred), !arr.isEmpty {
+                return (preferred, arr)
+            }
+            if let best = arrayPaths.max(by: { $0.array.count < $1.array.count }) {
+                return best
+            }
+            return nil
+        }()
+
+        let sampleArray = chosenPair?.array ?? []
+        var itemKeys: [String] = []
+        if let firstObj = sampleArray.first?.object {
+            var orderedKeys: [String] = []
+            for key in firstObj.keys.sorted() {
+                orderedKeys.append(key)
+                if let subObj = firstObj[key]?.object {
+                    for subK in subObj.keys.sorted().prefix(4) {
+                        orderedKeys.append("\(key).\(subK)")
+                    }
+                }
+            }
+            itemKeys = orderedKeys
+        }
+
+        return DynamicAPIProbeResult(
+            detectedTopKeys: topKeys,
+            detectedItemKeys: itemKeys,
+            suggestedItemsPath: chosenPair?.path.isEmpty == false ? chosenPair?.path : nil,
+            sampleCount: sampleArray.count,
+            httpStatus: status,
+            errorMessage: sampleArray.isEmpty ? "JSON hợp lệ nhưng chưa tìm thấy mảng danh sách." : nil
+        )
+    }
+}
+
 struct ScrapeRule: Equatable {
     var itemPattern: String
     var titleGroup: Int
@@ -7642,10 +8013,23 @@ enum UpstreamRunner {
 
         actor ProgressiveMerger {
             var manifest: SourceManifest
+            private var partialsByUpstream: [String: (seriesPrefix: String?, items: [CatalogItem])] = [:]
             init(_ base: SourceManifest) { self.manifest = base }
             func merge(prefix: String?, upstreamID: String?, items: [CatalogItem]) -> SourceManifest {
+                if let upstreamID, !upstreamID.isEmpty, !items.isEmpty {
+                    var existing = partialsByUpstream[upstreamID] ?? (prefix, [])
+                    if existing.seriesPrefix == nil { existing.seriesPrefix = prefix }
+                    var seen = Set(existing.items.map(\.id))
+                    for item in items where seen.insert(item.id).inserted {
+                        existing.items.append(item)
+                    }
+                    partialsByUpstream[upstreamID] = existing
+                }
                 UpstreamRunner.mergeCloudResult(into: &manifest, seriesPrefix: prefix, items: items, upstreamID: upstreamID)
                 return manifest
+            }
+            func partialResult(for upstreamID: String) -> (seriesPrefix: String?, items: [CatalogItem]) {
+                partialsByUpstream[upstreamID] ?? (nil, [])
             }
         }
 
@@ -7674,10 +8058,13 @@ enum UpstreamRunner {
                     kind: upstream.kind,
                     config: upstream.config,
                     sourceIDKey: sourceIDKey,
+                    upstreamIDKey: upstream.id,
                     onBatch: { batchItems in
-                        guard let onPartialUpdate, !batchItems.isEmpty else { return }
-                        let snap = await merger.merge(prefix: anticipatedPrefix, upstreamID: nil, items: batchItems)
-                        await onPartialUpdate(snap)
+                        guard !batchItems.isEmpty else { return }
+                        let snap = await merger.merge(prefix: anticipatedPrefix, upstreamID: upstream.id, items: batchItems)
+                        if let onPartialUpdate {
+                            await onPartialUpdate(snap)
+                        }
                     }
                 )
                 return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: resolved.seriesPrefix, items: resolved.items, errorMessage: resolved.errorMessage)
@@ -7856,7 +8243,7 @@ enum UpstreamRunner {
                 nextIdx += 1
                 let deadlineSeconds: Double = upstream.kind.isCloudStorage ? 25.0 : 12.0
                 group.addTask {
-                    await UpstreamRunner.withHardTimeout(
+                    let raced = await UpstreamRunner.withHardTimeout(
                         seconds: deadlineSeconds,
                         fallback: UpstreamResult(
                             index: idx,
@@ -7868,6 +8255,19 @@ enum UpstreamRunner {
                     ) {
                         await runUpstream(idx: idx, upstream: upstream)
                     }
+                    if raced.items.isEmpty {
+                        let partial = await merger.partialResult(for: upstream.id)
+                        if !partial.items.isEmpty {
+                            return UpstreamResult(
+                                index: idx,
+                                upstreamID: upstream.id,
+                                seriesPrefix: partial.seriesPrefix,
+                                items: partial.items,
+                                errorMessage: nil
+                            )
+                        }
+                    }
+                    return raced
                 }
             }
 
@@ -7884,7 +8284,7 @@ enum UpstreamRunner {
             for await res in group {
                 collected.append(res)
                 if activeList.count > 1, !res.items.isEmpty, let onPartialUpdate {
-                    let snap = await merger.merge(prefix: res.seriesPrefix, upstreamID: res.seriesPrefix == nil ? res.upstreamID : nil, items: res.items)
+                    let snap = await merger.merge(prefix: res.seriesPrefix, upstreamID: res.upstreamID, items: res.items)
                     partialPendingCount += 1
                     let elapsed = Date().timeIntervalSince(lastPartialEmit)
                     let isLast = collected.count >= activeList.count
@@ -7907,7 +8307,7 @@ enum UpstreamRunner {
                     into: &updated,
                     seriesPrefix: res.seriesPrefix,
                     items: res.items,
-                    upstreamID: res.seriesPrefix == nil ? res.upstreamID : nil
+                    upstreamID: res.upstreamID
                 )
             } else if firstError == nil, let err = res.errorMessage, !err.isEmpty {
                 firstError = err
@@ -11178,6 +11578,77 @@ actor BrowsePageCache {
     }
 }
 
+actor MirrorFailoverCache {
+    static let shared = MirrorFailoverCache()
+
+    private struct Entry: Sendable {
+        var healthyURL: URL
+        var expiresAt: Date
+    }
+
+    private var entries: [String: Entry] = [:]
+    private let ttl: TimeInterval = 12 * 60 // 12-minute TTL (consensus P4/F2: media/catalog only)
+
+    private static func key(for primary: URL) -> String {
+        let host = primary.host?.lowercased() ?? "local"
+        return "\(primary.scheme?.lowercased() ?? "https")://\(host)\(primary.path)"
+    }
+
+    func preferredOrder(primary: URL, mirrors: [URL]) -> [URL] {
+        var chain = [primary]
+        for m in mirrors where !chain.contains(m) {
+            chain.append(m)
+        }
+        let k = Self.key(for: primary)
+        let now = Date()
+        if let hit = entries[k], hit.expiresAt > now, let idx = chain.firstIndex(of: hit.healthyURL), idx > 0 {
+            chain.remove(at: idx)
+            chain.insert(hit.healthyURL, at: 0)
+        } else if let hit = entries[k], hit.expiresAt <= now {
+            entries.removeValue(forKey: k)
+        }
+        return chain
+    }
+
+    func recordHealthy(_ healthy: URL, forPrimary primary: URL) {
+        let k = Self.key(for: primary)
+        entries[k] = Entry(healthyURL: healthy, expiresAt: Date().addingTimeInterval(ttl))
+        if entries.count > 256 {
+            let now = Date()
+            entries = entries.filter { $0.value.expiresAt > now }
+        }
+    }
+
+    func invalidate(forPrimary primary: URL) {
+        entries.removeValue(forKey: Self.key(for: primary))
+    }
+
+    func preferredStringBase(primary: String, candidates: [String]) -> String? {
+        guard let pURL = URL(string: primary) else { return nil }
+        let k = Self.key(for: pURL)
+        let now = Date()
+        guard let hit = entries[k], hit.expiresAt > now else {
+            entries.removeValue(forKey: k)
+            return nil
+        }
+        let s = hit.healthyURL.absoluteString
+        return candidates.contains(s) ? s : nil
+    }
+
+    func recordHealthyBase(_ base: String, forPrimary primary: String) {
+        guard let pURL = URL(string: primary), let hURL = URL(string: base) else { return }
+        recordHealthy(hURL, forPrimary: pURL)
+    }
+
+    func invalidateBase(_ base: String, forPrimary primary: String) {
+        guard let pURL = URL(string: primary) else { return }
+        let k = Self.key(for: pURL)
+        if entries[k]?.healthyURL.absoluteString == base {
+            entries.removeValue(forKey: k)
+        }
+    }
+}
+
 actor CuuTruyenMirrorCache {
     static let shared = CuuTruyenMirrorCache()
 
@@ -12233,6 +12704,12 @@ enum LiveMangaSourceEngine {
         for fb in ["https://cuutruyen.net/api/v2", "https://cuutruyen.moe/api/v2"] where !baseCandidates.contains(fb) {
             baseCandidates.append(fb)
         }
+        if let hit = await MirrorFailoverCache.shared.preferredStringBase(primary: primaryClean.isEmpty ? "https://cuutruyen.net/api/v2" : primaryClean, candidates: baseCandidates)
+            ?? (await CuuTruyenMirrorCache.shared.winner(for: baseCandidates)),
+           let idx = baseCandidates.firstIndex(of: hit), idx > 0 {
+            baseCandidates.remove(at: idx)
+            baseCandidates.insert(hit, at: 0)
+        }
 
         for candidateBase in baseCandidates {
             guard let chURL = URL(string: "\(candidateBase)/mangas/\(mangaID)/chapters") else { continue }
@@ -12259,7 +12736,12 @@ enum LiveMangaSourceEngine {
             guard let (data, resp) = await chaptersData,
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                   let json = JSONValue.decodeFast(from: data),
-                  let rows = json["data"]?.array else { continue }
+                  let rows = json["data"]?.array else {
+                await MirrorFailoverCache.shared.invalidateBase(candidateBase, forPrimary: primaryClean.isEmpty ? "https://cuutruyen.net/api/v2" : primaryClean)
+                continue
+            }
+            await MirrorFailoverCache.shared.recordHealthyBase(candidateBase, forPrimary: primaryClean.isEmpty ? "https://cuutruyen.net/api/v2" : primaryClean)
+            await CuuTruyenMirrorCache.shared.recordWinner(candidateBase)
 
             var updated = work
             if let (iData, iResp) = await infoData,
@@ -13426,6 +13908,12 @@ enum MangaChapterPageResolver {
             for mirror in ["https://cuutruyen.net/api/v2", "https://cuutruyen.moe/api/v2"] where !candidateBases.contains(mirror) {
                 candidateBases.append(mirror)
             }
+            if let hit = await MirrorFailoverCache.shared.preferredStringBase(primary: parts[0], candidates: candidateBases)
+                ?? (await CuuTruyenMirrorCache.shared.winner(for: candidateBases)),
+               let idx = candidateBases.firstIndex(of: hit), idx > 0 {
+                candidateBases.remove(at: idx)
+                candidateBases.insert(hit, at: 0)
+            }
             for baseAPI in candidateBases {
                 guard let url = URL(string: "\(baseAPI)/chapters/\(parts[1])") else { continue }
                 let referer = originString(for: url) ?? "https://cuutruyen.net/"
@@ -13438,12 +13926,17 @@ enum MangaChapterPageResolver {
                 guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
                       (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                       let json = JSONValue.decodeFast(from: data),
-                      let pages = json["data"]?["pages"]?.array else { continue }
+                      let pages = json["data"]?["pages"]?.array else {
+                    await MirrorFailoverCache.shared.invalidateBase(baseAPI, forPrimary: parts[0])
+                    continue
+                }
                 let resolvedPages: [String] = pages.compactMap { page -> String? in
                     guard let rawImg = page["image_url"]?.string, !rawImg.isEmpty else { return nil }
                     return CuuTruyenDRMDescrambler.attachDRM(page["drm_data"]?.string, to: rawImg)
                 }
                 if !resolvedPages.isEmpty {
+                    await MirrorFailoverCache.shared.recordHealthyBase(baseAPI, forPrimary: parts[0])
+                    await CuuTruyenMirrorCache.shared.recordWinner(baseAPI)
                     registerImageHosts(resolvedPages, referer: referer)
                     return resolvedPages
                 }
@@ -15021,8 +15514,8 @@ enum MeineStarterSources {
     static func kkPhimLive() -> SourceManifest {
         SourceManifest(
             id: SourceID(rawValue: "meine.live.kkphim"),
-            name: "KKPhim Live (Phim · Bộ · Anime)",
-            version: "5.5",
+            name: "KKPhim (Phim · Bộ · Anime)",
+            version: "5.13",
             updateURL: nil,
             passwordProtected: false,
             design: SourceDesignTheme(
@@ -15039,9 +15532,11 @@ enum MeineStarterSources {
                     id: "kkphim-main",
                     kind: .rest,
                     config: .object([
-                        "listURL": .string("https://phimapi.com/danh-sach/phim-moi-cap-nhat?page={page}"),
+                        "name": .string("KKPhim (Phim · Bộ · Anime)"),
+                        "category": .string("Phim"),
+                        "listURL": .string("https://phimapi.com/v1/api/danh-sach/phim-moi-cap-nhat?page={page}"),
                         "popularURL": .string("https://phimapi.com/v1/api/danh-sach/phim-bo?page={page}&limit=24"),
-                        "latestURL": .string("https://phimapi.com/danh-sach/phim-moi-cap-nhat?page={page}"),
+                        "latestURL": .string("https://phimapi.com/v1/api/danh-sach/phim-moi-cap-nhat?page={page}"),
                         "searchURL": .string("https://phimapi.com/v1/api/tim-kiem?keyword={query}&page={page}&limit=24"),
                         "genresURL": .string("https://phimapi.com/the-loai"),
                         "genreURL": .string("https://phimapi.com/v1/api/the-loai/{genreSlug}?page={page}&limit=24"),
@@ -15049,7 +15544,7 @@ enum MeineStarterSources {
                         "coverBaseURL": .string("https://phimimg.com"),
                         "webURL": .string("https://phimapi.com"),
                         "defaultKind": .string("cinema"),
-                        "itemsPath": .string("items|data.items"),
+                        "itemsPath": .string("data.items|items"),
                         "searchItemsPath": .string("data.items"),
                         "mapping": .object([
                             "id": .string("slug|_id"),
@@ -15062,7 +15557,9 @@ enum MeineStarterSources {
                             "badge": .string("episode_current|quality|lang"),
                             "genres": .string("category.*.name")
                         ])
-                    ])
+                    ]),
+                    name: "KKPhim (Phim · Bộ · Anime)",
+                    category: "Phim"
                 )
             ],
             mirrors: [],
@@ -15071,9 +15568,97 @@ enum MeineStarterSources {
         )
     }
 
-    /// 2) Truyện tranh VI & Quốc tế live từ MangaDex v5 + Cứu Truyện (tự giải mã ảnh DRM).
+    /// 2) Keiyoushi Truyện Tranh mặc định (OTruyen VI · MangaDex VI · Cứu Truyện VI · MangaDex EN).
+    static func keiyoushiDefaultManga() -> SourceManifest {
+        let upstreams: [UpstreamDescriptor] = [
+            UpstreamDescriptor(
+                id: "keiyoushi-otruyen-vi",
+                kind: .otruyen,
+                config: .object([
+                    "baseURL": .string("https://otruyenapi.com/v1/api"),
+                    "lang": .string("vi"),
+                    "name": .string("OTruyen (VI)"),
+                    "sourceName": .string("OTruyen (VI)"),
+                    "category": .string("Truyện tranh")
+                ]),
+                name: "OTruyen (VI)",
+                category: "Truyện tranh"
+            ),
+            UpstreamDescriptor(
+                id: "keiyoushi-mangadex-vi",
+                kind: .mangadex,
+                config: .object([
+                    "baseURL": .string("https://api.mangadex.org"),
+                    "lang": .string("vi"),
+                    "name": .string("MangaDex (VI)"),
+                    "sourceName": .string("MangaDex (VI)"),
+                    "category": .string("Truyện tranh")
+                ]),
+                name: "MangaDex (VI)",
+                category: "Truyện tranh"
+            ),
+            UpstreamDescriptor(
+                id: "keiyoushi-cuutruyen-vi",
+                kind: .cuutruyen,
+                config: .object([
+                    "baseURL": .string("https://cuutruyen.net/api/v2"),
+                    "mirrors": .array([.string("https://cuutruyen.moe/api/v2")]),
+                    "lang": .string("vi"),
+                    "name": .string("Cứu Truyện (VI)"),
+                    "sourceName": .string("Cứu Truyện (VI)"),
+                    "category": .string("Truyện tranh")
+                ]),
+                name: "Cứu Truyện (VI)",
+                category: "Truyện tranh"
+            ),
+            UpstreamDescriptor(
+                id: "keiyoushi-mangadex-en",
+                kind: .mangadex,
+                config: .object([
+                    "baseURL": .string("https://api.mangadex.org"),
+                    "lang": .string("en"),
+                    "name": .string("MangaDex (EN)"),
+                    "sourceName": .string("MangaDex (EN)"),
+                    "category": .string("Truyện tranh")
+                ]),
+                name: "MangaDex (EN)",
+                category: "Truyện tranh"
+            )
+        ]
+
+        return SourceManifest(
+            id: SourceID(rawValue: "meine.manga.verified-bundle"),
+            name: "Keiyoushi (Truyện Tranh)",
+            version: "5.13",
+            updateURL: nil,
+            passwordProtected: false,
+            design: SourceDesignTheme(
+                eyebrow: "KEIYOUSHI MANGA PACK · LIVE API",
+                tagline: "OTruyen VI · MangaDex VI/EN · Cứu Truyện (Giải mã ảnh)",
+                iconSymbol: "books.vertical.fill",
+                accentHex: "#FF6740",
+                fontStyle: "editorialSerif",
+                cardStyle: "glass",
+                defaultLayout: "auto"
+            ),
+            upstreams: upstreams,
+            mirrors: [],
+            home: nil,
+            catalog: []
+        )
+    }
+
+    /// Mặc định khởi tạo sạch khi cài mới: KKPhim (Phim) + Keiyoushi (Truyện tranh).
+    static func defaultSources() -> [SourceManifest] {
+        [
+            kkPhimLive(),
+            keiyoushiDefaultManga()
+        ]
+    }
+
+    /// Gói tương thích ngược gọi từ Keiyoushi default manga.
     static func mangaVerifiedBundle() -> SourceManifest {
-        MihonRepoParser.buildCuratedBundleManifest()
+        keiyoushiDefaultManga()
     }
 
     /// 3) Truyện chữ & Sách mở 79.000+ đầu sách live từ Gutendex (`gutendex.com/books/` — HTTP 200 verified).
@@ -15183,10 +15768,45 @@ enum MeineStarterSources {
     static func allVerifiedStarterSources() -> [SourceManifest] {
         [
             kkPhimLive(),
-            mangaVerifiedBundle(),
+            keiyoushiDefaultManga(),
             gutendexBooksLive(),
             audiusMusicLive()
         ]
+    }
+}
+
+enum SourceNetworkAvailability {
+    private actor ResumeOnce {
+        private var done = false
+        func consume() -> Bool {
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
+    static func isOnline(timeoutMs: UInt64 = 180) async -> Bool {
+        let monitor = NWPathMonitor()
+        let once = ResumeOnce()
+        return await withCheckedContinuation { cont in
+            let queue = DispatchQueue(label: "app.meine.netcheck")
+            monitor.pathUpdateHandler = { path in
+                monitor.cancel()
+                Task {
+                    if await once.consume() {
+                        cont.resume(returning: path.status != .unsatisfied)
+                    }
+                }
+            }
+            monitor.start(queue: queue)
+            Task {
+                try? await Task.sleep(nanoseconds: timeoutMs * 1_000_000)
+                if await once.consume() {
+                    monitor.cancel()
+                    cont.resume(returning: true)
+                }
+            }
+        }
     }
 }
 

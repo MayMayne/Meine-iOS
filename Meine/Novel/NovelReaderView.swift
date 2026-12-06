@@ -109,7 +109,26 @@ struct NovelReaderView: View {
             let hPad = max(max(hw.leading, hw.trailing), 16)
             let bPad = max(hw.bottom, 10)
             ZStack(alignment: .top) {
-                app.theme.backgroundColor.ignoresSafeArea()
+                Group {
+                    if app.theme.uiTemplate == .minimalInk && !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                        let paperCol = app.theme.backgroundColor
+                        let fiberCol = app.effectiveCanvasIsDark ? Color.white.opacity(0.45) : Color(hex: "#6B5E4C")
+                        Rectangle()
+                            .fill(paperCol)
+                            .visualEffect { content, proxy in
+                                content.colorEffect(
+                                    ShaderLibrary.meinePaperGrain(
+                                        .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                        .color(paperCol),
+                                        .color(fiberCol)
+                                    )
+                                )
+                            }
+                    } else {
+                        app.theme.backgroundColor
+                    }
+                }
+                .ignoresSafeArea()
                 readerStage
                 if chromeVisible {
                     topBar(horizontalPadding: hPad)
@@ -192,8 +211,7 @@ struct NovelReaderView: View {
                 }
                 .presentationDetents(drawer == .ambient ? [.medium] : [.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-                .presentationBackground(.ultraThinMaterial)
+                .meineSheetPresentation()
             }
         }
         .translationPresentation(isPresented: $showAppleSheet, text: appleText)
@@ -1345,7 +1363,7 @@ struct NovelReaderView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
                         .presentationCompactAdaptation(.popover)
-                        .presentationBackground(.ultraThinMaterial)
+                        .meineSheetPresentation()
                 }
 
                 IconButton(systemName: "forward.frame", tooltip: "Đoạn sau") {

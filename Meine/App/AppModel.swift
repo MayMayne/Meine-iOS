@@ -191,14 +191,35 @@ final class AppModel {
     @ObservationIgnored private var hydratedUpstreamKeys: Set<String> = []
     var activeRootTab: Int = 0
     var presentedDetailSourceID: SourceID? = nil
+    let cinemaSession = CinemaSessionManager()
 
     /// Lightweight source switch persisted in UserDefaults (zero full-library JSON serialization on tab tap).
     func setActiveHomeSource(_ id: String?) {
         activeHomeSourceID = id
+        drivePrewarmTask?.cancel()
+        drivePrewarmTask = nil
         if let id {
             UserDefaults.standard.set(id, forKey: Self.activeHomeSourceDefaultsKey)
+            if let src = source(byID: SourceID(rawValue: id)) {
+                prewarmLeadingDriveVideos(for: src)
+            }
         } else {
             UserDefaults.standard.removeObject(forKey: Self.activeHomeSourceDefaultsKey)
+        }
+    }
+
+    func prewarmLeadingDriveVideos(for source: SourceManifest) {
+        drivePrewarmTask?.cancel()
+        guard source.upstreams.contains(where: { $0.kind == .googleDrivePublic }),
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            drivePrewarmTask = nil
+            return
+        }
+        let itemsSnapshot = Array(source.catalog.prefix(24))
+        drivePrewarmTask = Task(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            await DrivePublicResolver.prewarmFirstItems(itemsSnapshot, limit: 2)
         }
     }
 
@@ -361,6 +382,7 @@ final class AppModel {
     var audioLyricEffectColorHex: String = "#7DD3FC"
     var audioEffectPalette: AudioEffectPalette = .albumAuto
     var audioLyricOffset: Double = 0
+    var audioLyricChibi: LyricChibiMascot = .none
     var audioAutomixEnabled: Bool = false
     var audioAutomixDuration: Double = 7.0
     var lyricTranslationLanguage: LyricTranslationLanguage = .vi
@@ -390,6 +412,7 @@ final class AppModel {
     @ObservationIgnored private var activeHydrationRunIDs: [String: UUID] = [:]
     @ObservationIgnored private var activeBrowseTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activePrefetchTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var drivePrewarmTask: Task<Void, Never>? = nil
     @ObservationIgnored private var cachedLiveTVSignature: String = ""
     @ObservationIgnored private var cachedLiveTVChannels: [(source: SourceManifest, item: CatalogItem)] = []
     private static var cachedOfflineVoicesByPrefix: [String: [AVSpeechSynthesisVoice]] = [:]
@@ -1008,7 +1031,7 @@ final class AppModel {
         activeAutomixNextIndex = nil
         audioEngine.cancelAutomix()
         let trackID = track.id
-        let sid = activeAudioSourceID ?? SourceID(rawValue: "meine.demo")
+        let sid = activeAudioSourceID ?? sources.first?.id ?? SourceID(rawValue: "meine.live.kkphim")
         activeAudioArtwork = nil
         backgroundAdvanceTask = Task {
             let offlineURL = downloads.localMediaURL(sourceID: sid, itemID: trackID)
@@ -1030,7 +1053,7 @@ final class AppModel {
                 ambientLayer: audioAmbientLayer,
                 ambientLevel: audioAmbientLevel
             )
-            audioEngine.play(item: playable, seek: seek, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled) { _ in }
+            audioEngine.play(item: playable, seek: seek, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled, sourceIDKey: sid.rawValue) { _ in }
             publishBackgroundNowPlaying()
             let following = resolvedNextBackgroundIndex().flatMap { backgroundEntry(at: $0)?.item }
             let automixOn = audioAutomixEnabled
@@ -1066,7 +1089,7 @@ final class AppModel {
     }
 
     init() {
-        sources = [SampleCatalog.bundledManifest()]
+        sources = MeineStarterSources.defaultSources()
         presets = AIPresetTemplate.defaultLibrary()
         downloads.activeLinkedProfileProvider = { [weak self] in
             self?.activeLinkedStorageProfile
@@ -1420,11 +1443,15 @@ final class AppModel {
         var cleaned = manifest
         let secretKeys = ["username", "user", "password", "pass", "token", "apiKey", "accessToken", "bearer"]
         let sourceKey = manifest.id.rawValue
-        var extractedCreds = CloudHTTPAuthRegistry.loadCredentials(forKey: sourceKey) ?? CloudAuthCredentials()
-        var foundAny = false
 
         for idx in cleaned.upstreams.indices {
             guard case .object(var dict) = cleaned.upstreams[idx].config else { continue }
+            let upID = cleaned.upstreams[idx].id
+            let scopedKey = dict["authKeychainID"]?.string ?? "\(sourceKey)::\(upID)"
+            var extractedCreds = CloudHTTPAuthRegistry.loadCredentials(forKey: scopedKey)
+                ?? CloudHTTPAuthRegistry.loadCredentials(forKey: sourceKey)
+                ?? CloudAuthCredentials()
+            var foundAny = false
             var modified = false
             if let u = (dict["username"]?.string ?? dict["user"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
                 extractedCreds.username = u
@@ -1446,9 +1473,9 @@ final class AppModel {
             if modified {
                 cleaned.upstreams[idx].config = .object(dict)
             }
-        }
-        if foundAny && !extractedCreds.isEmpty {
-            CloudHTTPAuthRegistry.saveCredentials(extractedCreds, forKey: sourceKey)
+            if foundAny && !extractedCreds.isEmpty {
+                CloudHTTPAuthRegistry.saveCredentials(extractedCreds, forKey: scopedKey)
+            }
         }
         return cleaned
     }
@@ -1666,6 +1693,15 @@ final class AppModel {
                     replacedUpstreamIDs: targetUpstreamIDs
                 )
                 updated.catalog = self.preserveHarvestedMetadata(incoming: combined, existing: existingCat)
+                if updated.catalog == existingCat && updated.upstreams == self.sources[idx].upstreams {
+                    self.lastCloudHydrationAt[key] = Date()
+                    for uid in targetUpstreamIDs {
+                        self.hydratedUpstreamKeys.insert("\(key)::\(uid)")
+                    }
+                    self.sourceHydrationErrors.removeValue(forKey: key)
+                    self.prewarmLeadingDriveVideos(for: self.sources[idx])
+                    return
+                }
                 let allUpIDs = updated.upstreams.map(\.id)
                 let catalogSnapshot = updated.catalog
                 let bundle = await Task.detached(priority: .userInitiated) {
@@ -1685,6 +1721,7 @@ final class AppModel {
                 self.worksByUpstreamCache[key] = (stamp, bundle.byUpstream, bundle.untagged)
                 self.persistSoon()
                 self.prefetchLeadingCovers(for: updated)
+                self.prewarmLeadingDriveVideos(for: updated)
                 let seededItems = hydrated.catalog
                 let upCacheKey: String? = targetUpstreamIDs.isEmpty ? nil : targetUpstreamIDs.sorted().joined(separator: ",")
                 let hasMore = UpstreamRunner.supportsBrowseTabs(for: updated, includeNSFW: includeNSFW, upstreamIDs: targetUpstreamIDs)
@@ -2298,11 +2335,12 @@ final class AppModel {
             activeScopedURLs[manifest.id.rawValue] = resolved.url
         }
         if let idx = sources.firstIndex(where: { $0.id == manifest.id }) {
-            var merged = manifest
-            merged.name = sources[idx].name
-            merged.passwordProtected = sources[idx].passwordProtected
-            if merged.design == nil { merged.design = sources[idx].design }
-            merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[idx].catalog)
+            let existingSource = sources[idx]
+            var merged = Self.mergePreservingNonLocalUpstreams(incomingLocal: manifest, existing: existingSource)
+            merged.name = existingSource.name
+            merged.passwordProtected = existingSource.passwordProtected
+            if merged.design == nil { merged.design = existingSource.design }
+            merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: existingSource.catalog)
             invalidateSourceCaches(for: manifest.id)
             sources[idx] = merged
         } else {
@@ -2451,14 +2489,13 @@ final class AppModel {
             }
 
             if let idx = sources.firstIndex(where: { $0.id == sid }) {
-                let existingIDs = Set(sources[idx].catalog.map(\.id))
-                let incomingIDs = Set(entry.manifest.catalog.map(\.id))
-                if existingIDs != incomingIDs || sources[idx].catalog.count != entry.manifest.catalog.count {
-                    var merged = entry.manifest
-                    merged.name = sources[idx].name
-                    merged.passwordProtected = sources[idx].passwordProtected
-                    if merged.design == nil { merged.design = sources[idx].design }
-                    merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[idx].catalog)
+                let existingSource = sources[idx]
+                var merged = Self.mergePreservingNonLocalUpstreams(incomingLocal: entry.manifest, existing: existingSource)
+                merged.name = existingSource.name
+                merged.passwordProtected = existingSource.passwordProtected
+                if merged.design == nil { merged.design = existingSource.design }
+                merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: existingSource.catalog)
+                if merged.catalog != existingSource.catalog || merged.upstreams != existingSource.upstreams {
                     invalidateSourceCaches(for: sid)
                     sources[idx] = merged
                     changedCount += 1
@@ -2481,7 +2518,7 @@ final class AppModel {
         }
 
         if changedCount > 0 || (force && !scanned.isEmpty) {
-            if activeHomeSourceID == nil || selectedHomeSource?.id.rawValue == SampleCatalog.bundledManifest().id.rawValue,
+            if activeHomeSourceID == nil || selectedHomeSource?.id.rawValue == "meine.demo",
                let firstNew = scanned.first {
                 activeHomeSourceID = firstNew.sourceID.rawValue
             }
@@ -2731,12 +2768,13 @@ final class AppModel {
                     if resolved.report.permissionDenied || (manifest.catalog.isEmpty && !updatedSources[idx].catalog.isEmpty) {
                         continue
                     }
-                    var merged = manifest
-                    merged.name = updatedSources[idx].name
-                    merged.passwordProtected = updatedSources[idx].passwordProtected
-                    if merged.design == nil { merged.design = updatedSources[idx].design }
-                    merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: updatedSources[idx].catalog)
-                    if merged.catalog != updatedSources[idx].catalog {
+                    let existingSource = updatedSources[idx]
+                    var merged = Self.mergePreservingNonLocalUpstreams(incomingLocal: manifest, existing: existingSource)
+                    merged.name = existingSource.name
+                    merged.passwordProtected = existingSource.passwordProtected
+                    if merged.design == nil { merged.design = existingSource.design }
+                    merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: existingSource.catalog)
+                    if merged.catalog != existingSource.catalog || merged.upstreams != existingSource.upstreams {
                         invalidateSourceCaches(for: manifest.id)
                         updatedSources[idx] = merged
                         refreshedAny = true
@@ -2836,9 +2874,46 @@ final class AppModel {
         persistSoon()
     }
 
+    nonisolated static func mergePreservingNonLocalUpstreams(incomingLocal: SourceManifest, existing: SourceManifest) -> SourceManifest {
+        var merged = incomingLocal
+        let existingNonLocal = existing.upstreams.filter { $0.kind != .local }
+        if !existingNonLocal.isEmpty {
+            if let localID = merged.upstreams.first?.id {
+                let localTag = "up:\(localID)"
+                for i in merged.catalog.indices where !merged.catalog[i].tags.contains(where: { $0.hasPrefix("up:") }) {
+                    merged.catalog[i].tags.append(localTag)
+                }
+            }
+            let currentIDs = Set(merged.upstreams.map(\.id))
+            let added = existingNonLocal.filter { !currentIDs.contains($0.id) }
+            if !added.isEmpty {
+                merged.upstreams.append(contentsOf: added)
+                let addedIDs = Set(added.map(\.id))
+                var seenItemIDs = Set(merged.catalog.map(\.id))
+                for item in existing.catalog {
+                    if addedIDs.contains(where: { itemMatchesUpstream(item, upstreamID: $0) }),
+                       seenItemIDs.insert(item.id).inserted {
+                        merged.catalog.append(item)
+                    }
+                }
+            }
+        }
+        return merged
+    }
+
     func updateSourceManifest(_ updated: SourceManifest) {
         guard let idx = sources.firstIndex(where: { $0.id == updated.id }) else { return }
-        let scrubbed = Self.scrubInlineCredentials(from: updated)
+        var scrubbed = Self.scrubInlineCredentials(from: updated)
+        let prev = sources[idx]
+        if prev.upstreams.count == 1, scrubbed.upstreams.count > 1, let origID = prev.upstreams.first?.id,
+           scrubbed.upstreams.contains(where: { $0.id == origID }) {
+            let origTag = "up:\(origID)"
+            for i in scrubbed.catalog.indices {
+                if !scrubbed.catalog[i].tags.contains(where: { $0.hasPrefix("up:") }) {
+                    scrubbed.catalog[i].tags.append(origTag)
+                }
+            }
+        }
         invalidateSourceCaches(for: scrubbed.id)
         sources[idx] = scrubbed
         rebuildSourceIndex()
@@ -2936,6 +3011,7 @@ final class AppModel {
             activeUpstreamIDsBySource.removeValue(forKey: key)
         }
         hydratedUpstreamKeys.remove("\(key)::\(upstreamID)")
+        CloudHTTPAuthRegistry.removeCredentials(forKey: "\(key)::\(upstreamID)")
         clearBrowseStates(for: sourceID)
         invalidateSourceCaches(for: sourceID)
         persistSoon()
@@ -3085,20 +3161,48 @@ final class AppModel {
         let prevCount = current.catalog.count
         var rec = runtimeRecord(for: sourceID)
 
-        // 1) Local folder bookmark -> rescan directly
+        // 1) Local folder bookmark -> rescan local files AND hydrate any user-added non-.local APIs attached to it
         if localBookmarks.contains(where: { $0.sourceIDRaw == sourceID.rawValue }) {
             let ok = await rescanLocalSource(sourceID)
+            var remoteError: String? = nil
+            if let refreshed = source(byID: sourceID) {
+                let remoteUps = refreshed.upstreams.filter { $0.kind != .local && $0.enabled }
+                if !remoteUps.isEmpty {
+                    let includeNSFW = effectiveShowNSFW(for: sourceID)
+                    let remoteIDs = Set(remoteUps.map(\.id))
+                    let outcome = await Task.detached(priority: .userInitiated) {
+                        CloudHTTPAuthRegistry.shared.registerFromManifest(refreshed)
+                        return await UpstreamRunner.hydrateWithDiagnostics(
+                            refreshed,
+                            includeNSFW: includeNSFW,
+                            upstreamIDs: remoteIDs
+                        )
+                    }.value
+                    if let idx = sources.firstIndex(where: { $0.id == sourceID }),
+                       !outcome.manifest.catalog.isEmpty {
+                        let existingCat = sources[idx].catalog
+                        let mergedCat = Self.mergeCatalogPreservingOtherUpstreams(
+                            incoming: outcome.manifest.catalog,
+                            existing: existingCat,
+                            replacedUpstreamIDs: remoteIDs
+                        )
+                        sources[idx].catalog = preserveHarvestedMetadata(incoming: mergedCat, existing: existingCat)
+                        invalidateSourceCaches(for: sourceID)
+                    }
+                    remoteError = outcome.errorMessage
+                }
+            }
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let newCount = source(byID: sourceID)?.catalog.count ?? prevCount
             rec.lastCheckedAt = Date()
             if ok {
                 rec.lastUpdatedAt = Date()
                 rec.health = .healthy(latencyMs: ms, itemCount: newCount)
-                rec.lastError = nil
+                rec.lastError = remoteError
                 rec.consecutiveFailures = 0
             } else {
-                rec.health = .unreachable(httpCode: nil, message: "Không thể quét thư mục cục bộ")
-                rec.lastError = "Không thể quét thư mục cục bộ"
+                rec.health = .unreachable(httpCode: nil, message: remoteError ?? "Không thể quét thư mục cục bộ")
+                rec.lastError = remoteError ?? "Không thể quét thư mục cục bộ"
                 rec.consecutiveFailures += 1
             }
             sourceRuntimeByID[sourceID.rawValue] = rec
@@ -3265,6 +3369,11 @@ final class AppModel {
         hydratedUpstreamKeys = hydratedUpstreamKeys.filter { !$0.hasPrefix("\(id.rawValue)::") }
         CloudHTTPAuthRegistry.shared.clear(forSourceID: id.rawValue)
         CloudHTTPAuthRegistry.removeCredentials(forKey: id.rawValue)
+        if let removing = sources.first(where: { $0.id == id }) {
+            for up in removing.upstreams {
+                CloudHTTPAuthRegistry.removeCredentials(forKey: "\(id.rawValue)::\(up.id)")
+            }
+        }
         let workPrefix = "\(id.rawValue)::"
         hydratedWorkOrder.removeAll { $0.hasPrefix(workPrefix) }
         for k in hydratedWorkEpisodes.keys where k.hasPrefix(workPrefix) {
@@ -4678,11 +4787,40 @@ final class AppModel {
                     }
                 }
 
-                // Keep bundled sample upgraded to current playable catalog version
-                if let demoIdx = migratedSources.firstIndex(where: { $0.id.rawValue == "meine.demo" && $0.version != SampleCatalog.currentVersion }) {
-                    migratedSources[demoIdx] = SampleCatalog.bundledManifest()
-                    dirtySourceIDs.insert("meine.demo")
+                // One-time v5.13 migration: remove test source `meine.demo` and ensure default KKPhim & Keiyoushi sources exist.
+                let migratedDefaultsKey = "meine.migratedDefaults.v513"
+                if !UserDefaults.standard.bool(forKey: migratedDefaultsKey) {
+                    migratedSources.removeAll { $0.id.rawValue == "meine.demo" }
                     pendingSplitCatalogIDs.remove("meine.demo")
+                    deferredCatalogIDs.removeAll { $0 == "meine.demo" }
+                    removedSourceIDs.remove("meine.demo")
+                    dirtySourceIDs.remove("meine.demo")
+
+                    let demoCatURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: "meine.demo")).json")
+                    if FileManager.default.fileExists(atPath: demoCatURL.path) {
+                        try? FileManager.default.removeItem(at: demoCatURL)
+                    }
+
+                    if !migratedSources.contains(where: { $0.id.rawValue == "meine.live.kkphim" }) {
+                        let kk = MeineStarterSources.kkPhimLive()
+                        migratedSources.insert(kk, at: 0)
+                        dirtySourceIDs.insert(kk.id.rawValue)
+                    }
+                    if !migratedSources.contains(where: { $0.id.rawValue == "meine.manga.verified-bundle" }) {
+                        let kei = MeineStarterSources.keiyoushiDefaultManga()
+                        migratedSources.append(kei)
+                        dirtySourceIDs.insert(kei.id.rawValue)
+                    }
+                    if activeHomeSourceID == nil || activeHomeSourceID == "meine.demo" ||
+                        !migratedSources.contains(where: { $0.id.rawValue == activeHomeSourceID }) {
+                        let nextActive = migratedSources.first?.id.rawValue
+                        activeHomeSourceID = nextActive
+                        if let nextActive {
+                            UserDefaults.standard.set(nextActive, forKey: Self.activeHomeSourceDefaultsKey)
+                        }
+                    }
+                    UserDefaults.standard.set(true, forKey: migratedDefaultsKey)
+                    scheduleDebouncedPersist()
                 }
                 sources = migratedSources
                 rebuildSourceIndex()
@@ -4765,6 +4903,7 @@ final class AppModel {
             if let nVoice = blob.novelAIVoiceOverride { novelAIVoiceOverride = nVoice }
             if let ep = blob.audioEffectPalette { audioEffectPalette = ep }
             if let lo = blob.audioLyricOffset { audioLyricOffset = min(max(lo, -5.0), 5.0) }
+            if let lc = blob.audioLyricChibi { audioLyricChibi = lc }
             if let savedBands = blob.audioBands, savedBands.count == 10 { audioBands = savedBands }
             if let savedBass = blob.audioBassBoost { audioBassBoost = savedBass }
             if let am = blob.audioAutomixEnabled { audioAutomixEnabled = am }
@@ -4837,6 +4976,21 @@ final class AppModel {
                 }
             }
             prefetchLeadingCovers(for: active, limit: 12)
+            if active.hasDynamicUpstream && active.catalog.isEmpty {
+                let sid = active.id
+                let key = sid.rawValue
+                hydratingSourceIDs.insert(key)
+                Task(priority: .userInitiated) { [weak self] in
+                    let online = await SourceNetworkAvailability.isOnline()
+                    guard let self else { return }
+                    if online {
+                        await self.rehydrateSource(sid, force: false)
+                    } else {
+                        self.hydratingSourceIDs.remove(key)
+                        self.sourceHydrationErrors[key] = "Đang ngoại tuyến. Bấm Thử tải lại khi có mạng."
+                    }
+                }
+            }
         }
         if theme.homeBackdropMode == .personalPhoto {
             theme.loadSavedHomeWallpaperAsync()
@@ -5007,25 +5161,12 @@ final class AppModel {
 
             self.sanitizeStaleCacheCovers()
 
-            // Silently rehydrate cloud sources whose download/stream URLs expire (Google Drive, OneDrive, Alist, pCloud, Gofile, etc.) in parallel.
-            let expiringCloudSources = self.visibleSources.filter { src in
-                src.upstreams.contains(where: { $0.kind.hasExpiringDownloadURLs })
-            }
-            if !expiringCloudSources.isEmpty {
-                Task(priority: .utility) { [weak self] in
-                    await withTaskGroup(of: Void.self) { group in
-                        for src in expiringCloudSources {
-                            let sid = src.id
-                            group.addTask { [weak self] in
-                                await self?.rehydrateSource(sid, force: false)
-                            }
-                        }
-                    }
+            // Pre-warm at most 2 Drive video items for ONLY the currently visible source (no launch-time cloud storm).
+            if let active = self.selectedHomeSource {
+                self.prewarmLeadingDriveVideos(for: active)
+                if active.catalog.contains(where: { $0.kind == .music }) {
+                    self.harvestMetadataForSource(active.id)
                 }
-            }
-
-            if let active = self.selectedHomeSource, active.catalog.contains(where: { $0.kind == .music }) {
-                self.harvestMetadataForSource(active.id)
             }
         }
     }
@@ -5120,6 +5261,7 @@ final class AppModel {
             audioLyricFontScale: audioLyricFontScale,
             audioEffectPalette: audioEffectPalette,
             audioLyricOffset: audioLyricOffset,
+            audioLyricChibi: audioLyricChibi,
             audioBands: audioBands,
             audioBassBoost: audioBassBoost,
             audioAutomixEnabled: audioAutomixEnabled,
@@ -5485,6 +5627,7 @@ struct LibraryBlob: Codable, Sendable {
     var audioLyricFontScale: Double?
     var audioEffectPalette: AudioEffectPalette?
     var audioLyricOffset: Double?
+    var audioLyricChibi: LyricChibiMascot?
     var audioBands: [Float]?
     var audioBassBoost: Float?
     var audioAutomixEnabled: Bool?

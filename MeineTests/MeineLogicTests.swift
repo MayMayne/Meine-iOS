@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 import UIKit
 import XCTest
@@ -5717,9 +5718,9 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThan(rgb.r, 0.55, "Vivid red ink must stay reddish, got \(inkHex)")
         XCTAssertLessThan(rgb.g, 0.35, "Vivid red ink green channel must stay low, got \(inkHex)")
 
-        // 4) Opaque-only UI mask choices exclude `.translucent`
+        // 4) Mode 1 (tight text fit +1-2px) and Mode 2 (bubble fill) exclude legacy choices
         XCTAssertFalse(MangaMaskStyle.uiChoices.contains(.translucent))
-        XCTAssertEqual(MangaMaskStyle.uiChoices, [.tightTextFit, .adaptive, .cleanWhite])
+        XCTAssertEqual(MangaMaskStyle.uiChoices, [.tightTextFit, .adaptive])
     }
 
     func testV59DriveConfirmURLFolderBoundaryAndExpiringPolicy() throws {
@@ -6504,6 +6505,179 @@ final class MeineLogicTests: XCTestCase {
         let titles = PlayerReaderSettingsView.SettingsSection.allCases.map(\.rawValue)
         XCTAssertEqual(titles, ["Phim", "Nhạc", "Truyện", "Chữ"])
         XCTAssertFalse(titles.contains("Tất cả"))
+    }
+
+    // MARK: - v5.13 Consensus Regression Tests
+
+    func testV513CloudStreamSnifferAndDeferredCloudSchemes() throws {
+        let mp4Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D])
+        let mp4 = CloudMediaTypeSniffer.infer(dataPrefix: mp4Header, serverContentType: "application/octet-stream")
+        XCTAssertEqual(mp4?.mimeType, "video/mp4")
+        XCTAssertEqual(mp4?.fileExtension, "mp4")
+
+        let mkvHeader = Data([0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81])
+        let mkv = CloudMediaTypeSniffer.infer(dataPrefix: mkvHeader, serverContentType: "application/octet-stream")
+        XCTAssertEqual(mkv?.fileExtension, "mkv")
+
+        let upstream = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=abc"))
+        let streamURL = CloudStreamResourceLoader.resourceLoaderURL(for: upstream, filenameHint: "ep1.mp4")
+        XCTAssertTrue(streamURL.absoluteString.hasPrefix("meine-stream://"))
+        XCTAssertEqual(CloudStreamResourceLoader.decodeOriginalURL(from: streamURL), upstream)
+
+        XCTAssertTrue(CloudDriveResolver.isDeferredCloudURLString("meine-cloud://dropbox?path=%2Fa.mp4"))
+        XCTAssertFalse(CloudDriveResolver.isDeferredCloudURLString("https://example.com/a.mp4"))
+    }
+
+    func testV513DefaultSourcesKKPhimAndKeiyoushi() {
+        let defaults = MeineStarterSources.defaultSources()
+        XCTAssertEqual(defaults.count, 2)
+        XCTAssertEqual(defaults.map(\.id.rawValue), ["meine.live.kkphim", "meine.manga.verified-bundle"])
+        XCTAssertFalse(defaults.contains { $0.id.rawValue == "meine.demo" })
+
+        let kkUpstream = defaults.first?.upstreams.first
+        XCTAssertTrue(kkUpstream?.config["genreURL"]?.string?.contains("{genreSlug}") == true)
+        XCTAssertTrue(kkUpstream?.config["listURL"]?.string?.contains("v1/api/danh-sach/phim-moi-cap-nhat") == true)
+
+        let keiyoushi = defaults.last
+        XCTAssertEqual(keiyoushi?.upstreams.count, 4)
+        XCTAssertTrue(keiyoushi?.upstreams.allSatisfy { ($0.name?.isEmpty == false) } == true)
+
+        let curated = MihonRepoParser.buildCuratedBundleManifest(from: nil)
+        XCTAssertEqual(curated.upstreams.count, 3)
+    }
+
+    @MainActor
+    func testV513AddAPIPreservationAndKeychainScoping() {
+        let localUp = UpstreamDescriptor(id: "local-1", kind: .local, config: .object([:]), name: "Local")
+        let apiUp = UpstreamDescriptor(
+            id: "api-extra",
+            kind: .rest,
+            config: .object(["baseURL": .string("https://api.example.com")]),
+            name: "Extra API"
+        )
+        let localItem = CatalogItem(id: "loc-1", title: "Local Book", subtitle: "", kind: .book, symbol: "book.fill", tags: ["up:local-1"])
+        let apiItem = CatalogItem(id: "api-1", title: "Remote Book", subtitle: "", kind: .book, symbol: "book.fill", tags: ["up:api-extra"])
+        let existing = SourceManifest(
+            id: SourceID(rawValue: "v513.local.preserve"),
+            name: "Local + API",
+            version: "1.0",
+            upstreams: [localUp, apiUp],
+            catalog: [localItem, apiItem]
+        )
+
+        let freshLocalItem = CatalogItem(id: "loc-2", title: "Fresh Local", subtitle: "", kind: .book, symbol: "book.fill")
+        let incomingLocal = SourceManifest(
+            id: existing.id,
+            name: existing.name,
+            version: "1.0",
+            upstreams: [localUp],
+            catalog: [freshLocalItem]
+        )
+
+        let merged = AppModel.mergePreservingNonLocalUpstreams(incomingLocal: incomingLocal, existing: existing)
+        XCTAssertEqual(merged.upstreams.map(\.id), ["local-1", "api-extra"])
+        XCTAssertTrue(merged.catalog.first(where: { $0.id == "loc-2" })?.tags.contains("up:local-1") == true)
+        XCTAssertTrue(merged.catalog.contains(where: { $0.id == "api-1" }))
+
+        let keyA = "v513.srcA.\(UUID().uuidString.prefix(6))::up1"
+        let keyB = "v513.srcB.\(UUID().uuidString.prefix(6))::up1"
+        defer {
+            CloudHTTPAuthRegistry.removeCredentials(forKey: keyA)
+            CloudHTTPAuthRegistry.removeCredentials(forKey: keyB)
+        }
+        CloudHTTPAuthRegistry.saveCredentials(CloudAuthCredentials(token: "tok-a"), forKey: keyA)
+        CloudHTTPAuthRegistry.saveCredentials(CloudAuthCredentials(token: "tok-b"), forKey: keyB)
+        XCTAssertEqual(CloudHTTPAuthRegistry.loadCredentials(forKey: keyA)?.token, "tok-a")
+        XCTAssertEqual(CloudHTTPAuthRegistry.loadCredentials(forKey: keyB)?.token, "tok-b")
+    }
+
+    func testV513TTMLXMLParserDuetsAndBackgroundVocals() {
+        let ttml = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:01.000" end="00:03.000" ttm:agent="v1"><span begin="00:01.000" end="00:02.000">Hello </span><span begin="00:02.000" end="00:03.000">world</span><span ttm:role="x-bg" begin="00:02.500" end="00:03.200">(echo)</span></p>
+              <p begin="00:01.000" end="00:03.000" ttm:agent="v2">Duet line</p>
+            </div>
+          </body>
+        </tt>
+        """
+        let parsed = LyricParser.parseWithMode(ttml, formatHint: .ttml)
+        XCTAssertEqual(parsed.format, .ttml)
+        XCTAssertEqual(parsed.syncMode, .wordSynced)
+        XCTAssertEqual(parsed.lines.count, 2)
+        XCTAssertEqual(parsed.lines[0].agent, "v1")
+        XCTAssertEqual(parsed.lines[1].agent, "v2")
+        XCTAssertEqual(parsed.lines[0].words.count, 2)
+        XCTAssertEqual(parsed.lines[0].text, "Hello world")
+        XCTAssertEqual(parsed.lines[0].backgroundLines.count, 1)
+
+        XCTAssertEqual(LyricDisplayStyle.recommendedStyles(for: .lrc, syncMode: .lineSynced).first, .standard)
+        XCTAssertEqual(LyricDisplayStyle.defaultStyle(for: .krc, syncMode: .wordSynced), .karaokeSweep)
+        XCTAssertEqual(LyricDisplayStyle.defaultStyle(for: .ttml, syncMode: .wordSynced), .karaokeSweep)
+        XCTAssertEqual(LyricChibiMascot.allCases.count, 6)
+    }
+
+    @MainActor
+    func testV513MaterialGlassLeakGuardAndLiquidGlassAccent() {
+        XCTAssertTrue(AppUIStyleTemplate.liquidGlass.usesGlassMaterial)
+        XCTAssertTrue(AppUIStyleTemplate.frutigerAero.usesGlassMaterial)
+        XCTAssertFalse(AppUIStyleTemplate.minimalInk.usesGlassMaterial)
+        XCTAssertFalse(AppUIStyleTemplate.neoBrutal.usesGlassMaterial)
+        XCTAssertFalse(AppUIStyleTemplate.hiFiStudio.usesGlassMaterial)
+        XCTAssertFalse(AppUIStyleTemplate.cinemaOLED.usesGlassMaterial)
+        XCTAssertFalse(AppUIStyleTemplate.artDeco.usesGlassMaterial)
+        XCTAssertFalse(AppUIStyleTemplate.retroCRT.usesGlassMaterial)
+
+        let freshTheme = ThemeStore()
+        XCTAssertEqual(freshTheme.metallicFinish, .none)
+        XCTAssertEqual(freshTheme.lightFilledAccentHex, "177A94")
+
+        freshTheme.applyUITemplate(.minimalInk)
+        freshTheme.applyUITemplate(.liquidGlass)
+        XCTAssertEqual(freshTheme.metallicFinish, .none)
+        XCTAssertEqual(freshTheme.lightFilledAccentHex, "177A94")
+    }
+
+    func testV513MangaV2CompactPromptParserSFXFilterAndCoreTextFit() {
+        let parsed = MangaTranslatorV2.parseNumberedResponse("[1] Xin chào!\n[2] Cẩn thận phía sau!", expectedCount: 2)
+        XCTAssertEqual(parsed, [1: "Xin chào!", 2: "Cẩn thận phía sau!"])
+
+        let box = CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.08)
+        XCTAssertTrue(
+            MangaDialogueDetectorV2.isProbableSFX(
+                text: "ドカーン",
+                lineRects: [box],
+                containerRect: box,
+                isEnclosedBalloon: false,
+                pageWidth: 1000,
+                aspect: 1.4
+            )
+        )
+        XCTAssertFalse(
+            MangaDialogueDetectorV2.isProbableSFX(
+                text: "どうしたの？",
+                lineRects: [box],
+                containerRect: box,
+                isEnclosedBalloon: true,
+                pageWidth: 1000,
+                aspect: 1.4
+            )
+        )
+
+        let fit = MangaCoreTextTypesetterV2.fitAndBalance(
+            text: "Ngươi nghĩ mình có thể thoát khỏi nơi này sao?!",
+            boxSize: CGSize(width: 110, height: 90),
+            postScriptName: nil,
+            role: .dialogue,
+            emphasis: .normal
+        )
+        XCTAssertLessThanOrEqual(fit.fittedSize.width, 110.5)
+        XCTAssertLessThanOrEqual(fit.fittedSize.height, 90.5)
+        XCTAssertGreaterThanOrEqual(fit.fontSize, 7.0)
+
+        let sysFont = CTFontCreateWithName("HelveticaNeue" as CFString, 14, nil)
+        XCTAssertTrue(MangaTranslatorV2.supportsFullVietnamese(sysFont))
     }
 }
 

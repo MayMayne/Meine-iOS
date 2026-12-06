@@ -9,14 +9,27 @@ struct LyricLine: Identifiable, Hashable, Sendable {
     var text: String
     var words: [LyricWord]
     var translation: String?
+    var agent: String?
+    var backgroundLines: [LyricLine]
 
-    init(id: Int, time: Double, endTime: Double?, text: String, words: [LyricWord], translation: String? = nil) {
+    init(
+        id: Int,
+        time: Double,
+        endTime: Double?,
+        text: String,
+        words: [LyricWord],
+        translation: String? = nil,
+        agent: String? = nil,
+        backgroundLines: [LyricLine] = []
+    ) {
         self.id = id
         self.time = time
         self.endTime = endTime
         self.text = text
         self.words = words
         self.translation = translation
+        self.agent = agent
+        self.backgroundLines = backgroundLines
     }
 }
 
@@ -513,6 +526,88 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
             return "Tạp chí: phông Serif nghệ thuật kèm thanh ánh sáng dọc và mốc thời gian câu đang hát."
         case .bilingualFocus:
             return "Song ngữ: thẻ kính mờ tách rõ lời gốc và bản dịch song ngữ (LRC song ngữ hoặc AI dịch)."
+        }
+    }
+
+    var formatSuitabilityBadge: String {
+        switch self {
+        case .karaokeSweep, .waveRipple, .liquidPulse, .cometSweep:
+            return "Từng chữ"
+        case .standard, .centerSpotlight, .editorialWave, .kineticFlip, .typewriterGlow:
+            return "Theo câu"
+        case .bilingualFocus, .fullScreenFlow:
+            return "Đa năng"
+        }
+    }
+
+    static func recommendedStyles(for format: LyricFormat, syncMode: LyricSyncMode) -> [LyricDisplayStyle] {
+        switch format {
+        case .ttml:
+            return syncMode == .wordSynced
+                ? [.karaokeSweep, .waveRipple, .cometSweep, .bilingualFocus, .standard]
+                : [.standard, .bilingualFocus, .centerSpotlight, .editorialWave]
+        case .krc, .qrc, .yrc, .elrc:
+            return syncMode == .wordSynced
+                ? [.karaokeSweep, .waveRipple, .liquidPulse, .cometSweep, .typewriterGlow]
+                : [.kineticFlip, .centerSpotlight, .typewriterGlow, .standard]
+        case .lrc, .srt, .ass:
+            return [.standard, .centerSpotlight, .editorialWave, .kineticFlip, .bilingualFocus, .typewriterGlow]
+        case .plain:
+            return [.standard, .editorialWave, .bilingualFocus]
+        }
+    }
+
+    static func defaultStyle(for format: LyricFormat, syncMode: LyricSyncMode) -> LyricDisplayStyle {
+        recommendedStyles(for: format, syncMode: syncMode).first ?? .standard
+    }
+}
+
+enum LyricChibiMascot: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case gwen
+    case shin
+    case doraemon
+    case mochi
+    case usagi
+
+    var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = (try? c.decode(String.self)) ?? "none"
+        self = LyricChibiMascot(rawValue: raw) ?? .none
+    }
+
+    var title: String {
+        switch self {
+        case .none: return "Tắt"
+        case .gwen: return "Gwen"
+        case .shin: return "Shin"
+        case .doraemon: return "Doraemon"
+        case .mochi: return "Mochi"
+        case .usagi: return "Usagi"
+        }
+    }
+
+    var accentHex: String {
+        switch self {
+        case .none: return "#94A3B8"
+        case .gwen: return "#F472B6"
+        case .shin: return "#EF4444"
+        case .doraemon: return "#38BDF8"
+        case .mochi: return "#FB7185"
+        case .usagi: return "#FBBF24"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .none: return "Ẩn nhân vật"
+        case .gwen: return "Nhào lộn theo nhịp"
+        case .shin: return "Lắc lư tinh nghịch"
+        case .doraemon: return "Chong chóng tre bay"
+        case .mochi: return "Mèo Mochi nhún nảy"
+        case .usagi: return "Thỏ năng động"
         }
     }
 }
@@ -1801,9 +1896,214 @@ enum LyricParser {
         return finalizeOrder(lines, mergeBilingual: true)
     }
 
-    // MARK: - TTML (Word-Synced when `<span>` timestamps exist; Line-Synced otherwise)
+    // MARK: - TTML (Streaming XMLParser supporting ttm:agent duets + nested ttm:role="x-bg" + word spans)
 
     private static func parseTTML(_ raw: String) -> [LyricLine] {
+        if let data = raw.data(using: .utf8) {
+            let delegate = TTMLXMLParserDelegate()
+            let parser = XMLParser(data: data)
+            parser.shouldProcessNamespaces = false
+            parser.delegate = delegate
+            if parser.parse(), !delegate.lines.isEmpty {
+                return finalizeOrder(delegate.lines, mergeBilingual: true)
+            }
+        }
+        return parseTTMLRegexFallback(raw)
+    }
+
+    private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
+        struct PendingParagraph {
+            var time: Double
+            var endTime: Double?
+            var agent: String?
+            var words: [LyricWord] = []
+            var plainText: String = ""
+            var translationParts: [String] = []
+            var backgroundLines: [LyricLine] = []
+        }
+
+        struct SpanFrame {
+            var isBackgroundGroup: Bool
+            var isTranslation: Bool
+            var beginTime: Double?
+            var endTime: Double?
+            var buffer: String = ""
+            var words: [LyricWord] = []
+        }
+
+        var lines: [LyricLine] = []
+        private var currentParagraph: PendingParagraph?
+        private var spanStack: [SpanFrame] = []
+
+        func parser(
+            _ parser: XMLParser,
+            didStartElement elementName: String,
+            namespaceURI: String?,
+            qualifiedName qName: String?,
+            attributes attributeDict: [String: String]
+        ) {
+            let tag = localName(elementName).lowercased()
+            if tag == "p" {
+                guard let beginRaw = attr("begin", in: attributeDict) else {
+                    currentParagraph = nil
+                    return
+                }
+                let endRaw = attr("end", in: attributeDict)
+                let agentRaw = attr("agent", in: attributeDict)
+                currentParagraph = PendingParagraph(
+                    time: LyricParser.clockTime(beginRaw),
+                    endTime: endRaw.map(LyricParser.clockTime),
+                    agent: agentRaw?.isEmpty == false ? agentRaw : nil
+                )
+                spanStack.removeAll(keepingCapacity: true)
+            } else if tag == "span", currentParagraph != nil {
+                let role = attr("role", in: attributeDict)?.lowercased() ?? ""
+                let beginRaw = attr("begin", in: attributeDict)
+                let endRaw = attr("end", in: attributeDict)
+                spanStack.append(SpanFrame(
+                    isBackgroundGroup: role == "x-bg",
+                    isTranslation: role.contains("translation"),
+                    beginTime: beginRaw.map(LyricParser.clockTime),
+                    endTime: endRaw.map(LyricParser.clockTime)
+                ))
+            } else if tag == "br", currentParagraph != nil {
+                if !spanStack.isEmpty {
+                    spanStack[spanStack.count - 1].buffer.append(" ")
+                } else {
+                    currentParagraph?.plainText.append(" ")
+                }
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            guard currentParagraph != nil else { return }
+            let hasWhitespace = string.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+            if !spanStack.isEmpty {
+                let topIdx = spanStack.count - 1
+                spanStack[topIdx].buffer.append(string)
+                if hasWhitespace && spanStack[topIdx].isBackgroundGroup && !spanStack[topIdx].words.isEmpty {
+                    let wIdx = spanStack[topIdx].words.count - 1
+                    spanStack[topIdx].words[wIdx].trailingSpace = true
+                }
+            } else {
+                currentParagraph?.plainText.append(string)
+                if hasWhitespace, let count = currentParagraph?.words.count, count > 0 {
+                    currentParagraph?.words[count - 1].trailingSpace = true
+                }
+            }
+        }
+
+        func parser(
+            _ parser: XMLParser,
+            didEndElement elementName: String,
+            namespaceURI: String?,
+            qualifiedName qName: String?
+        ) {
+            let tag = localName(elementName).lowercased()
+            if tag == "span" {
+                guard let frame = spanStack.popLast(), var para = currentParagraph else { return }
+                let trimmed = frame.buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if frame.isTranslation {
+                    if !trimmed.isEmpty {
+                        para.translationParts.append(trimmed)
+                    }
+                    currentParagraph = para
+                    return
+                }
+
+                if frame.isBackgroundGroup {
+                    let bgWords = frame.words
+                    let bgText = bgWords.isEmpty
+                        ? trimmed
+                        : bgWords.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !bgText.isEmpty {
+                        let bgStart = frame.beginTime ?? bgWords.first?.time ?? para.time
+                        let bgEnd = frame.endTime ?? bgWords.last?.endTime ?? para.endTime
+                        let bgLine = LyricLine(
+                            id: para.backgroundLines.count,
+                            time: bgStart,
+                            endTime: bgEnd,
+                            text: bgText,
+                            words: bgWords,
+                            agent: para.agent
+                        )
+                        para.backgroundLines.append(bgLine)
+                    }
+                    currentParagraph = para
+                    return
+                }
+
+                let insideBackground = spanStack.contains(where: { $0.isBackgroundGroup })
+                if let wBegin = frame.beginTime, !trimmed.isEmpty {
+                    let hasLeadingSpace = frame.buffer.first?.isWhitespace == true
+                    let hasTrailingSpace = frame.buffer.last?.isWhitespace == true
+                    let word = LyricWord(time: wBegin, endTime: frame.endTime, text: trimmed, trailingSpace: hasTrailingSpace)
+                    if insideBackground, let bgIdx = spanStack.lastIndex(where: { $0.isBackgroundGroup }) {
+                        if hasLeadingSpace && !spanStack[bgIdx].words.isEmpty {
+                            spanStack[bgIdx].words[spanStack[bgIdx].words.count - 1].trailingSpace = true
+                        }
+                        spanStack[bgIdx].words.append(word)
+                    } else {
+                        if hasLeadingSpace && !para.words.isEmpty {
+                            para.words[para.words.count - 1].trailingSpace = true
+                        }
+                        para.words.append(word)
+                    }
+                } else if !frame.buffer.isEmpty {
+                    if let parentIdx = spanStack.indices.last {
+                        spanStack[parentIdx].buffer.append(frame.buffer)
+                        if frame.buffer.first?.isWhitespace == true && !spanStack[parentIdx].words.isEmpty {
+                            spanStack[parentIdx].words[spanStack[parentIdx].words.count - 1].trailingSpace = true
+                        }
+                    } else {
+                        if !para.words.isEmpty && frame.buffer.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+                            para.words[para.words.count - 1].trailingSpace = true
+                        }
+                        para.plainText.append(frame.buffer)
+                    }
+                }
+                currentParagraph = para
+            } else if tag == "p" {
+                guard let para = currentParagraph else { return }
+                defer {
+                    currentParagraph = nil
+                    spanStack.removeAll(keepingCapacity: true)
+                }
+                let text = para.words.isEmpty
+                    ? para.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : para.words.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return }
+                let translation = para.translationParts.isEmpty ? nil : para.translationParts.joined(separator: " ")
+                lines.append(
+                    LyricLine(
+                        id: lines.count,
+                        time: para.time,
+                        endTime: para.endTime,
+                        text: text,
+                        words: para.words,
+                        translation: translation,
+                        agent: para.agent,
+                        backgroundLines: para.backgroundLines
+                    )
+                )
+            }
+        }
+
+        private func localName(_ raw: String) -> String {
+            raw.split(separator: ":").last.map(String.init) ?? raw
+        }
+
+        private func attr(_ keyLocal: String, in dict: [String: String]) -> String? {
+            if let exact = dict[keyLocal] { return exact }
+            for (k, v) in dict where localName(k).caseInsensitiveCompare(keyLocal) == .orderedSame {
+                return v
+            }
+            return nil
+        }
+    }
+
+    private static func parseTTMLRegexFallback(_ raw: String) -> [LyricLine] {
         var lines: [LyricLine] = []
         let pattern = #"<p\b([^>]*)>(.*?)</p>"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
@@ -1817,6 +2117,7 @@ enum LyricParser {
             let attrs = ns.substring(with: match.range(at: 1))
             guard let beginStr = xmlAttr("begin", in: attrs) else { continue }
             let endStr = xmlAttr("end", in: attrs)
+            let agent = xmlAttr("ttm:agent", in: attrs)
             let rawInner = ns.substring(with: match.range(at: 2))
 
             let time = clockTime(beginStr)
@@ -1839,7 +2140,6 @@ enum LyricParser {
                     }
                     guard let wBegin = xmlAttr("begin", in: wAttrs), !wBody.isEmpty else { continue }
                     let wEnd = xmlAttr("end", in: wAttrs).map(clockTime)
-                    // Preserve BOTH inner-span leading/trailing spaces (`<span>Hello </span><span>world</span>`) AND inter-span spaces!
                     if rawSpanText.first?.isWhitespace == true, !words.isEmpty {
                         words[words.count - 1].trailingSpace = true
                     }
@@ -1861,8 +2161,7 @@ enum LyricParser {
                 : words.map(\.displaySegment).joined().trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             let translation = translationParts.isEmpty ? nil : translationParts.joined(separator: " ")
-            // Keep `words` empty if TTML had no `<span begin=...>` so it renders purely line-synced!
-            lines.append(LyricLine(id: lines.count, time: time, endTime: endTime, text: text, words: words, translation: translation))
+            lines.append(LyricLine(id: lines.count, time: time, endTime: endTime, text: text, words: words, translation: translation, agent: agent))
         }
         return finalizeOrder(lines, mergeBilingual: true)
     }
@@ -1886,7 +2185,9 @@ enum LyricParser {
         merged.reserveCapacity(sorted.count)
 
         for line in sorted {
+            let sameOrUnassignedAgent = (line.agent == nil || merged.last?.agent == nil || line.agent == merged.last?.agent)
             if mergeBilingual,
+               sameOrUnassignedAgent,
                var prev = merged.last,
                abs(prev.time - line.time) < 0.02,
                prev.translation == nil,
@@ -1902,7 +2203,6 @@ enum LyricParser {
         return merged.enumerated().map { idx, line in
             let nextTime = idx + 1 < merged.count ? merged[idx + 1].time : (line.endTime ?? (line.time + 3.5))
             let resolvedEnd = line.endTime ?? max(line.time + 0.4, nextTime)
-            // Fill any missing word endTimes from the next word or line endTime for smooth karaoke sweep.
             let resolvedWords: [LyricWord] = line.words.enumerated().map { wIdx, w in
                 if let existingEnd = w.endTime, existingEnd > w.time {
                     return w
@@ -1916,7 +2216,9 @@ enum LyricParser {
                 endTime: resolvedEnd,
                 text: line.text,
                 words: resolvedWords,
-                translation: line.translation
+                translation: line.translation,
+                agent: line.agent,
+                backgroundLines: line.backgroundLines
             )
         }
     }
