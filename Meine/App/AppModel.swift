@@ -4693,7 +4693,7 @@ final class AppModel {
         } else {
             cfg = aiConfig
         }
-        let explicit = (voiceOverride ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicit = (voiceOverride ?? novelAIVoiceOverride).trimmingCharacters(in: .whitespacesAndNewlines)
         if !explicit.isEmpty {
             cfg.ttsVoiceID = explicit
         }
@@ -4703,7 +4703,7 @@ final class AppModel {
     func ensureFreshActiveTTSConfig(voiceOverride: String? = nil, forceRefresh: Bool = false) async -> AIGatewayConfig {
         guard let inst = activeTTSProviderInstance else {
             var cfg = await ensureFreshActiveAIConfig(forceRefresh: forceRefresh)
-            let explicit = (voiceOverride ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let explicit = (voiceOverride ?? novelAIVoiceOverride).trimmingCharacters(in: .whitespacesAndNewlines)
             if !explicit.isEmpty { cfg.ttsVoiceID = explicit }
             return cfg
         }
