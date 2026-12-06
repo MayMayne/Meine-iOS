@@ -6127,26 +6127,30 @@ final class MeineLogicTests: XCTestCase {
 
     @MainActor
     func testV510TabBarPullHideAndWorksByUpstreamIndex() {
-        // 1) Continuous TabBarChromeState pull-down-on-scroll
+        // 1) Debounced bucketed TabBarChromeState pull-down-on-scroll
         let chrome = TabBarChromeState()
-        XCTAssertEqual(chrome.scrollHideProgress, 0, accuracy: 0.001)
-        for y in stride(from: CGFloat(30), through: 150, by: 30) {
-            chrome.updateScroll(offsetY: y)
+        XCTAssertFalse(chrome.isCollapsed)
+        XCTAssertFalse(chrome.isHiddenOnScroll)
+        for bucket in stride(from: 2, through: 12, by: 2) {
+            chrome.updateScroll(bucketY: bucket)
         }
-        XCTAssertGreaterThan(chrome.scrollHideProgress, 0.7)
-        XCTAssertLessThanOrEqual(chrome.scrollHideProgress, 1.0)
+        XCTAssertTrue(chrome.isCollapsed)
         XCTAssertTrue(chrome.isHiddenOnScroll)
 
-        for y in stride(from: CGFloat(120), through: 10, by: -30) {
-            chrome.updateScroll(offsetY: y)
+        for bucket in stride(from: 10, through: 1, by: -3) {
+            chrome.updateScroll(bucketY: bucket)
         }
-        XCTAssertEqual(chrome.scrollHideProgress, 0, accuracy: 0.001)
+        XCTAssertFalse(chrome.isCollapsed)
+        XCTAssertFalse(chrome.isHiddenOnScroll)
 
-        for y in stride(from: CGFloat(30), through: 150, by: 30) {
-            chrome.updateScroll(offsetY: y)
+        Thread.sleep(forTimeInterval: 0.25)
+        for bucket in stride(from: 2, through: 12, by: 2) {
+            chrome.updateScroll(bucketY: bucket)
         }
+        XCTAssertTrue(chrome.isCollapsed)
         chrome.resetScroll()
-        XCTAssertEqual(chrome.scrollHideProgress, 0, accuracy: 0.001)
+        XCTAssertFalse(chrome.isCollapsed)
+        XCTAssertFalse(chrome.isHiddenOnScroll)
 
         // 2) O(1) AppModel.worksByUpstream(for:) bucketing including hyphenated upstream IDs
         let app = AppModel()
