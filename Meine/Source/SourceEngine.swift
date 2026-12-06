@@ -7873,7 +7873,7 @@ extension DynamicAPIMapper {
         let preferred = preferredItemsPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosenPair: (path: String, array: [JSONValue])? = {
             if let preferred, !preferred.isEmpty,
-               let arr = JSONPathResolver.extractArray(from: json, path: preferred), !arr.isEmpty {
+               let arr = JSONPathResolver.extract(from: json, path: preferred)?.array, !arr.isEmpty {
                 return (preferred, arr)
             }
             if let best = arrayPaths.max(by: { $0.array.count < $1.array.count }) {
@@ -12704,8 +12704,13 @@ enum LiveMangaSourceEngine {
         for fb in ["https://cuutruyen.net/api/v2", "https://cuutruyen.moe/api/v2"] where !baseCandidates.contains(fb) {
             baseCandidates.append(fb)
         }
-        if let hit = await MirrorFailoverCache.shared.preferredStringBase(primary: primaryClean.isEmpty ? "https://cuutruyen.net/api/v2" : primaryClean, candidates: baseCandidates)
-            ?? (await CuuTruyenMirrorCache.shared.winner(for: baseCandidates)),
+        let cachedMirror = await MirrorFailoverCache.shared.preferredStringBase(primary: primaryClean.isEmpty ? "https://cuutruyen.net/api/v2" : primaryClean, candidates: baseCandidates)
+        let legacyMirror: String? = if let cachedMirror {
+            cachedMirror
+        } else {
+            await CuuTruyenMirrorCache.shared.winner(for: baseCandidates)
+        }
+        if let hit = legacyMirror,
            let idx = baseCandidates.firstIndex(of: hit), idx > 0 {
             baseCandidates.remove(at: idx)
             baseCandidates.insert(hit, at: 0)
@@ -13908,8 +13913,13 @@ enum MangaChapterPageResolver {
             for mirror in ["https://cuutruyen.net/api/v2", "https://cuutruyen.moe/api/v2"] where !candidateBases.contains(mirror) {
                 candidateBases.append(mirror)
             }
-            if let hit = await MirrorFailoverCache.shared.preferredStringBase(primary: parts[0], candidates: candidateBases)
-                ?? (await CuuTruyenMirrorCache.shared.winner(for: candidateBases)),
+            let cachedMirror = await MirrorFailoverCache.shared.preferredStringBase(primary: parts[0], candidates: candidateBases)
+            let legacyMirror: String? = if let cachedMirror {
+                cachedMirror
+            } else {
+                await CuuTruyenMirrorCache.shared.winner(for: candidateBases)
+            }
+            if let hit = legacyMirror,
                let idx = candidateBases.firstIndex(of: hit), idx > 0 {
                 candidateBases.remove(at: idx)
                 candidateBases.insert(hit, at: 0)

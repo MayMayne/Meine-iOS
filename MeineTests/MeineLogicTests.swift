@@ -6555,8 +6555,8 @@ final class MeineLogicTests: XCTestCase {
             config: .object(["baseURL": .string("https://api.example.com")]),
             name: "Extra API"
         )
-        let localItem = CatalogItem(id: "loc-1", title: "Local Book", subtitle: "", kind: .book, symbol: "book.fill", tags: ["up:local-1"])
-        let apiItem = CatalogItem(id: "api-1", title: "Remote Book", subtitle: "", kind: .book, symbol: "book.fill", tags: ["up:api-extra"])
+        let localItem = CatalogItem(id: "loc-1", title: "Local Book", subtitle: "", kind: .novel, symbol: "book.fill", tags: ["up:local-1"])
+        let apiItem = CatalogItem(id: "api-1", title: "Remote Book", subtitle: "", kind: .novel, symbol: "book.fill", tags: ["up:api-extra"])
         let existing = SourceManifest(
             id: SourceID(rawValue: "v513.local.preserve"),
             name: "Local + API",
@@ -6565,7 +6565,7 @@ final class MeineLogicTests: XCTestCase {
             catalog: [localItem, apiItem]
         )
 
-        let freshLocalItem = CatalogItem(id: "loc-2", title: "Fresh Local", subtitle: "", kind: .book, symbol: "book.fill")
+        let freshLocalItem = CatalogItem(id: "loc-2", title: "Fresh Local", subtitle: "", kind: .novel, symbol: "book.fill")
         let incomingLocal = SourceManifest(
             id: existing.id,
             name: existing.name,

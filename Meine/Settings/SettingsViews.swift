@@ -2825,7 +2825,7 @@ private struct AddOrEditAPISheetView: View {
                     TextField("Nhóm mục (ví dụ: Phim · Truyện tranh · Nhạc)", text: $upstreamCategory)
                     Picker("Loại nội dung mặc định", selection: $defaultKind) {
                         ForEach(MediaKind.allCases) { k in
-                            Text(k.label).tag(k)
+                            Text(k.accessibilityName).tag(k)
                         }
                     }
                     TextField("List URL (https://api.example.com/list?page={page})", text: $endpointURL)
@@ -2949,7 +2949,7 @@ private struct AddOrEditAPISheetView: View {
                 guard !didSeed else { return }
                 didSeed = true
                 defaultKind = source.catalog.first?.kind ?? .cinema
-                upstreamCategory = defaultKind.label
+                upstreamCategory = defaultKind.accessibilityName
                 if let firstRest = restUpstreams.first {
                     selectedUpstreamID = firstRest.id
                     loadUpstream(id: firstRest.id)
@@ -3006,7 +3006,7 @@ private struct AddOrEditAPISheetView: View {
         }
         let cfg = up.config.object ?? [:]
         upstreamName = up.name ?? cfg["name"]?.string ?? ""
-        upstreamCategory = up.category ?? cfg["category"]?.string ?? defaultKind.label
+        upstreamCategory = up.category ?? cfg["category"]?.string ?? defaultKind.accessibilityName
         endpointURL = cfg["listURL"]?.string ?? cfg["baseURL"]?.string ?? cfg["url"]?.string ?? ""
         searchURL = cfg["searchURL"]?.string ?? ""
         itemsPath = cfg["itemsPath"]?.string ?? ""
@@ -3065,7 +3065,7 @@ private struct AddOrEditAPISheetView: View {
             : selectedUpstreamID
         let hostTitle = URL(string: cleanEndpoint.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host ?? "Custom API"
         let displayName = upstreamName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? hostTitle : upstreamName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cat = upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultKind.label : upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cat = upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultKind.accessibilityName : upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var cfg: [String: JSONValue] = [
             "name": .string(displayName),
