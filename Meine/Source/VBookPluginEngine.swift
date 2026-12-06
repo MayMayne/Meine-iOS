@@ -1485,7 +1485,7 @@ enum VBookUpstreamEngine {
                 let rawLink = entry.string ?? entry["link"]?.string ?? entry["url"]?.string ?? entry["src"]?.string
                 guard let rawLink, !rawLink.isEmpty else { continue }
                 let cleanLink = rawLink.components(separatedBy: "#").first ?? rawLink
-                if let resolved = DynamicAPIMapper.resolveAssetURL(cleanLink, baseURL: origin?.absoluteString, fallbackOrigin: origin) {
+                if let resolved = DynamicAPIMapper.resolveAssetURL(cleanLink, baseURL: nil, fallbackOrigin: origin) {
                     out.append(resolved)
                 }
             }
