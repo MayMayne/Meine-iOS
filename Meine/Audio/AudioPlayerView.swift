@@ -5668,9 +5668,9 @@ struct AudioPlayerView: View {
         isLoadingGloss = true
         let title = embeddedTitle ?? current.title
         let artist = embeddedArtist ?? current.artist
-        let cfg = app.activeAIGatewayConfig()
         Task {
             defer { isLoadingGloss = false }
+            let cfg = await app.ensureFreshActiveAIConfig()
             let sys = "Bạn là trợ lý ngôn ngữ & dịch thuật âm nhạc ngắn gọn bằng tiếng Việt."
             let usr = "Bài hát: \"\(title)\"\(artist.map { " — \($0)" } ?? "")\nCâu hát: \"\(lineText)\"\n\nHãy giải thích ngắn gọn (2–4 câu) nghĩa tiếng Việt tự nhiên, từ khóa/thành ngữ đáng chú ý (nếu có) và sắc thái cảm xúc."
             do {

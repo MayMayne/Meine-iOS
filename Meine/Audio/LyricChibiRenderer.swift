@@ -439,138 +439,115 @@ struct ActiveKineticLyricRowView: View {
     @ViewBuilder
     private func primaryLineBody(now: Double, lineProgress: Double, font: Font) -> some View {
         let hasWords = (syncMode == .wordSynced && !line.words.isEmpty)
-
         switch displayStyle {
         case .karaokeSweep:
-            VStack(alignment: flowHorizontalAlignment, spacing: 8) {
-                if hasWords {
-                    wordFlowView(now: now, font: font, waveBounce: false, cometGlow: false)
-                } else {
-                    sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
-                }
-                GeometryReader { pGeo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(stageInk.opacity(0.16))
-                        Capsule()
-                            .fill(LinearGradient(colors: [accent.opacity(0.65), accent], startPoint: .leading, endPoint: .trailing))
-                            .frame(width: max(6, pGeo.size.width * CGFloat(lineProgress)))
-                    }
-                }
-                .frame(maxWidth: 168, minHeight: 3, maxHeight: 3)
-            }
-
+            karaokeSweepBody(hasWords: hasWords, now: now, lineProgress: lineProgress, font: font)
         case .waveRipple:
-            if hasWords {
-                wordFlowView(now: now, font: font, waveBounce: true, cometGlow: false)
-            } else {
-                Text(line.text)
-                    .font(font.weight(.bold))
-                    .foregroundStyle(stageInk)
-                    .scaleEffect(reduceMotion ? 1.0 : (1.0 + 0.015 * sin(lineProgress * .pi * 2.0)))
-                    .shadow(color: accent.opacity(0.32 * lineProgress), radius: 8, y: 0)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
+            waveRippleBody(hasWords: hasWords, now: now, lineProgress: lineProgress, font: font)
         case .typewriterGlow:
-            let count = line.text.count
-            let litChars = min(count, max(1, Int(Double(count) * (0.12 + 0.88 * lineProgress))))
-            let prefixStr = String(line.text.prefix(litChars))
-            let restStr = String(line.text.dropFirst(litChars))
-            HStack(spacing: 0) {
-                (Text(prefixStr).foregroundColor(stageInk)
-                    + Text(restStr.isEmpty ? "" : " ").foregroundColor(accent)
-                    + Text(restStr).foregroundColor(stageInk.opacity(0.24)))
-                    .font(font.weight(.bold))
-                if lineProgress < 0.98 && !reduceMotion {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(accent)
-                        .frame(width: 2.5, height: CGFloat(fontSize) * 1.05)
-                        .opacity(0.5 + 0.5 * sin(lineProgress * .pi * 10.0))
-                        .padding(.leading, 2)
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-
+            typewriterGlowBody(lineProgress: lineProgress, font: font)
         case .cometSweep:
-            VStack(alignment: flowHorizontalAlignment, spacing: 8) {
-                if hasWords {
-                    wordFlowView(now: now, font: font, waveBounce: false, cometGlow: true)
-                } else {
-                    sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
-                }
-                GeometryReader { cGeo in
-                    let span = cGeo.size.width
-                    let headX = max(8, span * CGFloat(lineProgress))
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(stageInk.opacity(0.14)).frame(height: 2.5)
-                        Capsule()
-                            .fill(LinearGradient(colors: [.clear, accent.opacity(0.75), .white], startPoint: .leading, endPoint: .trailing))
-                            .frame(width: headX, height: 2.5)
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 6, height: 6)
-                            .shadow(color: accent, radius: 5)
-                            .offset(x: max(0, headX - 3))
-                    }
-                }
-                .frame(maxWidth: 190, minHeight: 6, maxHeight: 6)
-            }
-
+            cometSweepBody(hasWords: hasWords, now: now, lineProgress: lineProgress, font: font)
         case .liquidPulse:
-            let beatGlow = reduceMotion ? 0.28 : (0.18 + 0.22 * abs(sin(lineProgress * .pi * 4.0)))
-            VStack(spacing: 7) {
-                if hasWords {
-                    wordFlowView(now: now, font: font, waveBounce: false, cometGlow: false)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.bold))
-                        .foregroundStyle(stageInk)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                HStack(spacing: 3.5) {
-                    ForEach(0..<10, id: \.self) { idx in
-                        let wave = abs(sin((lineProgress * .pi * 5.0) + Double(idx) * 0.65))
-                        Capsule()
-                            .fill(accent.opacity(0.85))
-                            .frame(width: 3, height: reduceMotion ? 6 : CGFloat(4 + wave * 9))
-                    }
-                }
-                .frame(height: 14)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(accent.opacity(beatGlow * 0.42))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(accent.opacity(beatGlow), lineWidth: 1.0)
-                    )
-            )
-
+            liquidPulseBody(hasWords: hasWords, now: now, lineProgress: lineProgress, font: font)
         case .kineticFlip:
-            Group {
-                if hasWords {
-                    wordFlowView(now: now, font: font, waveBounce: false, cometGlow: false)
-                } else {
-                    Text(line.text)
-                        .font(font.weight(.bold))
-                        .foregroundStyle(stageInk)
-                        .fixedSize(horizontal: false, vertical: true)
+            kineticFlipBody(hasWords: hasWords, now: now, font: font)
+        case .standard, .fullScreenFlow, .centerSpotlight, .editorialWave, .bilingualFocus:
+            defaultLineBody(hasWords: hasWords, now: now, font: font)
+        }
+    }
+
+    @ViewBuilder
+    private func karaokeSweepBody(hasWords: Bool, now: Double, lineProgress: Double, font: Font) -> some View {
+        VStack(alignment: flowHorizontalAlignment, spacing: 8) {
+            if hasWords {
+                wordFlowView(now: now, font: font, waveBounce: false, cometGlow: false)
+            } else {
+                sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
+            }
+            GeometryReader { pGeo in
+                let barW = max(CGFloat(6), pGeo.size.width * CGFloat(lineProgress))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(stageInk.opacity(0.16))
+                    Capsule()
+                        .fill(LinearGradient(colors: [accent.opacity(0.65), accent], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: barW)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(stageInk.opacity(0.09))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(accent.opacity(0.34), lineWidth: 0.9)
-                    )
-            )
+            .frame(maxWidth: 168, minHeight: 3, maxHeight: 3)
+        }
+    }
 
-        case .standard, .fullScreenFlow, .centerSpotlight, .editorialWave, .bilingualFocus:
+    @ViewBuilder
+    private func waveRippleBody(hasWords: Bool, now: Double, lineProgress: Double, font: Font) -> some View {
+        if hasWords {
+            wordFlowView(now: now, font: font, waveBounce: true, cometGlow: false)
+        } else {
+            let scale: CGFloat = reduceMotion ? 1.0 : CGFloat(1.0 + 0.015 * sin(lineProgress * .pi * 2.0))
+            Text(line.text)
+                .font(font.weight(.bold))
+                .foregroundStyle(stageInk)
+                .scaleEffect(scale)
+                .shadow(color: accent.opacity(0.32 * lineProgress), radius: 8, y: 0)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func typewriterGlowBody(lineProgress: Double, font: Font) -> some View {
+        let count = line.text.count
+        let litChars = min(count, max(1, Int(Double(count) * (0.12 + 0.88 * lineProgress))))
+        let prefixStr = String(line.text.prefix(litChars))
+        let restStr = String(line.text.dropFirst(litChars))
+        let litText = Text(prefixStr).foregroundColor(stageInk)
+        let dimText = Text(restStr).foregroundColor(stageInk.opacity(0.24))
+        let combined: Text = litText + dimText
+        let caretAlpha: Double = 0.5 + 0.5 * sin(lineProgress * .pi * 10.0)
+        HStack(spacing: 0) {
+            combined
+                .font(font.weight(.bold))
+            if lineProgress < 0.98 && !reduceMotion {
+                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                    .fill(accent)
+                    .frame(width: 2.5, height: CGFloat(fontSize) * 1.05)
+                    .opacity(caretAlpha)
+                    .padding(.leading, 2)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private func cometSweepBody(hasWords: Bool, now: Double, lineProgress: Double, font: Font) -> some View {
+        VStack(alignment: flowHorizontalAlignment, spacing: 8) {
+            if hasWords {
+                wordFlowView(now: now, font: font, waveBounce: false, cometGlow: true)
+            } else {
+                sweepMaskLineText(text: line.text, font: font, progress: lineProgress)
+            }
+            GeometryReader { cGeo in
+                let span = cGeo.size.width
+                let headX = max(CGFloat(8), span * CGFloat(lineProgress))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(stageInk.opacity(0.14)).frame(height: 2.5)
+                    Capsule()
+                        .fill(LinearGradient(colors: [.clear, accent.opacity(0.75), .white], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: headX, height: 2.5)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 6, height: 6)
+                        .shadow(color: accent, radius: 5)
+                        .offset(x: max(CGFloat(0), headX - 3))
+                }
+            }
+            .frame(maxWidth: 190, minHeight: 6, maxHeight: 6)
+        }
+    }
+
+    @ViewBuilder
+    private func liquidPulseBody(hasWords: Bool, now: Double, lineProgress: Double, font: Font) -> some View {
+        let beatGlow: Double = reduceMotion ? 0.28 : (0.18 + 0.22 * abs(sin(lineProgress * .pi * 4.0)))
+        VStack(spacing: 7) {
             if hasWords {
                 wordFlowView(now: now, font: font, waveBounce: false, cometGlow: false)
             } else {
@@ -579,6 +556,62 @@ struct ActiveKineticLyricRowView: View {
                     .foregroundStyle(stageInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            HStack(spacing: 3.5) {
+                ForEach(0..<10, id: \.self) { idx in
+                    let wave: Double = abs(sin((lineProgress * .pi * 5.0) + Double(idx) * 0.65))
+                    let barH: CGFloat = reduceMotion ? 6 : CGFloat(4.0 + wave * 9.0)
+                    Capsule()
+                        .fill(accent.opacity(0.85))
+                        .frame(width: 3, height: barH)
+                }
+            }
+            .frame(height: 14)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(accent.opacity(beatGlow * 0.42))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(accent.opacity(beatGlow), lineWidth: 1.0)
+                )
+        )
+    }
+
+    @ViewBuilder
+    private func kineticFlipBody(hasWords: Bool, now: Double, font: Font) -> some View {
+        Group {
+            if hasWords {
+                wordFlowView(now: now, font: font, waveBounce: false, cometGlow: false)
+            } else {
+                Text(line.text)
+                    .font(font.weight(.bold))
+                    .foregroundStyle(stageInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(stageInk.opacity(0.09))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(accent.opacity(0.34), lineWidth: 0.9)
+                )
+        )
+    }
+
+    @ViewBuilder
+    private func defaultLineBody(hasWords: Bool, now: Double, font: Font) -> some View {
+        if hasWords {
+            wordFlowView(now: now, font: font, waveBounce: false, cometGlow: false)
+        } else {
+            Text(line.text)
+                .font(font.weight(.bold))
+                .foregroundStyle(stageInk)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
