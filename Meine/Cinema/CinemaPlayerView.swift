@@ -230,6 +230,13 @@ struct CinemaPlayerView: View {
     }
 
     var body: some View {
+        applyCinemaDefaultsSync(
+            applyCinemaLifecycle(playerStageCanvas)
+        )
+    }
+
+    @ViewBuilder
+    private var playerStageCanvas: some View {
         GeometryReader { geo in
             let rawInsets = geo.safeAreaInsets
             let fullSize = CGSize(
@@ -291,148 +298,166 @@ struct CinemaPlayerView: View {
         .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
         .persistentSystemOverlays(chrome ? .automatic : .hidden)
-        .onAppear { boot(for: activeItem) }
-        .onChange(of: scenePhase) { _, phase in
-            app.cinemaSession.handleScenePhase(phase)
-            if phase == .background || phase == .inactive {
+    }
+
+    private func applyCinemaLifecycle<Content: View>(_ content: Content) -> some View {
+        content
+            .onAppear { boot(for: activeItem) }
+            .onChange(of: scenePhase) { _, phase in
+                app.cinemaSession.handleScenePhase(phase)
+                if phase == .background || phase == .inactive {
+                    persist()
+                    subtitleTranslator.saveContextMetadata()
+                }
+            }
+            .onChange(of: host.isPlaying) { _, isPlaying in
+                liveSTT.setPlaybackActive(isPlaying)
+            }
+            .onDisappear {
+                bootTask?.cancel()
+                skipDetectTask?.cancel()
+                skipDetectTask = nil
+                torrStatsTask?.cancel()
+                torrStatsTask = nil
+                hideWork?.cancel()
                 persist()
-                subtitleTranslator.saveContextMetadata()
-            }
-        }
-        .onChange(of: host.isPlaying) { _, isPlaying in
-            liveSTT.setPlaybackActive(isPlaying)
-        }
-        .onDisappear {
-            bootTask?.cancel()
-            skipDetectTask?.cancel()
-            skipDetectTask = nil
-            torrStatsTask?.cancel()
-            torrStatsTask = nil
-            hideWork?.cancel()
-            persist()
-            let keepAlive = app.cinemaSession.isMiniPlayerActive || app.cinemaSession.isPiPActive || app.cinemaSession.isFullscreenPresented
-            if !keepAlive {
-                subtitleTranslator.pause()
-                subtitleTTS.stop()
-                liveSTT.stop(dsp: host.audioDSP)
-                hardsubOCR.stopAll()
-                app.cinemaSession.dismissCompletely()
-                PlaybackBandwidthGate.setActive(false)
-            }
-            if landscapeLocked { unlockOrientation() }
-        }
-        .task { await playbackTickLoop() }
-        .sheet(item: $activeModal, onDismiss: {
-            if let next = pendingModal {
-                pendingModal = nil
-                activeModal = next
-            }
-        }) { modal in
-            switch modal {
-            case .captions:
-                DrawerChrome { captionDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
-            case .options:
-                DrawerChrome { optionsDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
-            case .colorStudio:
-                DrawerChrome { colorStudioDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
-                    .presentationBackground(.ultraThinMaterial)
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-            case .openSubtitles:
-                openSubtitlesSheet
-            case .aiSubtitles:
-                aiSubtitleSheet
-            case .subtitleFilePicker:
-                DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
-                    loadSubtitleFile(url)
+                let keepAlive = app.cinemaSession.isMiniPlayerActive || app.cinemaSession.isPiPActive || app.cinemaSession.isFullscreenPresented
+                if !keepAlive {
+                    subtitleTranslator.pause()
+                    subtitleTTS.stop()
+                    liveSTT.stop(dsp: host.audioDSP)
+                    hardsubOCR.stopAll()
+                    app.cinemaSession.dismissCompletely()
+                    PlaybackBandwidthGate.setActive(false)
                 }
-            case .subtitleEditor:
-                CinemaSubtitleEditorSheet(
-                    mediaTitle: activeItem.title,
-                    currentPlaybackSeconds: clock.seconds,
-                    initialCues: activeCues,
-                    initialTranslations: subtitleTranslator.translatedByCueID,
-                    accentColor: app.theme.filledAccentColor,
-                    onSeekTo: { sec in
-                        host.seek(to: sec)
-                        clock.seconds = sec
-                        subtitleTTS.handleSeek()
-                    },
-                    onRetranslateCue: { targetCue in
-                        let cfg = await app.ensureFreshActiveAIConfig()
-                        let lang = subtitleTranslator.targetLanguage
-                        let sys = "Bạn là biên dịch viên phụ đề phim chuyên nghiệp. Chỉ trả về duy nhất câu dịch sang \(lang.title), ngắn gọn, tự nhiên, đúng văn cảnh."
-                        if let ans = try? await AIGatewayClient.shared.completePrompt(
-                            system: sys,
-                            user: targetCue.text,
-                            using: cfg,
-                            timeoutSeconds: 18
-                        ) {
-                            let clean = ans.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !clean.isEmpty { return clean }
-                        }
-                        if let fallback = try? await NonAITranslator.translateGoogleWeb([targetCue.text]),
-                           let first = fallback.first, !first.isEmpty {
-                            return first
-                        }
-                        return nil
-                    },
-                    onSave: { editedCues, editedTranslations in
-                        importedCues = editedCues
-                        subtitleTranslator.translatedByCueID = editedTranslations
-                        let mediaKey = "\(sourceID.rawValue)::\(activeItem.id)"
-                        SubtitleEditStore.save(
-                            mediaKey: mediaKey,
-                            cues: editedCues,
-                            translatedByCueID: editedTranslations
-                        )
-                        syncSubtitleTranslator()
-                        subtitleTranslator.translatedByCueID = editedTranslations
-                        if !editedTranslations.isEmpty && subtitleDisplayMode == .original {
-                            subtitleDisplayMode = .bilingual
-                        }
-                        app.showHUD("Đã lưu \(editedCues.count) câu phụ đề SRT")
-                    },
-                    onExportSRT: { editedCues, editedTranslations in
-                        let exportMode: SubtitleDisplayMode = editedTranslations.isEmpty
-                            ? .original
-                            : (subtitleDisplayMode == .original ? .bilingual : subtitleDisplayMode)
-                        if let url = SubtitleSRTExporter.writeTemporarySRT(
-                            title: activeItem.title,
-                            cues: editedCues,
-                            translatedByCueID: editedTranslations,
-                            mode: exportMode
-                        ) {
-                            exportSRTItem = ExportedSubtitleFile(url: url)
-                        }
-                    }
+                if landscapeLocked { unlockOrientation() }
+            }
+            .task { await playbackTickLoop() }
+            .sheet(item: $activeModal, onDismiss: {
+                if let next = pendingModal {
+                    pendingModal = nil
+                    activeModal = next
+                }
+            }) { modal in
+                modalSheetContent(for: modal)
+            }
+    }
+
+    private func applyCinemaDefaultsSync<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: engineMode) { _, _ in saveCinemaDefaults() }
+            .onChange(of: aspectMode) { _, _ in saveCinemaDefaults() }
+            .onChange(of: playbackRate) { _, _ in saveCinemaDefaults() }
+            .onChange(of: smartSkipEnabled) { _, _ in saveCinemaDefaults() }
+            .onChange(of: subtitleDisplayMode) { _, _ in saveCinemaDefaults() }
+            .onChange(of: cueFontSize) { _, _ in saveCinemaDefaults() }
+            .onChange(of: cueBoxOpacity) { _, _ in saveCinemaDefaults() }
+            .onChange(of: cueVerticalOffsetPercent) { _, _ in saveCinemaDefaults() }
+            .onChange(of: cueTimeOffsetSeconds) { _, _ in saveCinemaDefaults() }
+    }
+
+    @ViewBuilder
+    private func modalSheetContent(for modal: CinemaModal) -> some View {
+        switch modal {
+        case .captions:
+            DrawerChrome { captionDrawer }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationBackground(.ultraThinMaterial)
+        case .options:
+            DrawerChrome { optionsDrawer }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationBackground(.ultraThinMaterial)
+        case .colorStudio:
+            DrawerChrome { colorStudioDrawer }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(28)
+                .presentationBackground(.ultraThinMaterial)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        case .openSubtitles:
+            openSubtitlesSheet
+        case .aiSubtitles:
+            aiSubtitleSheet
+        case .subtitleFilePicker:
+            DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
+                loadSubtitleFile(url)
+            }
+        case .subtitleEditor:
+            subtitleEditorSheet
+        case .channels:
+            channelDrawerSheet
+        }
+    }
+
+    @ViewBuilder
+    private var subtitleEditorSheet: some View {
+        CinemaSubtitleEditorSheet(
+            mediaTitle: activeItem.title,
+            currentPlaybackSeconds: clock.seconds,
+            initialCues: activeCues,
+            initialTranslations: subtitleTranslator.translatedByCueID,
+            accentColor: app.theme.filledAccentColor,
+            onSeekTo: { sec in
+                host.seek(to: sec)
+                clock.seconds = sec
+                subtitleTTS.handleSeek()
+            },
+            onRetranslateCue: { targetCue in
+                let cfg = await app.ensureFreshActiveAIConfig()
+                let lang = subtitleTranslator.targetLanguage
+                let sys = "Bạn là biên dịch viên phụ đề phim chuyên nghiệp. Chỉ trả về duy nhất câu dịch sang \(lang.title), ngắn gọn, tự nhiên, đúng văn cảnh."
+                if let ans = try? await AIGatewayClient.shared.completePrompt(
+                    system: sys,
+                    user: targetCue.text,
+                    using: cfg,
+                    timeoutSeconds: 18
+                ) {
+                    let clean = ans.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { return clean }
+                }
+                if let fallback = try? await NonAITranslator.translateGoogleWeb([targetCue.text]),
+                   let first = fallback.first, !first.isEmpty {
+                    return first
+                }
+                return nil
+            },
+            onSave: { editedCues, editedTranslations in
+                importedCues = editedCues
+                subtitleTranslator.translatedByCueID = editedTranslations
+                let mediaKey = "\(sourceID.rawValue)::\(activeItem.id)"
+                SubtitleEditStore.save(
+                    mediaKey: mediaKey,
+                    cues: editedCues,
+                    translatedByCueID: editedTranslations
                 )
-                .sheet(item: $exportSRTItem) { exported in
-                    ShareSheet(items: [exported.url])
+                syncSubtitleTranslator()
+                subtitleTranslator.translatedByCueID = editedTranslations
+                if !editedTranslations.isEmpty && subtitleDisplayMode == .original {
+                    subtitleDisplayMode = .bilingual
                 }
-            case .channels:
-                channelDrawerSheet
+                app.showHUD("Đã lưu \(editedCues.count) câu phụ đề SRT")
+            },
+            onExportSRT: { editedCues, editedTranslations in
+                let exportMode: SubtitleDisplayMode = editedTranslations.isEmpty
+                    ? .original
+                    : (subtitleDisplayMode == .original ? .bilingual : subtitleDisplayMode)
+                if let url = SRTExporter.writeTemporarySRT(
+                    title: activeItem.title,
+                    cues: editedCues,
+                    translatedByCueID: editedTranslations,
+                    mode: exportMode
+                ) {
+                    exportSRTItem = ExportedSubtitleFile(url: url)
+                }
             }
+        )
+        .sheet(item: $exportSRTItem) { exported in
+            ShareSheet(items: [exported.url])
         }
-        .onChange(of: engineMode) { _, _ in saveCinemaDefaults() }
-        .onChange(of: aspectMode) { _, _ in saveCinemaDefaults() }
-        .onChange(of: playbackRate) { _, _ in saveCinemaDefaults() }
-        .onChange(of: smartSkipEnabled) { _, _ in saveCinemaDefaults() }
-        .onChange(of: subtitleDisplayMode) { _, _ in saveCinemaDefaults() }
-        .onChange(of: cueFontSize) { _, _ in saveCinemaDefaults() }
-        .onChange(of: cueBoxOpacity) { _, _ in saveCinemaDefaults() }
-        .onChange(of: cueVerticalOffsetPercent) { _, _ in saveCinemaDefaults() }
-        .onChange(of: cueTimeOffsetSeconds) { _, _ in saveCinemaDefaults() }
     }
 
     private var effectiveColorPreset: CinemaColorPreset {
@@ -4578,7 +4603,9 @@ struct CinemaPlayerView: View {
             let avFailed = !host.usingVLC && host.player.currentItem?.status == .failed
             let vlcFailed = host.usingVLC && host.isVLCFailedOrStopped(isLive: isLiveChannel)
             if (avFailed || vlcFailed), playbackErrorMessage == nil, let url = playURL {
-                let unwrapped = avFailed ? Self.unwrapAVPlayerErrorInfo(item: host.player.currentItem) : (nil, nil)
+                let unwrapped: (httpStatus: Int?, message: String?) = avFailed
+                    ? Self.unwrapAVPlayerErrorInfo(item: host.player.currentItem)
+                    : (httpStatus: nil, message: nil)
                 let avHTTPStatus = unwrapped.httpStatus
                 let avMsg = unwrapped.message
                 let avMsgLower = (avMsg ?? "").lowercased()
