@@ -232,7 +232,7 @@ final class AppModel {
         let countsByUp = worksByUpstream(for: src).byUpstream
         var missingIDs = Set<String>()
         for uid in ordered {
-            guard let desc = activeUps.first(where: { $0.id == uid }), desc.kind.isDynamic else { continue }
+            guard let desc = activeUps.first(where: { $0.id == uid }), desc.kind != .local && desc.kind != .directMedia else { continue }
             let emptyCatalogForSite = countsByUp[uid]?.isEmpty ?? true
             if emptyCatalogForSite && !hydratedUpstreamKeys.contains("\(key)::\(uid)") {
                 missingIDs.insert(uid)

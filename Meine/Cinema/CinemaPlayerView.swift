@@ -4469,7 +4469,7 @@ private struct CinemaFloatingSkipOverlay: View {
         pillShape
             .fill(Color(hex: "#0D1018").opacity(0.86))
             .background(.ultraThinMaterial, in: pillShape)
-            .overlay(pillShape.strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9))
+            .overlay(pillShape.stroke(Color.white.opacity(0.22), lineWidth: 0.9))
     }
 
     var body: some View {

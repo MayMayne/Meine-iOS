@@ -6495,6 +6495,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(app.effectiveUpstreamIDs(for: manifest), Set(["site1"]))
     }
 
+    @MainActor
     func testV512PlayerReaderSettingsSectionsHaveNoAllTab() {
         let titles = PlayerReaderSettingsView.SettingsSection.allCases.map(\.rawValue)
         XCTAssertEqual(titles, ["Phim", "Nhạc", "Truyện", "Chữ"])
