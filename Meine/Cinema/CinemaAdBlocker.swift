@@ -1509,10 +1509,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 targetURL = refreshed.url
             }
             if !CloudMediaTypeSniffer.isEphemeralRedirectURL(targetURL) {
-                self.stateLock.lock()
-                self.resolvedDriveCache[orig.absoluteString] = (targetURL, Date().addingTimeInterval(600))
-                self.resolvedDriveCache[cleanCanonical.absoluteString] = (targetURL, Date().addingTimeInterval(600))
-                self.stateLock.unlock()
+                self.stateLock.withLock {
+                    self.resolvedDriveCache[orig.absoluteString] = (targetURL, Date().addingTimeInterval(600))
+                    self.resolvedDriveCache[cleanCanonical.absoluteString] = (targetURL, Date().addingTimeInterval(600))
+                }
             }
             self.startDelegateRelay(
                 upstream: targetURL,

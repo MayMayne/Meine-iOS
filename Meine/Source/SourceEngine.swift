@@ -480,7 +480,7 @@ final class CloudHTTPAuthRegistry: @unchecked Sendable {
             // Google Drive: NEVER send an API key (`AIza...`) as `Authorization: Bearer` to drive.google.com,
             // and ALWAYS register OAuth Bearer tokens on `https://www.googleapis.com` so Drive API v3 streams work after app restart!
             if up.kind == .googleDrivePublic {
-                let rawTok = creds.token.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawTok = (creds.token ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if rawTok.hasPrefix("AIza") {
                     hdrs.removeValue(forKey: "Authorization")
                 } else if !rawTok.isEmpty, let authVal = hdrs["Authorization"], !authVal.isEmpty {
@@ -4880,7 +4880,7 @@ enum CloudDriveResolver {
                 }
             }
         }
-        let rawToken = creds?.token.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawToken = (creds?.token ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let useOAuthMedia = !rawToken.isEmpty && !rawToken.hasPrefix("AIza")
         let primaryURLStr: String
         let mirrorURLStr: String?
