@@ -5049,7 +5049,7 @@ final class AppModel {
                         pendingSplitCatalogIDs.remove(keiSID)
                         let keiSplitURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: keiSID)).json")
                         if FileManager.default.fileExists(atPath: keiSplitURL.path) {
-                            try? FileManager.default.removeItem(atPath: keiSplitURL)
+                            try? FileManager.default.removeItem(at: keiSplitURL)
                         }
                         dirtySourceIDs.insert(keiSID)
                         needsV516CachePurge = true

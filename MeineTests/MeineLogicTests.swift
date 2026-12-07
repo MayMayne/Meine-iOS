@@ -7355,10 +7355,10 @@ final class MeineLogicTests: XCTestCase {
         let duaLeoBase = try XCTUnwrap(URL(string: "https://dualeotruyenxm.com/truyen-moi-cap-nhat"))
         let listItems = LiveMangaSourceEngine.parseWPMangaHTML(
             duaLeoListHTML,
-            baseURL: duaLeoBase,
+            targetURL: duaLeoBase,
+            rawBase: "https://dualeotruyenxm.com",
             upstreamID: "keiyoushi-dualeotruyen-web",
-            siteName: "Dưa Leo Truyện",
-            fallbackKind: .manga
+            sourceName: "Dưa Leo Truyện"
         )
         XCTAssertEqual(listItems.count, 1)
         XCTAssertEqual(listItems.first?.title, "Võ Luyện Đỉnh Phong")
