@@ -4516,9 +4516,12 @@ struct CinemaPlayerView: View {
 
     private func playbackTickLoop() async {
         var lastSave = Date.distantPast
+        var lastTickAt: Date? = nil
 
         while !Task.isCancelled {
             let now = Date()
+            let tickSeconds: Double = lastTickAt.map { min(max(now.timeIntervalSince($0), 0.1), 1.0) } ?? 0.25
+            lastTickAt = now
             if host.usingVLC {
                 host.pollVLCState()
             } else {
@@ -5917,7 +5920,7 @@ final class CinemaPlaybackHost {
         guard usingVLC else { return }
         let st = vlcPlayer.state
         switch st {
-        case .opening, .buffering:
+        case .opening:
             vlcHasSeenOpening = true
             if vlcErrorOccurred { vlcErrorOccurred = false }
             if !vlcHasEverPlayed && !isOpeningStream { isOpeningStream = true }
