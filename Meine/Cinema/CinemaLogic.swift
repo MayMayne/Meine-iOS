@@ -69,6 +69,21 @@ enum CinemaFormatSupport {
     }
 
     static func requiresExtendedDecoder(_ url: URL?, badge: String? = nil, contentType: String? = nil) -> Bool {
+        if let rawCT = contentType?.split(separator: ";").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !rawCT.isEmpty,
+           rawCT != "application/octet-stream",
+           !rawCT.contains("text/html") {
+            let extendedMIMEs: Set<String> = [
+                "video/x-matroska", "application/x-matroska", "video/webm",
+                "video/x-msvideo", "video/avi", "video/x-flv", "video/x-ms-wmv",
+                "video/mp2t", "video/mpeg", "video/ogg", "video/3gpp"
+            ]
+            if extendedMIMEs.contains(rawCT) || rawCT.contains("matroska") {
+                return true
+            }
+        }
         let token = normalizedFormatToken(badge: badge, url: url)
         if !token.isEmpty {
             return extendedVideoExtensions.contains(token)

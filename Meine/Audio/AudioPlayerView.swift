@@ -226,7 +226,7 @@ struct AudioPlayerView: View {
                                 .foregroundStyle(stageInk.opacity(0.88))
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
-                                .background(.ultraThinMaterial, in: Capsule())
+                                .meinePlayerGlassCapsule(tone: .pill, tint: isLightStageBackdrop ? .white : nil)
                                 .padding(.bottom, max(safe.bottom, 18))
                                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
                                 .allowsHitTesting(false)
@@ -275,7 +275,12 @@ struct AudioPlayerView: View {
                                 .padding(.leading, 12)
                                 .padding(.trailing, 2)
                                 .padding(.vertical, 2)
-                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .meinePlayerGlass(
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                                    cornerRadius: 14,
+                                    tone: .hud,
+                                    tint: isLightStageBackdrop ? .white : nil
+                                )
                                 .padding(.bottom, 6)
                                 .task(id: lyricTranslationError) {
                                     try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -1930,52 +1935,55 @@ struct AudioPlayerView: View {
             Spacer(minLength: 4)
 
             // 1-Tap Immersive Full-Screen Lyrics (preserves the exact selected lyric animation effect!)
-            Button {
-                HapticTap.selection()
-                enterImmersiveFullScreenLyrics()
-            } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(stageInk)
-                    .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Xem lời toàn màn hình giữ nguyên hiệu ứng đang chọn")
+            MeineGlassContainer(spacing: 8) {
+                HStack(spacing: 6) {
+                    Button {
+                        HapticTap.selection()
+                        enterImmersiveFullScreenLyrics()
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(stageInk)
+                            .frame(width: 44, height: 44)
+                            .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Xem lời toàn màn hình giữ nguyên hiệu ứng đang chọn")
 
-            // 1-Tap Lyrics Settings Drawer (Compact 44x44 icon + 6pt sync dot preserves generous title room on 375pt!)
-            Button {
-                HapticTap.light()
-                activeModal = .lyricsSettings
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(stageInk)
-                        .frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(stageInk.opacity(0.18), lineWidth: 0.7))
-                    Circle()
-                        .fill(lyricSyncMode == .wordSynced ? app.theme.successColor : (lyricSyncMode == .lineSynced ? stageAccent : stageSecondaryInk))
-                        .frame(width: 7, height: 7)
-                        .overlay(Circle().strokeBorder(Color.black.opacity(0.35), lineWidth: 0.8))
-                        .offset(x: -4, y: 5)
+                    // 1-Tap Lyrics Settings Drawer (Compact 44x44 icon + 6pt sync dot preserves generous title room on 375pt!)
+                    Button {
+                        HapticTap.light()
+                        activeModal = .lyricsSettings
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(stageInk)
+                                .frame(width: 44, height: 44)
+                                .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                            Circle()
+                                .fill(lyricSyncMode == .wordSynced ? app.theme.successColor : (lyricSyncMode == .lineSynced ? stageAccent : stageSecondaryInk))
+                                .frame(width: 7, height: 7)
+                                .overlay(Circle().strokeBorder(Color.black.opacity(0.35), lineWidth: 0.8))
+                                .offset(x: -4, y: 5)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Tuỳ chỉnh lời bài hát, độ mờ nền, font chữ và dịch AI")
+
+                    Button {
+                        closeFullLyrics()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(stageInk)
+                            .frame(width: 44, height: 44)
+                            .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Thoát xem lời, về trình phát")
                 }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Tuỳ chỉnh lời bài hát, độ mờ nền, font chữ và dịch AI")
-
-            Button {
-                closeFullLyrics()
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(stageInk)
-                    .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Thoát xem lời, về trình phát")
         }
         .padding(.vertical, 4)
         .gesture(
@@ -2020,20 +2028,17 @@ struct AudioPlayerView: View {
                 }
             }
         } label: {
-            ZStack {
-                Circle()
-                    .fill(.ultraThinMaterial)
-                Image(systemName: "paintpalette.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(lyricHighlightAccent)
-            }
-            .frame(width: 34, height: 34)
-            .overlay(
-                Circle()
-                    .strokeBorder(lyricHighlightAccent.opacity(0.55), lineWidth: 1)
-            )
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+            Image(systemName: "paintpalette.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(lyricHighlightAccent)
+                .frame(width: 34, height: 34)
+                .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                .overlay(
+                    Circle()
+                        .strokeBorder(lyricHighlightAccent.opacity(0.55), lineWidth: 1)
+                )
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Đổi màu hiệu ứng chạy lời")
@@ -2057,15 +2062,27 @@ struct AudioPlayerView: View {
                                     .font(.caption2.weight(active ? .bold : .medium))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(active ? stageInverseInk : stageInk.opacity(0.86))
+                            .foregroundStyle(active ? stageInverseInk : stageInk.opacity(0.88))
                             .padding(.horizontal, 12)
                             .frame(minHeight: 34)
-                            .background(
-                                active
-                                ? AnyShapeStyle(stageInk)
-                                : AnyShapeStyle(.ultraThinMaterial),
-                                in: Capsule()
-                            )
+                            .background {
+                                if active {
+                                    Capsule().fill(stageInk)
+                                } else {
+                                    Capsule()
+                                        .fill(Color.white.opacity(isLightStageBackdrop ? 0.36 : 0.12))
+                                        .overlay(
+                                            Capsule().strokeBorder(
+                                                LinearGradient(
+                                                    colors: [Color.white.opacity(isLightStageBackdrop ? 0.85 : 0.40), Color.white.opacity(0.10)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 0.8
+                                            )
+                                        )
+                                }
+                            }
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
@@ -2092,148 +2109,136 @@ struct AudioPlayerView: View {
     private var lyricsPinnedBottomBar: some View {
         let aiActive = !aiTranslatedLines.isEmpty && showAITranslation
         let pillShape = app.theme.uiTemplate.pillShape()
+        let stageGlassTint: Color? = isLightStageBackdrop ? .white : nil
         return VStack(spacing: 8) {
             timeline
 
-            HStack(spacing: 6) {
-                Button {
-                    closeFullLyrics()
-                } label: {
-                    Label("Nhạc", systemImage: "music.note")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                        .foregroundStyle(stageInk)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                        .background(.ultraThinMaterial, in: pillShape)
-                        .overlay(pillShape.strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Quay lại trình phát nhạc")
-
-                // 1-Tap AI Lyric Translation Toggle (Calm Luminous Glass — ZERO 375pt overflow!)
-                Button {
-                    HapticTap.light()
-                    if !aiTranslatedLines.isEmpty {
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                            showAITranslation.toggle()
-                        }
-                    } else {
-                        translateCurrentLyricsWithAI(force: false)
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        if translatingLyrics {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(stageInk)
-                        } else {
-                            Image(systemName: "sparkles")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(aiActive ? stageAccent : stageInk)
-                        }
-                        Text(translatingLyrics ? "Đang dịch…" : (aiActive ? "Dịch \(app.lyricTranslationLanguage.shortBadge)" : "Dịch AI"))
+            MeineGlassContainer(spacing: 8) {
+                HStack(spacing: 6) {
+                    Button {
+                        closeFullLyrics()
+                    } label: {
+                        Label("Nhạc", systemImage: "music.note")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(stageInk)
                             .lineLimit(1)
                             .minimumScaleFactor(0.82)
+                            .foregroundStyle(stageInk)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 44)
+                            .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true, tint: stageGlassTint)
                     }
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 44)
-                    .background {
-                        if aiActive {
-                            pillShape.fill(stageAccent.opacity(0.20))
-                        } else {
-                            pillShape.fill(.ultraThinMaterial)
-                        }
-                    }
-                    .overlay(
-                        pillShape.strokeBorder(
-                            aiActive ? stageAccent.opacity(0.68) : stageInk.opacity(0.16),
-                            lineWidth: aiActive ? 1.0 : 0.7
-                        )
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(lines.isEmpty || translatingLyrics)
-                .accessibilityLabel("Dịch lời bài hát bằng AI")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Quay lại trình phát nhạc")
 
-                Button {
-                    let targetIdx = (activeLine >= 0 && lines.indices.contains(activeLine)) ? activeLine : 0
-                    if lines.indices.contains(targetIdx) {
-                        requestAILyricGloss(line: lines[targetIdx])
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        if isLoadingGloss {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(stageInk)
+                    // 1-Tap AI Lyric Translation Toggle (Calm Luminous Glass — ZERO 375pt overflow!)
+                    Button {
+                        HapticTap.light()
+                        if !aiTranslatedLines.isEmpty {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                showAITranslation.toggle()
+                            }
                         } else {
-                            Image(systemName: "text.bubble")
+                            translateCurrentLyricsWithAI(force: false)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if translatingLyrics {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(stageInk)
+                            } else {
+                                Image(systemName: "sparkles")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(aiActive ? stageAccent : stageInk)
+                            }
+                            Text(translatingLyrics ? "Đang dịch…" : (aiActive ? "Dịch \(app.lyricTranslationLanguage.shortBadge)" : "Dịch AI"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(stageInk)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
                         }
-                        Text("Giải thích")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(stageInk)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 44)
-                    .background(pillShape.fill(.ultraThinMaterial))
-                    .overlay(pillShape.strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
-                }
-                .buttonStyle(.plain)
-                .disabled(lines.isEmpty || isLoadingGloss)
-                .accessibilityLabel("Giải thích nghĩa câu hát bằng AI")
-
-                Spacer(minLength: 4)
-
-                Button {
-                    HapticTap.medium()
-                    engine.toggle()
-                    updateNowPlaying()
-                } label: {
-                    let orbShape = app.theme.uiTemplate.playOrbShape()
-                    Image(systemName: engine.playing ? "pause.fill" : "play.fill")
-                        .font(.headline.weight(.bold))
-                        .contentTransition(.symbolEffect(.replace))
-                        .offset(x: engine.playing ? 0 : 1.5)
-                        .foregroundStyle(stageInk)
-                        .frame(width: 46, height: 46)
-                        .background(stageInk.opacity(0.18), in: orbShape)
-                        .overlay(
-                            orbShape
-                                .strokeBorder(
-                                    LinearGradient(
-                                        colors: [stageInk.opacity(0.45), stageInk.opacity(0.12)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    lineWidth: 0.9
-                                )
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .meinePlayerGlass(
+                            in: pillShape,
+                            cornerRadius: 999,
+                            tone: .pill,
+                            interactive: true,
+                            tint: aiActive ? stageAccent : stageGlassTint
                         )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
+                        .overlay {
+                            if aiActive {
+                                pillShape.strokeBorder(stageAccent.opacity(0.62), lineWidth: 1.0)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(lines.isEmpty || translatingLyrics)
+                    .accessibilityLabel("Dịch lời bài hát bằng AI")
 
-                Button {
-                    HapticTap.light()
-                    sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
-                    activeModal = .share
-                } label: {
-                    Image(systemName: "text.quote")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(stageInk)
-                        .frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                    Button {
+                        let targetIdx = (activeLine >= 0 && lines.indices.contains(activeLine)) ? activeLine : 0
+                        if lines.indices.contains(targetIdx) {
+                            requestAILyricGloss(line: lines[targetIdx])
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isLoadingGloss {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(stageInk)
+                            } else {
+                                Image(systemName: "text.bubble")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(stageInk)
+                            }
+                            Text("Giải thích")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(stageInk)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true, tint: stageGlassTint)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(lines.isEmpty || isLoadingGloss)
+                    .accessibilityLabel("Giải thích nghĩa câu hát bằng AI")
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        HapticTap.medium()
+                        engine.toggle()
+                        updateNowPlaying()
+                    } label: {
+                        let orbShape = app.theme.uiTemplate.playOrbShape()
+                        Image(systemName: engine.playing ? "pause.fill" : "play.fill")
+                            .font(.headline.weight(.bold))
+                            .contentTransition(.symbolEffect(.replace))
+                            .offset(x: engine.playing ? 0 : 1.5)
+                            .foregroundStyle(stageInk)
+                            .frame(width: 46, height: 46)
+                            .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true, tint: stageGlassTint)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(engine.playing ? "Tạm dừng" : "Phát")
+
+                    Button {
+                        HapticTap.light()
+                        sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
+                        activeModal = .share
+                    } label: {
+                        Image(systemName: "text.quote")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(stageInk)
+                            .frame(width: 44, height: 44)
+                            .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: stageGlassTint)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Thiệp trích dẫn lời nhạc")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Thiệp trích dẫn lời nhạc")
             }
             .foregroundStyle(stageInk)
         }
@@ -2494,6 +2499,14 @@ struct AudioPlayerView: View {
                 }
             }
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .meinePlayerGlass(
+            in: app.theme.uiTemplate.pillShape(),
+            cornerRadius: 999,
+            tone: .hud,
+            tint: isLightStageBackdrop ? .white : nil
+        )
         .padding(.top, 4)
         .foregroundStyle(stageInk)
     }
@@ -3586,7 +3599,7 @@ struct AudioPlayerView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(.ultraThinMaterial, in: pillShape)
+                .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, tint: isLightStageBackdrop ? .white : nil)
                 .overlay(pillShape.strokeBorder(stageAccent.opacity(0.42), lineWidth: 0.7))
             }
 

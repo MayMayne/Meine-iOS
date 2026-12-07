@@ -766,8 +766,8 @@ static inline float2 meineRoundedBoxNormal(float2 p, float2 halfSize, float radi
 }
 
 /// Zero-clock Analytical SDF Optical Liquid Glass Rim Shader (inspired by liquidglass.onemorethink.dev & iOS 26).
-/// Renders curved Glisse bevel refraction slope, dual-directional specular catchlights, micro prismatic edge dispersion,
-/// soft upper meniscus glow, and interactive press illumination at zero idle CPU cost.
+/// Renders curved Snell bevel Fresnel specular, 3-band inner crystal thickness + TIR dark refractive crease,
+/// un-squared prismatic RGB corner dispersion, curved upper meniscus, warm bottom caustic, and interactive press bloom.
 [[ stitchable ]] half4 meineLiquidGlassRim(
     float2 position,
     half4 currentColor,
@@ -783,64 +783,85 @@ static inline float2 meineRoundedBoxNormal(float2 p, float2 halfSize, float radi
     float2 uv = position / safeSize;
 
     float d = meineRoundedBoxSDF(p, halfSize, cornerRadius);
-    // Discard outside pixels smoothly
-    float inside = 1.0 - smoothstep(-0.75, 0.65, d);
+    float inside = 1.0 - smoothstep(-0.75, 0.55, d);
     if (inside <= 0.001) {
         return half4(0.0h);
     }
 
     float2 n = meineRoundedBoxNormal(p, halfSize, cornerRadius);
 
-    // Glisse bevel profile from liquidglass.onemorethink.dev: 1 - sqrt((2 - x) * x)
-    float bevelWidth = clamp(min(safeSize.x, safeSize.y) * 0.22, 4.5, 16.0);
-    float x = clamp(-d / bevelWidth, 0.0, 1.0);
-    float bevelSlope = 1.0 - sqrt(max(0.0001, (2.0 - x) * x));
+    // Curved optical bevel profile (Snell refraction slope from liquidglass.onemorethink.dev)
+    float bevelWidth = clamp(min(safeSize.x, safeSize.y) * 0.24, 5.5, 18.0);
+    float inward = max(-d, 0.0);
+    float t = clamp(inward / bevelWidth, 0.0, 1.0);
+    float snellSlope = clamp((1.0 - t) / sqrt(max(0.035, t * (2.0 - t))), 0.0, 2.6) / 2.6;
 
-    // Dual-directional optical specular (top-left primary catchlight + bottom-right exit caustic)
-    float2 lightTopLeft = normalize(float2(-0.58, -0.81));
-    float2 lightBotRight = normalize(float2(0.58, 0.81));
-    float specTL = pow(max(dot(n, lightTopLeft), 0.0), 2.1);
-    float specBR = pow(max(dot(n, lightBotRight), 0.0), 2.8) * 0.56;
+    // Dual-directional optical specular (upper-left key light + lower-right exit caustic + calm flanks)
+    float2 lightTopLeft = normalize(float2(-0.56, -0.83));
+    float2 lightBotRight = normalize(float2(0.56, 0.83));
+    float specTL = pow(max(dot(n, lightTopLeft), 0.0), 1.9);
+    float specBR = pow(max(dot(n, lightBotRight), 0.0), 2.5) * 0.62;
     float grazing = 0.20 + 0.80 * max(specTL, specBR);
+    float bottomBias = max(dot(n, float2(0.0, 1.0)), 0.0);
 
-    // Crisp 1.35pt glass lip + soft curved Fresnel bevel band
-    float lip = 1.0 - smoothstep(0.0, 1.55, abs(d + 0.65));
-    float fresnel = pow(clamp(bevelSlope, 0.0, 1.0), 2.15);
+    // Crisp outer specular lip + curved Fresnel shoulder + inner subsurface ring
+    float lip = 1.0 - smoothstep(0.0, 1.45, abs(d + 0.65));
+    float fresnelBand = pow(snellSlope, 1.55) * (1.0 - smoothstep(0.0, 0.92, t));
+    float subsurfaceRing = exp(-pow((inward - 4.2) / 2.5, 2.0)) * (0.28 + 0.72 * max(specTL, specBR));
 
-    // Micro optical chromatic dispersion strictly along curved corners/bevel (never neon flat cyan)
-    float cornerFactor = clamp(abs(n.x * n.y) * 2.0, 0.0, 1.0);
-    float dispPhase = (n.x - n.y) * 1.45;
+    // Total-Internal-Reflection (TIR) dark refractive groove 2.2pt inside outer lip (creates 3-4mm crystal thickness)
+    float tirCrease = exp(-pow((inward - 2.2) / 1.35, 2.0));
+
+    // True 3-channel SDF prismatic dispersion strictly along curved corners (subtle glass optics, never neon)
+    float cornerFactor = clamp(abs(n.x * n.y) * 2.2, 0.0, 1.0);
+    float lipR = 1.0 - smoothstep(0.0, 1.70, abs(d + 1.15));
+    float lipB = 1.0 - smoothstep(0.0, 1.70, abs(d + 0.25));
+    float dispPhase = clamp((n.x - n.y) * 1.45, -1.0, 1.0);
     float3 prismTint = float3(
-        1.0 + 0.14 * clamp(dispPhase, -1.0, 1.0) * cornerFactor,
-        1.0 + 0.04 * cornerFactor,
-        1.0 - 0.14 * clamp(dispPhase, -1.0, 1.0) * cornerFactor
+        1.0 + 0.16 * dispPhase * cornerFactor + 0.10 * (lipR - lip) * cornerFactor,
+        1.0 + 0.03 * cornerFactor,
+        1.0 - 0.16 * dispPhase * cornerFactor + 0.10 * (lipB - lip) * cornerFactor
     );
 
     float k = clamp(intensity, 0.0, 1.5);
     float darkMode = clamp(isDark, 0.0, 1.0);
 
-    // Luminous top meniscus catchlight + crisp specular rim
-    float meniscus = exp(-max(uv.y, 0.0) * 5.8) * (1.0 - smoothstep(0.0, 0.55, abs(uv.x - 0.5))) * mix(0.24, 0.11, darkMode);
-    float rimEnergy = (lip * mix(0.86, 0.54, darkMode) * grazing + fresnel * mix(0.26, 0.18, darkMode) * (0.35 + 0.65 * grazing)) * k;
+    // Curved upper meniscus catchlight, warm bottom caustic, and interactive press lens bloom
+    float meniscus = exp(-max(uv.y, 0.0) * 6.4) * (1.0 - smoothstep(0.04, 0.58, abs(uv.x - 0.5))) * mix(0.28, 0.14, darkMode);
+    float bottomCaustic = exp(-max(1.0 - uv.y, 0.0) * 9.5) * (1.0 - smoothstep(0.08, 0.54, abs(uv.x - 0.5))) * mix(0.14, 0.09, darkMode);
+    float radialCenter = length((uv - 0.5) * float2(1.0, 1.32));
+    float bloom = clamp(pressGlow, 0.0, 1.0) * (1.0 - smoothstep(0.0, 0.85, radialCenter)) * mix(0.28, 0.22, darkMode);
 
-    // Subtle physical bottom bevel contrast in light mode so glass holds structure on bright canvases
-    float bottomShade = (1.0 - darkMode) * lip * max(dot(n, float2(0.0, 1.0)), 0.0) * 0.11;
+    // Bright specular optical alpha (un-squared!)
+    float rimA = (
+        lip * mix(0.92, 0.66, darkMode) * grazing +
+        fresnelBand * mix(0.28, 0.22, darkMode) * (0.28 + 0.72 * grazing) +
+        subsurfaceRing * mix(0.14, 0.11, darkMode)
+    ) * k;
+    float brightA = clamp(rimA + meniscus + bottomCaustic + bloom, 0.0, 0.94);
 
-    // Interactive press / active lens bloom
-    float radialCenter = length((uv - 0.5) * float2(1.0, 1.35));
-    float bloom = clamp(pressGlow, 0.0, 1.0) * (1.0 - smoothstep(0.0, 0.85, radialCenter)) * mix(0.22, 0.16, darkMode);
+    // Straight bright optical color (subtle warm caustic at bottom, prismatic corner whisper)
+    float3 causticWarmth = mix(float3(1.0), float3(1.0, 0.97, 0.91), clamp(bottomCaustic * 4.5, 0.0, 0.55));
+    float3 brightStraightRGB = clamp(prismTint * causticWarmth, 0.0, 1.0);
 
-    float3 lightRGB = prismTint * (rimEnergy + meniscus + bloom);
-    float outAlpha = clamp((rimEnergy + meniscus * 0.85 + bloom * 0.90 + bottomShade) * inside, 0.0, 0.92);
+    // Dark refractive depth alpha (TIR crease + subtle bottom structural bevel in light mode)
+    float tirA = tirCrease * mix(0.16, 0.26, darkMode) * (0.35 + 0.65 * bottomBias) * k;
+    float outerBotShade = (1.0 - darkMode) * lip * bottomBias * 0.14 * k;
+    float darkA = clamp(tirA + outerBotShade, 0.0, 0.36);
+    float3 darkStraightRGB = mix(float3(0.08, 0.14, 0.24), float3(0.01, 0.03, 0.08), darkMode);
 
-    // Blend subtle cool contact shadow into the very bottom outer lip in light mode
-    float3 finalRGB = mix(lightRGB, float3(0.08, 0.14, 0.22), clamp(bottomShade / max(outAlpha, 0.001), 0.0, 0.42));
-    // Premultiplied alpha output required by SwiftUI colorEffect
-    return half4(half3(clamp(finalRGB, 0.0, 1.0) * outAlpha), half(outAlpha));
+    // Porter-Duff bright-over-dark in premultiplied alpha space (each layer premultiplied ONCE!)
+    float3 pmBright = brightStraightRGB * brightA;
+    float3 pmDark = darkStraightRGB * darkA;
+    float3 pmOut = (pmBright + pmDark * (1.0 - brightA)) * inside;
+    float outAlpha = clamp((brightA + darkA * (1.0 - brightA)) * inside, 0.0, 0.96);
+
+    return half4(half3(clamp(pmOut, 0.0, outAlpha)), half(outAlpha));
 }
 
 /// True Optical Liquid Glass Refraction Lens Shader (`layerEffect`, bounded hero/preview cards only).
-/// Samples the underlying layer with Glisse curved bezel displacement + chromatic RGB dispersion + Fresnel specular shine.
+/// Implements Snell curved bezel displacement + 1.03x convex dome magnification + 5-tap micro-frost
+/// + unpremultiplied RGB IOR chromatic dispersion + 1.25x vibrancy lift + fused Fresnel rim & TIR crease.
 [[ stitchable ]] half4 meineLiquidGlassLens(
     float2 position,
     SwiftUI::Layer layer,
@@ -853,36 +874,130 @@ static inline float2 meineRoundedBoxNormal(float2 p, float2 halfSize, float radi
     float2 safeSize = max(size, float2(2.0, 2.0));
     float2 halfSize = safeSize * 0.5;
     float2 p = position - halfSize;
+    float2 uv = position / safeSize;
 
     float d = meineRoundedBoxSDF(p, halfSize, cornerRadius);
-    if (d > 0.5) {
+    if (d > 0.6) {
         return layer.sample(position);
     }
 
+    float inside = 1.0 - smoothstep(-0.75, 0.6, d);
     float2 n = meineRoundedBoxNormal(p, halfSize, cornerRadius);
-    float bevelWidth = clamp(min(safeSize.x, safeSize.y) * 0.28, 8.0, 24.0);
-    float x = clamp(-d / bevelWidth, 0.0, 1.0);
-    float bevelSlope = 1.0 - sqrt(max(0.0001, (2.0 - x) * x));
+    float bevelWidth = clamp(min(safeSize.x, safeSize.y) * 0.30, 10.0, 28.0);
+    float inward = max(-d, 0.0);
+    float t = clamp(inward / bevelWidth, 0.0, 1.0);
 
-    // Inward lens refraction displacement scaled by bendStrength (max <= 14pt)
-    float2 refractOffset = -n * bevelSlope * clamp(bendStrength, 0.0, 14.0);
+    // True Snell optical refraction slope + subtle 1.03x convex center magnification
+    float snellSlope = clamp((1.0 - t) / sqrt(max(0.04, t * (2.0 - t))), 0.0, 2.4) / 2.4;
+    float2 edgeRefract = -n * snellSlope * clamp(bendStrength, 0.0, 16.0);
+    float2 centerDome = -p * 0.028 * smoothstep(0.0, 0.85, t);
+    float2 refractOffset = edgeRefract + centerDome;
     float split = clamp(chromaSplit, 0.0, 0.35);
 
-    half4 sR = layer.sample(position + refractOffset * (1.0 + split));
-    half4 sG = layer.sample(position + refractOffset);
-    half4 sB = layer.sample(position + refractOffset * (1.0 - split));
-    half4 refracted = half4(sR.r, sG.g, sB.b, sG.a);
+    // Sample RGB at slightly staggered optical IOR offsets + 4-tap micro-frost for crystal clarity
+    float2 posR = position + refractOffset * (1.0 + split);
+    float2 posG = position + refractOffset;
+    float2 posB = position + refractOffset * (1.0 - split);
 
-    // Directional Fresnel catchlight + exit caustic along the curved glass rim
-    float2 lightTL = normalize(float2(-0.58, -0.81));
-    float2 lightBR = normalize(float2(0.58, 0.81));
-    float specTL = pow(max(dot(n, lightTL), 0.0), 2.2);
-    float specBR = pow(max(dot(n, lightBR), 0.0), 3.0) * 0.50;
-    float lip = 1.0 - smoothstep(0.0, 1.8, abs(d + 0.7));
+    half4 sR = layer.sample(posR);
+    half4 sG = layer.sample(posG);
+    half4 sB = layer.sample(posB);
+
+    // Lightweight 4-tap micro-frost (1.5pt radius) preserves razor-sharp refracted shapes without milky fog
+    half4 f1 = layer.sample(posG + float2(1.5, 1.5));
+    half4 f2 = layer.sample(posG + float2(-1.5, 1.5));
+    half4 f3 = layer.sample(posG + float2(1.5, -1.5));
+    half4 f4 = layer.sample(posG + float2(-1.5, -1.5));
+    half4 frostSample = (f1 + f2 + f3 + f4) * 0.25h;
+
+    // Unpremultiply each channel cleanly so semi-transparent pixels never corrupt RGB
+    float aR = max(float(sR.a), 0.001);
+    float aG = max(float(sG.a), 0.001);
+    float aB = max(float(sB.a), 0.001);
+    float aF = max(float(frostSample.a), 0.001);
+
+    float3 sharpStraight = float3(float(sR.r) / aR, float(sG.g) / aG, float(sB.b) / aB);
+    float3 frostStraight = float3(frostSample.rgb) / aF;
+    float3 refractedStraight = mix(sharpStraight, frostStraight, 0.30);
+
+    // 1.24x optical vibrancy/saturation lift matching Apple iOS 26 & liquidglass.onemorethink.dev
+    float luma = dot(refractedStraight, float3(0.2126, 0.7152, 0.0722));
+    refractedStraight = clamp(mix(float3(luma), refractedStraight, 1.24), 0.0, 1.0);
+
+    // Fused 3-band inner depth + TIR crease + Fresnel specular rim
+    float2 lightTL = normalize(float2(-0.56, -0.83));
+    float2 lightBR = normalize(float2(0.56, 0.83));
+    float specTL = pow(max(dot(n, lightTL), 0.0), 1.9);
+    float specBR = pow(max(dot(n, lightBR), 0.0), 2.5) * 0.62;
+    float grazing = 0.22 + 0.78 * max(specTL, specBR);
+
+    float lip = 1.0 - smoothstep(0.0, 1.65, abs(d + 0.7));
+    float tirCrease = exp(-pow((inward - 2.3) / 1.4, 2.0));
     float darkMode = clamp(isDark, 0.0, 1.0);
-    float shine = (lip * mix(0.68, 0.44, darkMode) + pow(bevelSlope, 2.2) * mix(0.24, 0.16, darkMode)) * (0.25 + 0.75 * max(specTL, specBR));
 
-    half3 rgb = clamp(refracted.rgb + half3(shine) * refracted.a, 0.0h, 1.0h);
-    return half4(rgb, refracted.a);
+    // Subtle crystal tint glaze & top meniscus
+    float meniscus = exp(-max(uv.y, 0.0) * 5.8) * (1.0 - smoothstep(0.05, 0.60, abs(uv.x - 0.5))) * mix(0.22, 0.12, darkMode);
+    float shine = lip * mix(0.84, 0.58, darkMode) * grazing + pow(snellSlope, 1.65) * mix(0.26, 0.18, darkMode) * grazing + meniscus;
+
+    // Apply TIR depth groove first, then add bright Fresnel specular
+    float3 bodyRGB = refractedStraight * (1.0 - tirCrease * mix(0.14, 0.22, darkMode));
+    bodyRGB = mix(bodyRGB, mix(float3(1.0), float3(0.92, 0.96, 1.0), darkMode), clamp(mix(0.10, 0.07, darkMode), 0.0, 0.22));
+    bodyRGB = clamp(bodyRGB + float3(shine), 0.0, 1.0);
+
+    half4 orig = layer.sample(position);
+    float outAlpha = mix(float(orig.a), max(float(sG.a), 0.92), inside);
+    float3 origStraight = float3(orig.rgb) / max(float(orig.a), 0.001);
+    float3 finalStraight = mix(origStraight, bodyRGB, inside);
+    return half4(half3(clamp(finalStraight * outAlpha, 0.0, outAlpha)), half(outAlpha));
 }
+
+/// Zero-clock Static Optical Liquid Glass Caustic Light-Field Canvas (`colorEffect`).
+/// Generates a serene sculpted pearl-glacier caustic field (Light) or deep sapphire-obsidian caustic wells (Dark)
+/// so floating Liquid Glass chrome & crystal cards visibly refract luminous depth at 0% idle CPU.
+[[ stitchable ]] half4 meineLiquidGlassCanvas(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float isDark
+) {
+    float2 safeSize = max(size, float2(2.0, 2.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+
+    // Smooth sculpted caustic ribbons (no harsh noise, zero animation clock)
+    float waveA = sin(p.x * 2.8 + p.y * 2.1 + 0.65) * 0.5 + 0.5;
+    float waveB = cos(p.x * 2.1 - p.y * 3.1 - 0.45) * 0.5 + 0.5;
+    float causticRibbon = smoothstep(0.18, 0.92, waveA * 0.58 + waveB * 0.42);
+
+    // Three organic luminous focal pools positioned for balanced top bar, feed, and bottom tab bar refraction
+    float dPoolTL = length(uv - float2(0.14, 0.08));
+    float dPoolMR = length(uv - float2(0.88, 0.42));
+    float dPoolBL = length(uv - float2(0.22, 0.88));
+    float poolTL = exp(-dPoolTL * dPoolTL * 3.6);
+    float poolMR = exp(-dPoolMR * dPoolMR * 3.4);
+    float poolBL = exp(-dPoolBL * dPoolBL * 3.2);
+
+    float darkMode = clamp(isDark, 0.0, 1.0);
+
+    // Light mode: crisp pearl-alabaster base with glacier sky, periwinkle mist & warm opal pearl highlights
+    float3 lightBase = mix(float3(0.915, 0.945, 0.985), float3(0.955, 0.962, 0.988), uv.y);
+    float3 lightCol = lightBase;
+    lightCol = mix(lightCol, float3(0.735, 0.885, 0.992), poolTL * 0.46); // Glacier Sky top-left
+    lightCol = mix(lightCol, float3(0.845, 0.815, 0.992), poolMR * 0.36); // Periwinkle mid-right
+    lightCol = mix(lightCol, float3(0.968, 0.880, 0.948), poolBL * 0.28); // Opal Rose bottom-left
+    lightCol += float3(0.032, 0.040, 0.052) * causticRibbon;              // Subtle pearlescent caustic crest
+
+    // Dark mode: rich obsidian-sapphire base with volumetric cobalt, glacier aqua & midnight indigo wells
+    float3 darkBase = mix(float3(0.032, 0.052, 0.098), float3(0.022, 0.034, 0.068), uv.y);
+    float3 darkCol = darkBase;
+    darkCol += float3(0.068, 0.175, 0.380) * poolTL * 0.62;               // Cobalt Sapphire top-left
+    darkCol += float3(0.030, 0.220, 0.310) * poolMR * 0.46;               // Glacier Aqua mid-right
+    darkCol += float3(0.140, 0.095, 0.340) * poolBL * 0.52;               // Midnight Indigo bottom-left
+    darkCol += float3(0.020, 0.034, 0.056) * causticRibbon;               // Deep caustic shimmer
+
+    float3 outRGB = clamp(mix(lightCol, darkCol, darkMode), 0.0, 1.0);
+    return half4(half3(outRGB), 1.0h);
+}
+
 

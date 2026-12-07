@@ -277,9 +277,9 @@ final class CinemaSessionManager {
                 guard !Task.isCancelled, deferred.errorMessage == nil else { return }
                 candidate = deferred.url
             }
-            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isCloudHost(candidate) {
-                await CloudMediaChunkBuffer.shared.prewarm(
-                    url: candidate,
+            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
+                _ = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: candidate,
                     filenameHint: titleHint,
                     badgeHint: badgeHint
                 )

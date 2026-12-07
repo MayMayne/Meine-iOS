@@ -189,6 +189,7 @@ final class AppModel {
     var mergedSourceIDs: Set<String> = []
     var activeUpstreamIDsBySource: [String: [String]] = [:]
     @ObservationIgnored private var hydratedUpstreamKeys: Set<String> = []
+    @ObservationIgnored private var autoFailedOverBrowseSources: Set<String> = []
     var activeRootTab: Int = 0
     var presentedDetailSourceID: SourceID? = nil
     let cinemaSession = CinemaSessionManager()
@@ -218,9 +219,14 @@ final class AppModel {
         let itemsSnapshot = Array(source.catalog.prefix(24))
         drivePrewarmTask = Task(priority: .utility) {
             try? await Task.sleep(nanoseconds: 350_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
             await DrivePublicResolver.prewarmFirstItems(itemsSnapshot, limit: 2)
         }
+    }
+
+    func cancelBackgroundDrivePrewarm() {
+        drivePrewarmTask?.cancel()
+        drivePrewarmTask = nil
     }
 
     func effectiveUpstreamIDs(for source: SourceManifest) -> Set<String> {
@@ -4415,6 +4421,28 @@ final class AppModel {
             if !paintedCache {
                 st.errorMessage = err
             }
+            // If a single Manga API fails on default open (e.g. ISP block in Vietnam), automatically fail over
+            // once per session to the first sibling live Web site (e.g. Nhật Truyện / NetTruyen / Dưa Leo Truyện)
+            // so the user immediately sees readable manga instead of an error screen!
+            if reset,
+               chosenGenres.isEmpty,
+               !paintedCache,
+               upstreamIDs.count == 1,
+               let failedID = upstreamIDs.first,
+               !autoFailedOverBrowseSources.contains(sourceID.rawValue),
+               let failedUp = src.upstreams.first(where: { $0.id == failedID }),
+               (failedUp.kind == .mangadex || failedUp.kind == .cuutruyen || failedUp.kind == .otruyen) {
+                let activeUps = src.activeUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID))
+                if let fallbackWeb = activeUps.first(where: { $0.id != failedID && $0.kind == .wpManga }) {
+                    autoFailedOverBrowseSources.insert(sourceID.rawValue)
+                    browseStates[key] = st
+                    activeBrowseTasks.removeValue(forKey: key)
+                    activeUpstreamIDsBySource[sourceID.rawValue] = [fallbackWeb.id]
+                    showHUD("API không kết nối được — tự chuyển sang \(fallbackWeb.displayTitle)")
+                    loadBrowseTab(sourceID: sourceID, upstreamIDs: Set([fallbackWeb.id]), sort: chosenSort, reset: true)
+                    return
+                }
+            }
         } else if !result.items.isEmpty || !paintedCache {
             st.items = groupedPayload.mergedItems
             st.works = groupedPayload.works
@@ -4989,46 +5017,101 @@ final class AppModel {
                     scheduleDebouncedPersist()
                 }
 
-                // One-time v5.16 migration: upgrade default Keiyoushi pack with globally reliable MangaDex VI first,
-                // live NetTruyen Web replacing dead TruyệnGG/OTruyen, clean legacy `manga-*` upstreams, purge split disk catalog
-                // so Phase 2a NEVER overwrites with stale dead items, and serialize BrowsePageCache purge before seeding.
-                let migratedV516Key = "meine.migratedDefaults.v516"
-                if !UserDefaults.standard.bool(forKey: migratedV516Key) {
+                // One-time v5.17 migration: upgrade default Keiyoushi pack (v5.17 with MangaDex VI/EN, Cứu Truyện,
+                // Nhật Truyện, NetTruyen nettruyenar.com, Dưa Leo Truyện, TruyệnQQ), migrate ALL legacy `.rest`
+                // MangaDex/Cứu Truyện upstreams to native engines (eliminating browserUA edge-challenge HTML!),
+                // drop dead OTruyen/cuutruyen.moe from curated-api, and serialize cache purge before hydration.
+                let migratedV517Key = "meine.migratedDefaults.v517"
+                if !UserDefaults.standard.bool(forKey: migratedV517Key) {
                     let freshKei = MeineStarterSources.keiyoushiDefaultManga()
+                    let deadLegacyIDs: Set<String> = [
+                        "keiyoushi-otruyen-vi",
+                        "keiyoushi-truyengg-web",
+                        "manga-otruyen-vi",
+                        "manga-cuutruyen-vi",
+                        "manga-mangadex-vi",
+                        "manga-mangadex-en"
+                    ]
                     if let idx = migratedSources.firstIndex(where: { $0.id.rawValue == "meine.manga.verified-bundle" }) {
                         let existing = migratedSources[idx]
                         let keiSID = existing.id.rawValue
                         let freshIDs = Set(freshKei.upstreams.map(\.id))
-                        let deadLegacyIDs: Set<String> = [
-                            "keiyoushi-otruyen-vi",
-                            "keiyoushi-truyengg-web",
-                            "manga-otruyen-vi",
-                            "manga-cuutruyen-vi",
-                            "manga-mangadex-vi",
-                            "manga-mangadex-en"
-                        ]
                         let customUserUpstreams = existing.upstreams.filter { up in
                             !deadLegacyIDs.contains(up.id)
                                 && !up.id.hasPrefix("manga-")
                                 && !freshIDs.contains(up.id)
                         }
-                        let mergedUpstreams = freshKei.upstreams + customUserUpstreams
-                        migratedSources[idx].upstreams = mergedUpstreams
+                        migratedSources[idx].upstreams = freshKei.upstreams + customUserUpstreams
                         migratedSources[idx].version = freshKei.version
                         migratedSources[idx].design = freshKei.design
-                        // CRITICAL: Clear deferred/pending split catalog + delete old disk split file so Phase 2a does NOT overwrite with dead items!
                         migratedSources[idx].catalog = []
                         deferredCatalogIDs.removeAll { $0 == keiSID }
                         pendingSplitCatalogIDs.remove(keiSID)
                         let keiSplitURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: keiSID)).json")
                         if FileManager.default.fileExists(atPath: keiSplitURL.path) {
-                            try? FileManager.default.removeItem(at: keiSplitURL)
+                            try? FileManager.default.removeItem(atPath: keiSplitURL)
                         }
                         dirtySourceIDs.insert(keiSID)
                         needsV516CachePurge = true
                     }
+
+                    // Upgrade legacy `.rest` MangaDex / Cứu Truyện upstreams & drop dead OTruyen from `curated-api`
+                    for sIdx in migratedSources.indices {
+                        let sid = migratedSources[sIdx].id.rawValue
+                        var changed = false
+                        var newUps: [UpstreamDescriptor] = []
+                        for var up in migratedSources[sIdx].upstreams {
+                            if sid == "meine.manga.curated-api" && up.kind == .otruyen {
+                                changed = true
+                                continue
+                            }
+                            let cfg = up.config
+                            let candidateURL = (cfg["listURL"]?.string ?? cfg["baseURL"]?.string ?? cfg["url"]?.string ?? "")
+                                .replacingOccurrences(of: "{", with: "")
+                                .replacingOccurrences(of: "}", with: "")
+                            let lowerURL = candidateURL.lowercased()
+                            let host = URL(string: candidateURL)?.host?.lowercased() ?? ""
+                            if up.kind == .rest && (host == "mangadex.org" || host.hasSuffix(".mangadex.org") || lowerURL.contains("api.mangadex.org")) {
+                                var obj = cfg.object ?? [:]
+                                obj["baseURL"] = .string(LiveMangaSourceEngine.normalizedMangaDexAPIBase(candidateURL))
+                                if obj["lang"]?.string?.isEmpty != false {
+                                    obj["lang"] = .string((lowerURL.contains("=en") && !lowerURL.contains("=vi")) ? "en" : "vi")
+                                }
+                                up.kind = .mangadex
+                                up.config = .object(obj)
+                                changed = true
+                            } else if up.kind == .mangadex {
+                                let norm = LiveMangaSourceEngine.normalizedMangaDexAPIBase(cfg["baseURL"]?.string)
+                                if cfg["baseURL"]?.string != norm {
+                                    var obj = cfg.object ?? [:]
+                                    obj["baseURL"] = .string(norm)
+                                    up.config = .object(obj)
+                                    changed = true
+                                }
+                            } else if up.kind == .cuutruyen || (up.kind == .rest && host.contains("cuutruyen")) {
+                                var obj = cfg.object ?? [:]
+                                obj["baseURL"] = .string(LiveMangaSourceEngine.normalizedCuuTruyenAPIBase(candidateURL.isEmpty ? nil : candidateURL))
+                                obj["mirrors"] = .array([.string("https://hetcuutruyen.net/api/v2")])
+                                up.kind = .cuutruyen
+                                up.config = .object(obj)
+                                changed = true
+                            }
+                            newUps.append(up)
+                        }
+                        if changed {
+                            migratedSources[sIdx].upstreams = newUps
+                            migratedSources[sIdx].catalog = []
+                            deferredCatalogIDs.removeAll { $0 == sid }
+                            pendingSplitCatalogIDs.remove(sid)
+                            dirtySourceIDs.insert(sid)
+                            needsV516CachePurge = true
+                        }
+                    }
+
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v515")
-                    UserDefaults.standard.set(true, forKey: migratedV516Key)
+                    UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v516")
+                    UserDefaults.standard.set(true, forKey: migratedV517Key)
+                    UserDefaults.standard.set(false, forKey: "meine.migratedDefaults.v517.cachePurged")
                     scheduleDebouncedPersist()
                 }
                 sources = migratedSources
@@ -5146,7 +5229,6 @@ final class AppModel {
                 if var sel = activeUpstreamIDsBySource[sid] {
                     let validIDs = Set(src.upstreams.map(\.id))
                     sel.removeAll { !validIDs.contains($0) }
-                    // On v5.16 upgrade, unpin users who were stuck solely on ISP-blocked CuuTruyen -> MangaDex VI
                     if needsV516CachePurge && sid == "meine.manga.verified-bundle" && sel == ["keiyoushi-cuutruyen-vi"] {
                         sel = ["keiyoushi-mangadex-vi"]
                     }
@@ -5174,14 +5256,27 @@ final class AppModel {
             let includeNSFW = effectiveShowNSFW(for: active.id)
             let targetUps = effectiveUpstreamIDs(for: active)
             let upCacheKey: String? = targetUps.isEmpty ? nil : targetUps.sorted().joined(separator: ",")
-            let shouldPurgeKeiCaches = UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v516")
-                && !UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v516.cachePurged")
-            Task.detached(priority: .userInitiated) {
-                if shouldPurgeKeiCaches {
+            let shouldPurgeV517Caches = UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v517")
+                && !UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v517.cachePurged")
+            let activeScopedEmpty = targetUps.isEmpty
+                ? active.catalog.isEmpty
+                : !active.catalog.contains { item in targetUps.contains { Self.itemMatchesUpstream(item, upstreamID: $0) } }
+            let needsHydration = active.hasDynamicUpstream && activeScopedEmpty
+            let sid = active.id
+            let key = sid.rawValue
+            if needsHydration {
+                hydratingSourceIDs.insert(key)
+            }
+            prefetchLeadingCovers(for: active, limit: 12)
+            // Serialize cache purge BEFORE seeding/hydration so HomeView never races stale disk caches!
+            Task(priority: .userInitiated) { [weak self] in
+                if shouldPurgeV517Caches {
                     await BrowsePageCache.shared.clear(sourceID: "meine.manga.verified-bundle")
+                    await BrowsePageCache.shared.clear(sourceID: "meine.manga.curated-api")
                     await SourceGenreCache.shared.clear(sourceID: "meine.manga.verified-bundle")
+                    await SourceGenreCache.shared.clear(sourceID: "meine.manga.curated-api")
                     await CuuTruyenMirrorCache.shared.clearAll()
-                    UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v516.cachePurged")
+                    UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v517.cachePurged")
                 }
                 CloudHTTPAuthRegistry.shared.registerFromManifest(activeSnap)
                 if !activeSnap.catalog.isEmpty,
@@ -5210,24 +5305,13 @@ final class AppModel {
                         }
                     }
                 }
-            }
-            prefetchLeadingCovers(for: active, limit: 12)
-            let activeScopedEmpty = targetUps.isEmpty
-                ? active.catalog.isEmpty
-                : !active.catalog.contains { item in targetUps.contains { Self.itemMatchesUpstream(item, upstreamID: $0) } }
-            if active.hasDynamicUpstream && activeScopedEmpty {
-                let sid = active.id
-                let key = sid.rawValue
-                hydratingSourceIDs.insert(key)
-                Task(priority: .userInitiated) { [weak self] in
-                    let online = await SourceNetworkAvailability.isOnline()
-                    guard let self else { return }
-                    if online {
-                        await self.rehydrateSource(sid, force: false)
-                    } else {
-                        self.hydratingSourceIDs.remove(key)
-                        self.sourceHydrationErrors[key] = "Đang ngoại tuyến. Bấm Thử tải lại khi có mạng."
-                    }
+                guard needsHydration, let self else { return }
+                let online = await SourceNetworkAvailability.isOnline()
+                if online {
+                    await self.rehydrateSource(sid, force: false)
+                } else {
+                    self.hydratingSourceIDs.remove(key)
+                    self.sourceHydrationErrors[key] = "Đang ngoại tuyến. Bấm Thử tải lại khi có mạng."
                 }
             }
         }

@@ -821,15 +821,21 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         let method: String
         let upstream: URL
         let rangeHeader: String?
+        let requestedStart: Int64
+        let requestedEndExclusive: Int64?
         let filenameHint: String?
         let badgeHint: String?
         let didRetryDrive: Bool
+        let resumeAttempts: Int
+        let skipHeadersOnResume: Bool
         let conn: NWConnection
         weak var task: URLSessionDataTask?
         let lock = NSLock()
         var headersSent = false
         var finished = false
         var inFlightBytes = 0
+        var bytesForwarded: Int64 = 0
+        var expectedBodyLength: Int64? = nil
         var isSuspended = false
         var isInspectingHTMLOrError = false
         var responseHTTP: HTTPURLResponse?
@@ -843,15 +849,27 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             filenameHint: String?,
             badgeHint: String?,
             didRetryDrive: Bool,
+            resumeAttempts: Int = 0,
+            skipHeadersOnResume: Bool = false,
+            priorBytesForwarded: Int64 = 0,
+            expectedBodyLength: Int64? = nil,
             conn: NWConnection
         ) {
             self.taskID = taskID
             self.method = method
             self.upstream = upstream
             self.rangeHeader = rangeHeader
+            let parsed = LocalMediaHeaderProxy.parseByteRange(rangeHeader)
+            self.requestedStart = parsed?.start ?? 0
+            self.requestedEndExclusive = parsed?.endExclusive
             self.filenameHint = filenameHint
             self.badgeHint = badgeHint
             self.didRetryDrive = didRetryDrive
+            self.resumeAttempts = resumeAttempts
+            self.skipHeadersOnResume = skipHeadersOnResume
+            self.headersSent = skipHeadersOnResume
+            self.bytesForwarded = priorBytesForwarded
+            self.expectedBodyLength = expectedBodyLength
             self.conn = conn
         }
     }
@@ -922,7 +940,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
             guard let http = response as? HTTPURLResponse else {
                 _ = remove(dataTask.taskIdentifier)
-                LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                if !relay.skipHeadersOnResume {
+                    LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                } else {
+                    relay.conn.cancel()
+                }
                 completionHandler(.cancel)
                 return
             }
@@ -941,8 +963,29 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
             if ctype.contains("text/html") && (200..<300).contains(http.statusCode) {
                 _ = remove(dataTask.taskIdentifier)
-                LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                if !relay.skipHeadersOnResume {
+                    LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                } else {
+                    relay.conn.cancel()
+                }
                 completionHandler(.cancel)
+                return
+            }
+
+            // On a transparent mid-stream Range-resume, verify the server honored 206 Partial Content;
+            // headers were already transmitted on the initial response so just stream body bytes seamlessly!
+            if relay.skipHeadersOnResume {
+                if http.statusCode != 206 {
+                    _ = remove(dataTask.taskIdentifier)
+                    relay.conn.cancel()
+                    completionHandler(.cancel)
+                    return
+                }
+                relay.lock.lock()
+                relay.responseHTTP = http
+                let alreadyFinished = relay.finished
+                relay.lock.unlock()
+                completionHandler(alreadyFinished ? .cancel : .allow)
                 return
             }
 
@@ -953,6 +996,14 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 && (rawCT.isEmpty || rawCT.contains("octet-stream") || rawCT.contains("force-download"))
             relay.lock.lock()
             relay.responseHTTP = http
+            if relay.expectedBodyLength == nil {
+                if let clStr = http.value(forHTTPHeaderField: "Content-Length"), let cl = Int64(clStr), cl > 0 {
+                    relay.expectedBodyLength = cl
+                } else if let total = CloudStreamResourceLoader.parseTotalContentLength(from: http), total > 0 {
+                    let endExcl = relay.requestedEndExclusive ?? total
+                    relay.expectedBodyLength = max(0, min(endExcl, total) - relay.requestedStart)
+                }
+            }
             if needsSniff {
                 relay.lock.unlock()
                 completionHandler(.allow)
@@ -1052,8 +1103,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 relay.headersSent = true
                 prefixBlobToSend = buildHTTPHeaderBlob(from: http, relay: relay, sniffBytes: data)
             }
+            relay.bytesForwarded += Int64(data.count)
             relay.inFlightBytes += data.count
-            let shouldSuspend = relay.inFlightBytes > 4_194_304 && !relay.isSuspended
+            // Smooth 8 MB high-water / 3 MB low-water backpressure keeps VLC topped off while preventing RAM bloat
+            let shouldSuspend = relay.inFlightBytes > 8_388_608 && !relay.isSuspended
             if shouldSuspend { relay.isSuspended = true }
             relay.lock.unlock()
             if shouldSuspend {
@@ -1079,7 +1132,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
                 relay.lock.lock()
                 relay.inFlightBytes = max(0, relay.inFlightBytes - data.count)
-                let shouldResume = relay.isSuspended && relay.inFlightBytes < 2_097_152 && !relay.finished
+                let shouldResume = relay.isSuspended && relay.inFlightBytes < 3_145_728 && !relay.finished
                 if shouldResume { relay.isSuspended = false }
                 let taskToResume = shouldResume ? relay.task : nil
                 relay.lock.unlock()
@@ -1097,7 +1150,17 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let sentHeaders = relay.headersSent
             let wasFinished = relay.finished
             let httpResp = relay.responseHTTP
-            if !inspecting {
+            let forwarded = relay.bytesForwarded
+            let expectedLen = relay.expectedBodyLength
+            let canMidStreamResume = !inspecting
+                && !wasFinished
+                && sentHeaders
+                && relay.method == "GET"
+                && forwarded > 0
+                && relay.resumeAttempts < 4
+                && (expectedLen.map { forwarded < $0 } ?? (error != nil))
+                && ((error as NSError?)?.code != NSURLErrorCancelled)
+            if !inspecting && !canMidStreamResume {
                 relay.finished = true
             }
             relay.lock.unlock()
@@ -1105,6 +1168,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             if inspecting && !wasFinished, let owner {
                 let html = String(data: htmlData, encoding: .utf8) ?? ""
                 owner.recoverDriveRelayAndRetry(relay: relay, html: html)
+                return
+            }
+
+            if canMidStreamResume, let owner {
+                owner.resumeDroppedRelayMidStream(relay: relay, priorBytesForwarded: forwarded, expectedBodyLength: expectedLen)
                 return
             }
 
@@ -1149,7 +1217,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         cfg.waitsForConnectivity = true
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.media.header.proxy.session"
-        opQueue.maxConcurrentOperationCount = 4
+        // CRITICAL: Serial delegate queue guarantees strictly in-order packet delivery to NWConnection (zero NALU corruption!)
+        opQueue.maxConcurrentOperationCount = 1
+        opQueue.qualityOfService = .userInitiated
         return URLSession(configuration: cfg, delegate: relayDelegate, delegateQueue: opQueue)
     }()
 
@@ -1480,28 +1550,21 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
             }
 
-            // Route Google Drive & Cloud streams through unified CloudMediaChunkBuffer (2 MB parallel read-ahead,
-            // zero 302 redirects via hotCDNURL, zero `dataTask.suspend()` Google resets, HTTP/1.1 keep-alive!).
-            if CloudMediaTypeSniffer.isCloudHost(upstream) || DrivePublicResolver.isGoogleDriveDownloadURL(upstream) {
-                self.serveFromChunkBuffer(
-                    upstream: upstream,
-                    method: method,
-                    rangeHeader: clientRange,
-                    filenameHint: fnHint,
-                    badgeHint: bgHint,
-                    keepAlive: !clientWantsClose,
-                    conn: conn
-                )
-                return
-            }
-
-            // Reuse any recently recovered confirmed Google Drive URL so subsequent VLC seeks skip HTML re-parsing!
+            // Continuous single-stream pass-through relay (1 TTFB, full TCP/HTTP2/HTTP3 cwnd ramp, 0 wasted seek bytes,
+            // strictly serial delegate queue, 8 MB backpressure, transparent mid-stream Range-resume on Google drops!).
+            // Reuse canonical cached Drive confirmed URL (keyed by gdrive:<fileID>) so VLC seeks skip HTML confirm RTTs!
             let effectiveUpstream: URL = {
-                let key = upstream.absoluteString
+                let rawKey = upstream.absoluteString
+                let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: upstream)
+                let now = Date()
                 self.stateLock.lock()
-                defer { self.stateLock.unlock() }
-                if let hit = self.resolvedDriveCache[key], hit.expiresAt > Date() {
+                let localHit = self.resolvedDriveCache[canonicalKey] ?? self.resolvedDriveCache[rawKey]
+                self.stateLock.unlock()
+                if let hit = localHit, hit.expiresAt > now {
                     return hit.url
+                }
+                if let snap = CloudMediaChunkBuffer.shared.cachedSnapshot(for: upstream) {
+                    return snap.canonicalResolvedURL
                 }
                 return upstream
             }()
@@ -1779,7 +1842,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 targetURL = refreshed.url
             }
             if !CloudMediaTypeSniffer.isEphemeralRedirectURL(targetURL) {
+                let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: orig)
                 self.stateLock.withLock {
+                    self.resolvedDriveCache[canonicalKey] = (targetURL, Date().addingTimeInterval(600))
                     self.resolvedDriveCache[orig.absoluteString] = (targetURL, Date().addingTimeInterval(600))
                     self.resolvedDriveCache[cleanCanonical.absoluteString] = (targetURL, Date().addingTimeInterval(600))
                 }
@@ -1792,9 +1857,53 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 filenameHint: relay.filenameHint,
                 badgeHint: relay.badgeHint,
                 didRetryDrive: true,
+                resumeAttempts: relay.resumeAttempts,
+                skipHeadersOnResume: relay.skipHeadersOnResume,
+                priorBytesForwarded: relay.bytesForwarded,
+                expectedBodyLength: relay.expectedBodyLength,
                 conn: relay.conn
             )
         }
+    }
+
+    /// Seamlessly resumes an upstream HTTP stream from `requestedStart + priorBytesForwarded` on the SAME loopback
+    /// `NWConnection` if Google Drive drops an idle/long connection mid-movie, so VLC never stalls or drops audio!
+    fileprivate func resumeDroppedRelayMidStream(
+        relay: ActiveRelay,
+        priorBytesForwarded: Int64,
+        expectedBodyLength: Int64?
+    ) {
+        let nextStart = relay.requestedStart + priorBytesForwarded
+        let nextRange: String
+        if let endExcl = relay.requestedEndExclusive, endExcl > nextStart {
+            nextRange = "bytes=\(nextStart)-\(endExcl - 1)"
+        } else {
+            nextRange = "bytes=\(nextStart)-"
+        }
+        let orig = relay.upstream
+        let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: orig)
+        let now = Date()
+        stateLock.lock()
+        let cached = resolvedDriveCache[canonicalKey] ?? resolvedDriveCache[orig.absoluteString]
+        stateLock.unlock()
+        let target: URL = (cached != nil && cached!.expiresAt > now)
+            ? cached!.url
+            : (CloudMediaChunkBuffer.shared.cachedSnapshot(for: orig)?.canonicalResolvedURL ?? orig)
+
+        startDelegateRelay(
+            upstream: target,
+            cacheKeyURL: orig,
+            method: "GET",
+            rangeHeader: nextRange,
+            filenameHint: relay.filenameHint,
+            badgeHint: relay.badgeHint,
+            didRetryDrive: relay.didRetryDrive,
+            resumeAttempts: relay.resumeAttempts + 1,
+            skipHeadersOnResume: true,
+            priorBytesForwarded: priorBytesForwarded,
+            expectedBodyLength: expectedBodyLength,
+            conn: relay.conn
+        )
     }
 
     private func watchClientDisconnect(conn: NWConnection, taskID: Int) {
@@ -1817,6 +1926,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         filenameHint: String?,
         badgeHint: String?,
         didRetryDrive: Bool,
+        resumeAttempts: Int = 0,
+        skipHeadersOnResume: Bool = false,
+        priorBytesForwarded: Int64 = 0,
+        expectedBodyLength: Int64? = nil,
         conn: NWConnection
     ) {
         var req = URLRequest(url: upstream)
@@ -1841,6 +1954,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             filenameHint: filenameHint,
             badgeHint: badgeHint,
             didRetryDrive: didRetryDrive,
+            resumeAttempts: resumeAttempts,
+            skipHeadersOnResume: skipHeadersOnResume,
+            priorBytesForwarded: priorBytesForwarded,
+            expectedBodyLength: expectedBodyLength,
             conn: conn
         )
         relay.task = task
@@ -1853,7 +1970,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 break
             }
         }
-        watchClientDisconnect(conn: conn, taskID: taskID)
+        if !skipHeadersOnResume {
+            watchClientDisconnect(conn: conn, taskID: taskID)
+        }
         task.resume()
     }
 

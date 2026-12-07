@@ -32,9 +32,11 @@ enum WebViewCookieBridge {
         let shared = HTTPCookieStorage.shared
         var groupedByDomain: [String: [HTTPCookie]] = [:]
         for cookie in cookies {
-            shared.setCookie(cookie)
             let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
             guard !domain.isEmpty else { continue }
+            if !shouldSkipStaticRegistry(forHost: domain) {
+                shared.setCookie(cookie)
+            }
             groupedByDomain[domain, default: []].append(cookie)
         }
 

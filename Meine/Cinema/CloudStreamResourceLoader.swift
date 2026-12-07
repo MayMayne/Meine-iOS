@@ -429,7 +429,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         cfg.waitsForConnectivity = true
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.cloud.chunk.net"
-        opQueue.maxConcurrentOperationCount = 4
+        opQueue.maxConcurrentOperationCount = 1
         opQueue.qualityOfService = .userInitiated
         return URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
     }()
@@ -513,49 +513,20 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         )
     }
 
-    /// Pre-warms Drive confirmation + hot CDN + Chunk 0 (+ Tail chunk for MP4/MOV/MKV) before the user taps Play.
+    /// Pre-warms ONLY lightweight 4 KB Drive confirmation & metadata (never steals multi-MB bandwidth during playback).
     func prewarm(url: URL, filenameHint: String? = nil, badgeHint: String? = nil) async {
-        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
-        var canonical = url
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              !PlaybackBandwidthGate.isActive else { return }
         if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
-            let res = await DrivePublicResolver.resolveDirectPlayableURL(
+            _ = await DrivePublicResolver.resolveDirectPlayableURL(
                 for: url,
                 filenameHint: filenameHint,
                 badgeHint: badgeHint
             )
-            guard !Task.isCancelled, res.errorMessage == nil else { return }
-            canonical = res.url
         }
-        guard !Task.isCancelled else { return }
-
-        let key = Self.canonicalKey(for: url)
-        var tasksToResume: [URLSessionDataTask] = []
-        lock.lock()
-        let state = getOrCreateStreamLocked(
-            key: key,
-            originalURL: url,
-            resolvedURL: canonical,
-            filenameHint: filenameHint,
-            badgeHint: badgeHint
-        )
-        if state.chunks[0] == nil && state.inFlight[0] == nil {
-            if let t = startChunkFetchLocked(state: state, chunkIndex: 0, retryCount: 0, didRecoverDrive: false) {
-                tasksToResume.append(t)
-            }
-        }
-        // If we already learned total contentLength > 4 MB from the 1-RTT probe, warm the final Tail chunk too (MP4 moov / MKV Cues)!
-        if let len = state.contentLength, len > Self.chunkSize * 2,
-           let tailIdx = state.lastChunkIndex(), tailIdx > 0,
-           state.chunks[tailIdx] == nil && state.inFlight[tailIdx] == nil {
-            if let t = startChunkFetchLocked(state: state, chunkIndex: tailIdx, retryCount: 0, didRecoverDrive: false) {
-                tasksToResume.append(t)
-            }
-        }
-        lock.unlock()
-        for t in tasksToResume { t.resume() }
     }
 
-    /// Opens a streaming reader backed by the 2 MB parallel read-ahead chunk ring buffer.
+    /// Opens a streaming reader backed by the chunk ring buffer with strictly FIFO callback dispatch.
     func openReader(
         for url: URL,
         resolvedTarget: URL? = nil,
@@ -596,15 +567,17 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         )
         state.readers[rid] = reader
         pumpReaderLocked(state: state, reader: reader, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+        // CRITICAL: Enqueue onto serial callbackQueue BEFORE releasing `lock` to guarantee strictly in-order byte delivery!
+        if !workItems.isEmpty {
+            let batch = workItems
+            callbackQueue.async {
+                for item in batch { item() }
+            }
+        }
         lock.unlock()
 
         for t in tasksToCancel { t.cancel() }
         for t in tasksToResume { t.resume() }
-        if !workItems.isEmpty {
-            callbackQueue.async {
-                for item in workItems { item() }
-            }
-        }
         return ReaderToken(streamKey: key, readerID: rid)
     }
 
@@ -615,14 +588,12 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             reader.finished = true
         }
         lock.unlock()
-        // Intentionally do NOT cancel in-flight Chunk 0 / read-ahead fetches here:
-        // letting bounded 2 MB chunks complete keeps HTTP/2 TLS sockets warm and fills RAM for immediate follow-up reads!
     }
 
     func cancelAllReadersAndPrefetches() {
         var tasksToCancel: [URLSessionDataTask] = []
-        var readersToComplete: [ActiveReader] = []
         lock.lock()
+        var readersToComplete: [ActiveReader] = []
         for state in streams.values {
             for r in state.readers.values where !r.finished {
                 r.cancelled = true
@@ -639,21 +610,28 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             state.pendingDriveWaiterChunks.removeAll()
             state.isResolvingDrive = false
         }
-        lock.unlock()
-        for t in tasksToCancel { t.cancel() }
         if !readersToComplete.isEmpty {
             let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+            let batch = readersToComplete
             callbackQueue.async {
-                for r in readersToComplete { r.onComplete(err) }
+                for r in batch { r.onComplete(err) }
             }
         }
+        lock.unlock()
+        for t in tasksToCancel { t.cancel() }
     }
 
     func invalidate(for url: URL) {
         let key = Self.canonicalKey(for: url)
         var tasksToCancel: [URLSessionDataTask] = []
         lock.lock()
+        var readersToComplete: [ActiveReader] = []
         if let state = streams.removeValue(forKey: key) {
+            for r in state.readers.values where !r.finished {
+                r.cancelled = true
+                r.finished = true
+                readersToComplete.append(r)
+            }
             for fetch in state.inFlight.values {
                 fetch.cancelledExplicitly = true
                 if let t = fetch.task { tasksToCancel.append(t) }
@@ -661,6 +639,13 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             }
         }
         streamOrder.removeAll { $0 == key }
+        if !readersToComplete.isEmpty {
+            let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+            let batch = readersToComplete
+            callbackQueue.async {
+                for r in batch { r.onComplete(err) }
+            }
+        }
         lock.unlock()
         for t in tasksToCancel { t.cancel() }
     }
@@ -668,7 +653,13 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
     func purgeAll() {
         var tasksToCancel: [URLSessionDataTask] = []
         lock.lock()
+        var readersToComplete: [ActiveReader] = []
         for state in streams.values {
+            for r in state.readers.values where !r.finished {
+                r.cancelled = true
+                r.finished = true
+                readersToComplete.append(r)
+            }
             for fetch in state.inFlight.values {
                 fetch.cancelledExplicitly = true
                 if let t = fetch.task { tasksToCancel.append(t) }
@@ -677,6 +668,13 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         streams.removeAll()
         streamOrder.removeAll()
         fetchesByTaskID.removeAll()
+        if !readersToComplete.isEmpty {
+            let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+            let batch = readersToComplete
+            callbackQueue.async {
+                for r in batch { r.onComplete(err) }
+            }
+        }
         lock.unlock()
         for t in tasksToCancel { t.cancel() }
     }
@@ -1135,15 +1133,16 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                 }
             }
         }
+        if !workItems.isEmpty {
+            let batch = workItems
+            callbackQueue.async {
+                for item in batch { item() }
+            }
+        }
         lock.unlock()
 
         for t in tasksToCancel { t.cancel() }
         for t in tasksToResume { t.resume() }
-        if !workItems.isEmpty {
-            callbackQueue.async {
-                for item in workItems { item() }
-            }
-        }
         completionHandler(shouldCancelTask ? .cancel : .allow)
     }
 
@@ -1227,18 +1226,19 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             state.detectedType = inferred
         }
 
-        // Immediately stream newly received packets to any waiting AVPlayer / VLCKit readers!
+        // Immediately stream newly received packets to any waiting readers — enqueue BEFORE unlocking for strict FIFO order!
         pumpAllReadersLocked(state: state, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+        if !workItems.isEmpty {
+            let batch = workItems
+            callbackQueue.async {
+                for item in batch { item() }
+            }
+        }
         lock.unlock()
 
         if shouldCancelThisTask { dataTask.cancel() }
         for t in tasksToCancel { t.cancel() }
         for t in tasksToResume { t.resume() }
-        if !workItems.isEmpty {
-            callbackQueue.async {
-                for item in workItems { item() }
-            }
-        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -1378,15 +1378,16 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         }
 
         pumpAllReadersLocked(state: state, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+        if !workItems.isEmpty {
+            let batch = workItems
+            callbackQueue.async {
+                for item in batch { item() }
+            }
+        }
         lock.unlock()
 
         for t in tasksToCancel { t.cancel() }
         for t in tasksToResume { t.resume() }
-        if !workItems.isEmpty {
-            callbackQueue.async {
-                for item in workItems { item() }
-            }
-        }
     }
 
     private func executeDelayedChunkRetry(_ retry: (streamKey: String, chunkIndex: Int, retryCount: Int, didRecover: Bool)) {
@@ -1607,8 +1608,14 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
             return false
         }
         if url.host == "127.0.0.1" || url.host == "localhost" { return false }
-        if CloudMediaTypeSniffer.isCloudHost(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) { return true }
         let hdrs = CloudHTTPAuthRegistry.shared.headers(for: url)
+        // Public Google Drive (already confirm-resolved by DrivePublicResolver) streams dramatically faster and smoother
+        // via native iOS 18 AVURLAsset (HTTP/3 QUIC, HTTP/2, kernel TCP flow control, 0-byte seek waste, AirPlay/PiP)
+        // using AVURLAssetOverrideMIMETypeKey + AVURLAssetHTTPCookiesKey — NEVER intercept it through 2 MB chunk slicing!
+        if DrivePublicResolver.isGoogleDriveDownloadURL(url) && hdrs.isEmpty {
+            return false
+        }
+        if CloudMediaTypeSniffer.isCloudHost(url) { return !hdrs.isEmpty }
         return LocalMediaHeaderProxy.needsRelay(for: url, headers: hdrs)
     }
 

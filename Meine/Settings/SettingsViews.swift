@@ -67,10 +67,12 @@ struct SettingsRootView: View {
                         detail: "Xuất & Khôi phục"
                     )
                 }
+                .meineGlassListRow()
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
+            .meineTransparentNavigation()
             .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
             .trackTabBarScroll()
             .onScrollPhaseChange { _, phase in
@@ -173,7 +175,8 @@ private struct AppearanceMaterialSettingsView: View {
 
                     previewScene
 
-                    HStack(spacing: 12) {
+                    let lensRadius = app.theme.controlCornerRadius
+                    let previewCardContent = HStack(spacing: 12) {
                         app.theme.controlShape()
                             .fill(app.theme.filledAccentColor)
                             .frame(width: 40, height: 40)
@@ -195,20 +198,31 @@ private struct AppearanceMaterialSettingsView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
-                    .background {
-                        if theme.uiTemplate == .liquidGlass {
-                            previewScene
-                                .meineLiquidGlassLens(
-                                    cornerRadius: app.theme.controlCornerRadius,
-                                    bendStrength: Float(10.5 * (1.0 - theme.clampedGlassOpacity * 0.42)),
-                                    chromaSplit: theme.glassFrost == .clear ? 0.22 : 0.14,
-                                    isDark: theme.isDarkCanvas
-                                )
-                                .clipShape(app.theme.cardShape(cornerRadiusOverride: app.theme.controlCornerRadius))
-                        }
+
+                    if theme.uiTemplate == .liquidGlass {
+                        previewCardContent
+                            .background {
+                                previewScene
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .meineLiquidGlassLens(
+                                        cornerRadius: lensRadius,
+                                        bendStrength: Float(12.5 * (1.0 - theme.clampedGlassOpacity * 0.35)),
+                                        chromaSplit: theme.glassFrost == .clear ? 0.24 : 0.16,
+                                        isDark: theme.isDarkCanvas
+                                    )
+                                    .overlay(
+                                        theme.resolvedGlassTintColor(isDark: theme.isDarkCanvas)
+                                            .opacity(min(0.24, theme.clampedGlassOpacity * 0.22))
+                                    )
+                                    .clipShape(app.theme.cardShape(cornerRadiusOverride: lensRadius))
+                            }
+                            .shadow(color: Color.black.opacity(theme.isDarkCanvas ? 0.30 : 0.10), radius: 12, y: 5)
+                            .padding(.horizontal, 14)
+                    } else {
+                        previewCardContent
+                            .meineSurface(.card, cornerRadius: lensRadius, border: app.theme.hairlineBorderColor)
+                            .padding(.horizontal, 14)
                     }
-                    .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
-                    .padding(.horizontal, 14)
                 }
                 .listRowInsets(EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10))
                 .listRowBackground(Color.clear)
@@ -246,6 +260,7 @@ private struct AppearanceMaterialSettingsView: View {
                     }
                 }
             }
+            .meineGlassListRow()
 
             Section("Bề mặt kính (Liquid Glass)") {
                 VStack(alignment: .leading, spacing: 6) {
@@ -280,6 +295,7 @@ private struct AppearanceMaterialSettingsView: View {
                 }
                 .onChange(of: theme.metallicFinish) { _, _ in app.persistSoon() }
             }
+            .meineGlassListRow()
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
@@ -3074,8 +3090,12 @@ private struct AddOrEditAPISheetView: View {
     }
 
     private func detectedNativeMangaKind(for rawURL: String) -> UpstreamKind? {
-        let lower = rawURL.lowercased()
-        let host = URL(string: rawURL)?.host?.lowercased() ?? ""
+        let cleaned = rawURL
+            .replacingOccurrences(of: "{", with: "")
+            .replacingOccurrences(of: "}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = cleaned.lowercased()
+        let host = URL(string: cleaned)?.host?.lowercased() ?? ""
         if host == "mangadex.org" || host.hasSuffix(".mangadex.org") || lower.contains("api.mangadex.org") {
             return .mangadex
         }
@@ -3359,9 +3379,8 @@ private struct AddOrEditAPISheetView: View {
             if let native = detectedNativeMangaKind(for: cleanEndpoint) {
                 return native
             }
-            if let existing = existingUpstream,
-               (existing.kind == .mangadex || existing.kind == .cuutruyen || existing.kind == .otruyen || existing.kind == .suwayomi) {
-                return existing.kind
+            if let existing = existingUpstream, existing.kind == .suwayomi {
+                return .suwayomi
             }
             return .rest
         }()
@@ -3382,8 +3401,7 @@ private struct AddOrEditAPISheetView: View {
             cfg["baseURL"] = .string(LiveMangaSourceEngine.normalizedMangaDexAPIBase(cleanEndpoint))
             if cfg["lang"]?.string?.isEmpty != false { cfg["lang"] = .string("vi") }
         case .cuutruyen:
-            let cleanCT = cleanEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            cfg["baseURL"] = .string(cleanCT.contains("/api/v2") ? cleanCT : "\(cleanCT)/api/v2")
+            cfg["baseURL"] = .string(LiveMangaSourceEngine.normalizedCuuTruyenAPIBase(cleanEndpoint))
             if cfg["lang"]?.string?.isEmpty != false { cfg["lang"] = .string("vi") }
         case .otruyen:
             cfg["baseURL"] = .string(cleanEndpoint)

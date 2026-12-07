@@ -386,7 +386,7 @@ actor MangaRingBufferCache {
                         req.timeoutInterval = 12
                         CloudHTTPAuthRegistry.shared.apply(to: &req)
                         if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                            req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
                         }
                         if req.value(forHTTPHeaderField: "Accept") == nil {
                             req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
@@ -656,7 +656,7 @@ actor MangaRingBufferCache {
                         req.timeoutInterval = 18
                         CloudHTTPAuthRegistry.shared.apply(to: &req)
                         if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                            req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
                         }
                         if req.value(forHTTPHeaderField: "Accept") == nil {
                             req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")

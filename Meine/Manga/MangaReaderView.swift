@@ -264,12 +264,8 @@ struct MangaReaderView: View {
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 16)
                             .frame(minHeight: 44)
-                            .background(
-                                pillShape
-                                    .fill(Color(hex: "#0D1018").opacity(0.44))
-                                    .background(.ultraThinMaterial, in: pillShape)
-                                    .overlay(pillShape.strokeBorder(activeCyan.opacity(0.55), lineWidth: 0.9))
-                            )
+                            .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
+                            .overlay(pillShape.strokeBorder(activeCyan.opacity(0.45), lineWidth: 0.85))
                         }
                         .buttonStyle(.plain)
                         .padding(.bottom, max(insets.bottom, 20) + 64)
@@ -293,11 +289,7 @@ struct MangaReaderView: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 11)
                                 .frame(minHeight: 34)
-                                .background(
-                                    Capsule()
-                                        .fill(Color.black.opacity(0.68))
-                                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
-                                )
+                                .meinePlayerGlassCapsule(tone: .pill, interactive: true)
                             }
                             .buttonStyle(.plain)
                             .padding(.leading, max(insets.leading, 14) + 6)
@@ -342,11 +334,8 @@ struct MangaReaderView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color(hex: "#1A1216").opacity(0.92))
-                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.yellow.opacity(0.35), lineWidth: 0.8))
-                        )
+                        .meinePlayerGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), cornerRadius: 16, tone: .hud)
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.yellow.opacity(0.38), lineWidth: 0.85))
                         .padding(.horizontal, 16)
                         .padding(.top, max(insets.top, 12) + 70)
                         Spacer()
@@ -395,11 +384,7 @@ struct MangaReaderView: View {
                             .font(.caption2.monospacedDigit().weight(.semibold))
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
-                            .background(
-                                Capsule()
-                                    .fill(Color.black.opacity(0.66))
-                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.7))
-                            )
+                            .meinePlayerGlassCapsule(tone: .pill)
                             .allowsHitTesting(false)
                         }
                         .padding(.trailing, max(insets.trailing, 14) + 6)
@@ -2966,7 +2951,7 @@ private struct MangaCachedPageView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Capsule().fill(Color.black.opacity(0.68)))
+                                .meinePlayerGlassCapsule(tone: .pill)
                                 .padding(10)
                             }
                             Spacer()

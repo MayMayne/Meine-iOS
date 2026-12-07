@@ -139,6 +139,7 @@ struct NovelReaderView: View {
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
                 if let batchProgressText {
+                    let isLightPaper = app.theme.hsbInk != .light
                     VStack {
                         Spacer()
                         HStack(spacing: 8) {
@@ -148,12 +149,18 @@ struct NovelReaderView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .liquidGlassCapsule(border: app.theme.hairlineBorderColor)
+                        .meinePlayerGlass(
+                            in: app.theme.uiTemplate.pillShape(),
+                            cornerRadius: 999,
+                            tone: .pill,
+                            tint: isLightPaper ? .white : nil
+                        )
                         .padding(.bottom, chromeVisible ? 84 : 24)
                     }
                     .allowsHitTesting(false)
                 }
                 if autoScroll && !chromeVisible {
+                    let isLightPaper = app.theme.hsbInk != .light
                     VStack {
                         Spacer()
                         Button {
@@ -165,7 +172,13 @@ struct NovelReaderView: View {
                                 .foregroundStyle(app.theme.hsbInkColor)
                                 .padding(.horizontal, 14)
                                 .frame(minHeight: 44)
-                                .liquidGlassCapsule(border: app.theme.filledAccentColor.opacity(0.55), minBackdropOpacity: 0.78)
+                                .meinePlayerGlass(
+                                    in: app.theme.uiTemplate.pillShape(),
+                                    cornerRadius: 999,
+                                    tone: .pill,
+                                    interactive: true,
+                                    tint: isLightPaper ? .white : nil
+                                )
                         }
                         .buttonStyle(.plain)
                         .padding(.bottom, 22)
@@ -363,94 +376,110 @@ struct NovelReaderView: View {
     // MARK: - Floating Liquid Glass Chrome
 
     private func topBar(horizontalPadding: CGFloat) -> some View {
-        HStack(spacing: 4) {
-            IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
-                persist()
-                dismiss()
+        let isLightPaper = app.theme.hsbInk != .light
+        return MeineGlassContainer(spacing: 8) {
+            HStack(spacing: 4) {
+                IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
+                    persist()
+                    dismiss()
+                }
+                Spacer(minLength: 4)
+                IconButton(systemName: "textformat.size", tooltip: "Hiển thị & Màu nền") {
+                    activeDrawer = .display
+                }
+                IconButton(systemName: "character.book.closed", tooltip: "Dịch tại chỗ", isActive: isTranslating) {
+                    activeDrawer = .translate
+                }
+                IconButton(
+                    systemName: ttsDriver.isSpeaking ? "waveform" : "speaker.wave.2",
+                    tooltip: "Giọng đọc AI",
+                    isActive: ttsDriver.isSpeaking
+                ) {
+                    activeDrawer = .tts
+                }
+                IconButton(
+                    systemName: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
+                    tooltip: "Thư viện riêng",
+                    isActive: app.inVault(sourceID: sourceID, item: item)
+                ) {
+                    app.toggleVault(sourceID: sourceID, item: item)
+                }
             }
-            Spacer(minLength: 4)
-            IconButton(systemName: "textformat.size", tooltip: "Hiển thị & Màu nền") {
-                activeDrawer = .display
-            }
-            IconButton(systemName: "character.book.closed", tooltip: "Dịch tại chỗ", isActive: isTranslating) {
-                activeDrawer = .translate
-            }
-            IconButton(
-                systemName: ttsDriver.isSpeaking ? "waveform" : "speaker.wave.2",
-                tooltip: "Giọng đọc AI",
-                isActive: ttsDriver.isSpeaking
-            ) {
-                activeDrawer = .tts
-            }
-            IconButton(
-                systemName: app.inVault(sourceID: sourceID, item: item) ? "bookmark.fill" : "bookmark",
-                tooltip: "Thư viện riêng",
-                isActive: app.inVault(sourceID: sourceID, item: item)
-            ) {
-                app.toggleVault(sourceID: sourceID, item: item)
-            }
+            .foregroundStyle(app.theme.hsbInkColor)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .meinePlayerGlass(
+                in: app.theme.uiTemplate.pillShape(),
+                cornerRadius: 999,
+                tone: .hud,
+                tint: isLightPaper ? .white : nil
+            )
         }
-        .foregroundStyle(app.theme.hsbInkColor)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
         .padding(.horizontal, horizontalPadding)
         .padding(.top, 8)
     }
 
     private func bottomBar(horizontalPadding: CGFloat, bottomPadding: CGFloat) -> some View {
-        HStack(spacing: 6) {
-            IconButton(systemName: "chevron.left", tooltip: "Chương trước") {
-                if chapterIndex > 0 {
-                    jumpToChapter(chapterIndex - 1)
+        let isLightPaper = app.theme.hsbInk != .light
+        return MeineGlassContainer(spacing: 8) {
+            HStack(spacing: 6) {
+                IconButton(systemName: "chevron.left", tooltip: "Chương trước") {
+                    if chapterIndex > 0 {
+                        jumpToChapter(chapterIndex - 1)
+                    }
                 }
-            }
-            .disabled(chapterIndex == 0)
-            .opacity(chapterIndex == 0 ? 0.35 : 1)
+                .disabled(chapterIndex == 0)
+                .opacity(chapterIndex == 0 ? 0.35 : 1)
 
-            IconButton(systemName: "list.bullet.indent", tooltip: "Mục lục") {
-                activeDrawer = .chapters
-            }
-
-            Button {
-                HapticTap.light()
-                activeDrawer = .chapters
-            } label: {
-                VStack(spacing: 3) {
-                    Text(chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : item.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(app.theme.hsbInkColor)
-                        .lineLimit(1)
-                    ProgressView(value: currentWorkPercent)
-                        .tint(app.theme.filledAccentColor)
+                IconButton(systemName: "list.bullet.indent", tooltip: "Mục lục") {
+                    activeDrawer = .chapters
                 }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Mở mục lục chương")
 
-            IconButton(
-                systemName: ambientEngine.isRunning ? app.novelAmbientSound.symbol : "cloud.rain",
-                tooltip: "Âm thanh trắng đọc truyện",
-                isActive: ambientEngine.isRunning
-            ) {
-                HapticTap.light()
-                activeDrawer = .ambient
-            }
-
-            IconButton(systemName: "chevron.right", tooltip: "Chương sau") {
-                if chapterIndex + 1 < chapters.count {
-                    jumpToChapter(chapterIndex + 1)
+                Button {
+                    HapticTap.light()
+                    activeDrawer = .chapters
+                } label: {
+                    VStack(spacing: 3) {
+                        Text(chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : item.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.hsbInkColor)
+                            .lineLimit(1)
+                        ProgressView(value: currentWorkPercent)
+                            .tint(app.theme.filledAccentColor)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Mở mục lục chương")
+
+                IconButton(
+                    systemName: ambientEngine.isRunning ? app.novelAmbientSound.symbol : "cloud.rain",
+                    tooltip: "Âm thanh trắng đọc truyện",
+                    isActive: ambientEngine.isRunning
+                ) {
+                    HapticTap.light()
+                    activeDrawer = .ambient
+                }
+
+                IconButton(systemName: "chevron.right", tooltip: "Chương sau") {
+                    if chapterIndex + 1 < chapters.count {
+                        jumpToChapter(chapterIndex + 1)
+                    }
+                }
+                .disabled(chapterIndex + 1 >= chapters.count)
+                .opacity(chapterIndex + 1 >= chapters.count ? 0.35 : 1)
             }
-            .disabled(chapterIndex + 1 >= chapters.count)
-            .opacity(chapterIndex + 1 >= chapters.count ? 0.35 : 1)
+            .foregroundStyle(app.theme.hsbInkColor)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .meinePlayerGlass(
+                in: app.theme.uiTemplate.pillShape(),
+                cornerRadius: 999,
+                tone: .hud,
+                tint: isLightPaper ? .white : nil
+            )
         }
-        .foregroundStyle(app.theme.hsbInkColor)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
         .padding(.horizontal, horizontalPadding)
         .padding(.bottom, bottomPadding)
     }

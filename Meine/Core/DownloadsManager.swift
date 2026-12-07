@@ -1076,7 +1076,7 @@ final class OfflineDownloadManager {
                     req.timeoutInterval = 20
                     CloudHTTPAuthRegistry.shared.apply(to: &req)
                     if req.value(forHTTPHeaderField: "User-Agent") == nil {
-                        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                        req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
                     }
                     if req.value(forHTTPHeaderField: "Referer") == nil,
                        let host = url.host?.lowercased(), !host.contains("mangadex") {

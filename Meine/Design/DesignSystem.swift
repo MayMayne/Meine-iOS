@@ -166,6 +166,18 @@ enum GlassFrostLevel: String, Codable, CaseIterable, Identifiable, Sendable {
         case .thick: return .thickMaterial
         }
     }
+
+    /// Calibrated CABackdropLayer blur fraction for crisp optical Liquid Glass on iOS 18–25
+    /// (avoids the 30pt milky fog of stock UIBlurEffect while preserving vivid underlying color).
+    var opticalBlurFraction: CGFloat {
+        switch self {
+        case .clear: return 0.14
+        case .ultraThin: return 0.34
+        case .thin: return 0.48
+        case .regular: return 0.66
+        case .thick: return 0.84
+        }
+    }
 }
 
 enum GlassTintPreset: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -1712,39 +1724,67 @@ struct MetallicCanvasBackground: View {
             }
             .ignoresSafeArea()
         case .liquidGlass:
-            // Luminous optical light field gives translucent Liquid Glass subtle refracted depth instead of vanishing on flat #FFFFFF/#090D16.
+            // Sculpted zero-clock optical caustic light field gives Liquid Glass surfaces vivid luminance & color to refract (0% idle CPU).
             ZStack {
                 if let srcColor {
                     srcColor
-                } else if dark {
-                    LinearGradient(
-                        colors: [Color(hex: "#0A101C"), Color(hex: "#070B14"), Color(hex: "#0B101B")],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+                    RadialGradient(
+                        colors: dark
+                            ? [Color(hex: "#38BDF8").opacity(0.16), Color(hex: "#6366F1").opacity(0.08), Color.clear]
+                            : [Color.white.opacity(0.45), Color(hex: "#BAE6FD").opacity(0.22), Color.clear],
+                        center: UnitPoint(x: 0.15, y: 0.08),
+                        startRadius: 20,
+                        endRadius: 420
                     )
+                } else if allowShader {
+                    Color.clear
+                        .visualEffect { content, proxy in
+                            content.colorEffect(
+                                ShaderLibrary.meineLiquidGlassCanvas(
+                                    .float2(Float(max(proxy.size.width, 2)), Float(max(proxy.size.height, 2))),
+                                    .float(dark ? 1.0 : 0.0)
+                                )
+                            )
+                        }
                 } else {
-                    LinearGradient(
-                        colors: [Color(hex: "#F3F7FC"), Color(hex: "#F8F9FC"), Color(hex: "#F2F4FA")],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+                    if dark {
+                        LinearGradient(
+                            colors: [Color(hex: "#081020"), Color(hex: "#060A14"), Color(hex: "#0B1124")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    } else {
+                        LinearGradient(
+                            colors: [Color(hex: "#E9F2FC"), Color(hex: "#F3F5FB"), Color(hex: "#EEEFF9")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    }
+                    RadialGradient(
+                        colors: dark
+                            ? [Color(hex: "#2563EB").opacity(0.24), Color(hex: "#0EA5E9").opacity(0.12), Color.clear]
+                            : [Color(hex: "#93C5FD").opacity(0.36), Color(hex: "#BAE6FD").opacity(0.18), Color.clear],
+                        center: UnitPoint(x: 0.14, y: 0.08),
+                        startRadius: 20,
+                        endRadius: 440
+                    )
+                    RadialGradient(
+                        colors: dark
+                            ? [Color(hex: "#6366F1").opacity(0.20), Color.clear]
+                            : [Color(hex: "#C4B5FD").opacity(0.28), Color.clear],
+                        center: UnitPoint(x: 0.88, y: 0.44),
+                        startRadius: 20,
+                        endRadius: 400
+                    )
+                    RadialGradient(
+                        colors: dark
+                            ? [Color(hex: "#0EA5E9").opacity(0.14), Color.clear]
+                            : [Color(hex: "#F5D0FE").opacity(0.22), Color.clear],
+                        center: UnitPoint(x: 0.22, y: 0.88),
+                        startRadius: 20,
+                        endRadius: 380
                     )
                 }
-                RadialGradient(
-                    colors: dark
-                        ? [Color(hex: "#2563EB").opacity(0.14), Color(hex: "#0EA5E9").opacity(0.06), Color.clear]
-                        : [Color(hex: "#BAE6FD").opacity(0.32), Color(hex: "#E0F2FE").opacity(0.14), Color.clear],
-                    center: UnitPoint(x: 0.12, y: 0.06),
-                    startRadius: 20,
-                    endRadius: 420
-                )
-                RadialGradient(
-                    colors: dark
-                        ? [Color(hex: "#6366F1").opacity(0.11), Color.clear]
-                        : [Color(hex: "#DDD6FE").opacity(0.24), Color.clear],
-                    center: UnitPoint(x: 0.88, y: 0.86),
-                    startRadius: 20,
-                    endRadius: 400
-                )
             }
             .ignoresSafeArea()
         }
@@ -2504,7 +2544,7 @@ struct MeinePlayerControlStyle: ButtonStyle {
                     .foregroundStyle(
                         (tpl == .cyberpunk || tpl == .y3kChrome || tpl == .cinemaOLED || tpl == .artDeco || tpl == .retroCRT)
                             ? Color(hex: "#070B12")
-                            : (tpl == .frutigerAero || tpl == .neoBrutal ? .white : stageInverseInk)
+                            : (tpl == .liquidGlass ? stageInk : (tpl == .frutigerAero || tpl == .neoBrutal ? .white : stageInverseInk))
                     )
                     .frame(width: size, height: size)
                     .background {
@@ -2523,7 +2563,18 @@ struct MeinePlayerControlStyle: ButtonStyle {
                             shape.fill(Color(hex: "#FFB000"))
                         case .cinemaOLED:
                             shape.fill(Color(hex: "#E5C478"))
-                        case .hiFiStudio, .liquidGlass, .minimalInk:
+                        case .liquidGlass:
+                            ZStack {
+                                shape.fill(stageInk.opacity(0.22))
+                                shape.fill(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.46), Color.white.opacity(0.08), Color.clear],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                            }
+                        case .hiFiStudio, .minimalInk:
                             shape.fill(stageInk)
                         }
                     }
@@ -2552,7 +2603,15 @@ struct MeinePlayerControlStyle: ButtonStyle {
                             shape.strokeBorder(Color(hex: "#FF6B2B").opacity(0.75), lineWidth: 1.5)
                         case .cinemaOLED:
                             shape.strokeBorder(Color.white.opacity(0.32), lineWidth: 0.9)
-                        case .liquidGlass, .minimalInk:
+                        case .liquidGlass:
+                            MeineLiquidGlassRimOverlay(
+                                cornerRadius: 999,
+                                isDark: true,
+                                intensity: 1.15,
+                                pressGlow: configuration.isPressed ? 0.55 : 0.18
+                            )
+                            .clipShape(shape)
+                        case .minimalInk:
                             shape.strokeBorder(stageInk.opacity(0.15), lineWidth: 0.8)
                         }
                     }
@@ -2566,8 +2625,21 @@ struct MeinePlayerControlStyle: ButtonStyle {
                 configuration.label
                     .foregroundStyle(stageInk)
                     .frame(minWidth: 44, minHeight: 44)
-                    .background(stageInk.opacity(0.10), in: shape)
-                    .overlay(shape.strokeBorder(stageInk.opacity(0.16), lineWidth: 0.75))
+                    .background(stageInk.opacity(tpl == .liquidGlass ? 0.14 : 0.10), in: shape)
+                    .overlay {
+                        if tpl == .liquidGlass {
+                            shape.strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.55), Color.white.opacity(0.10), Color.white.opacity(0.28)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.95
+                            )
+                        } else {
+                            shape.strokeBorder(stageInk.opacity(0.16), lineWidth: 0.75)
+                        }
+                    }
             }
         }
         .opacity(configuration.isPressed ? 0.82 : 1.0)
@@ -2587,7 +2659,8 @@ struct MeineChoiceChip: View {
     var body: some View {
         let tpl = app.theme.uiTemplate
         let shape = tpl.pillShape()
-        let brutalStroke = colorScheme == .dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518")
+        let dark = colorScheme == .dark
+        let brutalStroke = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518")
         Button {
             HapticTap.selection()
             action()
@@ -2610,23 +2683,64 @@ struct MeineChoiceChip: View {
             .foregroundStyle(isSelected ? app.theme.chipSelectedInk : app.theme.chipUnselectedInk)
             .padding(.horizontal, 13)
             .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
-            .background(
-                isSelected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                in: shape
-            )
-            .overlay(
-                shape.strokeBorder(
-                    isSelected
-                        ? (tpl == .y3kChrome ? Color.white.opacity(0.55) : (tpl == .neoBrutal ? brutalStroke : Color.clear))
-                        : (tpl == .neoBrutal ? brutalStroke : app.theme.chipBorderColor),
-                    lineWidth: tpl.borderWidth
-                )
-            )
+            .background {
+                if tpl == .liquidGlass {
+                    if isSelected {
+                        ZStack {
+                            shape.fill(app.theme.chipSelectedFill)
+                            shape.fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.32), Color.white.opacity(0.05), Color.clear],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        }
+                    } else {
+                        shape.fill(
+                            LinearGradient(
+                                colors: dark
+                                    ? [Color.white.opacity(0.13), Color.white.opacity(0.05)]
+                                    : [Color.white.opacity(0.62), Color.white.opacity(0.36)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    }
+                } else {
+                    shape.fill(isSelected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill)
+                }
+            }
+            .overlay {
+                if tpl == .liquidGlass {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: isSelected
+                                ? [Color.white.opacity(0.68), Color.white.opacity(0.12), Color.white.opacity(0.34)]
+                                : (dark
+                                    ? [Color.white.opacity(0.34), Color.white.opacity(0.06), Color.white.opacity(0.18)]
+                                    : [Color.white.opacity(0.96), Color.black.opacity(0.06), Color.white.opacity(0.62)]),
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: isSelected ? 1.0 : 0.85
+                    )
+                } else {
+                    shape.strokeBorder(
+                        isSelected
+                            ? (tpl == .y3kChrome ? Color.white.opacity(0.55) : (tpl == .neoBrutal ? brutalStroke : Color.clear))
+                            : (tpl == .neoBrutal ? brutalStroke : app.theme.chipBorderColor),
+                        lineWidth: tpl.borderWidth
+                    )
+                }
+            }
             .shadow(
-                color: tpl == .neoBrutal ? brutalStroke.opacity(colorScheme == .dark ? 0.85 : 1.0) : .clear,
-                radius: 0,
+                color: tpl == .neoBrutal
+                    ? brutalStroke.opacity(dark ? 0.85 : 1.0)
+                    : (tpl == .liquidGlass && isSelected ? app.theme.filledAccentColor.opacity(dark ? 0.28 : 0.20) : .clear),
+                radius: tpl == .neoBrutal ? 0 : (tpl == .liquidGlass && isSelected ? 6 : 0),
                 x: tpl == .neoBrutal ? 2 : 0,
-                y: tpl == .neoBrutal ? 2 : 0
+                y: tpl == .neoBrutal ? 2 : (tpl == .liquidGlass && isSelected ? 2 : 0)
             )
             .frame(minHeight: 44)
             .contentShape(Rectangle())
@@ -2807,7 +2921,163 @@ private struct HiFiCornerRivetsOverlay: View {
     }
 }
 
-// MARK: - Optical Liquid Glass Primitives (iOS 26 Native `.glassEffect` + Metal Analytical SDF Optics on iOS 18–25)
+// MARK: - Optical Liquid Glass Primitives (iOS 26 Native `.glassEffect` + Crisp Optical CABackdropLayer & Metal SDF Optics on iOS 18–25)
+
+/// Crisp calibrated optical blur backdrop for iOS 18–25 using a paused `UIViewPropertyAnimator` on `UIVisualEffectView`.
+/// Replaces stock 30pt milky `.ultraThinMaterial` fog with a 6–12pt crystal blur that preserves vivid underlying color & depth,
+/// safely tearing down its animator on dismantle/window detach and re-applying across foreground & trait changes.
+struct MeineOpticalBackdropView: UIViewRepresentable {
+    var blurFraction: CGFloat = 0.34
+    var isDark: Bool = false
+
+    func makeUIView(context: Context) -> MeineOpticalBlurUIView {
+        MeineOpticalBlurUIView(blurFraction: blurFraction, isDark: isDark)
+    }
+
+    func updateUIView(_ uiView: MeineOpticalBlurUIView, context: Context) {
+        uiView.configure(blurFraction: blurFraction, isDark: isDark)
+    }
+
+    static func dismantleUIView(_ uiView: MeineOpticalBlurUIView, coordinator: ()) {
+        uiView.teardownOpticalBlur()
+    }
+}
+
+final class MeineOpticalBlurUIView: UIVisualEffectView {
+    private var animator: UIViewPropertyAnimator?
+    private var foregroundObserver: NSObjectProtocol?
+    private var targetBlurFraction: CGFloat
+    private var targetIsDark: Bool
+
+    init(blurFraction: CGFloat, isDark: Bool) {
+        self.targetBlurFraction = blurFraction
+        self.targetIsDark = isDark
+        super.init(effect: nil)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        clipsToBounds = true
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: MeineOpticalBlurUIView, _) in
+            self.reapplyOpticalBlur()
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(blurFraction: CGFloat, isDark: Bool) {
+        let fractionChanged = abs(targetBlurFraction - blurFraction) > 0.01
+        let darkChanged = targetIsDark != isDark
+        targetBlurFraction = blurFraction
+        targetIsDark = isDark
+        if fractionChanged || darkChanged || (animator == nil && window != nil) {
+            reapplyOpticalBlur()
+        }
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            teardownOpticalBlur()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        attachForegroundObserverIfNeeded()
+        reapplyOpticalBlur()
+    }
+
+    func teardownOpticalBlur() {
+        if let obs = foregroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+            foregroundObserver = nil
+        }
+        if let anim = animator {
+            anim.stopAnimation(true)
+            animator = nil
+        }
+    }
+
+    private func attachForegroundObserverIfNeeded() {
+        guard foregroundObserver == nil else { return }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reapplyOpticalBlur()
+            }
+        }
+    }
+
+    private func reapplyOpticalBlur() {
+        if let anim = animator {
+            anim.stopAnimation(true)
+            animator = nil
+        }
+        if UIAccessibility.isReduceTransparencyEnabled {
+            effect = UIBlurEffect(style: targetIsDark ? .systemMaterialDark : .systemMaterialLight)
+            return
+        }
+        effect = nil
+        let targetEffect = UIBlurEffect(style: targetIsDark ? .dark : .light)
+        let anim = UIViewPropertyAnimator(duration: 1.0, curve: .linear) { [weak self] in
+            self?.effect = targetEffect
+        }
+        anim.pausesOnCompletion = true
+        anim.fractionComplete = min(max(targetBlurFraction, 0.10), 0.90)
+        animator = anim
+    }
+}
+
+/// Clears opaque `UINavigationController` / `UIHostingController` background wrappers inside SwiftUI `NavigationStack`
+/// so the root optical `MetallicCanvasBackground()` shines visibly through floating Liquid Glass surfaces.
+struct TransparentNavigationHost: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> TransparentNavigationController {
+        TransparentNavigationController()
+    }
+
+    func updateUIViewController(_ uiViewController: TransparentNavigationController, context: Context) {
+        uiViewController.clearOpaqueContainers()
+    }
+}
+
+final class TransparentNavigationController: UIViewController {
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        clearOpaqueContainers()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        clearOpaqueContainers()
+    }
+
+    func clearOpaqueContainers() {
+        view.backgroundColor = .clear
+        parent?.view.backgroundColor = .clear
+        navigationController?.view.backgroundColor = .clear
+        var ancestor = view.superview
+        var depth = 0
+        while let current = ancestor, depth < 3 {
+            if !(current is UIScrollView) && !(current is UINavigationBar) && !(current is UITabBar) {
+                current.backgroundColor = .clear
+            }
+            ancestor = current.superview
+            depth += 1
+        }
+    }
+}
 
 /// Groups adjacent floating glass chrome elements into a single shared optical glass sampling pass on iOS 26+
 /// while passing through with zero overhead on iOS 18–25.
@@ -2830,8 +3100,8 @@ struct MeineGlassContainer<Content: View>: View {
     }
 }
 
-/// Zero-clock analytical SDF Fresnel/chromatic rim overlay backed by `meineLiquidGlassRim` Metal shader
-/// (gracefully degrades to crisp hairline gradient in Low Power Mode).
+/// Zero-clock analytical SDF Fresnel/chromatic rim + TIR depth crease overlay backed by `meineLiquidGlassRim` Metal shader
+/// (gracefully degrades to crisp dual-stroke crystal hairline in Low Power Mode).
 struct MeineLiquidGlassRimOverlay: View {
     var cornerRadius: CGFloat
     var isDark: Bool
@@ -2859,14 +3129,14 @@ struct MeineLiquidGlassRimOverlay: View {
                 .strokeBorder(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(isDark ? 0.34 : 0.85),
+                            Color.white.opacity(isDark ? 0.42 : 0.92),
                             Color.white.opacity(isDark ? 0.06 : 0.14),
-                            Color.white.opacity(isDark ? 0.18 : 0.45)
+                            Color.white.opacity(isDark ? 0.22 : 0.52)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.85
+                    lineWidth: 0.95
                 )
                 .allowsHitTesting(false)
         }
@@ -2877,8 +3147,8 @@ struct MeineLiquidGlassRimOverlay: View {
 /// Use strictly on small static preview/hero cards (never on scrolling feed cells).
 struct MeineLiquidGlassLensModifier: ViewModifier {
     var cornerRadius: CGFloat
-    var bendStrength: Float = 9.0
-    var chromaSplit: Float = 0.16
+    var bendStrength: Float = 10.5
+    var chromaSplit: Float = 0.18
     var isDark: Bool
 
     func body(content: Content) -> some View {
@@ -2892,7 +3162,7 @@ struct MeineLiquidGlassLensModifier: ViewModifier {
                         .float(chromaSplit),
                         .float(isDark ? 1.0 : 0.0)
                     ),
-                    maxSampleOffset: CGSize(width: 18, height: 18)
+                    maxSampleOffset: CGSize(width: 22, height: 22)
                 )
             }
         } else {
@@ -2922,16 +3192,16 @@ struct MeinePlayerGlassModifier<S: Shape>: ViewModifier {
         var g: Glass = (tone == .clearLens) ? .clear : .regular
         let tintAlpha: Double = {
             switch tone {
-            case .hud: return 0.22
-            case .orb: return 0.14
-            case .pill: return 0.20
-            case .clearLens: return 0.06
+            case .hud: return 0.14
+            case .orb: return 0.08
+            case .pill: return 0.12
+            case .clearLens: return 0.03
             }
         }()
         if let tintColor {
             g = g.tint(tintColor.opacity(tintAlpha))
-        } else {
-            g = g.tint(Color(hex: "#0A0F1A").opacity(tintAlpha))
+        } else if tintAlpha > 0.04 {
+            g = g.tint(Color(hex: "#0A101E").opacity(tintAlpha))
         }
         if interactive {
             g = g.interactive()
@@ -2956,39 +3226,59 @@ struct MeinePlayerGlassModifier<S: Shape>: ViewModifier {
     @ViewBuilder
     private func fallbackGlass(_ content: Content) -> some View {
         let isLightTint = (tintColor == .white)
-        let fillAlpha: Double = {
+        let blurFraction: CGFloat = {
             switch tone {
-            case .hud: return isLightTint ? 0.22 : 0.28
-            case .orb: return isLightTint ? 0.24 : 0.22
-            case .pill: return isLightTint ? 0.24 : 0.26
-            case .clearLens: return 0.12
+            case .hud: return 0.42
+            case .orb: return 0.32
+            case .pill: return 0.38
+            case .clearLens: return 0.18
             }
         }()
-        let tint = tintColor ?? Color(hex: "#0A0F1A")
+        let fillAlpha: Double = {
+            switch tone {
+            case .hud: return isLightTint ? 0.18 : 0.22
+            case .orb: return isLightTint ? 0.18 : 0.16
+            case .pill: return isLightTint ? 0.18 : 0.20
+            case .clearLens: return 0.08
+            }
+        }()
+        let tint = tintColor ?? Color(hex: "#09101E")
         content
             .background {
                 ZStack {
-                    shape.fill(.ultraThinMaterial)
+                    MeineOpticalBackdropView(blurFraction: blurFraction, isDark: !isLightTint)
                     shape.fill(tint.opacity(fillAlpha))
+                    shape.fill(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(isLightTint ? 0.34 : 0.14), location: 0.0),
+                                .init(color: Color.white.opacity(isLightTint ? 0.08 : 0.02), location: 0.38),
+                                .init(color: Color.clear, location: 1.0)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
                 }
-                .environment(\.colorScheme, isLightTint ? .light : .dark)
+                .clipShape(shape)
             }
             .overlay {
                 MeineLiquidGlassRimOverlay(
                     cornerRadius: cornerRadius,
                     isDark: !isLightTint,
-                    intensity: tone == .clearLens ? 1.15 : 1.0,
-                    pressGlow: tone == .orb ? 0.18 : 0.0
+                    intensity: tone == .clearLens ? 1.18 : 1.04,
+                    pressGlow: tone == .orb ? 0.22 : 0.0
                 )
                 .clipShape(shape)
             }
-            .shadow(color: Color.black.opacity(isLightTint ? 0.10 : (tone == .clearLens ? 0.14 : 0.26)), radius: 10, y: 4)
+            .shadow(color: Color.black.opacity(isLightTint ? 0.06 : 0.18), radius: 2, y: 1)
+            .shadow(color: Color.black.opacity(isLightTint ? 0.10 : (tone == .clearLens ? 0.16 : 0.28)), radius: 12, y: 6)
     }
 }
 
 enum MeineSurfaceRole: Sendable {
     case card
-    /// 120Hz scrolling card role: renders full paradigm tactile fills, crystal gloss meniscus, bevels, scanlines & borders
+    /// 120Hz scrolling card role: renders full paradigm tactile fills, crystal gloss meniscus, dual-stroke bevels & borders
     /// WITHOUT per-cell live `CABackdropLayer` blur or unpathed `.shadow(radius: 10)` offscreen passes.
     case scrollCard
     case capsule
@@ -3015,21 +3305,13 @@ private struct MeineSurfaceModifier: ViewModifier {
         interactive: Bool
     ) -> Glass {
         var g: Glass = (frost == .clear) ? .clear : .regular
-        let tintAlpha: Double = {
-            if hasCustomTint {
-                return min(0.32, 0.08 + opacity * 0.26)
-            }
-            if frost == .clear {
-                return dark ? 0.06 : 0.04
-            }
-            // Keep native glass genuinely optical & refractive (never milky opaque!)
-            return dark
-                ? min(0.18, 0.04 + opacity * 0.14)
-                : min(0.16, 0.03 + opacity * 0.13)
-        }()
-        if tintAlpha > 0.01 {
-            g = g.tint(baseTint.opacity(tintAlpha))
+        if hasCustomTint {
+            g = g.tint(baseTint.opacity(min(0.30, 0.08 + opacity * 0.22)))
+        } else if minBackdropOpacity > 0.35 {
+            // Only apply ultra-light legibility tint when caller explicitly asks for scrim over bright artwork
+            g = g.tint(baseTint.opacity(dark ? 0.10 : 0.08))
         }
+        // Otherwise stay PURE untinted native iOS 26 Liquid Glass so hardware optical refraction shines!
         if interactive {
             g = g.interactive()
         }
@@ -3046,7 +3328,7 @@ private struct MeineSurfaceModifier: ViewModifier {
         let customHex = app?.theme.glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasCustomTint = customHex?.isEmpty == false
         let baseTint: Color = app?.theme.resolvedGlassTintColor(isDark: dark)
-            ?? (dark ? Color(hex: "#0D121B") : Color.white)
+            ?? (dark ? Color(hex: "#0D1526") : Color.white)
         let isScrollFast = (role == .scrollCard)
         let effectiveCut: CGFloat = {
             if role == .floatingChrome { return 10 }
@@ -3150,14 +3432,17 @@ private struct MeineSurfaceModifier: ViewModifier {
         let fillAlpha: Double = {
             if tpl == .liquidGlass {
                 if isScrollFast {
-                    if hasCustomTint { return min(0.46, 0.14 + userOpacity * 0.34) }
-                    return dark ? min(0.20, 0.08 + userOpacity * 0.16) : min(0.76, 0.50 + userOpacity * 0.30)
+                    // Obey userOpacity slider smoothly while letting the caustic light-field shine through crystal cards!
+                    if hasCustomTint { return min(0.42, 0.14 + userOpacity * 0.28) }
+                    return dark
+                        ? min(0.46, 0.22 + userOpacity * 0.24)
+                        : min(0.64, 0.34 + userOpacity * 0.30)
                 }
                 if userOpacity <= 0.01 && minBackdropOpacity <= 0.01 { return 0.0 }
-                if hasCustomTint { return min(0.32, 0.08 + userOpacity * 0.28) }
-                // Decouple tint opacity from heavy `minBackdropOpacity`: let Material provide legibility while tint stays crystal-clear <= 0.22!
-                let baseGlassTint = dark ? (0.06 + userOpacity * 0.16) : (0.08 + userOpacity * 0.18)
-                return min(dark ? 0.22 : 0.24, max(minBackdropOpacity > 0 ? 0.12 : 0.04, baseGlassTint))
+                if hasCustomTint { return min(0.28, 0.08 + userOpacity * 0.22) }
+                // Crisp optical glass tint stays whisper-thin (<= 0.14 light / <= 0.12 dark) so CABackdropLayer shines!
+                let baseGlassTint = dark ? (0.04 + userOpacity * 0.09) : (0.06 + userOpacity * 0.10)
+                return min(dark ? 0.13 : 0.16, max(minBackdropOpacity > 0 ? 0.09 : 0.03, baseGlassTint))
             }
             if minBackdropOpacity > 0 {
                 return max(minBackdropOpacity, opacity * (dark ? 0.86 : 0.92))
@@ -3184,19 +3469,30 @@ private struct MeineSurfaceModifier: ViewModifier {
             if isScrollFast { return 0.0 }
             guard tpl.usesGlassMaterial else { return 0.0 }
             if minBackdropOpacity > 0 { return max(0.88, opacity) }
-            guard frost.material != nil, userOpacity >= 0.06 else { return 0.0 }
-            return min(1.0, max(0.72, userOpacity))
+            guard frost.material != nil || tpl == .liquidGlass, userOpacity >= 0.06 else { return 0.0 }
+            return min(1.0, max(0.76, userOpacity))
         }()
 
         let shadowCol = isScrollFast && tpl != .neoBrutal ? Color.clear : surfaceShadowColor(for: tpl, dark: dark)
-        let shadowRadius: CGFloat = (shadowCol == .clear || tpl == .minimalInk || tpl == .cinemaOLED || tpl == .neoBrutal) ? 0 : (tpl == .liquidGlass ? 14 : 10)
+        let shadowRadius: CGFloat = (shadowCol == .clear || tpl == .minimalInk || tpl == .cinemaOLED || tpl == .neoBrutal) ? 0 : (tpl == .liquidGlass ? 16 : 10)
+        let contactShadowCol: Color = (!isScrollFast && tpl == .liquidGlass)
+            ? Color.black.opacity(dark ? 0.22 : 0.06)
+            : .clear
 
         content
             .background {
                 ZStack {
-                    if tpl.usesGlassMaterial,
-                       let mat = (minBackdropOpacity > 0 ? (frost.material ?? .ultraThinMaterial) : frost.material),
-                       materialAlpha > 0.01 {
+                    if tpl == .liquidGlass && !isScrollFast && materialAlpha > 0.01 {
+                        // Crisp calibrated CABackdropLayer blur (6–12pt optical clarity instead of 30pt milky fog!)
+                        MeineOpticalBackdropView(
+                            blurFraction: minBackdropOpacity > 0 ? max(frost.opticalBlurFraction, 0.38) : frost.opticalBlurFraction,
+                            isDark: dark
+                        )
+                        .opacity(materialAlpha)
+                        .clipShape(shape)
+                    } else if tpl.usesGlassMaterial,
+                              let mat = (minBackdropOpacity > 0 ? (frost.material ?? .ultraThinMaterial) : frost.material),
+                              materialAlpha > 0.01 {
                         shape
                             .fill(mat)
                             .opacity(materialAlpha)
@@ -3291,12 +3587,30 @@ private struct MeineSurfaceModifier: ViewModifier {
                                 .clipShape(shape)
                         }
                     } else if tpl == .liquidGlass && isScrollFast && !hasCustomTint {
-                        // 120Hz Crystal Surface: zero live blur, crisp vertical luminous gradient catching ambient light
+                        // Tier-3 120Hz Crystal Scroll Card: zero per-cell live blur, sculpted translucent body obeying userOpacity
+                        // + upper curved optical meniscus glaze so the caustic light-field glows visibly through cards!
                         shape.fill(
                             LinearGradient(
                                 colors: dark
-                                    ? [Color.white.opacity(0.115), Color.white.opacity(0.055)]
-                                    : [Color.white.opacity(0.86), Color(hex: "#F5F8FD").opacity(0.72)],
+                                    ? [
+                                        Color(hex: "#152138").opacity(fillAlpha * 1.05),
+                                        Color(hex: "#0D1526").opacity(fillAlpha * 0.85)
+                                    ]
+                                    : [
+                                        Color.white.opacity(min(0.72, fillAlpha * 1.12)),
+                                        Color(hex: "#F0F6FE").opacity(max(0.28, fillAlpha * 0.72))
+                                    ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        shape.fill(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(dark ? 0.13 : 0.44), location: 0.0),
+                                    .init(color: Color.white.opacity(dark ? 0.03 : 0.10), location: 0.34),
+                                    .init(color: Color.clear, location: 1.0)
+                                ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
@@ -3308,8 +3622,8 @@ private struct MeineSurfaceModifier: ViewModifier {
                             shape.fill(
                                 LinearGradient(
                                     stops: [
-                                        .init(color: Color.white.opacity(dark ? 0.14 : 0.42), location: 0.0),
-                                        .init(color: Color.white.opacity(dark ? 0.03 : 0.10), location: 0.32),
+                                        .init(color: Color.white.opacity(dark ? 0.16 : 0.38), location: 0.0),
+                                        .init(color: Color.white.opacity(dark ? 0.03 : 0.08), location: 0.34),
                                         .init(color: Color.clear, location: 1.0)
                                     ],
                                     startPoint: .topLeading,
@@ -3417,40 +3731,72 @@ private struct MeineSurfaceModifier: ViewModifier {
                         lineWidth: 1.0
                     )
                 } else if tpl == .liquidGlass && !isScrollFast && !hasCustomTint {
-                    // True optical SDF Fresnel rim + dual specular catchlights + subtle corner prism dispersion
+                    // True optical SDF Fresnel rim + TIR dark crystal groove + prismatic corner whisper
                     MeineLiquidGlassRimOverlay(
                         cornerRadius: sdfCornerRadius,
                         isDark: dark,
-                        intensity: role == .floatingChrome ? 1.12 : 0.96,
+                        intensity: role == .floatingChrome ? 1.16 : 1.02,
                         pressGlow: 0.0
                     )
                     .clipShape(shape)
+                } else if tpl == .liquidGlass && isScrollFast && !hasCustomTint {
+                    // Tier-3 120Hz 2-Stroke 3D Crystal Bevel Rim (outer Fresnel catchlight + inset inner TIR depth crease)
+                    ZStack {
+                        shape.inset(by: 1.25).strokeBorder(
+                            LinearGradient(
+                                colors: dark
+                                    ? [Color.black.opacity(0.12), Color.black.opacity(0.32)]
+                                    : [Color(hex: "#1E3A5F").opacity(0.05), Color(hex: "#1E3A5F").opacity(0.12)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.75
+                        )
+                        shape.strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(dark ? 0.42 : 0.96), location: 0.0),
+                                    .init(color: Color.white.opacity(dark ? 0.07 : 0.16), location: 0.45),
+                                    .init(color: Color.white.opacity(dark ? 0.22 : 0.68), location: 1.0)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.0
+                        )
+                    }
                 } else {
-                    // 120Hz Crystal Surface bevel hairline (scrollCard) or custom tinted glass border
+                    // Custom tinted glass border
                     let topEdge: Color = hasCustomTint
-                        ? baseTint.opacity(0.32 + userOpacity * 0.36)
-                        : (dark ? Color.white.opacity(0.28) : Color.white.opacity(0.92))
+                        ? baseTint.opacity(0.34 + userOpacity * 0.36)
+                        : (dark ? Color.white.opacity(0.30) : Color.white.opacity(0.92))
                     let midEdge: Color = hasCustomTint
                         ? border.opacity(0.36)
                         : (dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
                     let botEdge: Color = hasCustomTint
-                        ? baseTint.opacity(0.20)
-                        : (dark ? Color.white.opacity(0.15) : Color.white.opacity(0.54))
+                        ? baseTint.opacity(0.22)
+                        : (dark ? Color.white.opacity(0.16) : Color.white.opacity(0.56))
                     shape.strokeBorder(
                         LinearGradient(
                             colors: [topEdge, midEdge, botEdge],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: hasCustomTint ? 0.95 : 0.8
+                        lineWidth: hasCustomTint ? 1.0 : 0.85
                     )
                 }
             }
             .shadow(
+                color: contactShadowCol,
+                radius: contactShadowCol == .clear ? 0 : 2,
+                x: 0,
+                y: contactShadowCol == .clear ? 0 : 1
+            )
+            .shadow(
                 color: (role == .scrollCard || (shadowRadius <= 0 && tpl != .neoBrutal)) ? .clear : shadowCol,
                 radius: role == .scrollCard ? 0 : shadowRadius,
                 x: (role == .scrollCard || tpl != .neoBrutal) ? 0 : 4.0,
-                y: role == .scrollCard ? 0 : (tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 4 : 0))
+                y: role == .scrollCard ? 0 : (tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 6 : 0))
             )
     }
 
@@ -3467,9 +3813,40 @@ private struct MeineSurfaceModifier: ViewModifier {
         case .y3kChrome:
             return dark ? Color(hex: "#A5B4FC").opacity(0.14) : .clear
         case .liquidGlass:
-            return Color.black.opacity(dark ? 0.28 : 0.08)
+            return Color.black.opacity(dark ? 0.34 : 0.10)
         default:
             return .clear
+        }
+    }
+}
+
+/// Translucent Liquid Glass list-row background helper so grouped Settings/Picker rows harmonize
+/// with the optical canvas instead of rendering opaque UIKit white/gray boxes.
+private struct MeineGlassListRowModifier: ViewModifier {
+    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let tpl = app?.theme.uiTemplate ?? .liquidGlass
+        let dark = colorScheme == .dark
+        let userOpacity = app?.theme.clampedGlassOpacity ?? 0.58
+        if tpl == .liquidGlass {
+            content
+                .listRowBackground(
+                    Rectangle()
+                        .fill(
+                            dark
+                                ? Color(hex: "#121C30").opacity(min(0.54, 0.28 + userOpacity * 0.24))
+                                : Color.white.opacity(min(0.68, 0.38 + userOpacity * 0.28))
+                        )
+                        .overlay(alignment: .top) {
+                            Rectangle()
+                                .fill(Color.white.opacity(dark ? 0.08 : 0.42))
+                                .frame(height: 0.5)
+                        }
+                )
+        } else {
+            content
         }
     }
 }
@@ -3538,7 +3915,16 @@ private struct MeineMediaFrameModifier: ViewModifier {
                 case .minimalInk:
                     shape.strokeBorder(dark ? Color.white.opacity(0.18) : Color.black.opacity(0.14), lineWidth: 0.9)
                 case .liquidGlass:
-                    shape.strokeBorder(dark ? Color.white.opacity(0.16) : Color.white.opacity(0.60), lineWidth: 0.8)
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: dark
+                                ? [Color.white.opacity(0.32), Color.white.opacity(0.06), Color.white.opacity(0.16)]
+                                : [Color.white.opacity(0.86), Color.black.opacity(0.05), Color.white.opacity(0.52)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.9
+                    )
                 }
             }
             .shadow(
@@ -3578,6 +3964,14 @@ extension View {
         modifier(MeineMediaFrameModifier(cornerRadius: cornerRadius))
     }
 
+    func meineGlassListRow() -> some View {
+        modifier(MeineGlassListRowModifier())
+    }
+
+    func meineTransparentNavigation() -> some View {
+        background(TransparentNavigationHost().allowsHitTesting(false))
+    }
+
     func liquidGlassCard(cornerRadius: CGFloat = 22, border: Color = .primary.opacity(0.08)) -> some View {
         modifier(MeineSurfaceModifier(role: .scrollCard, cornerRadius: cornerRadius, border: border))
     }
@@ -3614,8 +4008,8 @@ extension View {
 
     func meineLiquidGlassLens(
         cornerRadius: CGFloat = 20,
-        bendStrength: Float = 9.0,
-        chromaSplit: Float = 0.16,
+        bendStrength: Float = 10.5,
+        chromaSplit: Float = 0.18,
         isDark: Bool = false
     ) -> some View {
         modifier(MeineLiquidGlassLensModifier(cornerRadius: cornerRadius, bendStrength: bendStrength, chromaSplit: chromaSplit, isDark: isDark))
@@ -3858,9 +4252,20 @@ private struct MeineSheetPresentationModifier: ViewModifier {
         let tpl = app?.theme.uiTemplate ?? .liquidGlass
         let resolvedCorner: CGFloat = cornerRadius ?? (tpl == .neoBrutal ? 6 : 28)
         if tpl.usesGlassMaterial {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                // Preserve native iOS 26 Liquid Glass sheet optics without downgrading to legacy frost.
+                content
+            } else {
+                content
+                    .presentationCornerRadius(resolvedCorner)
+                    .presentationBackground(.ultraThinMaterial)
+            }
+            #else
             content
                 .presentationCornerRadius(resolvedCorner)
                 .presentationBackground(.ultraThinMaterial)
+            #endif
         } else {
             content
                 .presentationCornerRadius(resolvedCorner)
@@ -3874,19 +4279,28 @@ extension View {
         modifier(MeineSheetPresentationModifier(cornerRadius: cornerRadius))
     }
 
+    @ViewBuilder
     func meineSheetPresentation(for theme: ThemeStore, cornerRadius: CGFloat? = nil) -> some View {
         let tpl = theme.uiTemplate
         let resolvedCorner: CGFloat = cornerRadius ?? (tpl == .neoBrutal ? 6 : 28)
-        return Group {
-            if tpl.usesGlassMaterial {
+        if tpl.usesGlassMaterial {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
                 self
-                    .presentationCornerRadius(resolvedCorner)
-                    .presentationBackground(.ultraThinMaterial)
             } else {
                 self
                     .presentationCornerRadius(resolvedCorner)
-                    .presentationBackground(theme.elevatedSurfaceColor)
+                    .presentationBackground(.ultraThinMaterial)
             }
+            #else
+            self
+                .presentationCornerRadius(resolvedCorner)
+                .presentationBackground(.ultraThinMaterial)
+            #endif
+        } else {
+            self
+                .presentationCornerRadius(resolvedCorner)
+                .presentationBackground(theme.elevatedSurfaceColor)
         }
     }
 

@@ -363,20 +363,17 @@ struct CinemaPlayerView: View {
             DrawerChrome { captionDrawer }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-                .presentationBackground(.ultraThinMaterial)
+                .meineSheetPresentation()
         case .options:
             DrawerChrome { optionsDrawer }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-                .presentationBackground(.ultraThinMaterial)
+                .meineSheetPresentation()
         case .colorStudio:
             DrawerChrome { colorStudioDrawer }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
-                .presentationBackground(.ultraThinMaterial)
+                .meineSheetPresentation()
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         case .openSubtitles:
             openSubtitlesSheet
@@ -738,48 +735,37 @@ struct CinemaPlayerView: View {
         )
     }
 
-    private func frostedObsidianCapsule(opacity: Double = 0.42) -> some View {
-        let shape = app.theme.uiTemplate.pillShape()
-        return Color.clear
-            .meinePlayerGlass(in: shape, cornerRadius: 999, tone: .pill, interactive: true)
-    }
-
-    private func frostedObsidianCircle(size: CGFloat, opacity: Double = 0.38) -> some View {
-        let shape = app.theme.uiTemplate.playOrbShape()
-        return Color.clear
-            .meinePlayerGlass(in: shape, cornerRadius: 999, tone: .orb, interactive: true)
-            .frame(width: size, height: size)
-    }
-
-    // MARK: - High-Contrast Frosted Obsidian Cinema Chrome (Readable on 100% Pure White Scenes!)
+    // MARK: - Optical Liquid Glass Cinema Chrome (Readable on Bright & Dark Scenes)
 
     private func controlsOverlay(in fullSize: CGSize, insets: EdgeInsets) -> some View {
         let wideChrome = fullSize.width >= 430
         let barHPad = max(max(insets.leading, insets.trailing), 14)
+        let pillShape = app.theme.uiTemplate.pillShape()
+        let orbShape = app.theme.uiTemplate.playOrbShape()
 
         return ZStack {
-            // Top & bottom contrast gradient scrims guaranteeing WCAG legibility even on pure white frames
+            // Subtle top & bottom contrast scrims preserving vivid optical glass refraction while guaranteeing WCAG legibility
             VStack(spacing: 0) {
                 LinearGradient(
-                    colors: [Color.black.opacity(0.70), Color.black.opacity(0.28), .clear],
+                    colors: [Color.black.opacity(0.42), Color.black.opacity(0.16), .clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: max(insets.top, 20) + 104)
+                .frame(height: max(insets.top, 20) + 100)
 
                 Spacer()
 
                 LinearGradient(
-                    colors: [.clear, Color.black.opacity(0.32), Color.black.opacity(0.80)],
+                    colors: [.clear, Color.black.opacity(0.18), Color.black.opacity(0.50)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: max(insets.bottom, 20) + 178)
+                .frame(height: max(insets.bottom, 20) + 172)
             }
             .allowsHitTesting(false)
 
             VStack(spacing: 0) {
-                // TOP FROSTED OBSIDIAN BAR (Slim layout + LIVE badge, Movie Edition Switcher & Channel Zapping!)
+                // TOP OPTICAL GLASS BAR (Slim layout + LIVE badge, Movie Edition Switcher & Channel Zapping!)
                 HStack(spacing: 4) {
                     IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: hudCyan) {
                         persist()
@@ -905,8 +891,7 @@ struct CinemaPlayerView: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(frostedObsidianCapsule(opacity: 0.78))
-                .shadow(color: .black.opacity(0.45), radius: 14, y: 5)
+                .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .hud)
                 .padding(.horizontal, barHPad)
                 .padding(.top, max(insets.top, 10) + 6)
 
@@ -924,7 +909,7 @@ struct CinemaPlayerView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(frostedObsidianCapsule(opacity: 0.84))
+                        .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
@@ -933,93 +918,95 @@ struct CinemaPlayerView: View {
 
                 Spacer()
 
-                // CENTER PLAY/PAUSE + ±10s SEEK (or Prev/Next Channel Zapping for Live IPTV!)
-                HStack(spacing: 34) {
-                    if isLiveChannel {
-                        IconButton(systemName: "backward.end.fill", tooltip: "Kênh trước", hierarchical: false, activeColor: hudCyan) {
-                            if let prev = previousChannelItem {
-                                HapticTap.selection()
-                                switchToEpisode(prev)
+                // CENTER PLAY/PAUSE + ±10s SEEK (Grouped in MeineGlassContainer for unified iOS 26 optical pass!)
+                MeineGlassContainer(spacing: 24) {
+                    HStack(spacing: 34) {
+                        if isLiveChannel {
+                            IconButton(systemName: "backward.end.fill", tooltip: "Kênh trước", hierarchical: false, activeColor: hudCyan) {
+                                if let prev = previousChannelItem {
+                                    HapticTap.selection()
+                                    switchToEpisode(prev)
+                                }
+                                armHide()
                             }
-                            armHide()
+                            .frame(width: 52, height: 52)
+                            .opacity(previousChannelItem != nil ? 1.0 : 0.35)
+                            .disabled(previousChannelItem == nil)
+                            .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
+                        } else {
+                            IconButton(systemName: "gobackward.10", tooltip: "Tua lùi 10 giây", hierarchical: false, activeColor: hudCyan) {
+                                let t = max(0, clock.seconds - 10)
+                                host.seek(to: t)
+                                clock.seconds = t
+                                subtitleTTS.handleSeek()
+                                armHide()
+                            }
+                            .frame(width: 52, height: 52)
+                            .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
                         }
-                        .frame(width: 52, height: 52)
-                        .opacity(previousChannelItem != nil ? 1.0 : 0.35)
-                        .disabled(previousChannelItem == nil)
-                        .background(frostedObsidianCircle(size: 52, opacity: 0.72))
-                    } else {
-                        IconButton(systemName: "gobackward.10", tooltip: "Tua lùi 10 giây", hierarchical: false, activeColor: hudCyan) {
-                            let t = max(0, clock.seconds - 10)
-                            host.seek(to: t)
-                            clock.seconds = t
-                            subtitleTTS.handleSeek()
-                            armHide()
-                        }
-                        .frame(width: 52, height: 52)
-                        .background(frostedObsidianCircle(size: 52, opacity: 0.72))
-                    }
 
-                    Button {
-                        if suppressPlayTap {
-                            suppressPlayTap = false
-                            return
-                        }
-                        HapticTap.medium()
-                        host.togglePlayPause()
-                        if !host.isPlaying { subtitleTTS.pause() }
-                        armHide()
-                    } label: {
-                        Image(systemName: host.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title.weight(.bold))
-                            .foregroundStyle(.white)
-                            .offset(x: host.isPlaying ? 0 : 2)
-                            .contentTransition(.symbolEffect(.replace))
-                            .frame(width: 68, height: 68)
-                            .background(frostedObsidianCircle(size: 68, opacity: 0.76))
-                    }
-                    .accessibilityLabel(host.isPlaying ? "Tạm dừng" : "Phát")
-                    .simultaneousGesture(
-                        LongPressGesture(minimumDuration: 0.42).onEnded { _ in
-                            suppressPlayTap = true
-                            HapticTap.selection()
-                            showPlayTip = true
-                            Task {
-                                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                showPlayTip = false
+                        Button {
+                            if suppressPlayTap {
+                                suppressPlayTap = false
+                                return
                             }
+                            HapticTap.medium()
+                            host.togglePlayPause()
+                            if !host.isPlaying { subtitleTTS.pause() }
+                            armHide()
+                        } label: {
+                            Image(systemName: host.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.title.weight(.bold))
+                                .foregroundStyle(.white)
+                                .offset(x: host.isPlaying ? 0 : 2)
+                                .contentTransition(.symbolEffect(.replace))
+                                .frame(width: 68, height: 68)
+                                .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
                         }
-                    )
-                    .popover(isPresented: $showPlayTip, arrowEdge: .bottom) {
-                        Text(host.isPlaying ? "Tạm dừng phát" : "Phát tiếp")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .presentationCompactAdaptation(.popover)
-                            .presentationBackground(.ultraThinMaterial)
-                    }
-
-                    if isLiveChannel {
-                        IconButton(systemName: "forward.end.fill", tooltip: "Kênh tiếp theo", hierarchical: false, activeColor: hudCyan) {
-                            if let next = nextChannelItem {
+                        .accessibilityLabel(host.isPlaying ? "Tạm dừng" : "Phát")
+                        .simultaneousGesture(
+                            LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                                suppressPlayTap = true
                                 HapticTap.selection()
-                                switchToEpisode(next)
+                                showPlayTip = true
+                                Task {
+                                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                    showPlayTip = false
+                                }
                             }
-                            armHide()
+                        )
+                        .popover(isPresented: $showPlayTip, arrowEdge: .bottom) {
+                            Text(host.isPlaying ? "Tạm dừng phát" : "Phát tiếp")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .presentationCompactAdaptation(.popover)
+                                .meineSheetPresentation()
                         }
-                        .frame(width: 52, height: 52)
-                        .opacity(nextChannelItem != nil ? 1.0 : 0.35)
-                        .disabled(nextChannelItem == nil)
-                        .background(frostedObsidianCircle(size: 52, opacity: 0.72))
-                    } else {
-                        IconButton(systemName: "goforward.10", tooltip: "Tua tới 10 giây", hierarchical: false, activeColor: hudCyan) {
-                            let t = min(max(clock.length, 1), clock.seconds + 10)
-                            host.seek(to: t)
-                            clock.seconds = t
-                            subtitleTTS.handleSeek()
-                            armHide()
+
+                        if isLiveChannel {
+                            IconButton(systemName: "forward.end.fill", tooltip: "Kênh tiếp theo", hierarchical: false, activeColor: hudCyan) {
+                                if let next = nextChannelItem {
+                                    HapticTap.selection()
+                                    switchToEpisode(next)
+                                }
+                                armHide()
+                            }
+                            .frame(width: 52, height: 52)
+                            .opacity(nextChannelItem != nil ? 1.0 : 0.35)
+                            .disabled(nextChannelItem == nil)
+                            .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
+                        } else {
+                            IconButton(systemName: "goforward.10", tooltip: "Tua tới 10 giây", hierarchical: false, activeColor: hudCyan) {
+                                let t = min(max(clock.length, 1), clock.seconds + 10)
+                                host.seek(to: t)
+                                clock.seconds = t
+                                subtitleTTS.handleSeek()
+                                armHide()
+                            }
+                            .frame(width: 52, height: 52)
+                            .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
                         }
-                        .frame(width: 52, height: 52)
-                        .background(frostedObsidianCircle(size: 52, opacity: 0.72))
                     }
                 }
                 .foregroundStyle(.white)
@@ -3970,7 +3957,8 @@ struct CinemaPlayerView: View {
             return
         }
 
-        // Stop any prior failed/active player synchronously so the 250ms tick loop cannot race against `bootTask`
+        // Stop any prior failed/active player and cancel background Drive prewarms so active video gets 100% bandwidth
+        app.cancelBackgroundDrivePrewarm()
         host.stopAll()
         liveSTT.resetForNewMedia(dsp: host.audioDSP)
         hardsubOCR.stopAll()
@@ -4895,6 +4883,7 @@ struct CinemaPlayerView: View {
             // Tier 2: Safe Anti-Loop Burn-In Interstitial Ad Probe (Center-zone Vision OCR + Lookahead Circuit Breaker)
             if app.cinemaBurnInAdDetectEnabled,
                !host.usingVLC,
+               !host.isLoadedURLDriveStream,
                host.isPlaying,
                !isPerformingSmoothSkip,
                scrubLabel == nil {
@@ -5213,22 +5202,6 @@ private struct CinemaFloatingSkipOverlay: View {
     var onSwitchNextEpisode: (CatalogItem) -> Void
     var onCancelOutroSkip: () -> Void
 
-    private var pillBackground: some View {
-        pillShape
-            .fill(Color(hex: "#0D1018").opacity(0.42))
-            .background(.ultraThinMaterial, in: pillShape)
-            .overlay(
-                pillShape.stroke(
-                    LinearGradient(
-                        colors: [.white.opacity(0.55), .white.opacity(0.14), .white.opacity(0.32)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.9
-                )
-            )
-    }
-
     var body: some View {
         // Short-circuit BEFORE reading `clock.seconds` when no skip markers/undo/ad prompts exist!
         if activeSkipMarkers == nil && skipUndoLabel == nil && burnInAdSuggestion == nil {
@@ -5290,8 +5263,7 @@ private struct CinemaFloatingSkipOverlay: View {
                     }
                     .padding(.leading, 14)
                     .padding(.trailing, 8)
-                    .background(pillBackground)
-                    .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+                    .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
 
@@ -5317,8 +5289,7 @@ private struct CinemaFloatingSkipOverlay: View {
                     }
                     .padding(.leading, 14)
                     .padding(.trailing, 8)
-                    .background(pillBackground)
-                    .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+                    .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
 
@@ -5371,8 +5342,7 @@ private struct CinemaFloatingSkipOverlay: View {
                     }
                     .padding(.leading, 14)
                     .padding(.trailing, introCountdownRemaining != nil ? 4 : 16)
-                    .background(pillBackground)
-                    .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+                    .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
 
@@ -5424,13 +5394,8 @@ private struct CinemaFloatingSkipOverlay: View {
                     }
                     .padding(.leading, 14)
                     .padding(.trailing, 8)
-                    .background(
-                        Capsule()
-                            .fill(Color(hex: "#0D1018").opacity(0.86))
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(hudCyan.opacity(0.65), lineWidth: 1))
-                    )
-                    .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+                    .meinePlayerGlassCapsule(tone: .pill, interactive: true)
+                    .overlay(Capsule().strokeBorder(hudCyan.opacity(0.55), lineWidth: 0.9))
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
             }
@@ -5540,18 +5505,7 @@ private struct CinemaTimelineScrubber: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .background(Color.black.opacity(0.38), in: Capsule())
-                        .overlay(
-                            Capsule().strokeBorder(
-                                LinearGradient(
-                                    colors: [.white.opacity(0.65), hudCyan.opacity(0.55), .white.opacity(0.25)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 0.9
-                            )
-                        )
+                        .meinePlayerGlassCapsule(tone: .pill)
                         .fixedSize()
                         .position(x: min(max(thumbX, 56), max(56, width - 56)), y: -16)
                         .allowsHitTesting(false)
@@ -5807,6 +5761,7 @@ final class CinemaPlaybackHost {
     var hasLiveVideoComposition = false
     @ObservationIgnored private var loadedURLIsHLS = false
     @ObservationIgnored private var loadedURLIsRemote = false
+    @ObservationIgnored private var loadedURLIsDriveStream = false
     @ObservationIgnored private var desiredRate: Float = 1.0
     @ObservationIgnored private var baseVolume: Float = 0.85
     @ObservationIgnored private var sleepGain: Float = 1.0
@@ -5834,6 +5789,7 @@ final class CinemaPlaybackHost {
     #endif
 
     var isLoadedURLHLS: Bool { loadedURLIsHLS }
+    var isLoadedURLDriveStream: Bool { loadedURLIsDriveStream }
 
     init() {
         #if canImport(VLCKitSPM)
@@ -5992,6 +5948,7 @@ final class CinemaPlaybackHost {
             ?? url
         loadedURLIsHLS = HLSAdCleaner.isHLSURL(headerLookupURL) || url.absoluteString.contains("/proxy.m3u8")
         loadedURLIsRemote = !headerLookupURL.isFileURL
+        loadedURLIsDriveStream = isDriveStream
         #if canImport(VLCKitSPM)
         if preferVLC {
             if !usingVLC { usingVLC = true }
@@ -6014,14 +5971,11 @@ final class CinemaPlaybackHost {
                 media?.addOption(":http-continuous")
                 media?.addOption(":clock-jitter=0")
             } else {
-                // NEVER set `:http-continuous` on VOD: libvlc disables HTTP Range seeking and tail `moov` reads on Drive MP4/MKV!
-                // With CloudMediaChunkBuffer holding 28 MB ahead in RAM over TCP_NODELAY loopback, 1.5s network-caching starts & seeks fast!
-                media?.addOption(":network-caching=\(isDriveStream ? 1500 : 2500)")
+                // NEVER set `:http-continuous` on VOD (disables Range seeking) or `:clock-jitter=0` / `:skip-frames`
+                // (causes aggressive A/V clock resync stutters and visibly dropped B-frames on Google Drive jitter!).
+                media?.addOption(":network-caching=\(isDriveStream ? 3500 : 2500)")
                 media?.addOption(":http-reconnect")
-                media?.addOption(":clock-jitter=0")
-                media?.addOption(":avcodec-hw=any")
                 media?.addOption(":drop-late-frames")
-                media?.addOption(":skip-frames")
             }
             vlcPlayer.media = media
             applyEffectiveVolume()
@@ -6092,8 +6046,9 @@ final class CinemaPlaybackHost {
         if isLive {
             item.preferredForwardBufferDuration = 3.0
         } else {
-            // CloudMediaChunkBuffer already buffers 28 MB (6-8 MB lookahead) in RAM, so 8s AVPlayer forward buffer starts & seeks immediately!
-            item.preferredForwardBufferDuration = isDriveStream ? 8.0 : 12.0
+            // Direct native iOS 18 AVURLAsset (HTTP/3 QUIC + HTTP/2 + kernel flow control):
+            // 25s forward buffer completely absorbs Google Drive throughput dips without stalling!
+            item.preferredForwardBufferDuration = isDriveStream ? 25.0 : 14.0
         }
         player.automaticallyWaitsToMinimizeStalling = !isLive && !url.isFileURL
         player.replaceCurrentItem(with: item)

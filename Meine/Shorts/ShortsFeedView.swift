@@ -122,7 +122,7 @@ struct ShortsFeedView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .meinePlayerGlassCapsule(tone: .pill)
                         .padding(.top, max(insets.top, 14) + 8)
                         Spacer()
                     }
@@ -406,10 +406,10 @@ struct ShortsFeedView: View {
             if isCurrent && pausedIndicator {
                 Image(systemName: "play.fill")
                     .font(.system(size: 44, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .offset(x: 2)
                     .padding(22)
-                    .background(Color(hex: "#0D1018").opacity(0.72), in: Circle())
-                    .overlay(Circle().strokeBorder(.white.opacity(0.24), lineWidth: 0.9))
+                    .meinePlayerGlassCircle(tone: .orb, interactive: false)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
                     .allowsHitTesting(false)
             } else if isCurrent && isBuffering && hasPlayableStream(item) {
@@ -418,7 +418,7 @@ struct ShortsFeedView: View {
                     .tint(.white)
                     .scaleEffect(1.15)
                     .padding(16)
-                    .background(.black.opacity(0.45), in: Circle())
+                    .meinePlayerGlassCircle(tone: .clearLens, interactive: false)
                     .allowsHitTesting(false)
             }
 
@@ -524,7 +524,7 @@ struct ShortsFeedView: View {
                         .foregroundStyle(.white.opacity(0.85))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .meinePlayerGlassCapsule(tone: .pill)
                 }
             }
         }
@@ -561,12 +561,7 @@ struct ShortsFeedView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(
-                        pillShape
-                            .fill(Color(hex: "#0D1018").opacity(0.80))
-                            .background(.ultraThinMaterial, in: pillShape)
-                            .overlay(pillShape.strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
-                    )
+                    .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
                     .frame(minHeight: 44, alignment: .bottomLeading)
                     .contentShape(Rectangle())
                 }
@@ -619,80 +614,82 @@ struct ShortsFeedView: View {
         let eps = seriesEpisodes(for: item)
         let feedAccent = Color(hex: app.theme.darkFilledAccentHex)
 
-        return VStack(spacing: isLandscape ? 8 : 11) {
-            if !isLandscape {
-                creatorAvatarBadge(item, episodeCount: eps.count, accent: feedAccent)
-            }
+        return MeineGlassContainer(spacing: 10) {
+            VStack(spacing: isLandscape ? 8 : 11) {
+                if !isLandscape {
+                    creatorAvatarBadge(item, episodeCount: eps.count, accent: feedAccent)
+                }
 
-            ShortsRailButton(
-                symbol: isLiked ? "heart.fill" : "heart",
-                tint: isLiked ? Color(hex: "#FF3B6B") : .white,
-                tooltip: "Thích",
-                badge: likeCount > 0 ? "\(likeCount)" : nil,
-                compact: isLandscape
-            ) {
-                HapticTap.medium()
-                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                    if isLiked {
-                        liked.remove(item.id)
-                        hearts[item.id] = max(0, likeCount - 1)
-                    } else {
-                        liked.insert(item.id)
-                        hearts[item.id] = likeCount + 1
+                ShortsRailButton(
+                    symbol: isLiked ? "heart.fill" : "heart",
+                    tint: isLiked ? Color(hex: "#FF3B6B") : .white,
+                    tooltip: "Thích",
+                    badge: likeCount > 0 ? "\(likeCount)" : nil,
+                    compact: isLandscape
+                ) {
+                    HapticTap.medium()
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                        if isLiked {
+                            liked.remove(item.id)
+                            hearts[item.id] = max(0, likeCount - 1)
+                        } else {
+                            liked.insert(item.id)
+                            hearts[item.id] = likeCount + 1
+                        }
                     }
                 }
-            }
 
-            ShortsRailButton(
-                symbol: "bubble.right.fill",
-                tint: .white,
-                tooltip: "Bình luận",
-                badge: commentCount > 0 ? "\(commentCount)" : nil,
-                compact: isLandscape
-            ) {
-                activeModal = .comments
-            }
-
-            // TikTok Series Playlist Button (Watch Whole Series or Save to Playlist)
-            ShortsRailButton(
-                symbol: "rectangle.stack.badge.play",
-                tint: eps.count > 1 ? feedAccent : .white,
-                tooltip: eps.count > 1 ? "Trọn bộ Series (\(eps.count) tập)" : "Lưu vào Playlist",
-                badge: eps.count > 1 ? "\(eps.count) tập" : nil,
-                compact: isLandscape
-            ) {
-                activeModal = .seriesPlaylist
-            }
-
-            ShortsRailButton(
-                symbol: saved ? "bookmark.fill" : "bookmark",
-                tint: saved ? feedAccent : .white,
-                tooltip: saved ? "Đã lưu" : "Lưu",
-                badge: nil,
-                compact: isLandscape
-            ) {
-                app.toggleVault(sourceID: sourceID, item: item)
-            }
-
-            // 1-tap Offline Download with crisp determinate circular progress ring
-            downloadRailButton(item: item, status: dlStatus, compact: isLandscape)
-
-            if !isLandscape {
                 ShortsRailButton(
-                    symbol: "arrowshape.turn.up.right.fill",
+                    symbol: "bubble.right.fill",
                     tint: .white,
-                    tooltip: "Chia sẻ",
-                    badge: nil,
-                    compact: false
+                    tooltip: "Bình luận",
+                    badge: commentCount > 0 ? "\(commentCount)" : nil,
+                    compact: isLandscape
                 ) {
-                    activeModal = .share(item.title)
+                    activeModal = .comments
                 }
 
-                ShortsSpinningDisc(
-                    coverURL: item.coverURL,
-                    spinning: isCurrent && !pausedIndicator && !reduceMotion
-                )
-                .padding(.top, 2)
+                // TikTok Series Playlist Button (Watch Whole Series or Save to Playlist)
+                ShortsRailButton(
+                    symbol: "rectangle.stack.badge.play",
+                    tint: eps.count > 1 ? feedAccent : .white,
+                    tooltip: eps.count > 1 ? "Trọn bộ Series (\(eps.count) tập)" : "Lưu vào Playlist",
+                    badge: eps.count > 1 ? "\(eps.count) tập" : nil,
+                    compact: isLandscape
+                ) {
+                    activeModal = .seriesPlaylist
+                }
+
+                ShortsRailButton(
+                    symbol: saved ? "bookmark.fill" : "bookmark",
+                    tint: saved ? feedAccent : .white,
+                    tooltip: saved ? "Đã lưu" : "Lưu",
+                    badge: nil,
+                    compact: isLandscape
+                ) {
+                    app.toggleVault(sourceID: sourceID, item: item)
+                }
+
+                // 1-tap Offline Download with crisp determinate circular progress ring
+                downloadRailButton(item: item, status: dlStatus, compact: isLandscape)
+
+                if !isLandscape {
+                    ShortsRailButton(
+                        symbol: "arrowshape.turn.up.right.fill",
+                        tint: .white,
+                        tooltip: "Chia sẻ",
+                        badge: nil,
+                        compact: false
+                    ) {
+                        activeModal = .share(item.title)
+                    }
+
+                    ShortsSpinningDisc(
+                        coverURL: item.coverURL,
+                        spinning: isCurrent && !pausedIndicator && !reduceMotion
+                    )
+                    .padding(.top, 2)
+                }
             }
         }
     }
@@ -756,9 +753,6 @@ struct ShortsFeedView: View {
             }
         } label: {
             ZStack {
-                Circle()
-                    .fill(.ultraThinMaterial.opacity(0.65))
-                    .frame(width: compact ? 42 : 46, height: compact ? 42 : 46)
                 switch status {
                 case .downloading(let progress):
                     DownloadProgressRing(progress: progress, tint: .white, size: 22, lineWidth: 2.5)
@@ -772,6 +766,8 @@ struct ShortsFeedView: View {
                         .foregroundStyle(.white)
                 }
             }
+            .frame(width: compact ? 42 : 46, height: compact ? 42 : 46)
+            .meinePlayerGlassCircle(tone: .clearLens, interactive: true)
             .frame(minWidth: 44, minHeight: 44)
         }
         .buttonStyle(.plain)
@@ -802,7 +798,7 @@ struct ShortsFeedView: View {
                 .font(.callout.monospacedDigit().weight(.bold))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
+                .meinePlayerGlassCapsule(tone: .pill)
                 .transition(.opacity)
             }
 
@@ -1419,8 +1415,7 @@ private struct ShortsRailButton: View {
                     .font((compact ? Font.title3 : Font.title2).weight(.semibold))
                     .foregroundStyle(tint)
                     .frame(width: compact ? 42 : 46, height: compact ? 42 : 46)
-                    .background(.ultraThinMaterial.opacity(0.65), in: Circle())
-                    .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+                    .meinePlayerGlassCircle(tone: .clearLens, interactive: true)
                 if let badge {
                     Text(badge)
                         .font(.caption2.monospacedDigit().weight(.semibold))
@@ -1449,7 +1444,7 @@ private struct ShortsRailButton: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .presentationCompactAdaptation(.popover)
-                .presentationBackground(.ultraThinMaterial)
+                .meineSheetPresentation()
         }
     }
 }

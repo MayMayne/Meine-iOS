@@ -422,153 +422,176 @@ private struct MeineFloatingTabBar: View {
         let brutalStroke: Color = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141414")
         let crtAmber: Color = dark ? Color(hex: "#FFB000") : Color(hex: "#995A00")
 
-        HStack(spacing: 4) {
-            ForEach(items, id: \.tag) { item in
-                let isSelected = selection == item.tag
-                Button {
-                    HapticTap.selection()
-                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                        tabBarChrome.resetScroll()
-                        selection = item.tag
-                    }
-                } label: {
-                    VStack(spacing: 3) {
-                        let activeInk: Color = {
-                            switch tpl {
-                            case .y3kChrome: return dark ? Color(hex: "#090D16") : .white
-                            case .frutigerAero: return .white
-                            case .neoBrutal: return Color(hex: "#141414")
-                            case .retroCRT: return crtAmber
-                            case .cyberpunk: return dark ? Color(hex: "#00F0FF") : Color(hex: "#00738A")
-                            case .minimalInk: return dark ? .white : Color(hex: "#121317")
-                            default: return accent
-                            }
-                        }()
-                        Image(systemName: isSelected ? item.activeSymbol : item.symbol)
-                            .font(.callout.weight(isSelected ? .bold : .medium))
-                            .foregroundStyle(isSelected ? activeInk : inactiveInk)
-                            .frame(width: 24, height: 22)
-                        Text(item.title)
-                            .font(.system(.caption2, design: tpl.labelFontDesign).weight(isSelected ? .bold : .medium))
-                            .foregroundStyle(isSelected ? activeInk : inactiveInk)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.80)
-
-                        if tpl == .hiFiStudio {
-                            Circle()
-                                .fill(isSelected ? accent : Color.clear)
-                                .frame(width: 4, height: 4)
-                                .shadow(color: isSelected ? accent.opacity(0.85) : .clear, radius: 3)
-                        } else if tpl == .cyberpunk || tpl == .minimalInk || tpl == .retroCRT {
-                            Rectangle()
-                                .fill(isSelected ? activeInk : Color.clear)
-                                .frame(width: 18, height: 2)
-                        } else if tpl == .artDeco {
-                            Rectangle()
-                                .fill(isSelected ? Color(hex: "#D4AF37") : Color.clear)
-                                .frame(width: 5, height: 5)
-                                .rotationEffect(.degrees(45))
+        MeineGlassContainer(spacing: 8) {
+            HStack(spacing: 4) {
+                ForEach(items, id: \.tag) { item in
+                    let isSelected = selection == item.tag
+                    Button {
+                        HapticTap.selection()
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                            tabBarChrome.resetScroll()
+                            selection = item.tag
                         }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .background {
-                        if isSelected {
-                            let pillBG = Group {
+                    } label: {
+                        VStack(spacing: 3) {
+                            let activeInk: Color = {
                                 switch tpl {
-                                case .y3kChrome:
-                                    if dark {
+                                case .y3kChrome: return dark ? Color(hex: "#090D16") : .white
+                                case .frutigerAero: return .white
+                                case .neoBrutal: return Color(hex: "#141414")
+                                case .retroCRT: return crtAmber
+                                case .cyberpunk: return dark ? Color(hex: "#00F0FF") : Color(hex: "#00738A")
+                                case .minimalInk: return dark ? .white : Color(hex: "#121317")
+                                default: return accent
+                                }
+                            }()
+                            Image(systemName: isSelected ? item.activeSymbol : item.symbol)
+                                .font(.callout.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(isSelected ? activeInk : inactiveInk)
+                                .frame(width: 24, height: 22)
+                            Text(item.title)
+                                .font(.system(.caption2, design: tpl.labelFontDesign).weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(isSelected ? activeInk : inactiveInk)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.80)
+
+                            if tpl == .hiFiStudio {
+                                Circle()
+                                    .fill(isSelected ? accent : Color.clear)
+                                    .frame(width: 4, height: 4)
+                                    .shadow(color: isSelected ? accent.opacity(0.85) : .clear, radius: 3)
+                            } else if tpl == .cyberpunk || tpl == .minimalInk || tpl == .retroCRT {
+                                Rectangle()
+                                    .fill(isSelected ? activeInk : Color.clear)
+                                    .frame(width: 18, height: 2)
+                            } else if tpl == .artDeco {
+                                Rectangle()
+                                    .fill(isSelected ? Color(hex: "#D4AF37") : Color.clear)
+                                    .frame(width: 5, height: 5)
+                                    .rotationEffect(.degrees(45))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .background {
+                            if isSelected {
+                                let pillBG = Group {
+                                    switch tpl {
+                                    case .y3kChrome:
+                                        if dark {
+                                            activeShape.fill(
+                                                LinearGradient(
+                                                    colors: [.white, Color(hex: "#CBD5E1")],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                            )
+                                        } else {
+                                            activeShape.fill(
+                                                LinearGradient(
+                                                    colors: [Color(hex: "#253147"), Color(hex: "#121927")],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                            )
+                                            .overlay(activeShape.strokeBorder(Color.white.opacity(0.42), lineWidth: 0.8))
+                                        }
+                                    case .cyberpunk:
+                                        activeShape.fill(Color(hex: "#00F0FF").opacity(dark ? 0.16 : 0.14))
+                                            .overlay(activeShape.strokeBorder(Color(hex: "#00F0FF").opacity(dark ? 0.55 : 0.65), lineWidth: 1.0))
+                                    case .liquidGlass:
+                                        liquidGlassActiveTabPill(activeShape: activeShape, accent: accent, dark: dark)
+                                    case .cinemaOLED:
+                                        activeShape.fill(Color(hex: "#E5C478").opacity(dark ? 0.16 : 0.14))
+                                    case .hiFiStudio:
+                                        activeShape.fill(dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
+                                            .overlay(activeShape.strokeBorder(dark ? Color.white.opacity(0.18) : Color.black.opacity(0.14), lineWidth: 0.75))
+                                    case .frutigerAero:
                                         activeShape.fill(
                                             LinearGradient(
-                                                colors: [.white, Color(hex: "#CBD5E1")],
+                                                colors: [Color(hex: "#0096C7"), Color(hex: "#004E89")],
                                                 startPoint: .top,
                                                 endPoint: .bottom
                                             )
                                         )
-                                    } else {
-                                        activeShape.fill(
-                                            LinearGradient(
-                                                colors: [Color(hex: "#253147"), Color(hex: "#121927")],
-                                                startPoint: .top,
-                                                endPoint: .bottom
-                                            )
+                                        .overlay(
+                                            activeShape.strokeBorder(Color.white.opacity(0.65), lineWidth: 1.0)
                                         )
-                                        .overlay(activeShape.strokeBorder(Color.white.opacity(0.42), lineWidth: 0.8))
+                                    case .neoBrutal:
+                                        activeShape.fill(Color(hex: "#FFE500"))
+                                            .overlay(activeShape.strokeBorder(brutalStroke, lineWidth: 2))
+                                            .shadow(color: brutalStroke, radius: 0, x: 2, y: 2)
+                                    case .artDeco:
+                                        activeShape.fill(Color(hex: "#D4AF37").opacity(dark ? 0.18 : 0.14))
+                                            .overlay(activeShape.strokeBorder(Color(hex: "#D4AF37").opacity(0.70), lineWidth: 1.0))
+                                    case .retroCRT:
+                                        activeShape.fill(crtAmber.opacity(dark ? 0.18 : 0.12))
+                                            .overlay(activeShape.strokeBorder(crtAmber.opacity(0.65), lineWidth: 1.0))
+                                    case .minimalInk:
+                                        activeShape.fill(dark ? Color.white.opacity(0.12) : Color.black.opacity(0.07))
                                     }
-                                case .cyberpunk:
-                                    activeShape.fill(Color(hex: "#00F0FF").opacity(dark ? 0.16 : 0.14))
-                                        .overlay(activeShape.strokeBorder(Color(hex: "#00F0FF").opacity(dark ? 0.55 : 0.65), lineWidth: 1.0))
-                                case .liquidGlass:
-                                    activeShape.fill(
-                                        LinearGradient(
-                                            colors: dark
-                                                ? [Color.white.opacity(0.20), accent.opacity(0.22), Color.white.opacity(0.08)]
-                                                : [Color.white.opacity(0.92), accent.opacity(0.14), Color.white.opacity(0.55)],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
-                                    .overlay(
-                                        MeineLiquidGlassRimOverlay(
-                                            cornerRadius: 999,
-                                            isDark: dark,
-                                            intensity: 1.05,
-                                            pressGlow: 0.24
-                                        )
-                                        .clipShape(activeShape)
-                                    )
-                                    .shadow(color: Color.black.opacity(dark ? 0.22 : 0.08), radius: 6, y: 2)
-                                case .cinemaOLED:
-                                    activeShape.fill(Color(hex: "#E5C478").opacity(dark ? 0.16 : 0.14))
-                                case .hiFiStudio:
-                                    activeShape.fill(dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
-                                        .overlay(activeShape.strokeBorder(dark ? Color.white.opacity(0.18) : Color.black.opacity(0.14), lineWidth: 0.75))
-                                case .frutigerAero:
-                                    activeShape.fill(
-                                        LinearGradient(
-                                            colors: [Color(hex: "#0096C7"), Color(hex: "#004E89")],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
-                                    .overlay(
-                                        activeShape.strokeBorder(Color.white.opacity(0.65), lineWidth: 1.0)
-                                    )
-                                case .neoBrutal:
-                                    activeShape.fill(Color(hex: "#FFE500"))
-                                        .overlay(activeShape.strokeBorder(brutalStroke, lineWidth: 2))
-                                        .shadow(color: brutalStroke, radius: 0, x: 2, y: 2)
-                                case .artDeco:
-                                    activeShape.fill(Color(hex: "#D4AF37").opacity(dark ? 0.18 : 0.14))
-                                        .overlay(activeShape.strokeBorder(Color(hex: "#D4AF37").opacity(0.70), lineWidth: 1.0))
-                                case .retroCRT:
-                                    activeShape.fill(crtAmber.opacity(dark ? 0.18 : 0.12))
-                                        .overlay(activeShape.strokeBorder(crtAmber.opacity(0.65), lineWidth: 1.0))
-                                case .minimalInk:
-                                    activeShape.fill(dark ? Color.white.opacity(0.12) : Color.black.opacity(0.07))
+                                }
+                                if reduceMotion {
+                                    pillBG
+                                } else {
+                                    pillBG
+                                        .matchedGeometryEffect(id: "activeTabPill", in: tabNS)
+                                        .meineGlassEffectID("activeTabPill", in: tabNS)
                                 }
                             }
-                            if reduceMotion {
-                                pillBG
-                            } else {
-                                pillBG
-                                    .matchedGeometryEffect(id: "activeTabPill", in: tabNS)
-                                    .meineGlassEffectID("activeTabPill", in: tabNS)
-                            }
                         }
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.title)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.title)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 14)
         .padding(.bottom, 6)
+    }
+
+    @ViewBuilder
+    private func liquidGlassActiveTabPill(activeShape: MeineThemeShape, accent: Color, dark: Bool) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            Color.clear
+                .glassEffect(
+                    .regular.tint(accent.opacity(dark ? 0.24 : 0.16)).interactive(),
+                    in: activeShape
+                )
+        } else {
+            legacyLiquidGlassActiveTabPill(activeShape: activeShape, accent: accent, dark: dark)
+        }
+        #else
+        legacyLiquidGlassActiveTabPill(activeShape: activeShape, accent: accent, dark: dark)
+        #endif
+    }
+
+    private func legacyLiquidGlassActiveTabPill(activeShape: MeineThemeShape, accent: Color, dark: Bool) -> some View {
+        activeShape.fill(
+            LinearGradient(
+                colors: dark
+                    ? [Color.white.opacity(0.22), accent.opacity(0.24), Color.white.opacity(0.06)]
+                    : [Color.white.opacity(0.76), accent.opacity(0.16), Color.white.opacity(0.38)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+        .overlay(
+            MeineLiquidGlassRimOverlay(
+                cornerRadius: 999,
+                isDark: dark,
+                intensity: 1.15,
+                pressGlow: 0.28
+            )
+            .clipShape(activeShape)
+        )
+        .shadow(color: Color.black.opacity(dark ? 0.22 : 0.08), radius: 6, y: 2)
     }
 }
 
@@ -692,7 +715,7 @@ struct NowPlayingMiniBarSlot: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 3)
             }
-            .meineSurface(.card, cornerRadius: 20, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
+            .meineSurface(.floatingChrome, cornerRadius: 24, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
             .padding(.horizontal, 14)
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
@@ -854,6 +877,7 @@ struct HomeView: View {
                 }
             }
             .background(Color.clear)
+            .meineTransparentNavigation()
             .environment(\.colorScheme, resolvedScheme)
             .toolbarColorScheme(resolvedScheme, for: .navigationBar)
             .navigationTitle(navTitleText)
@@ -918,7 +942,21 @@ struct HomeView: View {
                     } ?? selectedUpstreamIDs
                     SourceSitePickerSheet(
                         sourceID: sid,
-                        initialUpstreamIDs: currentUps
+                        initialUpstreamIDs: currentUps,
+                        onOpenWebView: { webURL, title in
+                            activeSheet = nil
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(220))
+                                activeSheet = .webView(webURL, title, sid)
+                            }
+                        },
+                        onBrowseKeiyoushi: {
+                            activeSheet = nil
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(220))
+                                activeSheet = .importSource
+                            }
+                        }
                     ) { committedIDs in
                         if let src = app.source(byID: sid) {
                             applySiteSelection(for: src, upstreamIDs: committedIDs)
@@ -926,6 +964,7 @@ struct HomeView: View {
                     }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
                 case .genrePicker(let sid):
                     if let src = app.source(byID: sid) {
                         let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
@@ -944,6 +983,7 @@ struct HomeView: View {
                         }
                         .presentationDetents([.medium, .large])
                         .presentationDragIndicator(.visible)
+                        .meineSheetPresentation()
                     }
                 case .webView(let url, let title, let sid):
                     SourceWebViewSheet(url: url, title: title) {
@@ -1008,6 +1048,14 @@ struct HomeView: View {
                     }
                 } else {
                     selectedUpstreamIDs.removeAll()
+                }
+            }
+            .onChange(of: app.activeUpstreamIDsBySource[app.selectedHomeSource?.id.rawValue ?? ""]) { _, newIDs in
+                guard let active = app.selectedHomeSource, let newIDs, !newIDs.isEmpty else { return }
+                let nextSet = Set(newIDs)
+                if nextSet != selectedUpstreamIDs {
+                    selectedUpstreamIDs = nextSet
+                    app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: nextSet)
                 }
             }
             .onChange(of: homeWallpaperItem) { _, picked in
@@ -1375,32 +1423,104 @@ struct HomeView: View {
 
             if usingLiveBrowse {
                 if let err = browseState.errorMessage, browseState.items.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.title2)
-                            .foregroundStyle(.orange)
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        HStack(spacing: 10) {
-                            MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
-                                Task {
-                                    await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
-                                    await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
-                                    await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true)
+                    let activeUpsAll = source.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id))
+                    let siblingSites = activeUpsAll.filter { !activeUpstreamIDs.contains($0.id) }
+                    VStack(spacing: 14) {
+                        VStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.title2)
+                                .foregroundStyle(.orange)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            HStack(spacing: 10) {
+                                MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
+                                    Task {
+                                        await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
+                                        await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
+                                        await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true)
+                                    }
                                 }
-                            }
-                            if let siteWebURL {
-                                MeineActionButton(title: "Mở WebView", systemImage: "globe", prominent: false) {
-                                    activeSheet = .webView(siteWebURL, activeSiteName ?? source.name, source.id)
+                                if let siteWebURL {
+                                    MeineActionButton(title: "Mở Web", systemImage: "globe", prominent: false) {
+                                        activeSheet = .webView(siteWebURL, activeSiteName ?? source.name, source.id)
+                                    }
                                 }
                             }
                         }
+
+                        if !siblingSites.isEmpty {
+                            Divider()
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Chuyển nhanh sang các trang web / nguồn khác")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                                ForEach(siblingSites, id: \.id) { site in
+                                    let siteURL = UpstreamRunner.webURL(forSource: source, upstreamID: site.id)
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            HapticTap.selection()
+                                            applySiteSelection(for: source, upstreamIDs: Set([site.id]))
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: site.kind == .wpManga ? "globe.asia.australia.fill" : "bolt.horizontal.circle.fill")
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(accent)
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text(site.displayTitle)
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    Text(site.kind.displayName)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                                Spacer()
+                                                Text("Mở nguồn")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(accent)
+                                            }
+                                            .frame(minHeight: 40)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        if let siteURL {
+                                            Button {
+                                                HapticTap.light()
+                                                activeSheet = .webView(siteURL, site.displayTitle, source.id)
+                                            } label: {
+                                                Image(systemName: "safari")
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .frame(width: 36, height: 36)
+                                                    .background(app.theme.chipUnselectedFill, in: Circle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Mở web \(site.displayTitle)")
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
+                                }
+                            }
+                        }
+
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .importSource
+                        } label: {
+                            Label("Thêm / Duyệt kho trang web (Keiyoushi 100+ trang VI)", systemImage: "plus.circle")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accent)
+                        }
+                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(18)
-                    .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                    .padding(16)
+                    .meineSurface(.card, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
                 } else {
                     let browseWorks = browseState.works
                     let customCols = source.design?.gridColumns
@@ -2114,7 +2234,7 @@ struct HomeView: View {
                         Label("Quét lại thư mục", systemImage: "folder.badge.gearshape")
                     }
                 }
-                if !supportsBrowse, selectedUpstreamIDs.count <= 1, let webURL = UpstreamRunner.webURL(forSource: source, upstreamID: selectedUpstreamIDs.first) {
+                if selectedUpstreamIDs.count <= 1, let webURL = UpstreamRunner.webURL(forSource: source, upstreamID: selectedUpstreamIDs.first) {
                     Button {
                         HapticTap.light()
                         activeSheet = .webView(webURL, siteName, source.id)
@@ -2995,8 +3115,9 @@ struct HomeView: View {
 
                     previewScene
 
-                    // Live optical refraction lens card (`meineLiquidGlassLens` + live `GlassFrostLevel` material!)
-                    HStack(spacing: 11) {
+                    // Live optical refraction lens card (`meineLiquidGlassLens` without double-stacking `.meineSurface`)
+                    let lensRadius = app.theme.controlCornerRadius
+                    let previewCardContent = HStack(spacing: 11) {
                         app.theme.controlShape()
                             .fill(LinearGradient(colors: [app.theme.filledAccentColor, app.theme.primaryColor], startPoint: .topLeading, endPoint: .bottomTrailing))
                             .frame(width: 40, height: 40)
@@ -3016,20 +3137,31 @@ struct HomeView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .background {
-                        if theme.uiTemplate == .liquidGlass {
-                            previewScene
-                                .meineLiquidGlassLens(
-                                    cornerRadius: app.theme.controlCornerRadius,
-                                    bendStrength: Float(10.5 * (1.0 - theme.clampedGlassOpacity * 0.42)),
-                                    chromaSplit: theme.glassFrost == .clear ? 0.22 : 0.14,
-                                    isDark: theme.isDarkCanvas
-                                )
-                                .clipShape(app.theme.cardShape(cornerRadiusOverride: app.theme.controlCornerRadius))
-                        }
+
+                    if theme.uiTemplate == .liquidGlass {
+                        previewCardContent
+                            .background {
+                                previewScene
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .meineLiquidGlassLens(
+                                        cornerRadius: lensRadius,
+                                        bendStrength: Float(12.5 * (1.0 - theme.clampedGlassOpacity * 0.35)),
+                                        chromaSplit: theme.glassFrost == .clear ? 0.24 : 0.16,
+                                        isDark: theme.isDarkCanvas
+                                    )
+                                    .overlay(
+                                        theme.resolvedGlassTintColor(isDark: theme.isDarkCanvas)
+                                            .opacity(min(0.24, theme.clampedGlassOpacity * 0.22))
+                                    )
+                                    .clipShape(app.theme.cardShape(cornerRadiusOverride: lensRadius))
+                            }
+                            .shadow(color: Color.black.opacity(theme.isDarkCanvas ? 0.30 : 0.10), radius: 12, y: 5)
+                            .padding(.horizontal, 14)
+                    } else {
+                        previewCardContent
+                            .meineSurface(.card, cornerRadius: lensRadius, border: app.theme.hairlineBorderColor)
+                            .padding(.horizontal, 14)
                     }
-                    .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
-                    .padding(.horizontal, 14)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -3707,7 +3839,8 @@ private struct CardTopRightBadge: View {
                 .font(.caption)
                 .foregroundStyle(app.theme.successColor)
                 .padding(4)
-                .background(.black.opacity(0.48), in: app.theme.pillShape())
+                .background(.black.opacity(0.46), in: app.theme.pillShape())
+                .overlay(app.theme.pillShape().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.65))
         } else if let rating = displayRating {
             HStack(spacing: 2) {
                 Image(systemName: "star.fill").font(.caption2)
@@ -3716,7 +3849,8 @@ private struct CardTopRightBadge: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)
-            .background(.black.opacity(0.52), in: app.theme.pillShape())
+            .background(.black.opacity(0.48), in: app.theme.pillShape())
+            .overlay(app.theme.pillShape().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.65))
         }
     }
 }
@@ -3846,8 +3980,7 @@ private struct SourceSearchOverlayView: View {
             .padding(.leading, 16)
             .padding(.trailing, query.isEmpty ? 16 : 4)
             .padding(.vertical, 4)
-            .background(app.theme.surfaceCardFill, in: app.theme.cardShape())
-            .overlay(app.theme.cardShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
+            .meineSurface(.floatingChrome, cornerRadius: 24, border: app.theme.hairlineBorderColor)
 
             // 2-Button Search Scope Toggle: Tìm trang này vs Tìm toàn nguồn
             HStack(spacing: 8) {
@@ -4654,7 +4787,8 @@ struct MediaCard: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
-                        .background(.black.opacity(0.55), in: pillShape)
+                        .background(.black.opacity(0.48), in: pillShape)
+                        .overlay(pillShape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.65))
                 }
                 Spacer()
                 CardTopRightBadge(sourceID: sourceID, itemID: item.id, displayRating: displayRating)
@@ -5825,6 +5959,7 @@ struct VaultView: View {
                 ScrollMotionGate.shared.isScrolling = false
             }
             .background(Color.clear)
+            .meineTransparentNavigation()
             .navigationTitle("Thư viện")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -6771,6 +6906,7 @@ struct RecentsView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(Color.clear)
+            .meineTransparentNavigation()
             .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
             .trackTabBarScroll()
             .onScrollPhaseChange { _, phase in
@@ -6868,6 +7004,8 @@ private struct SourceSitePickerSheet: View {
 
     let sourceID: SourceID
     let initialUpstreamIDs: Set<String>
+    let onOpenWebView: ((URL, String) -> Void)?
+    let onBrowseKeiyoushi: (() -> Void)?
     let onApply: (_ upstreamIDs: Set<String>) -> Void
 
     @State private var searchQuery = ""
@@ -6876,10 +7014,14 @@ private struct SourceSitePickerSheet: View {
     init(
         sourceID: SourceID,
         initialUpstreamIDs: Set<String>,
+        onOpenWebView: ((URL, String) -> Void)? = nil,
+        onBrowseKeiyoushi: (() -> Void)? = nil,
         onApply: @escaping (_ upstreamIDs: Set<String>) -> Void
     ) {
         self.sourceID = sourceID
         self.initialUpstreamIDs = initialUpstreamIDs
+        self.onOpenWebView = onOpenWebView
+        self.onBrowseKeiyoushi = onBrowseKeiyoushi
         self.onApply = onApply
         _draftUpstreamIDs = State(initialValue: initialUpstreamIDs)
     }
@@ -6918,63 +7060,95 @@ private struct SourceSitePickerSheet: View {
                                 let isPicked = effectiveDraft.contains(up.id)
                                 let isLastPicked = isPicked && effectiveDraft.count == 1
                                 let siteCount = countsByUp[up.id]?.count ?? 0
-                                Button {
-                                    if isLastPicked {
-                                        HapticTap.light()
-                                        app.showHUD("Cần giữ lại ít nhất 1 trang đang chọn")
-                                        return
-                                    }
-                                    HapticTap.selection()
-                                    var updated = effectiveDraft
-                                    if isPicked {
-                                        updated.remove(up.id)
-                                    } else {
-                                        updated.insert(up.id)
-                                    }
-                                    draftUpstreamIDs = updated
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
-                                            .font(.title3)
-                                            .foregroundStyle(isPicked ? accent : Color.secondary.opacity(0.6))
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 6) {
-                                                Text(up.displayTitle)
-                                                    .font(.subheadline.weight(isPicked ? .semibold : .regular))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                if up.isNSFW {
-                                                    Text("18+")
-                                                        .font(.caption2.weight(.bold))
-                                                        .foregroundStyle(.red)
-                                                        .padding(.horizontal, 5)
-                                                        .padding(.vertical, 1)
-                                                        .background(Color.red.opacity(0.14), in: Capsule())
+                                let siteWebURL = UpstreamRunner.webURL(forSource: source, upstreamID: up.id)
+                                HStack(spacing: 10) {
+                                    Button {
+                                        if isLastPicked {
+                                            HapticTap.light()
+                                            app.showHUD("Cần giữ lại ít nhất 1 trang đang chọn")
+                                            return
+                                        }
+                                        HapticTap.selection()
+                                        var updated = effectiveDraft
+                                        if isPicked {
+                                            updated.remove(up.id)
+                                        } else {
+                                            updated.insert(up.id)
+                                        }
+                                        draftUpstreamIDs = updated
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                                                .font(.title3)
+                                                .foregroundStyle(isPicked ? accent : Color.secondary.opacity(0.6))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                HStack(spacing: 6) {
+                                                    Text(up.displayTitle)
+                                                        .font(.subheadline.weight(isPicked ? .semibold : .regular))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    if up.isNSFW {
+                                                        Text("18+")
+                                                            .font(.caption2.weight(.bold))
+                                                            .foregroundStyle(.red)
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 1)
+                                                            .background(Color.red.opacity(0.14), in: Capsule())
+                                                    }
                                                 }
+                                                Text(up.kind.displayName)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
                                             }
-                                            Text(up.kind.displayName)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                            Spacer()
+                                            if siteCount > 0 {
+                                                Text("\(siteCount)")
+                                                    .font(.caption.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
                                         }
-                                        Spacer()
-                                        if siteCount > 0 {
-                                            Text("\(siteCount)")
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
                                     }
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(.plain)
+
+                                    if let siteWebURL, let onOpenWebView {
+                                        Button {
+                                            HapticTap.light()
+                                            onOpenWebView(siteWebURL, up.displayTitle)
+                                        } label: {
+                                            Image(systemName: "safari")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(accent)
+                                                .frame(width: 34, height: 34)
+                                                .background(accent.opacity(0.12), in: Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("Mở web \(up.displayTitle)")
+                                    }
                                 }
-                                .buttonStyle(.plain)
                             }
                         } header: {
                             Text("Trang web & API (\(filteredUpstreams.count))")
                         } footer: {
-                            Text("Chọn 1 hoặc nhiều trang / API để hiển thị mà không tải cùng lúc toàn bộ nguồn.")
+                            Text("Chọn 1 hoặc nhiều trang / API để hiển thị, hoặc bấm biểu tượng la bàn để mở trực tiếp trang web.")
+                        }
+
+                        if let onBrowseKeiyoushi {
+                            Section {
+                                Button {
+                                    HapticTap.light()
+                                    onBrowseKeiyoushi()
+                                } label: {
+                                    Label("Duyệt thêm trang từ kho Keiyoushi / Mihon (100+ trang VI)", systemImage: "books.vertical.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(accent)
+                                }
+                            }
                         }
                     }
                     .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
                     .searchable(text: $searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Tìm trang web, API...")
                     .safeAreaInset(edge: .bottom) {
                         HStack(spacing: 12) {
@@ -7003,10 +7177,9 @@ private struct SourceSitePickerSheet: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(.ultraThinMaterial)
-                        .overlay(alignment: .top) {
-                            Divider()
-                        }
+                        .meineSurface(.floatingChrome, cornerRadius: 24, border: app.theme.hairlineBorderColor)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
                     }
                 } else {
                     Text("Không tìm thấy nguồn")
@@ -7233,10 +7406,9 @@ private struct SourceGenrePickerSheet: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(.ultraThinMaterial)
-                        .overlay(alignment: .top) {
-                            Divider()
-                        }
+                        .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
                     }
                 } else {
                     Text("Không tìm thấy nguồn")
@@ -7260,5 +7432,6 @@ private struct SourceGenrePickerSheet: View {
                 }
             }
         }
+        .meineSheetPresentation()
     }
 }

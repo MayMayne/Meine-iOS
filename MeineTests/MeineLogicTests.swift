@@ -6548,7 +6548,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(kkUpstream?.config["listURL"]?.string?.contains("v1/api/danh-sach/phim-moi-cap-nhat") == true)
 
         let keiyoushi = defaults.last
-        XCTAssertEqual(keiyoushi?.upstreams.count, 5)
+        XCTAssertEqual(keiyoushi?.upstreams.count, 7)
         XCTAssertTrue(keiyoushi?.upstreams.allSatisfy { ($0.name?.isEmpty == false) } == true)
         XCTAssertFalse(keiyoushi?.upstreams.contains { $0.kind == .otruyen } == true)
         XCTAssertTrue(keiyoushi?.upstreams.contains { $0.kind == .wpManga } == true)
@@ -6918,12 +6918,13 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV515DriveVideoCloudRoutingAndConfirmParser() throws {
-        // 1. Google Drive CDN download host & docs host MUST route through CloudStreamResourceLoader
+        // 1. Public Google Drive CDN URLs (without OAuth headers) play natively via AVURLAsset HTTP/3 QUIC for maximum speed,
+        // while CloudMediaTypeSniffer & DrivePublicResolver still recognize all Drive download hosts cleanly.
         let driveCDNURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&export=download&confirm=t"))
         let docsDriveURL = try XCTUnwrap(URL(string: "https://docs.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrStUvWxYz"))
         XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost(driveCDNURL))
         XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost(docsDriveURL))
-        XCTAssertTrue(CloudStreamResourceLoader.shouldUseResourceLoader(for: driveCDNURL, isLive: false, isHLS: false))
+        XCTAssertFalse(CloudStreamResourceLoader.shouldUseResourceLoader(for: driveCDNURL, isLive: false, isHLS: false))
         XCTAssertTrue(DrivePublicResolver.isGoogleDriveDownloadURL(driveCDNURL))
 
         // 2. Drive file ID extraction supports OAuth googleapis `/drive/v3/files/<id>` URLs
@@ -6957,11 +6958,13 @@ final class MeineLogicTests: XCTestCase {
         let coTruyen = MihonSourceEntry(id: "s1", name: "Cổ Truyện", lang: "vi", baseURL: "https://cotruyenday1.com", mirrorURLs: [])
         XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: coTruyen), .wpManga)
 
-        // 3. Default Keiyoushi pack v5.16 puts globally reliable MangaDex VI first and replaces dead TruyệnGG with live NetTruyen Web
+        // 3. Default Keiyoushi pack v5.17 ships 7 live API + Web VI sources including Dưa Leo Truyện & TruyệnQQ
         let kei = MeineStarterSources.keiyoushiDefaultManga()
-        XCTAssertEqual(kei.version, "5.16")
+        XCTAssertEqual(kei.version, "5.17")
         XCTAssertEqual(kei.upstreams.first?.id, "keiyoushi-mangadex-vi")
         XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-nettruyen-web" })
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-dualeotruyen-web" })
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-truyenqq-web" })
         XCTAssertFalse(kei.upstreams.contains { $0.id == "keiyoushi-truyengg-web" })
         XCTAssertFalse(kei.upstreams.contains { $0.id == "keiyoushi-otruyen-vi" })
 
@@ -7277,6 +7280,134 @@ final class MeineLogicTests: XCTestCase {
         let pillShape = theme.pillShape()
         XCTAssertEqual(pillShape.kind, .capsule)
         XCTAssertEqual(MeineMotion.staggerDelay(for: 3), 0)
+    }
+
+    func testV517DriveDirectPlaybackRoutingAndExtendedMIMEPrecedence() throws {
+        // 1. Public Drive CDN URLs without auth headers bypass AVAssetResourceLoader so AVPlayer uses native HTTP/3 QUIC
+        let publicDriveURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=v517PublicDriveID9999&export=download&confirm=t"))
+        XCTAssertFalse(CloudStreamResourceLoader.shouldUseResourceLoader(for: publicDriveURL, isLive: false, isHLS: false))
+
+        // 2. OAuth-authenticated Google Drive URLs WITH custom Authorization headers still route through CloudStreamResourceLoader
+        let authPrefix = "https://www.googleapis.com/drive/v3/files/v517PrivateDriveID8888"
+        let privateDriveURL = try XCTUnwrap(URL(string: "\(authPrefix)?alt=media&supportsAllDrives=true"))
+        CloudHTTPAuthRegistry.shared.register(urlPrefix: authPrefix, headers: ["Authorization": "Bearer test-token-v517"])
+        XCTAssertTrue(CloudStreamResourceLoader.shouldUseResourceLoader(for: privateDriveURL, isLive: false, isHLS: false))
+
+        // 3. Sniffed extended MIME (MKV/WebM/AVI) MUST override generic "MP4" badge so VLCKit handles MKV-on-Drive cleanly
+        XCTAssertTrue(CinemaFormatSupport.requiresExtendedDecoder(publicDriveURL, badge: "MP4", contentType: "video/x-matroska"))
+        XCTAssertTrue(CinemaFormatSupport.requiresExtendedDecoder(publicDriveURL, badge: "MP4", contentType: "video/webm"))
+        XCTAssertFalse(CinemaFormatSupport.requiresExtendedDecoder(publicDriveURL, badge: "MP4", contentType: "video/mp4"))
+    }
+
+    func testV517MangaAPINormalizationUserAgentStubFilterAndDuaLeoTruyenParsing() throws {
+        // 1. MangaDex & CuuTruyen base URL normalizers strip subpaths & query strings
+        XCTAssertEqual(
+            LiveMangaSourceEngine.normalizedMangaDexAPIBase("https://api.mangadex.org/manga?limit=24&translatedLanguage[]=vi"),
+            "https://api.mangadex.org"
+        )
+        XCTAssertEqual(
+            LiveMangaSourceEngine.normalizedCuuTruyenAPIBase("https://cuutruyen.net/api/v2/home_a"),
+            "https://cuutruyen.net/api/v2"
+        )
+        XCTAssertEqual(
+            LiveMangaSourceEngine.normalizedCuuTruyenAPIBase("https://hetcuutruyen.net/"),
+            "https://hetcuutruyen.net/api/v2"
+        )
+
+        // 2. MangaDex hosts MUST receive dedicated non-browser User-Agent (Cloudflare/DDG blocks spoofed Mozilla UA)
+        let mdAPI = try XCTUnwrap(URL(string: "https://api.mangadex.org/manga?limit=24"))
+        let mdUploads = try XCTUnwrap(URL(string: "https://uploads.mangadex.org/covers/abc/def.jpg"))
+        XCTAssertEqual(LiveMangaSourceEngine.userAgent(for: mdAPI), LiveMangaSourceEngine.mangaDexUA)
+        XCTAssertEqual(LiveMangaSourceEngine.userAgent(for: mdUploads), LiveMangaSourceEngine.mangaDexUA)
+        XCTAssertFalse(LiveMangaSourceEngine.userAgent(for: mdAPI).contains("Mozilla/5.0"))
+
+        // 3. Keiyoushi 2026 deprecated `index.min.json` "Outdated App / Update to Mihon" stubs MUST be filtered out -> nil so fetchRepo upgrades to `index.pb`
+        let stubJSON = Data("""
+        [
+          {
+            "name": "Outdated App - Update to Mihon",
+            "pkg": "eu.kanade.tachiyomi.extension.all.outdated",
+            "version": "1.0.0",
+            "sources": [
+              { "id": "1", "name": "Update to Mihon", "lang": "all", "baseUrl": "https://mihon.app" }
+            ]
+          }
+        ]
+        """.utf8)
+        XCTAssertNil(MihonRepoParser.parse(data: stubJSON, repoURL: "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json"))
+
+        // 4. Dưa Leo Truyện is recognized as a compatible WP-Manga/HTML web source & parses listings, chapters, and pages cleanly
+        let duaLeoSource = MihonSourceEntry(id: "dl-1", name: "Dưa Leo Truyện", lang: "vi", baseURL: "https://dualeotruyenxm.com", mirrorURLs: ["https://dualeotruyentj.com"])
+        XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: duaLeoSource), .wpManga)
+
+        let duaLeoListHTML = """
+        <html><body>
+        <div class="box_list">
+          <div class="li_truyen">
+            <a href="/truyen-tranh/vo-luyen-dinh-phong-123.html">
+              <img data-src="https://img.dualeotruyenxm.com/covers/vldp.jpg" alt="Võ Luyện Đỉnh Phong">
+              <div class="name">Võ Luyện Đỉnh Phong</div>
+            </a>
+          </div>
+        </div>
+        </body></html>
+        """
+        let duaLeoBase = try XCTUnwrap(URL(string: "https://dualeotruyenxm.com/truyen-moi-cap-nhat"))
+        let listItems = LiveMangaSourceEngine.parseWPMangaHTML(
+            duaLeoListHTML,
+            baseURL: duaLeoBase,
+            upstreamID: "keiyoushi-dualeotruyen-web",
+            siteName: "Dưa Leo Truyện",
+            fallbackKind: .manga
+        )
+        XCTAssertEqual(listItems.count, 1)
+        XCTAssertEqual(listItems.first?.title, "Võ Luyện Đỉnh Phong")
+        XCTAssertEqual(listItems.first?.coverURL, "https://img.dualeotruyenxm.com/covers/vldp.jpg")
+        XCTAssertTrue(listItems.first?.detailURL?.hasPrefix("wpmanga://manga|https://dualeotruyenxm.com/truyen-tranh/vo-luyen-dinh-phong-123.html") == true)
+
+        let duaLeoDetailHTML = """
+        <html><body>
+        <div class="list-chapters">
+          <div class="chapter-item"><a href="/truyen-tranh/vo-luyen-dinh-phong-123/chapter-1.html">Chapter 1</a></div>
+          <div class="chapter-item"><a href="/truyen-tranh/vo-luyen-dinh-phong-123/chapter-2.html">Chapter 2</a></div>
+        </div>
+        </body></html>
+        """
+        let work = CatalogWorkGrouper.group(items: listItems, sourceID: SourceID(rawValue: "meine.manga.verified-bundle"))[0]
+        let duaLeoChapters = LiveMangaSourceEngine.parseWPMangaChapters(
+            from: duaLeoDetailHTML,
+            baseURL: try XCTUnwrap(URL(string: "https://dualeotruyenxm.com/truyen-tranh/vo-luyen-dinh-phong-123.html")),
+            work: work
+        )
+        XCTAssertEqual(duaLeoChapters.count, 2)
+        XCTAssertTrue(duaLeoChapters.first?.detailURL?.contains("chapter-1.html") == true)
+
+        let duaLeoReaderHTML = """
+        <html><body>
+        <div class="content_view_chap">
+          <img data-original="https://cdn.dualeotruyenxm.com/ch1/001.webp" />
+          <img data-src="https://cdn.dualeotruyenxm.com/ch1/002.webp" />
+        </div>
+        </body></html>
+        """
+        let duaLeoPages = MangaChapterPageResolver.extractHTMLChapterImages(
+            html: duaLeoReaderHTML,
+            pageURL: try XCTUnwrap(URL(string: "https://dualeotruyenxm.com/truyen-tranh/vo-luyen-dinh-phong-123/chapter-1.html"))
+        )
+        XCTAssertEqual(duaLeoPages, [
+            "https://cdn.dualeotruyenxm.com/ch1/001.webp",
+            "https://cdn.dualeotruyenxm.com/ch1/002.webp"
+        ])
+    }
+
+    func testV517OpticalLiquidGlassCalibrationTokens() {
+        let fractions = GlassFrostLevel.allCases.map(\.opticalBlurFraction)
+        XCTAssertEqual(fractions.count, 5)
+        for i in 1..<fractions.count {
+            XCTAssertGreaterThan(fractions[i], fractions[i - 1], "opticalBlurFraction must increase monotonically across frost levels")
+        }
+        XCTAssertGreaterThanOrEqual(GlassFrostLevel.clear.opticalBlurFraction, 0.10)
+        XCTAssertLessThanOrEqual(GlassFrostLevel.thick.opticalBlurFraction, 0.90)
     }
 }
 

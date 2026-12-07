@@ -1950,11 +1950,12 @@ struct SourceImportSheet: View {
     }
 
     private func applyMangaDexLivePreset() {
+        clearOptionalAPIFields()
         apiSourceName = "MangaDex API (Truyện VI)"
         apiDefaultKind = .manga
         apiMethod = "GET"
-        apiListURL = "https://api.mangadex.org/manga?limit=24&offset=0&availableTranslatedLanguage[]=vi&hasAvailableChapters=true&order[rating]=desc&includes[]=cover_art"
-        apiSearchURL = "https://api.mangadex.org/manga?limit=24&title={query}&availableTranslatedLanguage[]=vi&hasAvailableChapters=true&includes[]=cover_art"
+        apiListURL = "https://api.mangadex.org/manga?limit=24&offset=0&availableTranslatedLanguage%5B%5D=vi&hasAvailableChapters=true&order%5Brating%5D=desc&includes%5B%5D=cover_art"
+        apiSearchURL = "https://api.mangadex.org/manga?limit=24&title={query}&availableTranslatedLanguage%5B%5D=vi&hasAvailableChapters=true&includes%5B%5D=cover_art"
         apiDetailURL = ""
         apiItemsPath = "data"
         apiSearchItemsPath = "data"
@@ -2043,10 +2044,11 @@ struct SourceImportSheet: View {
         let sourceID = SourceID(rawValue: "api.\(slug.isEmpty ? String(UUID().uuidString.prefix(8)) : slug)")
 
         let lowerList = (cfg.listURL ?? "").lowercased()
-        let listHost = URL(string: lowerList)?.host?.lowercased() ?? ""
+        let sanitizedList = lowerList.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: "")
+        let listHost = URL(string: sanitizedList)?.host?.lowercased() ?? ""
         let upstream: UpstreamDescriptor = {
             if listHost == "mangadex.org" || listHost.hasSuffix(".mangadex.org") || lowerList.contains("api.mangadex.org") {
-                let lang = lowerList.contains("availabletranslatedlanguage[]=en") ? "en" : "vi"
+                let lang = (lowerList.contains("availabletranslatedlanguage[]=en") || lowerList.contains("availabletranslatedlanguage%5b%5d=en")) ? "en" : "vi"
                 let base = LiveMangaSourceEngine.normalizedMangaDexAPIBase(
                     listHost.isEmpty ? "https://api.mangadex.org" : "https://\(listHost)"
                 )
@@ -2065,12 +2067,11 @@ struct SourceImportSheet: View {
                 )
             }
             if listHost.contains("cuutruyen") {
-                let origin = "https://\(listHost)"
                 return UpstreamDescriptor(
                     id: "cuutruyen-\(slug.isEmpty ? "vi" : slug)",
                     kind: .cuutruyen,
                     config: .object([
-                        "baseURL": .string("\(origin)/api/v2"),
+                        "baseURL": .string(LiveMangaSourceEngine.normalizedCuuTruyenAPIBase(sanitizedList)),
                         "mirrors": .array([.string("https://hetcuutruyen.net/api/v2")]),
                         "lang": .string("vi"),
                         "name": .string(finalName),
@@ -3470,7 +3471,23 @@ struct SourceImportSheet: View {
                     dismiss()
                     return
                 }
-                inlineError = "Không hỗ trợ cào HTML trang web thường. Hãy dùng API, kho vBook hoặc Mihon / Anikku."
+                if let webURL = URL(string: raw), let host = webURL.host, !host.isEmpty {
+                    let scheme = webURL.scheme ?? "https"
+                    let cleanOrigin = "\(scheme)://\(host)"
+                    let displayHost = host.replacingOccurrences(of: "www.", with: "")
+                    let entry = MihonSourceEntry(
+                        id: "web-\(StableHash.sha256Hex(of: cleanOrigin).prefix(10))",
+                        name: displayHost,
+                        lang: "vi",
+                        baseURL: cleanOrigin,
+                        mirrorURLs: [],
+                        isAnime: false
+                    )
+                    let manifest = MihonRepoParser.buildMeineManifest(for: entry, ext: nil)
+                    presentOrImport(manifest)
+                    return
+                }
+                inlineError = "URL trang web không hợp lệ."
                 return
             case .unknown:
                 if let probed = await CloudDriveDetector.probeUnknownURL(raw) {
@@ -3830,6 +3847,33 @@ struct KeiyoushiRepoBrowserSheet: View {
         }
     }
 
+    private var hiddenMatchingNSFWEntries: [FlattenedEntry] {
+        guard !includeNSFW else { return [] }
+        let foldedQuery = GenreSlugHelper.fold(searchText.trimmingCharacters(in: .whitespacesAndNewlines))
+        var out: [FlattenedEntry] = []
+        for ext in repo.extensions where ext.isNSFW {
+            for (srcIdx, src) in ext.sources.enumerated() {
+                if !languageMatches(src.lang, selected: selectedLang) { continue }
+                let tier = MihonRepoParser.compatibilityTier(for: src)
+                if compatibleOnly && !tier.isRecommendedOnIOS { continue }
+                if !foldedQuery.isEmpty {
+                    let hay = GenreSlugHelper.fold("\(src.name) \(ext.name) \(src.baseURL) \(src.lang)")
+                    if !hay.contains(foldedQuery) { continue }
+                }
+                let engine = MihonRepoParser.resolvedEngineKind(for: src)
+                let slug = String(StableHash.sha256Hex(of: "\(ext.pkg)|\(src.id)|\(src.lang)|\(src.baseURL)|\(srcIdx)").prefix(10))
+                out.append(FlattenedEntry(
+                    id: "\(ext.pkg)::\(src.id)::\(src.lang)::\(slug)",
+                    ext: ext,
+                    src: src,
+                    engine: engine,
+                    tier: tier
+                ))
+            }
+        }
+        return out
+    }
+
     private func languageMatches(_ srcLang: String, selected: String) -> Bool {
         if selected == "all" { return true }
         let s = srcLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -3839,7 +3883,7 @@ struct KeiyoushiRepoBrowserSheet: View {
     }
 
     private var filteredEntries: [FlattenedEntry] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let foldedQuery = GenreSlugHelper.fold(searchText.trimmingCharacters(in: .whitespacesAndNewlines))
         var out: [FlattenedEntry] = []
         out.reserveCapacity(max(64, repo.extensions.count))
         for ext in repo.extensions {
@@ -3852,9 +3896,9 @@ struct KeiyoushiRepoBrowserSheet: View {
                 if compatibleOnly && !tier.isRecommendedOnIOS {
                     continue
                 }
-                if !query.isEmpty {
-                    let hay = "\(src.name) \(ext.name) \(src.baseURL) \(src.lang)".lowercased()
-                    if !hay.contains(query) { continue }
+                if !foldedQuery.isEmpty {
+                    let hay = GenreSlugHelper.fold("\(src.name) \(ext.name) \(src.baseURL) \(src.lang)")
+                    if !hay.contains(foldedQuery) { continue }
                 }
                 let engine = MihonRepoParser.resolvedEngineKind(for: src)
                 let slug = String(StableHash.sha256Hex(of: "\(ext.pkg)|\(src.id)|\(src.lang)|\(src.baseURL)|\(srcIdx)").prefix(10))
@@ -3888,6 +3932,7 @@ struct KeiyoushiRepoBrowserSheet: View {
         guard !picked.isEmpty else { return }
         HapticTap.success()
         for row in picked { importedKeys.insert(row.id) }
+        let includesExplicitNSFW = picked.contains { $0.ext.isNSFW }
 
         if combineIntoSingleSource && picked.count > 1 {
             var upstreams: [UpstreamDescriptor] = []
@@ -3920,10 +3965,16 @@ struct KeiyoushiRepoBrowserSheet: View {
                 upstreams: upstreams
             )
             onImportManifest(combined, true)
+            if includesExplicitNSFW {
+                app.setSourceShowNSFW(combined.id, show: true)
+            }
         } else {
             for (idx, row) in picked.enumerated() {
                 let m = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
                 onImportManifest(m, idx == picked.count - 1)
+                if row.ext.isNSFW {
+                    app.setSourceShowNSFW(m.id, show: true)
+                }
             }
         }
         dismiss()
@@ -3931,6 +3982,7 @@ struct KeiyoushiRepoBrowserSheet: View {
 
     var body: some View {
         let rows = filteredEntries
+        let hiddenNSFWMatches = hiddenMatchingNSFWEntries
         let allVisibleSelected = !rows.isEmpty && rows.allSatisfy { selectedKeys.contains($0.id) }
         NavigationStack {
             List {
@@ -4001,6 +4053,33 @@ struct KeiyoushiRepoBrowserSheet: View {
                     }
                 } header: {
                     Text("\(repo.extensions.count) tiện ích · \(rows.count) trang hiển thị")
+                }
+
+                // Inline hint when hidden 18+ sites (like Dưa Leo Truyện) match the active search or language filter
+                if !includeNSFW && !hiddenNSFWMatches.isEmpty {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "eye.slash.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Đang ẩn \(hiddenNSFWMatches.count) trang gắn nhãn 18+")
+                                    .font(.subheadline.weight(.semibold))
+                                let examples = hiddenNSFWMatches.prefix(3).map(\.src.name).joined(separator: ", ")
+                                Text("Gồm: \(examples)…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button("Hiện") {
+                                HapticTap.selection()
+                                withAnimation(.spring(duration: 0.25)) {
+                                    includeNSFW = true
+                                }
+                            }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        }
+                    }
                 }
 
                 // Extension list
@@ -4077,6 +4156,9 @@ struct KeiyoushiRepoBrowserSheet: View {
                                     importedKeys.insert(row.id)
                                     let manifest = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
                                     onImportManifest(manifest, false)
+                                    if row.ext.isNSFW {
+                                        app.setSourceShowNSFW(manifest.id, show: true)
+                                    }
                                 } label: {
                                     Label(alreadyAdded ? "Đã thêm" : "Thêm", systemImage: alreadyAdded ? "checkmark" : "plus")
                                 }
@@ -4092,7 +4174,7 @@ struct KeiyoushiRepoBrowserSheet: View {
             .searchable(
                 text: $searchText,
                 placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Tìm theo tên hoặc tên miền…"
+                prompt: "Tìm theo tên (VD: Dưa Leo, NetTruyen) hoặc tên miền…"
             )
             .navigationTitle(repo.name)
             .navigationBarTitleDisplayMode(.inline)
@@ -4103,6 +4185,9 @@ struct KeiyoushiRepoBrowserSheet: View {
             }
             .onAppear {
                 includeNSFW = app.showNSFWContent
+                if selectedLang == "all", availableLanguages.contains("vi") {
+                    selectedLang = "vi"
+                }
             }
         }
     }

@@ -184,6 +184,8 @@ struct WorkDetailView: View {
     @ViewBuilder
     private func heroHeader(_ work: CatalogWork) -> some View {
         let backdropDuplicatesCover = work.backdropURL == nil || work.backdropURL == work.coverURL
+        let hasCustomSourceBG = !app.theme.homeBackdropMode.forcesDarkCanvas
+            && (source?.design?.backgroundHex?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         ZStack(alignment: .bottomLeading) {
             CachedCoverImage(
                 urlString: work.backdropURL ?? work.coverURL,
@@ -193,20 +195,45 @@ struct WorkDetailView: View {
             .frame(height: 340)
             .frame(maxWidth: .infinity)
             .scaleEffect(backdropDuplicatesCover ? 1.06 : 1.0)
-            .opacity(backdropDuplicatesCover ? 0.52 : 0.88)
+            .opacity(backdropDuplicatesCover ? 0.54 : 0.90)
             .clipped()
-            .overlay(
+            .overlay(alignment: .top) {
                 LinearGradient(
-                    stops: [
-                        .init(color: Color.black.opacity(0.46), location: 0.0),
-                        .init(color: Color.black.opacity(0.14), location: 0.36),
-                        .init(color: sourceCanvasColor.opacity(0.76), location: 0.78),
-                        .init(color: sourceCanvasColor, location: 1.0)
-                    ],
+                    colors: [Color.black.opacity(0.42), Color.clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-            )
+                .frame(height: 120)
+            }
+            .mask {
+                if hasCustomSourceBG {
+                    Rectangle()
+                } else {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black, location: 0.54),
+                            .init(color: .black.opacity(0.35), location: 0.82),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            }
+            .overlay {
+                if hasCustomSourceBG {
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.clear, location: 0.0),
+                            .init(color: sourceCanvasColor.opacity(0.76), location: 0.78),
+                            .init(color: sourceCanvasColor, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            }
 
             HStack(alignment: .bottom, spacing: 14) {
                 ZStack {
@@ -310,7 +337,32 @@ struct WorkDetailView: View {
                 }
                 .foregroundStyle(sourceAccentInk)
                 .frame(maxWidth: .infinity, minHeight: 48)
-                .background(sourceAccent, in: controlShape)
+                .background {
+                    ZStack {
+                        controlShape.fill(sourceAccent)
+                        if app.theme.uiTemplate == .liquidGlass {
+                            controlShape.fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.30), Color.white.opacity(0.04), Color.clear],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        }
+                    }
+                }
+                .overlay {
+                    if app.theme.uiTemplate == .liquidGlass {
+                        controlShape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.60), Color.white.opacity(0.10), Color.white.opacity(0.28)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.95
+                        )
+                    }
+                }
             }
             .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
 
@@ -323,7 +375,7 @@ struct WorkDetailView: View {
                     .foregroundStyle(isBookmarked ? sourceAccent : .primary)
                     .contentTransition(.symbolEffect(.replace))
                     .frame(width: 48, height: 48)
-                    .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
+                    .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
             }
             .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
             .accessibilityLabel(isBookmarked ? "Bỏ lưu" : "Lưu vào Kho")
@@ -860,21 +912,23 @@ struct WorkDetailView: View {
 
     private func prewarmCloudMediaIfNeeded(item: CatalogItem, sourceIDKey: String) {
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              !PlaybackBandwidthGate.isActive,
               let raw = item.streamURL,
               let url = MediaLocator.url(for: raw),
               !url.isFileURL else { return }
         let titleHint = item.title
         let badgeHint = item.badge
         Task.detached(priority: .utility) {
+            guard !PlaybackBandwidthGate.isActive else { return }
             var candidate = url
             if CloudDriveResolver.isDeferredCloudURL(candidate) {
                 let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
-                guard !Task.isCancelled, deferred.errorMessage == nil else { return }
+                guard !Task.isCancelled, !PlaybackBandwidthGate.isActive, deferred.errorMessage == nil else { return }
                 candidate = deferred.url
             }
-            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isCloudHost(candidate) {
-                await CloudMediaChunkBuffer.shared.prewarm(
-                    url: candidate,
+            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
+                _ = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: candidate,
                     filenameHint: titleHint,
                     badgeHint: badgeHint
                 )
