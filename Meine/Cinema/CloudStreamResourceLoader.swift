@@ -197,7 +197,8 @@ enum CloudMediaTypeSniffer {
     static func isCloudHost(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
         let cloudHints = [
-            "drive.google.com", "googleusercontent.com", "googleapis.com",
+            "drive.google.com", "drive.usercontent.google.com", "usercontent.google.com",
+            "docs.google.com", "googleusercontent.com", "googleapis.com",
             "1drv.ms", "onedrive.live.com", "sharepoint.com",
             "dropbox.com", "dropboxusercontent.com",
             "pcloud.com", "pcloud.link",
@@ -522,7 +523,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
                     transfer.lock.unlock()
                     return
                 }
-                usableData = usableData.dropFirst(Int(toDrop))
+                usableData = Data(usableData.dropFirst(Int(toDrop)))
             }
 
             // ONLY collect magic bytes at offset 0 (never sniff arbitrary mid-file seek bytes!)
@@ -557,9 +558,11 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
                 transfer.finalizedInfo = true
                 if let infoReq = transfer.loadingRequest.contentInformationRequest {
                     infoReq.contentType = inferred.uti
-                    infoReq.isByteRangeAccessSupported = true
                     if let len = transfer.parsedContentLength, len > 0 {
                         infoReq.contentLength = len
+                        infoReq.isByteRangeAccessSupported = true
+                    } else {
+                        infoReq.isByteRangeAccessSupported = false
                     }
                 }
             }
@@ -572,20 +575,33 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
             let headFilled = transfer.capturedHead.count >= CloudStreamResourceLoader.cacheHeadWindowBytes
             let sniffReady = transfer.finalizedInfo
             transfer.currentOffset += Int64(usableData.count)
+            let newOffset = transfer.currentOffset
             transfer.lock.unlock()
 
+            if transfer.loadingRequest.isCancelled {
+                transfer.lock.lock()
+                transfer.isCancelled = true
+                transfer.lock.unlock()
+                _ = remove(taskID: dataTask.taskIdentifier)
+                dataTask.cancel()
+                return
+            }
+
             if let dataReq, !alreadyFinishedClient {
-                if let targetEnd, currentOffset < targetEnd {
-                    let maxWanted = Int(min(Int64(usableData.count), targetEnd - currentOffset))
-                    if maxWanted > 0 {
-                        dataReq.respond(with: maxWanted == usableData.count ? usableData : usableData.prefix(maxWanted))
-                        transfer.lock.lock()
-                        transfer.deliveredDataToClient = true
-                        transfer.lock.unlock()
+                if let targetEnd {
+                    if currentOffset < targetEnd {
+                        let maxWanted = Int(min(Int64(usableData.count), targetEnd - currentOffset))
+                        if maxWanted > 0 {
+                            let chunk = maxWanted == usableData.count ? usableData : Data(usableData.prefix(maxWanted))
+                            dataReq.respond(with: chunk)
+                            transfer.lock.lock()
+                            transfer.deliveredDataToClient = true
+                            transfer.lock.unlock()
+                        }
                     }
-                    if currentOffset + Int64(usableData.count) >= targetEnd {
-                        // On AVPlayer's initial 2-byte probe (`isHeadPrefetch`), finish client ONLY after magic bytes (>=12B)
-                        // are sniffed so contentType is accurate, and let the 512KB head cache finish warming cleanly in background!
+                    if newOffset >= targetEnd {
+                        // On AVPlayer's initial 2-byte probe (`isHeadPrefetch`), finish client as soon as BOTH
+                        // requested bytes are delivered AND magic bytes (>=12B) are sniffed, even if chunk 1 was < 12B!
                         if !isHeadPrefetch || sniffReady {
                             transfer.lock.lock()
                             let shouldFinishNow = !transfer.finishedClientRequest
@@ -608,7 +624,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
                             }
                         }
                     }
-                } else if transfer.wantsAllToEnd || targetEnd == nil {
+                } else if transfer.wantsAllToEnd {
                     dataReq.respond(with: usableData)
                     transfer.lock.lock()
                     transfer.deliveredDataToClient = true
@@ -751,7 +767,8 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         cfg.httpShouldSetCookies = true
         cfg.httpMaximumConnectionsPerHost = 6
         cfg.timeoutIntervalForRequest = 25
-        cfg.timeoutIntervalForResource = 0
+        // CRITICAL: On iOS CFNetwork, timeoutIntervalForResource = 0 is a 0-second deadline (immediate -1001 timeout!).
+        cfg.timeoutIntervalForResource = 86_400
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.cloud.resource.loader.net"
         opQueue.maxConcurrentOperationCount = 1
@@ -781,8 +798,17 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
     func cancelActiveTransfers() {
         delegate.cancelAll()
         metaLock.lock()
+        let dropped = inFlightDriveProbes.values.flatMap { $0 }
         inFlightDriveProbes.removeAll()
         metaLock.unlock()
+        if !dropped.isEmpty {
+            let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+            loaderQueue.async {
+                for q in dropped where !q.requestBox.value.isFinished {
+                    q.requestBox.value.finishLoading(with: err)
+                }
+            }
+        }
     }
 
     static func shouldUseResourceLoader(for url: URL, isLive: Bool, isHLS: Bool) -> Bool {
@@ -792,7 +818,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
             return false
         }
         if url.host == "127.0.0.1" || url.host == "localhost" { return false }
-        if CloudMediaTypeSniffer.isCloudHost(url) { return true }
+        if CloudMediaTypeSniffer.isCloudHost(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) { return true }
         let hdrs = CloudHTTPAuthRegistry.shared.headers(for: url)
         return LocalMediaHeaderProxy.needsRelay(for: url, headers: hdrs)
     }
@@ -868,9 +894,11 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         if let meta = cachedMeta {
             if let infoReq = loadingRequest.contentInformationRequest {
                 infoReq.contentType = meta.detectedType.uti
-                infoReq.isByteRangeAccessSupported = true
                 if let len = meta.contentLength, len > 0 {
                     infoReq.contentLength = len
+                    infoReq.isByteRangeAccessSupported = true
+                } else {
+                    infoReq.isByteRangeAccessSupported = false
                 }
             }
 
@@ -882,7 +910,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
                     if let head = meta.headData, reqOffset >= 0, reqEnd <= Int64(head.count) {
                         let startIdx = Int(reqOffset)
                         let endIdx = Int(reqEnd)
-                        dataReq.respond(with: head[startIdx..<endIdx])
+                        dataReq.respond(with: Data(head[startIdx..<endIdx]))
                         loadingRequest.finishLoading()
                         return true
                     }
@@ -892,7 +920,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
                        reqEnd <= meta.tailOffset + Int64(tail.count) {
                         let startIdx = Int(reqOffset - meta.tailOffset)
                         let endIdx = Int(reqEnd - meta.tailOffset)
-                        dataReq.respond(with: tail[startIdx..<endIdx])
+                        dataReq.respond(with: Data(tail[startIdx..<endIdx]))
                         loadingRequest.finishLoading()
                         return true
                     }
@@ -1020,6 +1048,7 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         var req = URLRequest(url: targetURL)
         req.httpMethod = "GET"
         req.timeoutInterval = 25
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue(
@@ -1123,29 +1152,36 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
     fileprivate func handleHTMLOrAuthRecovery(transfer: PendingStreamTransfer, html: String, statusCode: Int) {
         let orig = transfer.descriptor.originalURL
         let lowerHTML = html.lowercased()
-        if lowerHTML.contains("accounts.google.com") || lowerHTML.contains("servicelogin") {
-            let err = NSError(
-                domain: "app.meine.cloudstream",
-                code: 403,
-                userInfo: [
-                    NSLocalizedDescriptionKey: "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'.",
-                    "httpStatus": 403
-                ]
-            )
-            transfer.loadingRequest.finishLoading(with: err)
-            return
-        }
-        if lowerHTML.contains("quota exceeded") || lowerHTML.contains("too many users have viewed") || lowerHTML.contains("quá nhiều người dùng") {
-            let err = NSError(
-                domain: "app.meine.cloudstream",
-                code: 429,
-                userInfo: [
-                    NSLocalizedDescriptionKey: "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác.",
-                    "httpStatus": 429
-                ]
-            )
-            transfer.loadingRequest.finishLoading(with: err)
-            return
+        let rk = DrivePublicResolver.resourceKey(from: orig.absoluteString)
+        let fid = DrivePublicResolver.extractFileID(from: orig)
+        // CRITICAL: Parse Drive virus-scan confirm form FIRST, because public Google pages often include a ServiceLogin link in header!
+        let confirmedFromHTML = DrivePublicResolver.parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fid, resourceKey: rk)
+
+        if confirmedFromHTML == nil {
+            if lowerHTML.contains("quota exceeded") || lowerHTML.contains("too many users have viewed") || lowerHTML.contains("quá nhiều người dùng") {
+                let err = NSError(
+                    domain: "app.meine.cloudstream",
+                    code: 429,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác.",
+                        "httpStatus": 429
+                    ]
+                )
+                transfer.loadingRequest.finishLoading(with: err)
+                return
+            }
+            if lowerHTML.contains("accounts.google.com") || lowerHTML.contains("servicelogin") {
+                let err = NSError(
+                    domain: "app.meine.cloudstream",
+                    code: 403,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'.",
+                        "httpStatus": 403
+                    ]
+                )
+                transfer.loadingRequest.finishLoading(with: err)
+                return
+            }
         }
 
         // Attempt transparent Drive HTML confirm or cache invalidation + 1 clean retry using canonical Drive URL
@@ -1163,24 +1199,18 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
             self.metaLock.unlock()
 
             await DrivePublicResolver.invalidateCachedDirectURL(for: cacheKey)
-            var nextURL: URL? = nil
+            var nextURL: URL? = confirmedFromHTML
             var resolvedError: String? = nil
-            if DrivePublicResolver.isGoogleDriveDownloadURL(orig) || (orig.host?.lowercased().contains("googleusercontent.com") ?? false) {
-                let rk = DrivePublicResolver.resourceKey(from: orig.absoluteString)
-                let fid = DrivePublicResolver.extractFileID(from: orig)
+            if nextURL == nil && (DrivePublicResolver.isGoogleDriveDownloadURL(orig) || (orig.host?.lowercased().contains("googleusercontent.com") ?? false)) {
                 let cleanCanonical = fid.flatMap { DrivePublicResolver.directDownload(fileID: $0, resourceKey: rk) } ?? orig
                 await DrivePublicResolver.invalidateCachedDirectURL(for: cleanCanonical.absoluteString)
-                if let parsed = DrivePublicResolver.parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fid, resourceKey: rk) {
-                    nextURL = parsed
-                } else {
-                    let refreshed = await DrivePublicResolver.resolveDirectPlayableURL(
-                        for: cleanCanonical,
-                        filenameHint: descriptor.filenameHint,
-                        badgeHint: descriptor.badgeHint
-                    )
-                    resolvedError = refreshed.errorMessage
-                    nextURL = refreshed.url
-                }
+                let refreshed = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: cleanCanonical,
+                    filenameHint: descriptor.filenameHint,
+                    badgeHint: descriptor.badgeHint
+                )
+                resolvedError = refreshed.errorMessage
+                nextURL = refreshed.url
             }
             self.loaderQueue.async { [weak self] in
                 guard let self else { return }

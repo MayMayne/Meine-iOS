@@ -812,10 +812,12 @@ struct HomeView: View {
                         let validUps = Set(activeUps.map(\.id))
                         let scoped = selectedUpstreamIDs.intersection(validUps)
                         let effectiveUps = scoped.isEmpty ? app.effectiveUpstreamIDs(for: active) : scoped
-                        if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id), upstreamIDs: effectiveUps),
-                           !app.browseState(for: active.id, upstreamIDs: effectiveUps).items.isEmpty {
+                        if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id), upstreamIDs: effectiveUps) {
+                            await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
+                            await SourceGenreCache.shared.clear(sourceID: active.id.rawValue)
                             app.loadBrowseTab(sourceID: active.id, upstreamIDs: effectiveUps, reset: true)
                         } else if active.hasDynamicUpstream {
+                            await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
                             await app.rehydrateSource(active.id, force: true, upstreamIDs: effectiveUps)
                         } else if app.localBookmarks.contains(where: { $0.sourceIDRaw == active.id.rawValue }) {
                             _ = await app.rescanLocalSource(active.id)
@@ -924,9 +926,19 @@ struct HomeView: View {
                 case .webView(let url, let title, let sid):
                     SourceWebViewSheet(url: url, title: title) {
                         Task {
-                            await app.rehydrateSource(sid, force: true, upstreamIDs: selectedUpstreamIDs)
-                            if let src = app.source(byID: sid), UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id), upstreamIDs: selectedUpstreamIDs) {
-                                app.loadBrowseTab(sourceID: sid, upstreamIDs: selectedUpstreamIDs, reset: true)
+                            await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
+                            await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
+                            let effectiveUps: Set<String> = {
+                                guard let src = app.source(byID: sid) else { return selectedUpstreamIDs }
+                                let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                                let scoped = selectedUpstreamIDs.intersection(valid)
+                                return scoped.isEmpty ? app.effectiveUpstreamIDs(for: src) : scoped
+                            }()
+                            if let src = app.source(byID: sid),
+                               UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id), upstreamIDs: effectiveUps) {
+                                app.loadBrowseTab(sourceID: sid, upstreamIDs: effectiveUps, reset: true)
+                            } else {
+                                await app.rehydrateSource(sid, force: true, upstreamIDs: effectiveUps)
                             }
                         }
                     }
@@ -1845,13 +1857,19 @@ struct HomeView: View {
     }
 
     private func applySiteSelection(for source: SourceManifest, upstreamIDs: Set<String>) {
-        app.setSelectedUpstreamIDs(upstreamIDs, for: source.id)
+        let includeNSFW = app.effectiveShowNSFW(for: source.id)
+        let activeUps = source.activeUpstreams(includeNSFW: includeNSFW)
+        let validSet = Set(activeUps.map(\.id))
+        var clamped = upstreamIDs.intersection(validSet)
+        if clamped.isEmpty, let first = activeUps.first { clamped = Set([first.id]) }
+        let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: clamped)
+
+        // Avoid double concurrent fetch storm: when live browse handles this site, let loadBrowseTab be the single fetch!
+        app.setSelectedUpstreamIDs(upstreamIDs, for: source.id, autoHydrate: !supportsBrowse)
         let cleanIDs = app.effectiveUpstreamIDs(for: source)
         selectedUpstreamIDs = cleanIDs
         visibleSiteLimit = 8
 
-        let includeNSFW = app.effectiveShowNSFW(for: source.id)
-        let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: cleanIDs)
         let byUp = app.worksByUpstream(for: source).byUpstream
         let scopedWorksEmpty: Bool = cleanIDs.isEmpty
             ? source.catalog.isEmpty
@@ -1870,12 +1888,6 @@ struct HomeView: View {
                     clearGenres: genres.isEmpty,
                     reset: true
                 )
-            }
-        } else if scopedWorksEmpty,
-                  source.hasDynamicUpstream,
-                  !app.loadingSplitCatalogIDs.contains(source.id.rawValue) {
-            Task {
-                await app.rehydrateSource(source.id, force: false, upstreamIDs: cleanIDs)
             }
         }
     }
@@ -2032,8 +2044,18 @@ struct HomeView: View {
                     Button {
                         HapticTap.light()
                         refreshingSourceID = source.id
+                        let activeUps = source.activeUpstreams(includeNSFW: includeNSFW)
+                        let validUps = Set(activeUps.map(\.id))
+                        let scoped = selectedUpstreamIDs.intersection(validUps)
+                        let effectiveUps = scoped.isEmpty ? app.effectiveUpstreamIDs(for: source) : scoped
                         Task {
-                            await app.rehydrateSource(source.id, force: true, upstreamIDs: selectedUpstreamIDs)
+                            await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
+                            await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
+                            if UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: effectiveUps) {
+                                app.loadBrowseTab(sourceID: source.id, upstreamIDs: effectiveUps, reset: true)
+                            } else {
+                                await app.rehydrateSource(source.id, force: true, upstreamIDs: effectiveUps)
+                            }
                             refreshingSourceID = nil
                             app.showHUD("Đã làm mới \(source.name)")
                         }

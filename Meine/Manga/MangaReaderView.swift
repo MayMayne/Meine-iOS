@@ -61,7 +61,7 @@ struct MangaReaderView: View {
         var resolvedPageCount: Int
         var id: String { item.id }
         var isRemoteChapter: Bool {
-            item.detailURL != nil || (item.streamURL?.isEmpty == false) || !item.pageURLs.isEmpty
+            item.detailURL != nil || (item.streamURL?.isEmpty == false) || !item.pageURLs.isEmpty || (item.localArchivePath?.isEmpty == false)
         }
         var loadFailed: Bool { resolvedPageCount == 0 && isRemoteChapter }
         var pageCount: Int {
@@ -1109,7 +1109,8 @@ struct MangaReaderView: View {
             handleStageTap(at: location, in: stageSize)
         }
         .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+            LongPressGesture(minimumDuration: 0.75).onEnded { _ in
+                guard inspectedBubble == nil else { return }
                 if bubbleTranslateEnabled {
                     HapticTap.selection()
                     peekOriginal.toggle()
@@ -2470,7 +2471,9 @@ struct MangaReaderView: View {
                 MangaPageDiskCache.remove(for: clean + "#unscrambled")
             }
         }
-        seriesChapters[activeChapterIndex].pageURLs = []
+        if seriesChapters[activeChapterIndex].detailURL != nil {
+            seriesChapters[activeChapterIndex].pageURLs = []
+        }
         await switchToChapter(activeChapterIndex, startAtLastPage: false, forceRefresh: forceRefresh)
     }
 

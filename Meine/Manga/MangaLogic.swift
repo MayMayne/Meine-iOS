@@ -224,13 +224,23 @@ enum MangaAutoCrop {
 
 /// Thread-safe CoreGraphics PDF page renderer for scanned comics, manga PDFs, and artbooks.
 enum MangaPDFRenderer {
+    static func openDocument(at url: URL) -> CGPDFDocument? {
+        LocalFileAccessBroker.shared.withCoordinatedRead(at: url) { coordinatedURL in
+            CGPDFDocument(coordinatedURL as CFURL)
+        } ?? nil
+    }
+
     static func pageCount(at url: URL) -> Int {
-        CGPDFDocument(url as CFURL)?.numberOfPages ?? 0
+        openDocument(at: url)?.numberOfPages ?? 0
     }
 
     static func renderPage(at url: URL, pageIndex: Int, maxPixelWidth: CGFloat = 1800) -> UIImage? {
-        guard let doc = CGPDFDocument(url as CFURL),
-              pageIndex >= 0,
+        guard let doc = openDocument(at: url) else { return nil }
+        return renderPage(in: doc, pageIndex: pageIndex, maxPixelWidth: maxPixelWidth)
+    }
+
+    static func renderPage(in doc: CGPDFDocument, pageIndex: Int, maxPixelWidth: CGFloat = 1800) -> UIImage? {
+        guard pageIndex >= 0,
               pageIndex < doc.numberOfPages,
               let page = doc.page(at: pageIndex + 1) else {
             return nil
@@ -323,10 +333,16 @@ actor MangaRingBufferCache {
         }
     }
 
+    private final class SendablePDFBox: @unchecked Sendable {
+        let doc: CGPDFDocument
+        init(_ doc: CGPDFDocument) { self.doc = doc }
+    }
+
     private let syncMirror = SyncImageBox()
     private var archiveURL: URL?
     private var archiveEntries: [ZIPEntry] = []
     private var pdfURL: URL?
+    private var pdfDocumentBox: SendablePDFBox?
     private var pdfPageCount: Int = 0
     private var pageURLs: [String] = []
     private var decoded: [Int: (image: UIImage, cropped: Bool)] = [:]
@@ -397,19 +413,22 @@ actor MangaRingBufferCache {
         self.archiveURL = nil
         self.archiveEntries = []
         self.pdfURL = nil
+        self.pdfDocumentBox = nil
         self.pdfPageCount = 0
 
         if let archivePath, !archivePath.isEmpty {
-            let url = URL(fileURLWithPath: archivePath)
+            let url = LocalFileAccessBroker.relocateSandboxPathIfNeeded(URL(fileURLWithPath: archivePath))
             _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 15)
             if url.pathExtension.lowercased() == "pdf" {
-                let count = MangaPDFRenderer.pageCount(at: url)
-                if count > 0 {
+                if let doc = MangaPDFRenderer.openDocument(at: url), doc.numberOfPages > 0 {
                     self.pdfURL = url
-                    self.pdfPageCount = count
-                    return count
+                    self.pdfDocumentBox = SendablePDFBox(doc)
+                    self.pdfPageCount = doc.numberOfPages
+                    return doc.numberOfPages
                 }
-            } else if let entries = try? ZIPStreamArchive.sortedImageEntries(at: url), !entries.isEmpty {
+            } else if let entries = LocalFileAccessBroker.shared.withCoordinatedRead(at: url, { coordURL in
+                try ZIPStreamArchive.sortedImageEntries(at: coordURL)
+            }), !entries.isEmpty {
                 self.archiveURL = url
                 self.archiveEntries = entries
                 return entries.count
@@ -583,6 +602,7 @@ actor MangaRingBufferCache {
 
     private func makeDecodeTask(for index: Int, autoCrop: Bool, highPriority: Bool, bypassDiskCache: Bool = false) -> Task<UIImage?, Never> {
         let pdfFileURL = pdfURL
+        let pdfBox = pdfDocumentBox
         let pdfCount = pdfPageCount
         let archURL = archiveURL
         let entry = archiveEntries.indices.contains(index) ? archiveEntries[index] : nil
@@ -609,12 +629,13 @@ actor MangaRingBufferCache {
                 }
                 if LazyZIPArchiveEngine.isLazyZIPURL(cleanURLString),
                    let localZipEntryURL = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: cleanURLString) {
-                    fetchedBytes = try? Data(contentsOf: localZipEntryURL, options: .mappedIfSafe)
+                    fetchedBytes = LocalFileAccessBroker.shared.readDataCoordinated(at: localZipEntryURL)
                     effectiveDRM = drmToken
                 } else if let url = MediaLocator.url(for: cleanURLString) {
                     if url.isFileURL {
-                        _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 10)
-                        fetchedBytes = try? Data(contentsOf: url, options: .mappedIfSafe)
+                        let resolvedURL = LocalFileAccessBroker.relocateSandboxPathIfNeeded(url)
+                        _ = await LocalFileAccessHelper.ensureLocalReady(resolvedURL, timeoutSeconds: 10)
+                        fetchedBytes = LocalFileAccessBroker.shared.readDataCoordinated(at: resolvedURL)
                         effectiveDRM = drmToken
                     } else if !bypassDiskCache, drmToken != nil, let unscrambledData = MangaPageDiskCache.read(for: unscrambledKey) {
                         // Already unscrambled on disk -> zero re-unscrambling cost!
@@ -666,10 +687,14 @@ actor MangaRingBufferCache {
             guard !Task.isCancelled else { return nil }
 
             var rawImg: UIImage?
-            if let pdfFileURL, index >= 0, index < pdfCount {
+            if let pdfBox, index >= 0, index < pdfCount {
+                rawImg = MangaPDFRenderer.renderPage(in: pdfBox.doc, pageIndex: index, maxPixelWidth: CGFloat(maxW))
+            } else if let pdfFileURL, index >= 0, index < pdfCount {
                 rawImg = MangaPDFRenderer.renderPage(at: pdfFileURL, pageIndex: index, maxPixelWidth: CGFloat(maxW))
             } else if let archURL, let entry {
-                if let data = try? ZIPStreamArchive.readEntry(entry, from: archURL) {
+                if let data = LocalFileAccessBroker.shared.withCoordinatedRead(at: archURL, { coordURL in
+                    try ZIPStreamArchive.readEntry(entry, from: coordURL)
+                }) {
                     rawImg = Self.decodeWidthAware(data: data, maxPixelWidth: maxW, cuuTruyenDRM: nil)
                 }
             } else if let bytes = fetchedBytes {

@@ -1989,7 +1989,7 @@ enum MangaBubbleColorSampler {
         // Bounded flood-fill expansion inside the speech bubble to classify shape & discover safe interior width
         let padXpx = cluster.isVertical
             ? max(Int(Double(rw) * 0.85), Int(Double(rh) * 0.45))
-            : Int(Double(rw) * 0.55)
+            : max(Int(Double(rw) * 0.75), Int(Double(rh) * 0.65))
         let padYpx = max(Int(Double(rh) * 0.45), Int(Double(rw) * 0.35))
         let expX0 = max(0, x0 - padXpx)
         let expX1 = min(bw - 1, x1 + padXpx)
@@ -2346,11 +2346,12 @@ enum MangaBubbleStyleClassifier {
             )
         }
 
-        // Floating SFX / Onomatopoeia
+        // Floating SFX / Onomatopoeia (only genuine pure-Katakana or explicit Latin sound effects — never hide floating dialogue!)
         let isKatakanaSFX = !orig.isEmpty && orig.count <= 10 && orig.unicodeScalars.allSatisfy { s in
             (0x30A0...0x30FF).contains(s.value) || "ーっッ!！?？・ ".unicodeScalars.contains(s)
         }
-        if (shape == .floating && trans.count <= 16) || isKatakanaSFX {
+        let latinSFX: Set<String> = ["BAM", "BAM!", "BOOM", "BOOM!", "CRASH", "CRASH!", "THUD", "SNAP", "WHOOSH", "SPLASH", "POW", "POW!", "SFX"]
+        if isKatakanaSFX || (shape == .floating && latinSFX.contains(orig.uppercased())) {
             return ClassifiedStyle(
                 role: .sfx,
                 emphasis: .boldUppercase,
@@ -2912,35 +2913,35 @@ actor MangaPhraseMemoryCache {
         lruOrder = Array(saved.keys)
     }
 
-    private func key(text: String, targetLang: String) -> String? {
+    private func key(text: String, targetLang: String, scope: String = "default") -> String? {
         let norm = Self.normalize(text)
         guard !norm.isEmpty, norm.count <= 180 else { return nil }
-        return "\(targetLang)|\(norm)"
+        return "\(scope)|\(targetLang)|\(norm)"
     }
 
-    func lookup(text: String, targetLang: String) -> PhraseEntry? {
+    func lookup(text: String, targetLang: String, scope: String = "default") -> PhraseEntry? {
         loadIfNeeded()
-        guard let k = key(text: text, targetLang: targetLang), let hit = entries[k] else { return nil }
+        guard let k = key(text: text, targetLang: targetLang, scope: scope), let hit = entries[k] else { return nil }
         return hit
     }
 
-    func lookupMany(texts: [String], targetLang: String) -> [String: PhraseEntry] {
+    func lookupMany(texts: [String], targetLang: String, scope: String = "default") -> [String: PhraseEntry] {
         loadIfNeeded()
         var out: [String: PhraseEntry] = [:]
         out.reserveCapacity(texts.count)
         for text in texts {
             let norm = Self.normalize(text)
             guard !norm.isEmpty, norm.count <= 180 else { continue }
-            if let hit = entries["\(targetLang)|\(norm)"] {
+            if let hit = entries["\(scope)|\(targetLang)|\(norm)"] {
                 out[norm] = hit
             }
         }
         return out
     }
 
-    func store(text: String, targetLang: String, entry: PhraseEntry) {
+    func store(text: String, targetLang: String, scope: String = "default", entry: PhraseEntry) {
         loadIfNeeded()
-        guard let k = key(text: text, targetLang: targetLang) else { return }
+        guard let k = key(text: text, targetLang: targetLang, scope: scope) else { return }
         if entries[k] == nil {
             lruOrder.append(k)
         }
@@ -2955,11 +2956,11 @@ actor MangaPhraseMemoryCache {
         }
     }
 
-    func storeMany(_ pairs: [(String, PhraseEntry)], targetLang: String) {
+    func storeMany(_ pairs: [(String, PhraseEntry)], targetLang: String, scope: String = "default") {
         guard !pairs.isEmpty else { return }
         loadIfNeeded()
         for (text, entry) in pairs {
-            guard let k = key(text: text, targetLang: targetLang) else { continue }
+            guard let k = key(text: text, targetLang: targetLang, scope: scope) else { continue }
             if entries[k] == nil {
                 lruOrder.append(k)
             }
@@ -3023,7 +3024,14 @@ actor MangaBubbleTranslationEngine {
     private var aiWaiters: [CheckedContinuation<Void, Never>] = []
 
     private func recordSeriesScript(_ script: MangaSourceLanguage, for seriesTitle: String) {
-        guard !seriesTitle.isEmpty, detectedSeriesScript[seriesTitle] == nil else { return }
+        guard !seriesTitle.isEmpty else { return }
+        if let existing = detectedSeriesScript[seriesTitle] {
+            // Cover pages often have English titles — always allow genuine CJK dialogue on interior pages to upgrade `.en`!
+            if existing == .en && script.isCJK {
+                detectedSeriesScript[seriesTitle] = script
+            }
+            return
+        }
         detectedSeriesScript[seriesTitle] = script
     }
 
@@ -3149,19 +3157,27 @@ actor MangaBubbleTranslationEngine {
         lruOrder.removeAll { $0 == key }
         inFlight[key]?.cancel()
         inFlight.removeValue(forKey: key)
+        detectedSeriesScript.removeAll()
         try? FileManager.default.removeItem(at: cacheRoot.appendingPathComponent("\(key).json"))
     }
 
     func clearSeriesHistory(seriesKey: String) {
         recentSeriesPairs.removeValue(forKey: seriesKey)
+        detectedSeriesScript.removeValue(forKey: seriesKey)
+        Task { await StoryMangaPhraseCache.shared.clear(storyKey: seriesKey) }
     }
 
     func clearAllCache() {
         memoryCache.removeAll()
         lruOrder.removeAll()
         recentSeriesPairs.removeAll()
+        detectedSeriesScript.removeAll()
         for t in inFlight.values { t.cancel() }
         inFlight.removeAll()
+        Task {
+            await StoryMangaPhraseCache.shared.clearAll()
+            await MangaPhraseMemoryCache.shared.clear()
+        }
         guard let files = try? FileManager.default.contentsOfDirectory(at: cacheRoot, includingPropertiesForKeys: nil) else { return }
         for f in files { try? FileManager.default.removeItem(at: f) }
     }
@@ -3341,17 +3357,19 @@ actor MangaBubbleTranslationEngine {
                 )
             }
 
+            let phraseScope = "\(backend.rawValue)|\(ctxDigest)"
             switch backend {
             case .aiGateway:
                 let rawTexts = detected.map(\.cluster.text)
                 let storyHits = await StoryMangaPhraseCache.shared.lookup(
-                    storyKey: seriesKey,
+                    storyKey: "\(seriesKey)|\(ctxDigest)",
                     targetLang: targetLanguage.code,
                     texts: rawTexts
                 )
                 let phraseHits = await MangaPhraseMemoryCache.shared.lookupMany(
                     texts: rawTexts,
-                    targetLang: targetLanguage.code
+                    targetLang: targetLanguage.code,
+                    scope: phraseScope
                 )
 
                 var cachedStrings: [Int: String] = [:]
@@ -3430,6 +3448,7 @@ actor MangaBubbleTranslationEngine {
                         bgConfidence: item.appearance.confidence,
                         relativeScale: item.cluster.relativeScale
                     )
+                    if styled.skipOverlay { continue }
                     let chosenRole = aiRoleByOrigIdx[idx] ?? styled.role
                     let finalRole: MangaFontRole = (chosenRole == .sfx) ? .dialogue : chosenRole
                     let resolvedFontID: String? = {
@@ -3438,7 +3457,14 @@ actor MangaBubbleTranslationEngine {
                         }
                         return nil
                     }()
-                    let finalEmphasis: MangaTextEmphasis = (finalRole == .shout) ? .bold : styled.emphasis
+                    let finalEmphasis: MangaTextEmphasis = {
+                        if finalRole == .shout { return .bold }
+                        if aiRoleByOrigIdx[idx] == .dialogue { return .normal }
+                        return styled.emphasis
+                    }()
+                    let finalOutline: MangaOutlineStyle = (aiRoleByOrigIdx[idx] == .dialogue && item.appearance.shape != .floating)
+                        ? .none
+                        : styled.outline
                     if cachedStrings[idx] == nil && fixedTrans != item.cluster.text && item.cluster.text.count <= 96 {
                         storyPairsToStore.append((item.cluster.text, fixedTrans))
                         newPhrasesToStore.append((
@@ -3448,7 +3474,7 @@ actor MangaBubbleTranslationEngine {
                                 role: finalRole,
                                 emphasis: finalEmphasis,
                                 alignment: styled.alignment,
-                                outline: styled.outline
+                                outline: finalOutline
                             )
                         ))
                     }
@@ -3460,14 +3486,14 @@ actor MangaBubbleTranslationEngine {
                         customFontID: resolvedFontID,
                         emphasis: finalEmphasis,
                         alignment: styled.alignment,
-                        outline: styled.outline
+                        outline: finalOutline
                     ))
                 }
                 if !newPhrasesToStore.isEmpty {
-                    await MangaPhraseMemoryCache.shared.storeMany(newPhrasesToStore, targetLang: targetLanguage.code)
+                    await MangaPhraseMemoryCache.shared.storeMany(newPhrasesToStore, targetLang: targetLanguage.code, scope: phraseScope)
                 }
                 if !storyPairsToStore.isEmpty {
-                    await StoryMangaPhraseCache.shared.storeMany(storyPairsToStore, storyKey: seriesKey, targetLang: targetLanguage.code)
+                    await StoryMangaPhraseCache.shared.storeMany(storyPairsToStore, storyKey: "\(seriesKey)|\(ctxDigest)", targetLang: targetLanguage.code)
                 }
 
             case .googleFree:
@@ -3494,11 +3520,12 @@ actor MangaBubbleTranslationEngine {
                         relativeScale: item.cluster.relativeScale
                     )
                     if styled.skipOverlay { continue }
+                    let safeRole: MangaFontRole = (styled.role == .sfx) ? .dialogue : styled.role
                     bubbles.append(buildTranslatedBubble(
                         idx: idx,
                         item: item,
                         translatedText: finalTrans,
-                        role: styled.role,
+                        role: safeRole,
                         customFontID: nil,
                         emphasis: styled.emphasis,
                         alignment: styled.alignment,
@@ -3763,11 +3790,12 @@ actor MangaBubbleTranslationEngine {
                     )
                 ))
             }
+            let waveScope = "\(backend.rawValue)|\(Self.contextDigest(for: storyContext))"
             if !phrasesToStore.isEmpty {
-                await MangaPhraseMemoryCache.shared.storeMany(phrasesToStore, targetLang: targetLangCode)
+                await MangaPhraseMemoryCache.shared.storeMany(phrasesToStore, targetLang: targetLangCode, scope: waveScope)
             }
             if !storyPairs.isEmpty {
-                await StoryMangaPhraseCache.shared.storeMany(storyPairs, storyKey: storyKey, targetLang: targetLangCode)
+                await StoryMangaPhraseCache.shared.storeMany(storyPairs, storyKey: "\(storyKey)|\(Self.contextDigest(for: storyContext))", targetLang: targetLangCode)
             }
 
         case .googleFree:
@@ -3825,12 +3853,13 @@ actor MangaBubbleTranslationEngine {
                         emphasis: styled.emphasis,
                         alignment: styled.alignment,
                         outline: styled.outline,
-                        skipOverlay: false
+                        skipOverlay: styled.skipOverlay
                     )
                 ))
             }
+            let waveScope = "\(backend.rawValue)|\(Self.contextDigest(for: storyContext))"
             if !phrasesToStore.isEmpty {
-                await MangaPhraseMemoryCache.shared.storeMany(phrasesToStore, targetLang: targetLangCode)
+                await MangaPhraseMemoryCache.shared.storeMany(phrasesToStore, targetLang: targetLangCode, scope: waveScope)
             }
         }
         return TurboWaveResult(items: waveOut, errorMessage: nil)
@@ -4024,8 +4053,9 @@ actor MangaBubbleTranslationEngine {
         }
         var unresolvedWork: [TurboWorkBubble] = []
         let allTexts = pendingPages.flatMap { $0.detected.map(\.cluster.text) }
-        let storyHits = await StoryMangaPhraseCache.shared.lookup(storyKey: seriesKey, targetLang: targetLangCode, texts: allTexts)
-        let phraseHits = await MangaPhraseMemoryCache.shared.lookupMany(texts: allTexts, targetLang: targetLangCode)
+        let turboScope = "\(backend.rawValue)|\(ctxDigest)"
+        let storyHits = await StoryMangaPhraseCache.shared.lookup(storyKey: "\(seriesKey)|\(ctxDigest)", targetLang: targetLangCode, texts: allTexts)
+        let phraseHits = await MangaPhraseMemoryCache.shared.lookupMany(texts: allTexts, targetLang: targetLangCode, scope: turboScope)
 
         for pIdx in pendingPages.indices {
             let page = pendingPages[pIdx]
@@ -4185,6 +4215,7 @@ actor MangaBubbleTranslationEngine {
                         relativeScale: item.cluster.relativeScale
                     )
                     if fallback.skipOverlay { continue }
+                    let safeFallbackRole: MangaFontRole = (fallback.role == .sfx) ? .dialogue : fallback.role
                     finalBubbles.append(TranslatedBubble(
                         id: "\(pending.cacheKey)-\(bIdx)",
                         rect: item.appearance.maskRect,
@@ -4203,7 +4234,7 @@ actor MangaBubbleTranslationEngine {
                         bgConfidence: item.appearance.confidence,
                         fgDark: item.appearance.fgDark,
                         isVerticalSource: item.cluster.isVertical,
-                        role: fallback.role,
+                        role: safeFallbackRole,
                         emphasis: fallback.emphasis,
                         alignment: fallback.alignment,
                         outline: fallback.outline,
@@ -4309,10 +4340,11 @@ actor MangaBubbleTranslationEngine {
         modelID: String,
         contextDigest: String = "none"
     ) -> String {
-        StableHash.sha256Hex(of: "mb8|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
+        StableHash.sha256Hex(of: "mb10|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
     }
 
     /// Detects the dominant manga script (Japanese/Korean/Chinese/English/Russian) from OCR blocks to lock single-script Vision OCR on subsequent pages.
+    /// Compares MAX counts so 4 false Katakana misreads NEVER lock a 150-Hangul Korean webtoon to `.ja`!
     nonisolated static func detectDominantScript(from blocks: [MangaBubbleOCRBlock]) -> MangaSourceLanguage? {
         var jpKana = 0
         var koHangul = 0
@@ -4323,17 +4355,28 @@ actor MangaBubbleTranslationEngine {
             for s in b.text.unicodeScalars {
                 let v = s.value
                 if (0x3040...0x30FF).contains(v) { jpKana += 1 }
-                else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) { koHangul += 1 }
+                else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) || (0x3130...0x318F).contains(v) { koHangul += 1 }
                 else if (0x4E00...0x9FFF).contains(v) { han += 1 }
                 else if (0x0400...0x04FF).contains(v) { cyrillic += 1 }
                 else if (0x0041...0x007A).contains(v) { latin += 1 }
             }
         }
-        if jpKana >= 4 { return .ja }
-        if koHangul >= 4 { return .ko }
-        if han >= 6 && jpKana == 0 && koHangul == 0 { return .zh }
-        if cyrillic >= 6 && jpKana == 0 && koHangul == 0 && han == 0 { return .ru }
-        if latin >= 16 && jpKana == 0 && koHangul == 0 && han == 0 && cyrillic == 0 { return .en }
+        // Pick the TRUE dominant CJK script by comparing counts rather than fixed priority order
+        if koHangul >= 4 && koHangul > jpKana {
+            return .ko
+        }
+        if jpKana >= 4 && jpKana >= koHangul {
+            return .ja
+        }
+        if han >= 6 && jpKana < 3 && koHangul < 3 {
+            return .zh
+        }
+        if cyrillic >= 6 && jpKana == 0 && koHangul == 0 && han == 0 {
+            return .ru
+        }
+        if latin >= 16 && jpKana == 0 && koHangul == 0 && han == 0 && cyrillic == 0 {
+            return .en
+        }
         return nil
     }
 
@@ -4739,12 +4782,14 @@ struct MangaBubbleOverlayView: View {
         )
         .position(x: textCenterX, y: textCenterY)
         .contentShape(Rectangle())
-        .onLongPressGesture(minimumDuration: 0.45) {
-            if let onLongPressBubble {
-                HapticTap.medium()
-                onLongPressBubble(bubble)
+        .highPriorityGesture(
+            LongPressGesture(minimumDuration: 0.40).onEnded { _ in
+                if let onLongPressBubble {
+                    HapticTap.medium()
+                    onLongPressBubble(bubble)
+                }
             }
-        }
+        )
         .allowsHitTesting(onLongPressBubble != nil)
     }
 

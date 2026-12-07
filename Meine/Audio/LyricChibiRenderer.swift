@@ -103,33 +103,56 @@ struct LyricChibiSpriteView: View {
         let scaleMul = CGFloat(customProfile?.scale ?? 1.0)
         let bounceMul = customProfile?.bounceHeight ?? 1.0
         let hopClamped = max(0, hopHeight)
-        let verticalOffset: CGFloat = reduceMotion ? 0 : CGFloat(-hopClamped * 11.0 * bounceMul)
-        let tiltDeg: Double = reduceMotion ? 0 : sin(phase * .pi * 2.0) * 6.0
-        let squashX: CGFloat = reduceMotion ? 1.0 : (1.0 + CGFloat(0.08 * (1.0 - hopClamped * 1.4)))
+        let verticalOffset: CGFloat = reduceMotion ? 0 : CGFloat(-hopClamped * 12.5 * bounceMul)
+        let tiltDeg: Double = reduceMotion ? 0 : sin(phase * .pi * 2.0) * 7.0
+        let squashX: CGFloat = reduceMotion ? 1.0 : (1.0 + CGFloat(0.09 * (1.0 - hopClamped * 1.45)))
         let squashY: CGFloat = reduceMotion ? 1.0 : (1.0 / squashX)
-        let shadowScale = CGFloat(reduceMotion ? 1.0 : max(0.45, 1.0 - hopClamped * 0.48))
+        let shadowScale = CGFloat(reduceMotion ? 1.0 : max(0.42, 1.0 - hopClamped * 0.50))
 
         if !customFrames.isEmpty {
             let frameIdx = customFrames.count > 1
                 ? Int(floor(abs(phase) * 2.2)) % customFrames.count
                 : 0
-            let spriteSize = 38.0 * scaleMul
+            let spriteSize = 42.0 * scaleMul
 
             ZStack(alignment: .bottom) {
                 Ellipse()
                     .fill(.black.opacity(0.28 * Double(shadowScale)))
-                    .frame(width: spriteSize * 0.56 * shadowScale, height: 4.5)
+                    .frame(width: spriteSize * 0.54 * shadowScale, height: 4.5)
                     .offset(y: 1.5)
 
                 Image(uiImage: customFrames[frameIdx])
                     .resizable()
                     .interpolation(.high)
+                    .antialiased(true)
                     .scaledToFit()
                     .frame(width: spriteSize, height: spriteSize)
                     .scaleEffect(x: squashX, y: squashY, anchor: .bottom)
                     .rotationEffect(.degrees(tiltDeg), anchor: .bottom)
                     .offset(y: verticalOffset)
                     .shadow(color: .black.opacity(0.26), radius: 3, y: 1.5)
+            }
+            .frame(width: spriteSize + 4, height: spriteSize + 4)
+            .allowsHitTesting(false)
+        } else if let assetName = mascot.assetName, let bundledImage = UIImage(named: assetName) {
+            let spriteSize: CGFloat = 42.0
+
+            ZStack(alignment: .bottom) {
+                Ellipse()
+                    .fill(.black.opacity(0.28 * Double(shadowScale)))
+                    .frame(width: spriteSize * 0.52 * shadowScale, height: 4.5)
+                    .offset(y: 1.5)
+
+                Image(uiImage: bundledImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .scaledToFit()
+                    .frame(width: spriteSize, height: spriteSize)
+                    .scaleEffect(x: squashX, y: squashY, anchor: .bottom)
+                    .rotationEffect(.degrees(tiltDeg), anchor: .bottom)
+                    .offset(y: verticalOffset)
+                    .shadow(color: .black.opacity(0.28), radius: 3.2, y: 1.8)
             }
             .frame(width: spriteSize + 4, height: spriteSize + 4)
             .allowsHitTesting(false)
@@ -159,8 +182,7 @@ struct LyricChibiSpriteView: View {
                 switch mascot {
                 case .none:
                     break
-
-                case .gwen:
+                case .gwen, .kurage:
                     // Crisp chibi hood with pastel pink rim, cyan glowing lenses & hoodie collar
                     let hoodRect = CGRect(x: cx - r * 1.05, y: cy - r * 0.96, width: r * 2.10, height: r * 1.88)
                     ctx.fill(Path(ellipseIn: hoodRect), with: .color(Color(hex: "#F8FAFC")))
@@ -376,7 +398,7 @@ struct ActiveKineticLyricRowView: View {
         let activeTick = isPlaying && !reduceMotion && scenePhase == .active
         let endBoundary = max(line.time + 0.45, line.endTime ?? nextLineTime ?? (line.time + 3.5))
         let customScale = CGFloat(CustomChibiManager.shared.profile(for: customChibiID)?.scale ?? 1.0)
-        let headShift: CGFloat = hasActiveChibi ? (hasActiveCustomChibi ? max(36, 40 * customScale) : 36) : 0
+        let headShift: CGFloat = hasActiveChibi ? (hasActiveCustomChibi ? max(42, 46 * customScale) : 44) : 0
 
         return TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !activeTick)) { ctx in
             let now = liveTimeProvider(ctx.date)

@@ -440,16 +440,23 @@ final class OfflineDownloadManager {
     func isDownloadable(_ item: CatalogItem) -> Bool {
         switch item.kind {
         case .manga:
-            if !item.pageURLs.isEmpty { return true }
+            if let localPath = item.localArchivePath, !localPath.isEmpty { return false }
             if let d = item.detailURL, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-            if let raw = item.streamURL, MediaLocator.url(for: raw) != nil { return true }
+            if !item.pageURLs.isEmpty {
+                return item.pageURLs.contains { raw in
+                    let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+                }
+            }
+            if let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL { return true }
             return false
         case .novel:
+            if let localPath = item.localArchivePath, !localPath.isEmpty { return false }
             if !item.chapters.isEmpty { return true }
-            if let raw = item.streamURL, MediaLocator.url(for: raw) != nil { return true }
+            if let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL { return true }
             return false
         default:
-            guard let raw = item.streamURL, let url = MediaLocator.url(for: raw) else { return false }
+            guard let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL else { return false }
             return url.pathExtension.lowercased() != "m3u8"
         }
     }

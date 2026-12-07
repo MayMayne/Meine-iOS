@@ -566,6 +566,7 @@ enum LyricChibiMascot: String, Codable, CaseIterable, Identifiable, Sendable {
     case none
     case gwen
     case shin
+    case kurage
     case doraemon
     case mochi
     case usagi
@@ -583,31 +584,46 @@ enum LyricChibiMascot: String, Codable, CaseIterable, Identifiable, Sendable {
         case .none: return "Tắt"
         case .gwen: return "Gwen"
         case .shin: return "Shin"
+        case .kurage: return "Sứa Chibi"
         case .doraemon: return "Doraemon"
         case .mochi: return "Mochi"
         case .usagi: return "Usagi"
         }
     }
 
+    var assetName: String? {
+        switch self {
+        case .none: return nil
+        case .gwen: return "ChibiGwen"
+        case .shin: return "ChibiShin"
+        case .kurage: return "ChibiKurage"
+        case .doraemon: return "ChibiDoraemon"
+        case .mochi: return "ChibiMochi"
+        case .usagi: return "ChibiUsagi"
+        }
+    }
+
     var accentHex: String {
         switch self {
         case .none: return "#94A3B8"
-        case .gwen: return "#F472B6"
+        case .gwen: return "#38BDF8"
         case .shin: return "#EF4444"
-        case .doraemon: return "#38BDF8"
+        case .kurage: return "#818CF8"
+        case .doraemon: return "#0EA5E9"
         case .mochi: return "#FB7185"
-        case .usagi: return "#FBBF24"
+        case .usagi: return "#F472B6"
         }
     }
 
     var subtitle: String {
         switch self {
         case .none: return "Ẩn nhân vật"
-        case .gwen: return "Nhào lộn theo nhịp"
+        case .gwen: return "Kéo ánh sáng nhún nhảy"
         case .shin: return "Lắc lư tinh nghịch"
-        case .doraemon: return "Chong chóng tre bay"
-        case .mochi: return "Mèo Mochi nhún nảy"
-        case .usagi: return "Thỏ năng động"
+        case .kurage: return "Cô bé sứa dễ thương"
+        case .doraemon: return "Mèo máy vui nhộn"
+        case .mochi: return "Mèo Mochi nghe nhạc"
+        case .usagi: return "Thỏ trắng nhảy nhót"
         }
     }
 }

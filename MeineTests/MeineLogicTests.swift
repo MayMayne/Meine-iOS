@@ -6626,7 +6626,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LyricDisplayStyle.recommendedStyles(for: .lrc, syncMode: .lineSynced).first, .standard)
         XCTAssertEqual(LyricDisplayStyle.defaultStyle(for: .krc, syncMode: .wordSynced), .karaokeSweep)
         XCTAssertEqual(LyricDisplayStyle.defaultStyle(for: .ttml, syncMode: .wordSynced), .karaokeSweep)
-        XCTAssertEqual(LyricChibiMascot.allCases.count, 6)
+        XCTAssertEqual(LyricChibiMascot.allCases.count, 7)
     }
 
     @MainActor
@@ -6916,6 +6916,225 @@ final class MeineLogicTests: XCTestCase {
         // 3. LiquidGlass concentric card radius is 20pt (matching 8pt pad + 12pt inner poster)
         XCTAssertEqual(AppUIStyleTemplate.liquidGlass.cardCornerRadius, 20)
     }
+
+    func testV515DriveVideoCloudRoutingAndConfirmParser() throws {
+        // 1. Google Drive CDN download host & docs host MUST route through CloudStreamResourceLoader
+        XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost("drive.usercontent.google.com"))
+        XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost("docs.google.com"))
+        let driveCDNURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&export=download&confirm=t"))
+        XCTAssertTrue(CloudStreamResourceLoader.shouldUseResourceLoader(for: driveCDNURL, isLive: false, isHLS: false))
+        XCTAssertTrue(DrivePublicResolver.isGoogleDriveDownloadURL(driveCDNURL))
+
+        // 2. Drive file ID extraction supports OAuth googleapis `/drive/v3/files/<id>` URLs
+        let oauthDriveURL = "https://www.googleapis.com/drive/v3/files/1AbCdEfGhIjKlMnOpQrStUvWxYz?alt=media&supportsAllDrives=true"
+        XCTAssertEqual(DrivePublicResolver.extractFileID(from: oauthDriveURL), "1AbCdEfGhIjKlMnOpQrStUvWxYz")
+
+        // 3. Public virus-scan interstitial HTML containing a header Sign-In link must STILL resolve the confirm download URL!
+        let virusInterstitialHTML = """
+        <html><body>
+        <a href="https://accounts.google.com/ServiceLogin?continue=https://drive.google.com">Sign in</a>
+        <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+          <input type="hidden" name="id" value="1AbCdEfGhIjKlMnOpQrStUvWxYz">
+          <input type="hidden" name="export" value="download">
+          <input type="hidden" name="confirm" value="t">
+          <input type="hidden" name="uuid" value="abcd-1234">
+        </form>
+        </body></html>
+        """
+        let confirmed = try XCTUnwrap(DrivePublicResolver.parseConfirmDownloadURL(fromHTML: virusInterstitialHTML, fallbackFileID: "1AbCdEfGhIjKlMnOpQrStUvWxYz"))
+        XCTAssertTrue(confirmed.absoluteString.contains("drive.usercontent.google.com/download"))
+        XCTAssertTrue(confirmed.absoluteString.contains("uuid=abcd-1234"))
+    }
+
+    func testV515MangaAPIMangaDexNormalizationOTruyenExactHostAndKeiyoushiPack() throws {
+        // 1. MangaDex web URLs imported from Keiyoushi repos MUST normalize to `https://api.mangadex.org`
+        XCTAssertEqual(LiveMangaSourceEngine.normalizedMangaDexAPIBase("https://mangadex.org"), "https://api.mangadex.org")
+        XCTAssertEqual(LiveMangaSourceEngine.normalizedMangaDexAPIBase("https://www.mangadex.org/manga"), "https://api.mangadex.org")
+        XCTAssertEqual(LiveMangaSourceEngine.normalizedMangaDexAPIBase("https://api.mangadex.org/"), "https://api.mangadex.org")
+
+        // 2. Exact OTruyen host match must NOT hijack unrelated domains like `cotruyenday1.com`
+        let coTruyen = MihonSourceEntry(id: "s1", name: "Cổ Truyện", lang: "vi", baseURL: "https://cotruyenday1.com")
+        XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: coTruyen), .wpManga)
+
+        // 3. Default Keiyoushi pack v5.15 puts globally reliable MangaDex VI first and replaces dead TruyệnGG with live NetTruyen Web
+        let kei = MeineStarterSources.keiyoushiDefaultManga()
+        XCTAssertEqual(kei.version, "5.15")
+        XCTAssertEqual(kei.upstreams.first?.id, "keiyoushi-mangadex-vi")
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-nettruyen-web" })
+        XCTAssertFalse(kei.upstreams.contains { $0.id == "keiyoushi-truyengg-web" })
+        XCTAssertFalse(kei.upstreams.contains { $0.id == "keiyoushi-otruyen-vi" })
+
+        // 4. NhatTruyenQQ / NetTruyenRR `#chapter_list` relative chapter links & single-quoted `img.lozad` pages parse cleanly
+        let work = CatalogWorkGrouper.group(items: [
+            CatalogItem(id: "w1", title: "Demo Manga", subtitle: "Test", kind: .manga, symbol: "book.pages")
+        ], sourceID: SourceID(rawValue: "test"))[0]
+        let detailHTML = """
+        <html><body><div id="chapter_list"><a href="/truyen-tranh/demo/chuong-1">Chương 1</a><a href="/truyen-tranh/demo/chuong-2">Chương 2</a></div></body></html>
+        """
+        let baseURL = try XCTUnwrap(URL(string: "https://nhattruyenqq.com/truyen-tranh/demo"))
+        let chapters = LiveMangaSourceEngine.parseWPMangaChapters(from: detailHTML, baseURL: baseURL, work: work)
+        XCTAssertEqual(chapters.count, 2)
+        XCTAssertEqual(chapters.first?.detailURL, "wpmanga://chapter|https://nhattruyenqq.com/truyen-tranh/demo/chuong-1")
+
+        let readerHTML = """
+        <html><body><div class="page-chapter"><img class='lozad' data-src='https://v1.beercloudy.com/img/001.jpg' src='/placeholder.gif'/></div></body></html>
+        """
+        let pages = MangaChapterPageResolver.extractHTMLChapterImages(html: readerHTML, pageURL: baseURL)
+        XCTAssertEqual(pages, ["https://v1.beercloudy.com/img/001.jpg"])
+    }
+
+    @MainActor
+    func testV515LocalMangaCoversWebtoonDownsampleAndArchiveCoverLocator() throws {
+        // 1. Tall webtoon strip (400×2400) downsampling MUST crop top readable portrait cover instead of crushing width to ~60px!
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let tallStrip = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 2400), format: format).image { ctx in
+            UIColor.systemIndigo.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 2400))
+        }
+        let pngData = try XCTUnwrap(tallStrip.pngData())
+        let sampled = try XCTUnwrap(CoverImagePipeline.downsample(data: pngData, maxPixelSize: 360))
+        XCTAssertGreaterThanOrEqual(sampled.size.width * sampled.scale, 200)
+        XCTAssertLessThanOrEqual((sampled.size.height / max(1, sampled.size.width)), 1.65)
+
+        // 2. Archive cover locator round-trips cleanly for CBZ and PDF
+        let coverStr = LocalFileAccessBroker.archiveCoverURLString(kind: "cbz", archivePath: "/tmp/chapter1.cbz")
+        let coverURL = try XCTUnwrap(MediaLocator.url(for: coverStr, allowLocalFile: true))
+        let parsed = try XCTUnwrap(LocalFileAccessBroker.parseArchiveCoverURL(coverURL))
+        XCTAssertEqual(parsed.kind, "cbz")
+        XCTAssertEqual(parsed.archiveURL.path, "/tmp/chapter1.cbz")
+
+        // 3. LocalFolderScanner prefers sibling cover.png, groups nested Series/Chapter folders, and OfflineDownloadManager skips local manga
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("meine-v515-local-\(UUID().uuidString)", isDirectory: true)
+        let chapterDir = tmpRoot.appendingPathComponent("SoloSeries/Chapter 01", isDirectory: true)
+        try FileManager.default.createDirectory(at: chapterDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let tinyImg = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { ctx in
+            UIColor.orange.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let tinyPNG = try XCTUnwrap(tinyImg.pngData())
+        try tinyPNG.write(to: chapterDir.appendingPathComponent("01.png"))
+        try tinyPNG.write(to: chapterDir.appendingPathComponent("cover.png"))
+
+        let report = LocalFolderScanner.scanFolderDetailed(tmpRoot)
+        let mangaItem = try XCTUnwrap(report.manifest.catalog.first)
+        XCTAssertEqual(mangaItem.kind, .manga)
+        XCTAssertTrue(mangaItem.coverURL?.hasSuffix("cover.png") == true)
+        XCTAssertEqual(mangaItem.seriesTitle, "SoloSeries")
+        XCTAssertEqual(mangaItem.episode, 1)
+        XCTAssertFalse(OfflineDownloadManager.shared.isDownloadable(mangaItem))
+    }
+
+    func testV515MangaTranslatorPremultipliedAlphaKoreanScriptLockHangulSFXAndParser() throws {
+        // 1. P0 Premultiplied Alpha Verification: every transparent pixel (alpha == 0) in generated patch MUST have R=G=B=0 (no glowing white boxes!)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let pageImg = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 240), format: format).image { ctx in
+            UIColor(red: 0.78, green: 0.72, blue: 0.68, alpha: 1.0).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 240))
+            UIColor.white.setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 40, y: 40, width: 160, height: 140))
+            UIColor.black.setStroke()
+            ctx.cgContext.setLineWidth(4)
+            ctx.cgContext.strokeEllipse(in: CGRect(x: 40, y: 40, width: 160, height: 140))
+            UIColor.black.setFill()
+            ctx.fill(CGRect(x: 90, y: 95, width: 60, height: 24))
+        }
+        let pageCG = try XCTUnwrap(pageImg.cgImage)
+        let ocrRect = CGRect(x: 90.0 / 240.0, y: 95.0 / 240.0, width: 60.0 / 240.0, height: 24.0 / 240.0)
+        let patchResult = try XCTUnwrap(MangaCleanerV2.generatePatch(
+            cgImage: pageCG,
+            ocrRect: ocrRect,
+            lineRects: [ocrRect],
+            style: .tightTextFit,
+            paddingPx: 2.0,
+            isEnclosedBalloon: true,
+            bgR: 1.0, bgG: 1.0, bgB: 1.0,
+            bg2R: nil, bg2G: nil, bg2B: nil,
+            fgDark: true
+        ))
+        let outCG = try XCTUnwrap(patchResult.image.cgImage)
+        let pw = outCG.width, ph = outCG.height
+        var rawRGBA = [UInt8](repeating: 0, count: pw * ph * 4)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let verifyCtx = try XCTUnwrap(CGContext(
+            data: &rawRGBA,
+            width: pw,
+            height: ph,
+            bitsPerComponent: 8,
+            bytesPerRow: pw * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        verifyCtx.draw(outCG, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+        var transparentCount = 0
+        for i in 0..<(pw * ph) {
+            let off = i * 4
+            if rawRGBA[off + 3] == 0 {
+                transparentCount += 1
+                XCTAssertEqual(rawRGBA[off], 0)
+                XCTAssertEqual(rawRGBA[off + 1], 0)
+                XCTAssertEqual(rawRGBA[off + 2], 0)
+            }
+        }
+        XCTAssertGreaterThan(transparentCount, 0)
+
+        // 2. P0 Korean webtoon with stray Katakana misreads MUST detect `.ko`, NOT `.ja`!
+        let koBlocks = [
+            MangaBubbleOCRBlock(rect: .zero, text: "지금 당장 도망쳐야 해! 여기 있으면 위험해!"),
+            MangaBubbleOCRBlock(rect: .zero, text: "무슨 소리야, 난 절대 포기하지 않아!"),
+            MangaBubbleOCRBlock(rect: .zero, text: "ドドドド") // 4 stray katakana SFX
+        ]
+        XCTAssertEqual(MangaBubbleTranslationEngine.detectDominantScript(from: koBlocks), .ko)
+
+        // 3. P0 Hangul 1-syllable and bold floating webtoon dialogue must NOT be discarded as SFX
+        let hangulBox = CGRect(x: 0.2, y: 0.2, width: 0.25, height: 0.08)
+        XCTAssertFalse(MangaDialogueDetectorV2.isProbableSFX(
+            text: "뭐",
+            lineRects: [hangulBox],
+            containerRect: hangulBox,
+            isEnclosedBalloon: false,
+            pageWidth: 1000,
+            aspect: 1.5
+        ))
+        XCTAssertFalse(MangaDialogueDetectorV2.isProbableSFX(
+            text: "도망쳐",
+            lineRects: [CGRect(x: 0.2, y: 0.2, width: 0.3, height: 0.06)],
+            containerRect: CGRect(x: 0.2, y: 0.2, width: 0.3, height: 0.06),
+            isEnclosedBalloon: false,
+            pageWidth: 1000,
+            aspect: 1.5
+        ))
+
+        // 4. P1 Robust tagged line-by-line parser handles bullets, bold markdown, and plain numbered fallback without swallowing next bubbles
+        let messyAI = """
+          - **[1|shout]** Đứng lại ngay!
+          - [2|dialogue] Tôi sẽ không chạy nữa đâu.
+        3. Thật vậy sao?
+        """
+        let parsedAI = MangaTranslatorV2.parseTaggedNumberedResponse(messyAI, expectedCount: 3)
+        XCTAssertEqual(parsedAI[1]?.text, "Đứng lại ngay!")
+        XCTAssertEqual(parsedAI[1]?.role, .shout)
+        XCTAssertEqual(parsedAI[2]?.text, "Tôi sẽ không chạy nữa đâu.")
+        XCTAssertEqual(parsedAI[2]?.role, .dialogue)
+        XCTAssertEqual(parsedAI[3]?.text, "Thật vậy sao?")
+    }
+
+    func testV515BundledTransparentPNGChibiMascots() {
+        XCTAssertEqual(LyricChibiMascot.allCases.count, 7)
+        XCTAssertNil(LyricChibiMascot.none.assetName)
+        XCTAssertEqual(LyricChibiMascot.gwen.assetName, "ChibiGwen")
+        XCTAssertEqual(LyricChibiMascot.shin.assetName, "ChibiShin")
+        XCTAssertEqual(LyricChibiMascot.kurage.assetName, "ChibiKurage")
+        XCTAssertEqual(LyricChibiMascot.doraemon.assetName, "ChibiDoraemon")
+        XCTAssertEqual(LyricChibiMascot.mochi.assetName, "ChibiMochi")
+        XCTAssertEqual(LyricChibiMascot.usagi.assetName, "ChibiUsagi")
+    }
 }
+
 
 

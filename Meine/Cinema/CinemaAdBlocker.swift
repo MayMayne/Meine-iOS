@@ -972,22 +972,23 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let headerBlob = buildHTTPHeaderBlob(from: http, relay: relay, sniffBytes: nil)
             if relay.method == "HEAD" {
                 _ = remove(relay.taskID)
-            }
-            relay.conn.send(content: headerBlob, completion: .contentProcessed { [weak self, weak relay] err in
-                guard let self, let relay else { return }
-                if err != nil {
-                    self.cancel(taskID: relay.taskID)
-                    relay.conn.cancel()
-                    return
-                }
-                if relay.method == "HEAD" {
+                relay.conn.send(content: headerBlob, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak relay] _ in
+                    guard let relay else { return }
                     relay.lock.lock()
                     let t = relay.task
                     relay.lock.unlock()
                     t?.cancel()
                     relay.conn.cancel()
-                }
-            })
+                })
+            } else {
+                relay.conn.send(content: headerBlob, completion: .contentProcessed { [weak self, weak relay] err in
+                    guard let self, let relay else { return }
+                    if err != nil {
+                        self.cancel(taskID: relay.taskID)
+                        relay.conn.cancel()
+                    }
+                })
+            }
 
             completionHandler(relay.method == "HEAD" ? .cancel : .allow)
         }
@@ -1132,6 +1133,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     private var isStarting = false
     private var startToken: UInt64 = 0
     private var pendingStarts: [CheckedContinuation<UInt16, Never>] = []
+    private var resolvedDriveCache: [String: (url: URL, expiresAt: Date)] = [:]
     private let relayDelegate = RelaySessionDelegate()
     private lazy var relaySession: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -1141,7 +1143,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         cfg.httpShouldSetCookies = true
         cfg.httpMaximumConnectionsPerHost = 12
         cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 0
+        // CRITICAL: On iOS CFNetwork, timeoutIntervalForResource = 0 is a 0-second deadline (immediate -1001 timeout!).
+        cfg.timeoutIntervalForResource = 86_400
         cfg.waitsForConnectivity = false
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.media.header.proxy.session"
@@ -1198,7 +1201,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return false }
         if url.host == "127.0.0.1" || url.host == "localhost" { return false }
-        if CloudMediaTypeSniffer.isCloudHost(url) {
+        if CloudMediaTypeSniffer.isCloudHost(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) {
             return true
         }
         for (k, v) in headers {
@@ -1345,8 +1348,16 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                             if self.startToken == token { self.listeningPort = port }
                             self.stateLock.unlock()
                             self.finishPendingStarts(port: port)
-                        case .waiting, .failed, .cancelled:
+                        case .failed, .cancelled:
                             self.tearDown(expectedToken: token)
+                        case .waiting:
+                            // Only tear down if listener was already running and lost its loopback socket (not transient startup)
+                            self.stateLock.lock()
+                            let alreadyStarted = (self.startToken == token && self.listeningPort != 0)
+                            self.stateLock.unlock()
+                            if alreadyStarted {
+                                self.tearDown(expectedToken: token)
+                            }
                         default:
                             break
                         }
@@ -1419,8 +1430,12 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return
             }
             let method = String(parts[0]).uppercased()
+            let rawTarget = String(parts[1])
+            let targetURLStr = (rawTarget.hasPrefix("http://") || rawTarget.hasPrefix("https://"))
+                ? rawTarget
+                : "http://127.0.0.1\(rawTarget.hasPrefix("/") ? rawTarget : "/\(rawTarget)")"
             guard method == "GET" || method == "HEAD",
-                  let comps = URLComponents(string: "http://127.0.0.1\(parts[1])"),
+                  let comps = URLComponents(string: targetURLStr),
                   let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
                   let upstream = Self.decodeBase64URL(encoded) else {
                 Self.sendSimple(conn: conn, status: "400 Bad Request")
@@ -1442,8 +1457,20 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
             }
 
+            // Reuse any recently recovered confirmed Google Drive URL so subsequent VLC seeks skip HTML re-parsing!
+            let effectiveUpstream: URL = {
+                let key = upstream.absoluteString
+                self.stateLock.lock()
+                defer { self.stateLock.unlock() }
+                if let hit = self.resolvedDriveCache[key], hit.expiresAt > Date() {
+                    return hit.url
+                }
+                return upstream
+            }()
+
             self.startDelegateRelay(
-                upstream: upstream,
+                upstream: effectiveUpstream,
+                cacheKeyURL: upstream,
                 method: method,
                 rangeHeader: clientRange,
                 filenameHint: fnHint,
@@ -1481,8 +1508,15 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 }
                 targetURL = refreshed.url
             }
+            if !CloudMediaTypeSniffer.isEphemeralRedirectURL(targetURL) {
+                self.stateLock.lock()
+                self.resolvedDriveCache[orig.absoluteString] = (targetURL, Date().addingTimeInterval(600))
+                self.resolvedDriveCache[cleanCanonical.absoluteString] = (targetURL, Date().addingTimeInterval(600))
+                self.stateLock.unlock()
+            }
             self.startDelegateRelay(
                 upstream: targetURL,
+                cacheKeyURL: orig,
                 method: relay.method,
                 rangeHeader: relay.rangeHeader,
                 filenameHint: relay.filenameHint,
@@ -1493,8 +1527,21 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         }
     }
 
+    private func watchClientDisconnect(conn: NWConnection, taskID: Int) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, isComplete, error in
+            guard let self else { return }
+            if isComplete || error != nil {
+                self.relayDelegate.cancel(taskID: taskID)
+                conn.cancel()
+            } else {
+                self.watchClientDisconnect(conn: conn, taskID: taskID)
+            }
+        }
+    }
+
     private func startDelegateRelay(
         upstream: URL,
+        cacheKeyURL: URL,
         method: String,
         rangeHeader: String?,
         filenameHint: String?,
@@ -1505,6 +1552,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         var req = URLRequest(url: upstream)
         req.httpMethod = method
         req.timeoutInterval = 30
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
@@ -1518,7 +1566,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         let relay = ActiveRelay(
             taskID: taskID,
             method: method,
-            upstream: upstream,
+            upstream: cacheKeyURL,
             rangeHeader: rangeHeader,
             filenameHint: filenameHint,
             badgeHint: badgeHint,
@@ -1535,12 +1583,13 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 break
             }
         }
+        watchClientDisconnect(conn: conn, taskID: taskID)
         task.resume()
     }
 
     fileprivate static func sendSimple(conn: NWConnection, status: String) {
         let payload = Data("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-        conn.send(content: payload, completion: .contentProcessed { _ in
+        conn.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
             conn.cancel()
         })
     }

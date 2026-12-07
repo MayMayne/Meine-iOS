@@ -1500,19 +1500,27 @@ enum LocalFolderScanner {
                 let isComic = !entry.isEvictedICloud && DocumentTextExtractor.isImageHeavyPDF(at: fileURL)
                 if isComic {
                     let pageCount = CGPDFDocument(fileURL as CFURL)?.numberOfPages ?? 0
+                    let siblingCover = sidecarIndex.coverByDir[dirKey] ?? sidecarIndex.posterByDir[dirKey]
+                    let coverStr = siblingCover?.absoluteString ?? LocalFileAccessBroker.archiveCoverURLString(kind: "pdf", archivePath: fileURL.path)
+                    let groupSeriesID: String? = (parsed.episode != nil || parsed.season != nil)
+                        ? "local-series-\(stableID(parent, relativeTo: folderURL))-\(parsed.title.lowercased())"
+                        : nil
                     items.append(CatalogItem(
-                        id: "local-pdf-\(stableID(fileURL))",
+                        id: "local-pdf-\(stableID(fileURL, relativeTo: folderURL))",
                         title: parsed.title,
                         subtitle: pageCount > 0 ? "\(pageCount) trang · PDF truyện tranh" : "PDF truyện tranh",
                         kind: .manga,
                         symbol: "doc.richtext",
+                        coverURL: coverStr,
                         badge: "PDF",
                         localArchivePath: fileURL.path,
-                        seriesID: parent.lastPathComponent
+                        seriesID: groupSeriesID,
+                        seriesTitle: groupSeriesID != nil ? parsed.title : nil,
+                        episode: parsed.episode
                     ))
                 } else {
                     items.append(CatalogItem(
-                        id: "local-pdfnov-\(stableID(fileURL))",
+                        id: "local-pdfnov-\(stableID(fileURL, relativeTo: folderURL))",
                         title: parsed.title,
                         subtitle: entry.isEvictedICloud ? "PDF sách chữ · iCloud" : "PDF sách chữ · Nạp khi mở",
                         kind: .novel,
@@ -1544,15 +1552,23 @@ enum LocalFolderScanner {
                         continue
                     }
                 }
+                let siblingCover = sidecarIndex.coverByDir[dirKey] ?? sidecarIndex.posterByDir[dirKey]
+                let coverStr = siblingCover?.absoluteString ?? LocalFileAccessBroker.archiveCoverURLString(kind: "cbz", archivePath: fileURL.path)
+                let groupSeriesID: String? = (parsed.episode != nil || parsed.season != nil)
+                    ? "local-series-\(stableID(parent, relativeTo: folderURL))-\(parsed.title.lowercased())"
+                    : nil
                 items.append(CatalogItem(
-                    id: "local-cbz-\(stableID(fileURL))",
+                    id: "local-cbz-\(stableID(fileURL, relativeTo: folderURL))",
                     title: parsed.title,
                     subtitle: "Kho nén \(ext.uppercased()) · Stream không giải nén",
                     kind: .manga,
                     symbol: "book.pages",
+                    coverURL: coverStr,
                     badge: ext.uppercased(),
                     localArchivePath: fileURL.path,
-                    seriesID: parent.lastPathComponent
+                    seriesID: groupSeriesID,
+                    seriesTitle: groupSeriesID != nil ? parsed.title : nil,
+                    episode: parsed.episode
                 ))
                 continue
             }
@@ -1570,7 +1586,7 @@ enum LocalFolderScanner {
                     }
                 }
                 items.append(CatalogItem(
-                    id: "local-nov-\(stableID(fileURL))",
+                    id: "local-nov-\(stableID(fileURL, relativeTo: folderURL))",
                     title: parsed.title,
                     subtitle: entry.isEvictedICloud ? "\(ext.uppercased()) · iCloud" : "Sách \(ext.uppercased()) · Nạp khi mở",
                     kind: .novel,
@@ -1586,18 +1602,32 @@ enum LocalFolderScanner {
             }
         }
 
-        // Group image folders (>= 1 image) into Manga entries
+        // Group image folders (>= 1 image) into Manga entries, preferring sibling cover/poster and grouping nested chapter dirs under their series parent
+        let stdRoot = folderURL.standardizedFileURL.resolvingSymlinksInPath()
         for (dir, urls) in imageBuckets where !urls.isEmpty {
             let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            let dirKey = FolderSidecarIndex.dirKey(dir)
+            let preferredCover = sidecarIndex.coverByDir[dirKey] ?? sidecarIndex.posterByDir[dirKey] ?? sorted.first
+            let stdDir = dir.standardizedFileURL.resolvingSymlinksInPath()
+            let parentDir = stdDir.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+            let parsedDir = parseFilename(dir.lastPathComponent)
+            let isNestedChapterDir = (stdDir != stdRoot && parentDir != stdRoot)
+            let seriesID: String? = isNestedChapterDir
+                ? "local-imgseries-\(stableID(parentDir, relativeTo: folderURL))"
+                : nil
+            let seriesTitle: String? = isNestedChapterDir ? parentDir.lastPathComponent : nil
             items.append(CatalogItem(
-                id: "local-imgdir-\(stableID(dir))",
+                id: "local-imgdir-\(stableID(dir, relativeTo: folderURL))",
                 title: dir.lastPathComponent,
                 subtitle: sorted.count == 1 ? "1 ảnh · Thư mục ảnh" : "\(sorted.count) trang · Thư mục ảnh",
                 kind: .manga,
                 symbol: "book.pages",
-                coverURL: sorted.first?.absoluteString,
+                coverURL: preferredCover?.absoluteString,
                 badge: "\(sorted.count)p",
-                pageURLs: sorted.map(\.absoluteString)
+                pageURLs: sorted.map(\.absoluteString),
+                seriesID: seriesID,
+                seriesTitle: seriesTitle,
+                episode: parsedDir.episode
             ))
         }
 
@@ -1809,8 +1839,21 @@ enum LocalFolderScanner {
         return nil
     }
 
-    private static func stableID(_ url: URL) -> String {
-        let raw = url.path
+    private static func stableID(_ url: URL, relativeTo root: URL? = nil) -> String {
+        let raw: String = {
+            if let root {
+                let stdURL = url.standardizedFileURL.resolvingSymlinksInPath().path
+                let stdRoot = root.standardizedFileURL.resolvingSymlinksInPath().path
+                let prefix = stdRoot.hasSuffix("/") ? stdRoot : stdRoot + "/"
+                if stdURL == stdRoot {
+                    return root.lastPathComponent
+                }
+                if stdURL.hasPrefix(prefix) {
+                    return root.lastPathComponent + "/" + String(stdURL.dropFirst(prefix.count))
+                }
+            }
+            return url.path
+        }()
         var hash: UInt64 = 14695981039346656037
         for byte in raw.utf8 {
             hash ^= UInt64(byte)
@@ -2544,10 +2587,128 @@ enum LocalFolderManager {
     }
 }
 
+/// Thread-safe broker managing active security-scoped folder roots, iOS sandbox container UUID relocation,
+/// and `NSFileCoordinator` reads for local manga covers, image folders, CBZ/ZIP archives, and PDFs.
+final class LocalFileAccessBroker: @unchecked Sendable {
+    static let shared = LocalFileAccessBroker()
+    static let bookmarksDidChangeNotification = Notification.Name("Meine.LocalFileAccessBroker.bookmarksDidChange")
+
+    private let lock = NSLock()
+    private var scopedRootsBySourceID: [String: URL] = [:]
+
+    func registerRoot(_ url: URL, forSourceID sourceID: String) {
+        let normalized = url.standardizedFileURL
+        lock.lock()
+        scopedRootsBySourceID[sourceID] = normalized
+        lock.unlock()
+    }
+
+    func unregisterRoot(forSourceID sourceID: String) {
+        lock.lock()
+        scopedRootsBySourceID.removeValue(forKey: sourceID)
+        lock.unlock()
+    }
+
+    func hasActiveScopeCovering(_ url: URL) -> Bool {
+        let targetPath = url.standardizedFileURL.path
+        lock.lock()
+        let roots = Array(scopedRootsBySourceID.values)
+        lock.unlock()
+        for root in roots {
+            let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+            if targetPath == root.path || targetPath.hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func notifyBookmarksReady() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.bookmarksDidChangeNotification, object: nil)
+        }
+    }
+
+    /// Relocates persisted `file://` URLs whose iOS sandbox container UUID rotated across app updates/reinstalls
+    /// (`/var/mobile/Containers/Data/Application/<OLD-UUID>/Documents/...` -> current Documents/AppSupport/Caches).
+    static func relocateSandboxPathIfNeeded(_ url: URL) -> URL {
+        guard url.isFileURL else { return url }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) { return url }
+        let rawPath = url.path
+
+        let mappings: [(marker: String, directory: FileManager.SearchPathDirectory)] = [
+            ("/Documents/", .documentDirectory),
+            ("/Library/Application Support/", .applicationSupportDirectory),
+            ("/Library/Caches/", .cachesDirectory)
+        ]
+        for (marker, searchDir) in mappings {
+            if let range = rawPath.range(of: marker),
+               let currentBase = fm.urls(for: searchDir, in: .userDomainMask).first {
+                let suffix = String(rawPath[range.upperBound...])
+                guard !suffix.isEmpty else { continue }
+                let relocated = currentBase.appendingPathComponent(suffix)
+                if fm.fileExists(atPath: relocated.path) {
+                    return relocated
+                }
+            }
+        }
+        return url
+    }
+
+    static func relocateSandboxPathString(_ path: String) -> String {
+        guard !path.isEmpty else { return path }
+        return relocateSandboxPathIfNeeded(URL(fileURLWithPath: path)).path
+    }
+
+    /// Performs a coordinated read on a local file (handles FileProvider / iCloud dataless files without `.mappedIfSafe`).
+    func withCoordinatedRead<T>(at rawURL: URL, _ body: (URL) throws -> T) -> T? {
+        let resolved = Self.relocateSandboxPathIfNeeded(rawURL)
+        guard resolved.isFileURL else { return nil }
+        let needsLocalScope = !hasActiveScopeCovering(resolved)
+        let accessed = needsLocalScope ? resolved.startAccessingSecurityScopedResource() : false
+        defer { if accessed { resolved.stopAccessingSecurityScopedResource() } }
+
+        var coordError: NSError?
+        var output: T?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: resolved, options: [], error: &coordError) { coordinatedURL in
+            output = try? body(coordinatedURL)
+        }
+        if let output { return output }
+        return try? body(resolved)
+    }
+
+    func readDataCoordinated(at rawURL: URL) -> Data? {
+        withCoordinatedRead(at: rawURL) { coordinatedURL in
+            try Data(contentsOf: coordinatedURL)
+        }
+    }
+
+    /// Builds a lazy cover locator (`meine-cover://cbz?...` or `meine-cover://pdf?...`) for local archives without sidecar covers.
+    static func archiveCoverURLString(kind: String, archivePath: String) -> String {
+        var comps = URLComponents()
+        comps.scheme = "meine-cover"
+        comps.host = kind
+        comps.queryItems = [URLQueryItem(name: "path", value: archivePath)]
+        return comps.string ?? "meine-cover://\(kind)"
+    }
+
+    static func parseArchiveCoverURL(_ url: URL) -> (kind: String, archiveURL: URL)? {
+        guard url.scheme?.lowercased() == "meine-cover",
+              let kind = url.host?.lowercased(),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let rawPath = comps.queryItems?.first(where: { $0.name == "path" })?.value,
+              !rawPath.isEmpty else { return nil }
+        return (kind, relocateSandboxPathIfNeeded(URL(fileURLWithPath: rawPath)))
+    }
+}
+
 /// Ensures evicted iCloud Drive placeholder files are materialized before playback or reading.
 enum LocalFileAccessHelper {
-    static func ensureLocalReady(_ url: URL, timeoutSeconds: Double = 15) async -> Bool {
-        guard url.isFileURL else { return true }
+    static func ensureLocalReady(_ rawURL: URL, timeoutSeconds: Double = 15) async -> Bool {
+        guard rawURL.isFileURL else { return true }
+        let url = LocalFileAccessBroker.relocateSandboxPathIfNeeded(rawURL)
         let fm = FileManager.default
         if fm.fileExists(atPath: url.path) {
             if let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),

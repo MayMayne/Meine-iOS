@@ -548,7 +548,7 @@ struct CinemaPlayerView: View {
                             Button {
                                 HapticTap.selection()
                                 let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
-                                boot(for: activeItem, resumeAt: resumeSec)
+                                boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
                             } label: {
                                 Label("Thử lại", systemImage: "arrow.clockwise")
                                     .font(.caption.weight(.semibold))
@@ -563,7 +563,7 @@ struct CinemaPlayerView: View {
                                 HapticTap.selection()
                                 let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
                                 engineMode = host.usingVLC ? .videoToolbox : .ffmpegVLC
-                                boot(for: activeItem, resumeAt: resumeSec)
+                                boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
                             } label: {
                                 Label(host.usingVLC ? "Dùng Mặc định" : "Dùng Mở rộng (VLC)", systemImage: "arrow.triangle.2.circlepath")
                                     .font(.caption.weight(.semibold))
@@ -2071,7 +2071,7 @@ struct CinemaPlayerView: View {
                     .pickerStyle(.segmented)
                     .onChange(of: engineMode) { _, _ in
                         let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
-                        boot(for: activeItem, resumeAt: resumeSec)
+                        boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
                     }
                 }
 
@@ -3942,7 +3942,7 @@ struct CinemaPlayerView: View {
         .presentationCornerRadius(28)
     }
 
-    private func boot(for target: CatalogItem, resumeAt: Double? = nil) {
+    private func boot(for target: CatalogItem, resumeAt: Double? = nil, forceReload: Bool = false) {
         applyCinemaDefaultsIfNeeded()
         bootTask?.cancel()
         skipDetectTask?.cancel()
@@ -3951,7 +3951,10 @@ struct CinemaPlayerView: View {
         autoDetectedSkipMarkers = nil
         playbackErrorMessage = nil
         activeMirrorIndex = 0
-        let resumedExisting = app.cinemaSession.beginOrResumeSession(sourceID: sourceID, item: target)
+        let resumedExisting = !forceReload && app.cinemaSession.beginOrResumeSession(sourceID: sourceID, item: target)
+        if forceReload {
+            _ = app.cinemaSession.beginOrResumeSession(sourceID: sourceID, item: target)
+        }
         app.cinemaSession.aspectMode = aspectMode
 
         let targetIsLive = (target.badge?.uppercased() == "LIVE")
@@ -3984,6 +3987,8 @@ struct CinemaPlayerView: View {
             return
         }
 
+        // Stop any prior failed/active player synchronously so the 250ms tick loop cannot race against `bootTask`
+        host.stopAll()
         liveSTT.resetForNewMedia(dsp: host.audioDSP)
         hardsubOCR.stopAll()
         bindLiveSTTContext()
@@ -4102,7 +4107,7 @@ struct CinemaPlayerView: View {
                 cachedResolvedPlayURL = extractedURL
             } else if let raw = target.streamURL, !raw.isEmpty, let preferred = MediaLocator.url(for: raw) {
                 let mirrors = target.mirrors.compactMap(MediaLocator.url)
-                if targetIsLive || CloudDriveResolver.isDeferredCloudURL(preferred) || (mirrors.isEmpty && DrivePublicResolver.isGoogleDriveDownloadURL(preferred)) {
+                if targetIsLive || CloudDriveResolver.isDeferredCloudURL(preferred) || DrivePublicResolver.isGoogleDriveDownloadURL(preferred) {
                     playable = preferred
                 } else {
                     playable = await StreamResolver.resolvePlayable(preferred: preferred, mirrors: mirrors)
@@ -4602,7 +4607,7 @@ struct CinemaPlayerView: View {
             // Bidirectional AVPlayer <-> VLCKit Failover + Mirror Rotation + Explicit Error Surfacing (VOD & Live!)
             let avFailed = !host.usingVLC && host.player.currentItem?.status == .failed
             let vlcFailed = host.usingVLC && host.isVLCFailedOrStopped(isLive: isLiveChannel)
-            if (avFailed || vlcFailed), playbackErrorMessage == nil, let url = playURL {
+            if !isResolvingStream, (avFailed || vlcFailed), playbackErrorMessage == nil, let url = playURL {
                 let unwrapped: (httpStatus: Int?, message: String?) = avFailed
                     ? Self.unwrapAVPlayerErrorInfo(item: host.player.currentItem)
                     : (httpStatus: nil, message: nil)
@@ -4782,7 +4787,12 @@ struct CinemaPlayerView: View {
                                 app.showHUD("Đã chuyển trình phát mặc định (AVPlayer)")
                             }
                         } else {
-                            playbackErrorMessage = "Không thể phát video từ nguồn này. Hãy thử lại hoặc đổi trình phát."
+                            if let detail = avMsg, !detail.isEmpty {
+                                playbackErrorMessage = "Không thể phát video (\(detail)). Hãy thử lại hoặc đổi trình phát."
+                            } else {
+                                playbackErrorMessage = "Không thể phát video từ nguồn này. Hãy thử lại hoặc đổi trình phát."
+                            }
+                            host.stopAll()
                         }
                     }
                 } else {
@@ -5798,9 +5808,11 @@ final class CinemaPlaybackHost {
     private func startVLCPlaybackNow() {
         guard usingVLC, vlcPlayer.media != nil, vlcDrawableAttached, vlcPlayer.drawable != nil else { return }
         let st = vlcPlayer.state
+        let alreadyRequestedForSession = vlcPlayRequested
         pendingVLCPlay = false
         vlcPlayRequested = true
-        if st == .opening || st == .playing { return }
+        // Only skip if we ALREADY called play() for THIS loaded media session (VLCKit 4 stop() is async and can transiently report stale .opening/.playing!)
+        if alreadyRequestedForSession && (st == .opening || st == .playing) { return }
         vlcLoadStartedAt = Date()
         isOpeningStream = true
         vlcPlayer.play()
@@ -5889,7 +5901,8 @@ final class CinemaPlaybackHost {
             imageGenerator = nil
             ocrBox.set(nil)
             let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: headerLookupURL)
-            let targetVLCURL = (headerLookupURL != url) ? url : vlcResolved.url
+            let isCustomLoaderScheme = url.scheme?.lowercased() == CloudStreamResourceLoader.customScheme
+            let targetVLCURL = (!isCustomLoaderScheme && headerLookupURL != url) ? url : vlcResolved.url
             let media = VLCMedia(url: targetVLCURL)
             for opt in vlcResolved.options { media?.addOption(opt) }
             if isLive {

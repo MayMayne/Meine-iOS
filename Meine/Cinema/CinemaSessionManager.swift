@@ -120,8 +120,17 @@ final class CinemaSessionManager {
     }
 
     func beginOrResumeSession(sourceID: SourceID, item: CatalogItem) -> Bool {
-        let alreadyActive = (activeItem?.id == item.id && activeSourceID == sourceID)
-            && (host.player.currentItem != nil || host.usingVLC)
+        let sameItem = (activeItem?.id == item.id && activeSourceID == sourceID)
+        let isHealthyActive: Bool = {
+            if host.usingVLC {
+                return !host.vlcErrorOccurred && host.vlcPlayer.media != nil
+            }
+            if let cur = host.player.currentItem {
+                return cur.status != .failed && cur.error == nil
+            }
+            return false
+        }()
+        let alreadyActive = sameItem && isHealthyActive
         activeSourceID = sourceID
         activeItem = item
         isMiniPlayerActive = false

@@ -3471,6 +3471,10 @@ private actor CoverImageCoordinator {
         }
     }
 
+    private func isCurrentlyPrefetchOnly(memKey: String) -> Bool {
+        inFlight[memKey]?.isPrefetch ?? false
+    }
+
     private func retainTask(memKey: String, callerID: UUID, url: URL, bucket: Int, isPrefetch: Bool) -> Task<UIImage?, Never> {
         if var existing = inFlight[memKey] {
             existing.callers.insert(callerID)
@@ -3485,23 +3489,10 @@ private actor CoverImageCoordinator {
             guard acquired else { return nil }
             defer { Task { await self.releaseSlot(isPrefetch: isPrefetch) } }
             guard !Task.isCancelled else { return nil }
-            if isPrefetch && ScrollMotionGate.isCurrentlyScrolling { return nil }
-
-            if url.isFileURL {
-                let ready = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 8)
-                guard ready, !Task.isCancelled else { return nil }
-                let loaded: UIImage? = await Task.detached(priority: taskPriority) {
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-                    return CoverImagePipeline.downsample(data: data, maxPixelSize: bucket)
-                }.value
-                if let loaded { CoverImagePipeline.storeMemory(loaded, for: memKey) }
-                return loaded
-            }
+            if await self.isCurrentlyPrefetchOnly(memKey: memKey) && ScrollMotionGate.isCurrentlyScrolling { return nil }
 
             let urlString = url.absoluteString
-            // Fast concurrent, actor-free pre-downsampled thumbnail disk hit (checks exact bucket, then larger cached buckets to avoid 3x re-downloads!)
+            // Fast concurrent, actor-free pre-downsampled thumbnail disk hit (applies to BOTH local files/archives & HTTP URLs so Frame 1 renders immediately!)
             let diskHit: UIImage? = await Task.detached(priority: taskPriority) {
                 if let thumbData = ThumbnailDiskCache.read(urlString: urlString, bucket: bucket) {
                     if let fast = UIImage(data: thumbData) {
@@ -3523,7 +3514,54 @@ private actor CoverImageCoordinator {
             }
 
             guard !Task.isCancelled else { return nil }
-            if isPrefetch && ScrollMotionGate.isCurrentlyScrolling { return nil }
+
+            if url.scheme?.lowercased() == "meine-cover",
+               let parsedCover = LocalFileAccessBroker.parseArchiveCoverURL(url) {
+                let archiveURL = parsedCover.archiveURL
+                let ready = await LocalFileAccessHelper.ensureLocalReady(archiveURL, timeoutSeconds: 8)
+                guard ready, !Task.isCancelled else { return nil }
+                let loaded: UIImage? = await Task.detached(priority: taskPriority) {
+                    if parsedCover.kind == "pdf" {
+                        return MangaPDFRenderer.renderPage(at: archiveURL, pageIndex: 0, maxPixelWidth: CGFloat(max(240, bucket)))
+                    } else {
+                        return LocalFileAccessBroker.shared.withCoordinatedRead(at: archiveURL) { coordURL in
+                            guard let first = try ZIPStreamArchive.sortedImageEntries(at: coordURL).first else { return nil }
+                            let data = try ZIPStreamArchive.readEntry(first, from: coordURL)
+                            return CoverImagePipeline.downsample(data: data, maxPixelSize: bucket)
+                        } ?? nil
+                    }
+                }.value
+                if let loaded {
+                    CoverImagePipeline.storeMemory(loaded, for: memKey)
+                    Task.detached(priority: .utility) {
+                        if let jpg = loaded.jpegData(compressionQuality: 0.84) {
+                            ThumbnailDiskCache.write(jpg, urlString: urlString, bucket: bucket)
+                        }
+                    }
+                }
+                return loaded
+            }
+
+            if url.isFileURL {
+                let resolvedURL = LocalFileAccessBroker.relocateSandboxPathIfNeeded(url)
+                let ready = await LocalFileAccessHelper.ensureLocalReady(resolvedURL, timeoutSeconds: 8)
+                guard ready, !Task.isCancelled else { return nil }
+                let loaded: UIImage? = await Task.detached(priority: taskPriority) {
+                    guard let data = LocalFileAccessBroker.shared.readDataCoordinated(at: resolvedURL), !data.isEmpty else { return nil }
+                    return CoverImagePipeline.downsample(data: data, maxPixelSize: bucket)
+                }.value
+                if let loaded {
+                    CoverImagePipeline.storeMemory(loaded, for: memKey)
+                    Task.detached(priority: .utility) {
+                        if let jpg = loaded.jpegData(compressionQuality: 0.84) {
+                            ThumbnailDiskCache.write(jpg, urlString: urlString, bucket: bucket)
+                        }
+                    }
+                }
+                return loaded
+            }
+
+            if await self.isCurrentlyPrefetchOnly(memKey: memKey) && ScrollMotionGate.isCurrentlyScrolling { return nil }
             var req = URLRequest(url: url, timeoutInterval: 14)
             req.cachePolicy = .returnCacheDataElseLoad
             CloudHTTPAuthRegistry.shared.apply(to: &req)
@@ -3657,12 +3695,42 @@ enum CoverImagePipeline {
     static func downsample(data: Data, maxPixelSize: Int = 512) -> UIImage? {
         let cfData = data as CFData
         let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        let clampedMax = max(64, maxPixelSize)
         if let src = CGImageSourceCreateWithData(cfData, sourceOpts as CFDictionary) {
+            // Webtoon-strip aware cover sampling: tall strips (e.g. 800×15000px) would be crushed to 20px wide
+            // if passed directly to `kCGImageSourceThumbnailMaxPixelSize`! Scale by width and crop top 3:2 portrait window.
+            if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let pw = props[kCGImagePropertyPixelWidth] as? CGFloat,
+               let ph = props[kCGImagePropertyPixelHeight] as? CGFloat,
+               pw > 16, ph > 16 {
+                let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+                let rotated = (orientation >= 5 && orientation <= 8)
+                let effW = rotated ? ph : pw
+                let effH = rotated ? pw : ph
+                if effH / effW > 2.2 {
+                    let targetW = min(effW, CGFloat(max(240, clampedMax)))
+                    let scale = targetW / effW
+                    let scaledH = min(effH * scale, 4096)
+                    let stripMaxDim = max(clampedMax, Int(ceil(max(targetW, scaledH))))
+                    let stripOpts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceShouldCacheImmediately: false,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: stripMaxDim
+                    ]
+                    if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, stripOpts as CFDictionary) {
+                        let cropH = min(cg.height, max(1, Int(round(CGFloat(cg.width) * 1.5))))
+                        let topCG = cg.cropping(to: CGRect(x: 0, y: 0, width: cg.width, height: cropH)) ?? cg
+                        let ui = UIImage(cgImage: topCG)
+                        return ui.preparingForDisplay() ?? ui
+                    }
+                }
+            }
             let thumbOpts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: false,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+                kCGImageSourceThumbnailMaxPixelSize: clampedMax
             ]
             if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
                 let ui = UIImage(cgImage: cg)
@@ -3716,6 +3784,12 @@ struct CachedCoverImage: View {
     var maxPixelSize: Int = 512
     @State private var image: UIImage?
     @State private var loadedKey: String?
+    @State private var localRetryEpoch: Int = 0
+
+    private var isLocalCoverURL: Bool {
+        guard let raw = urlString?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+        return raw.hasPrefix("file://") || raw.hasPrefix("/") || raw.hasPrefix("meine-cover://")
+    }
 
     var body: some View {
         let keyPair: (key: String, bucket: Int)? = urlString.flatMap { raw in
@@ -3748,8 +3822,13 @@ struct CachedCoverImage: View {
                 Color.clear
             }
         }
-        .task(id: memKey) {
+        .task(id: "\(memKey ?? "")|\(localRetryEpoch)") {
             await load(expectedKey: memKey)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: LocalFileAccessBroker.bookmarksDidChangeNotification)) { _ in
+            if isLocalCoverURL && resolvedImage == nil {
+                localRetryEpoch &+= 1
+            }
         }
     }
 
@@ -3767,8 +3846,13 @@ struct CachedCoverImage: View {
         }
         let loaded = await CoverImagePipeline.load(urlString: urlString, maxPixelSize: maxPixelSize)
         if !Task.isCancelled {
-            loadedKey = expectedKey
-            image = loaded
+            if let loaded {
+                loadedKey = expectedKey
+                image = loaded
+            } else if !isLocalCoverURL {
+                loadedKey = expectedKey
+                image = nil
+            }
         }
     }
 }
@@ -4555,16 +4639,21 @@ enum MediaLocator {
             guard candidate.path.hasPrefix(prefix) else { return nil }
             return candidate
         }
+        if lower.hasPrefix("meine-cover://") {
+            guard allowLocalFile else { return nil }
+            return URL(string: trimmed)
+        }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             return URL(string: trimmed)
         }
         if lower.hasPrefix("file://") {
             guard allowLocalFile else { return nil }
-            return URL(string: trimmed)
+            guard let parsed = URL(string: trimmed) else { return nil }
+            return LocalFileAccessBroker.relocateSandboxPathIfNeeded(parsed)
         }
         if trimmed.hasPrefix("/") {
             guard allowLocalFile else { return nil }
-            return URL(fileURLWithPath: trimmed)
+            return LocalFileAccessBroker.relocateSandboxPathIfNeeded(URL(fileURLWithPath: trimmed))
         }
         if lower.hasPrefix("meine-cloud://") {
             let host = URL(string: trimmed)?.host?.lowercased() ?? ""
