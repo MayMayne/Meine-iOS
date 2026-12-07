@@ -6919,14 +6919,15 @@ final class MeineLogicTests: XCTestCase {
 
     func testV515DriveVideoCloudRoutingAndConfirmParser() throws {
         // 1. Google Drive CDN download host & docs host MUST route through CloudStreamResourceLoader
-        XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost("drive.usercontent.google.com"))
-        XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost("docs.google.com"))
         let driveCDNURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&export=download&confirm=t"))
+        let docsDriveURL = try XCTUnwrap(URL(string: "https://docs.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrStUvWxYz"))
+        XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost(driveCDNURL))
+        XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost(docsDriveURL))
         XCTAssertTrue(CloudStreamResourceLoader.shouldUseResourceLoader(for: driveCDNURL, isLive: false, isHLS: false))
         XCTAssertTrue(DrivePublicResolver.isGoogleDriveDownloadURL(driveCDNURL))
 
         // 2. Drive file ID extraction supports OAuth googleapis `/drive/v3/files/<id>` URLs
-        let oauthDriveURL = "https://www.googleapis.com/drive/v3/files/1AbCdEfGhIjKlMnOpQrStUvWxYz?alt=media&supportsAllDrives=true"
+        let oauthDriveURL = try XCTUnwrap(URL(string: "https://www.googleapis.com/drive/v3/files/1AbCdEfGhIjKlMnOpQrStUvWxYz?alt=media&supportsAllDrives=true"))
         XCTAssertEqual(DrivePublicResolver.extractFileID(from: oauthDriveURL), "1AbCdEfGhIjKlMnOpQrStUvWxYz")
 
         // 3. Public virus-scan interstitial HTML containing a header Sign-In link must STILL resolve the confirm download URL!
@@ -6953,7 +6954,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LiveMangaSourceEngine.normalizedMangaDexAPIBase("https://api.mangadex.org/"), "https://api.mangadex.org")
 
         // 2. Exact OTruyen host match must NOT hijack unrelated domains like `cotruyenday1.com`
-        let coTruyen = MihonSourceEntry(id: "s1", name: "Cổ Truyện", lang: "vi", baseURL: "https://cotruyenday1.com")
+        let coTruyen = MihonSourceEntry(id: "s1", name: "Cổ Truyện", lang: "vi", baseURL: "https://cotruyenday1.com", mirrorURLs: [])
         XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: coTruyen), .wpManga)
 
         // 3. Default Keiyoushi pack v5.15 puts globally reliable MangaDex VI first and replaces dead TruyệnGG with live NetTruyen Web
@@ -7025,7 +7026,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(mangaItem.coverURL?.hasSuffix("cover.png") == true)
         XCTAssertEqual(mangaItem.seriesTitle, "SoloSeries")
         XCTAssertEqual(mangaItem.episode, 1)
-        XCTAssertFalse(OfflineDownloadManager.shared.isDownloadable(mangaItem))
+        let dlMgr = OfflineDownloadManager(directory: tmpRoot.appendingPathComponent("_dl", isDirectory: true))
+        XCTAssertFalse(dlMgr.isDownloadable(mangaItem))
     }
 
     func testV515MangaTranslatorPremultipliedAlphaKoreanScriptLockHangulSFXAndParser() throws {
