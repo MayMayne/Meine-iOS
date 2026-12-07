@@ -277,9 +277,9 @@ final class CinemaSessionManager {
                 guard !Task.isCancelled, deferred.errorMessage == nil else { return }
                 candidate = deferred.url
             }
-            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
-                _ = await DrivePublicResolver.resolveDirectPlayableURL(
-                    for: candidate,
+            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isCloudHost(candidate) {
+                await CloudMediaChunkBuffer.shared.prewarm(
+                    url: candidate,
                     filenameHint: titleHint,
                     badgeHint: badgeHint
                 )
@@ -372,6 +372,14 @@ struct PersistentVideoSurfaceView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PersistentVideoHostUIView, context: Context) {
+        let surfaceChanged = (uiView.session !== session)
+            || (uiView.useVLC != useVLC)
+            || (uiView.aspectMode != aspectMode)
+            || (abs(uiView.videoSize.width - videoSize.width) > 0.5)
+            || (abs(uiView.videoSize.height - videoSize.height) > 0.5)
+            || (!useVLC && session.playerLayer.superlayer !== uiView.layer)
+            || (useVLC && session.vlcDrawableView.superview !== uiView)
+        guard surfaceChanged else { return }
         uiView.session = session
         uiView.useVLC = useVLC
         uiView.aspectMode = aspectMode
@@ -461,37 +469,39 @@ struct VideoMiniPlayerOverlay: View {
                         session.expandFromMiniPlayer()
                     }
 
-                    // Minimal Play/Pause & Close Controls
-                    HStack(spacing: 6) {
-                        Button {
-                            HapticTap.light()
-                            session.host.togglePlayPause()
-                        } label: {
-                            Image(systemName: session.host.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 28, height: 28)
-                                .background(Color.black.opacity(0.62), in: Circle())
-                                .frame(minWidth: 36, minHeight: 36)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(session.host.isPlaying ? "Tạm dừng" : "Phát tiếp")
+                    // Minimal Optical Glass Play/Pause & Close Controls
+                    MeineGlassContainer(spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button {
+                                HapticTap.light()
+                                session.host.togglePlayPause()
+                            } label: {
+                                Image(systemName: session.host.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 28, height: 28)
+                                    .meinePlayerGlassCircle(tone: .orb, interactive: true)
+                                    .frame(minWidth: 36, minHeight: 36)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(session.host.isPlaying ? "Tạm dừng" : "Phát tiếp")
 
-                        Button {
-                            HapticTap.light()
-                            session.dismissCompletely()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 28, height: 28)
-                                .background(Color.black.opacity(0.62), in: Circle())
-                                .frame(minWidth: 36, minHeight: 36)
-                                .contentShape(Circle())
+                            Button {
+                                HapticTap.light()
+                                session.dismissCompletely()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 28, height: 28)
+                                    .meinePlayerGlassCircle(tone: .orb, interactive: true)
+                                    .frame(minWidth: 36, minHeight: 36)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Đóng trình phát thu nhỏ")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Đóng trình phát thu nhỏ")
                     }
                     .padding(6)
 
@@ -520,8 +530,8 @@ struct VideoMiniPlayerOverlay: View {
                     .frame(width: miniWidth, height: miniHeight)
                 }
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                    MeineLiquidGlassRimOverlay(cornerRadius: 16, isDark: true, intensity: 1.0, pressGlow: 0.0)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 )
                 .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
                 .position(x: clampedX, y: clampedY)

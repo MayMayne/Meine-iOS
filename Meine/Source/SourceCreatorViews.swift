@@ -1500,6 +1500,15 @@ struct SourceImportSheet: View {
 
                         Button {
                             HapticTap.selection()
+                            applyMangaDexLivePreset()
+                        } label: {
+                            Label("MangaDex (Truyện VI)", systemImage: "books.vertical")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
+
+                        Button {
+                            HapticTap.selection()
                             applyAudiusLivePreset()
                         } label: {
                             Label("Audius (Nhạc MP3)", systemImage: "music.note.list")
@@ -1940,6 +1949,30 @@ struct SourceImportSheet: View {
         apiTestQuery = "Son Tung"
     }
 
+    private func applyMangaDexLivePreset() {
+        apiSourceName = "MangaDex API (Truyện VI)"
+        apiDefaultKind = .manga
+        apiMethod = "GET"
+        apiListURL = "https://api.mangadex.org/manga?limit=24&offset=0&availableTranslatedLanguage[]=vi&hasAvailableChapters=true&order[rating]=desc&includes[]=cover_art"
+        apiSearchURL = "https://api.mangadex.org/manga?limit=24&title={query}&availableTranslatedLanguage[]=vi&hasAvailableChapters=true&includes[]=cover_art"
+        apiDetailURL = ""
+        apiItemsPath = "data"
+        apiSearchItemsPath = "data"
+        apiCoverBaseURL = ""
+        apiStreamBaseURL = ""
+        apiMapID = "id"
+        apiMapTitle = "attributes.title"
+        apiMapSubtitle = "attributes.status"
+        apiMapStream = ""
+        apiMapCover = ""
+        apiMapBadge = "attributes.year"
+        apiMapArtist = ""
+        apiMapSynopsis = "attributes.description"
+        apiMapSubtitleURL = ""
+        apiLyricsURL = ""
+        apiTestQuery = "One Piece"
+    }
+
     private func buildDynamicAPIConfig() -> DynamicAPIConfig {
         var mapping: [String: String] = [:]
         func add(_ k: String, _ v: String) {
@@ -2009,6 +2042,48 @@ struct SourceImportSheet: View {
         let slug = GenreSlugHelper.slugify(finalName)
         let sourceID = SourceID(rawValue: "api.\(slug.isEmpty ? String(UUID().uuidString.prefix(8)) : slug)")
 
+        let lowerList = (cfg.listURL ?? "").lowercased()
+        let listHost = URL(string: lowerList)?.host?.lowercased() ?? ""
+        let upstream: UpstreamDescriptor = {
+            if listHost == "mangadex.org" || listHost.hasSuffix(".mangadex.org") || lowerList.contains("api.mangadex.org") {
+                let lang = lowerList.contains("availabletranslatedlanguage[]=en") ? "en" : "vi"
+                let base = LiveMangaSourceEngine.normalizedMangaDexAPIBase(
+                    listHost.isEmpty ? "https://api.mangadex.org" : "https://\(listHost)"
+                )
+                return UpstreamDescriptor(
+                    id: "mangadex-\(slug.isEmpty ? "vi" : slug)",
+                    kind: .mangadex,
+                    config: .object([
+                        "baseURL": .string(base),
+                        "lang": .string(lang),
+                        "name": .string(finalName),
+                        "sourceName": .string(finalName),
+                        "category": .string("Truyện tranh")
+                    ]),
+                    name: finalName,
+                    category: "Truyện tranh"
+                )
+            }
+            if listHost.contains("cuutruyen") {
+                let origin = "https://\(listHost)"
+                return UpstreamDescriptor(
+                    id: "cuutruyen-\(slug.isEmpty ? "vi" : slug)",
+                    kind: .cuutruyen,
+                    config: .object([
+                        "baseURL": .string("\(origin)/api/v2"),
+                        "mirrors": .array([.string("https://hetcuutruyen.net/api/v2")]),
+                        "lang": .string("vi"),
+                        "name": .string(finalName),
+                        "sourceName": .string(finalName),
+                        "category": .string("Truyện tranh")
+                    ]),
+                    name: finalName,
+                    category: "Truyện tranh"
+                )
+            }
+            return UpstreamDescriptor(id: "dynamic-rest", kind: .rest, config: cfg.toJSONValue(), name: finalName, category: apiDefaultKind.accessibilityName)
+        }()
+
         return SourceManifest(
             id: sourceID,
             name: finalName,
@@ -2017,15 +2092,13 @@ struct SourceImportSheet: View {
                 eyebrow: nil,
                 tagline: cfg.searchURL?.isEmpty == false ? "Nguồn API có tìm kiếm trực tiếp" : "Nguồn đồng bộ từ API",
                 iconSymbol: apiDefaultKind.symbol,
-                accentHex: "#177A94",
+                accentHex: upstream.kind == .mangadex ? "#FF6740" : "#177A94",
                 fontStyle: "cleanSans",
                 cardStyle: "glass",
                 defaultLayout: apiDefaultKind == .music ? "trackList" : "grid2",
                 cornerRadius: 20
             ),
-            upstreams: [
-                UpstreamDescriptor(id: "dynamic-rest", kind: .rest, config: cfg.toJSONValue())
-            ],
+            upstreams: [upstream],
             catalog: []
         )
     }
@@ -2042,10 +2115,8 @@ struct SourceImportSheet: View {
 
     private func saveDynamicAPISource() {
         inlineError = nil
-        var manifest = buildDynamicAPIManifest()
-        if let previewItems = apiTestResult?.items, !previewItems.isEmpty {
-            manifest.catalog = previewItems
-        }
+        // Keep catalog empty instead of persisting `preview-` test IDs so live hydration populates cleanly with proper upstream tags.
+        let manifest = buildDynamicAPIManifest()
         app.importManifest(manifest)
         dismiss()
     }
@@ -3224,6 +3295,88 @@ struct SourceImportSheet: View {
             app.importManifest(manifest)
             dismiss()
             return
+        }
+        // 0f) Native MangaDex / Cứu Truyện API or site URL
+        if let normMangaURL = CloudDriveDetector.normalizedHTTPURL(from: raw),
+           let mangaHost = normMangaURL.host?.lowercased() {
+            if mangaHost == "mangadex.org" || mangaHost.hasSuffix(".mangadex.org") {
+                let apiBase = LiveMangaSourceEngine.normalizedMangaDexAPIBase(normMangaURL.absoluteString)
+                let slug = StableHash.sha256Hex(of: apiBase).prefix(8)
+                let manifest = SourceManifest(
+                    id: SourceID(rawValue: "manga.mangadex.\(slug)"),
+                    name: "MangaDex (API VI)",
+                    version: "5.16",
+                    design: SourceDesignTheme(
+                        eyebrow: "NATIVE API · VI",
+                        tagline: "MangaDex v5 REST API",
+                        iconSymbol: "books.vertical.fill",
+                        accentHex: "#FF6740",
+                        fontStyle: "editorialSerif",
+                        cardStyle: "glass",
+                        defaultLayout: "auto"
+                    ),
+                    upstreams: [
+                        UpstreamDescriptor(
+                            id: "mangadex-vi-\(slug)",
+                            kind: .mangadex,
+                            config: .object([
+                                "baseURL": .string(apiBase),
+                                "lang": .string("vi"),
+                                "name": .string("MangaDex (API VI)"),
+                                "sourceName": .string("MangaDex (API VI)"),
+                                "category": .string("Truyện tranh")
+                            ]),
+                            name: "MangaDex (API VI)",
+                            category: "Truyện tranh"
+                        )
+                    ],
+                    catalog: []
+                )
+                app.importManifest(manifest)
+                dismiss()
+                return
+            }
+            if mangaHost.contains("cuutruyen") {
+                let origin = "\(normMangaURL.scheme ?? "https")://\(mangaHost)"
+                let slug = StableHash.sha256Hex(of: origin).prefix(8)
+                let manifest = SourceManifest(
+                    id: SourceID(rawValue: "manga.cuutruyen.\(slug)"),
+                    name: "Cứu Truyện (API VI)",
+                    version: "5.16",
+                    design: SourceDesignTheme(
+                        eyebrow: "NATIVE API · VI",
+                        tagline: "Cứu Truyện API v2 + DRM Descrambler",
+                        iconSymbol: "books.vertical.fill",
+                        accentHex: "#0EA5E9",
+                        fontStyle: "editorialSerif",
+                        cardStyle: "glass",
+                        defaultLayout: "auto"
+                    ),
+                    upstreams: [
+                        UpstreamDescriptor(
+                            id: "cuutruyen-vi-\(slug)",
+                            kind: .cuutruyen,
+                            config: .object([
+                                "baseURL": .string("\(origin)/api/v2"),
+                                "mirrors": .array([
+                                    .string("https://cuutruyen.net/api/v2"),
+                                    .string("https://hetcuutruyen.net/api/v2")
+                                ]),
+                                "lang": .string("vi"),
+                                "name": .string("Cứu Truyện (API VI)"),
+                                "sourceName": .string("Cứu Truyện (API VI)"),
+                                "category": .string("Truyện tranh")
+                            ]),
+                            name: "Cứu Truyện (API VI)",
+                            category: "Truyện tranh"
+                        )
+                    ],
+                    catalog: []
+                )
+                app.importManifest(manifest)
+                dismiss()
+                return
+            }
         }
         guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
             inlineError = "URL không hợp lệ."

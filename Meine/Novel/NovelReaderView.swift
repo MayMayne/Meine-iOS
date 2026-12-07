@@ -393,7 +393,7 @@ struct NovelReaderView: View {
         .foregroundStyle(app.theme.hsbInkColor)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.72)
+        .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
         .padding(.horizontal, horizontalPadding)
         .padding(.top, 8)
     }
@@ -450,7 +450,7 @@ struct NovelReaderView: View {
         .foregroundStyle(app.theme.hsbInkColor)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.72)
+        .liquidGlassCapsule(border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
         .padding(.horizontal, horizontalPadding)
         .padding(.bottom, bottomPadding)
     }

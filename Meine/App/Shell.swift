@@ -270,15 +270,17 @@ private struct BottomChromeOverlay: View {
     var body: some View {
         let shouldHide = app.isInMediaPlayer || app.presentMiniPlayer || app.cinemaSession.isFullscreenPresented || tabBarChrome.isHidden
         let collapsed = tabBarChrome.isCollapsed
-        VStack(spacing: 6) {
-            if !shouldHide {
-                NowPlayingMiniBarSlot()
-                    .offset(y: collapsed ? 58 : 0)
-                MeineFloatingTabBar(selection: $selection)
-                    .offset(y: collapsed ? 124 : 0)
-                    .opacity(collapsed ? 0 : 1)
-                    .allowsHitTesting(!collapsed)
-                    .accessibilityHidden(collapsed)
+        MeineGlassContainer(spacing: 10) {
+            VStack(spacing: 6) {
+                if !shouldHide {
+                    NowPlayingMiniBarSlot()
+                        .offset(y: collapsed ? 58 : 0)
+                    MeineFloatingTabBar(selection: $selection)
+                        .offset(y: collapsed ? 124 : 0)
+                        .opacity(collapsed ? 0 : 1)
+                        .allowsHitTesting(!collapsed)
+                        .accessibilityHidden(collapsed)
+                }
             }
         }
         .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring, value: collapsed)
@@ -329,62 +331,62 @@ private struct TopBannersOverlay: View {
 
     var body: some View {
         let slide: AnyTransition = reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
-        VStack(spacing: 8) {
-            if let errorText = app.persistentErrorBanner {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(app.theme.warningColor)
-                    Text(errorText)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 4)
-                    Button {
-                        app.persistentErrorBanner = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+        MeineGlassContainer(spacing: 8) {
+            VStack(spacing: 8) {
+                if let errorText = app.persistentErrorBanner {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(app.theme.warningColor)
+                        Text(errorText)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        Button {
+                            app.persistentErrorBanner = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Đóng thông báo lỗi")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Đóng thông báo lỗi")
+                    .padding(.leading, 16)
+                    .padding(.trailing, 6)
+                    .padding(.vertical, 8)
+                    .meineSurface(.card, cornerRadius: 20, border: app.theme.warningColor.opacity(0.55), minBackdropOpacity: 0.16)
+                    .padding(.horizontal, 16)
+                    .transition(slide)
                 }
-                .padding(.leading, 16)
-                .padding(.trailing, 6)
-                .padding(.vertical, 8)
-                .meineSurface(.card, cornerRadius: 20, border: app.theme.warningColor.opacity(0.55), minBackdropOpacity: 0.78)
-                .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
-                .padding(.horizontal, 16)
-                .transition(slide)
-            }
 
-            if let status = app.activeBackgroundStatus {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.mini)
-                    Text(status)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .meineSurface(.capsule, cornerRadius: 22, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.75)
-                .allowsHitTesting(false)
-                .transition(slide)
-            }
-
-            if let message = app.hudMessage {
-                Text(message)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 11)
-                    .meineSurface(.card, cornerRadius: 20, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.78)
-                    .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
-                    .padding(.horizontal, 28)
+                if let status = app.activeBackgroundStatus {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.mini)
+                        Text(status)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .meineSurface(.capsule, cornerRadius: 22, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
                     .allowsHitTesting(false)
                     .transition(slide)
+                }
+
+                if let message = app.hudMessage {
+                    Text(message)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 11)
+                        .meineSurface(.card, cornerRadius: 20, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.16)
+                        .padding(.horizontal, 28)
+                        .allowsHitTesting(false)
+                        .transition(slide)
+                }
             }
         }
         .padding(.top, 8)
@@ -496,7 +498,25 @@ private struct MeineFloatingTabBar: View {
                                     activeShape.fill(Color(hex: "#00F0FF").opacity(dark ? 0.16 : 0.14))
                                         .overlay(activeShape.strokeBorder(Color(hex: "#00F0FF").opacity(dark ? 0.55 : 0.65), lineWidth: 1.0))
                                 case .liquidGlass:
-                                    activeShape.fill(accent.opacity(dark ? 0.22 : 0.14))
+                                    activeShape.fill(
+                                        LinearGradient(
+                                            colors: dark
+                                                ? [Color.white.opacity(0.20), accent.opacity(0.22), Color.white.opacity(0.08)]
+                                                : [Color.white.opacity(0.92), accent.opacity(0.14), Color.white.opacity(0.55)],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                    )
+                                    .overlay(
+                                        MeineLiquidGlassRimOverlay(
+                                            cornerRadius: 999,
+                                            isDark: dark,
+                                            intensity: 1.05,
+                                            pressGlow: 0.24
+                                        )
+                                        .clipShape(activeShape)
+                                    )
+                                    .shadow(color: Color.black.opacity(dark ? 0.22 : 0.08), radius: 6, y: 2)
                                 case .cinemaOLED:
                                     activeShape.fill(Color(hex: "#E5C478").opacity(dark ? 0.16 : 0.14))
                                 case .hiFiStudio:
@@ -530,7 +550,9 @@ private struct MeineFloatingTabBar: View {
                             if reduceMotion {
                                 pillBG
                             } else {
-                                pillBG.matchedGeometryEffect(id: "activeTabPill", in: tabNS)
+                                pillBG
+                                    .matchedGeometryEffect(id: "activeTabPill", in: tabNS)
+                                    .meineGlassEffectID("activeTabPill", in: tabNS)
                             }
                         }
                     }
@@ -543,7 +565,7 @@ private struct MeineFloatingTabBar: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.80)
+        .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 14)
         .padding(.bottom, 6)
@@ -670,7 +692,7 @@ struct NowPlayingMiniBarSlot: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 3)
             }
-            .meineSurface(.card, cornerRadius: 20, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.76)
+            .meineSurface(.card, cornerRadius: 20, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
             .padding(.horizontal, 14)
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
@@ -815,7 +837,7 @@ struct HomeView: View {
                         if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id), upstreamIDs: effectiveUps) {
                             await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
                             await SourceGenreCache.shared.clear(sourceID: active.id.rawValue)
-                            app.loadBrowseTab(sourceID: active.id, upstreamIDs: effectiveUps, reset: true)
+                            await app.loadBrowseTabAndWait(sourceID: active.id, upstreamIDs: effectiveUps, reset: true)
                         } else if active.hasDynamicUpstream {
                             await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
                             await app.rehydrateSource(active.id, force: true, upstreamIDs: effectiveUps)
@@ -936,7 +958,7 @@ struct HomeView: View {
                             }()
                             if let src = app.source(byID: sid),
                                UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id), upstreamIDs: effectiveUps) {
-                                app.loadBrowseTab(sourceID: sid, upstreamIDs: effectiveUps, reset: true)
+                                await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true)
                             } else {
                                 await app.rehydrateSource(sid, force: true, upstreamIDs: effectiveUps)
                             }
@@ -962,16 +984,25 @@ struct HomeView: View {
                     selectedUpstreamIDs = initialUps
                     app.prefetchLeadingCovers(for: active, limit: 12)
                     let includeNSFW = app.effectiveShowNSFW(for: active.id)
-                    if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: includeNSFW, upstreamIDs: initialUps) {
+                    let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: includeNSFW, upstreamIDs: initialUps)
+                    if supportsBrowse {
                         app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: initialUps)
                     }
                     let byUp = app.worksByUpstream(for: active).byUpstream
-                    let scopedEmpty = initialUps.isEmpty ? active.catalog.isEmpty : initialUps.allSatisfy { (byUp[$0]?.isEmpty ?? true) }
-                    if scopedEmpty,
+                    let anySelectedEmpty = initialUps.isEmpty
+                        ? active.catalog.isEmpty
+                        : initialUps.contains { (byUp[$0]?.isEmpty ?? true) }
+                    if anySelectedEmpty,
                        active.hasDynamicUpstream,
-                       !app.loadingSplitCatalogIDs.contains(active.id.rawValue),
-                       app.sourceHydrationErrors[active.id.rawValue] == nil {
-                        await app.rehydrateSource(active.id, force: false, upstreamIDs: initialUps)
+                       !app.loadingSplitCatalogIDs.contains(active.id.rawValue) {
+                        if supportsBrowse {
+                            let existingBrowse = app.browseState(for: active.id, upstreamIDs: initialUps)
+                            if existingBrowse.items.isEmpty && !existingBrowse.isLoading {
+                                await app.loadBrowseTabAndWait(sourceID: active.id, upstreamIDs: initialUps, reset: true)
+                            }
+                        } else {
+                            await app.rehydrateSource(active.id, force: false, upstreamIDs: initialUps)
+                        }
                     } else if active.catalog.contains(where: { $0.kind == .music }) {
                         app.harvestMetadataForSource(active.id)
                     }
@@ -1322,21 +1353,25 @@ struct HomeView: View {
                 shortsPosterStrip(source: source, items: shortsItems, accent: accent)
             }
 
-            SourceHydratingBanner(
-                sourceID: source.id.rawValue,
-                isCatalogEmpty: scopedCatalogCount == 0 && browseState.items.isEmpty,
-                accent: accent,
-                onOpenWebView: siteWebURL.map { url in
-                    { activeSheet = .webView(url, activeSiteName ?? source.name, source.id) }
-                }
-            )
-
             let usingLiveBrowse = supportsBrowse && (
                 !browseState.items.isEmpty
                     || browseState.isLoading
                     || browseState.errorMessage != nil
                     || !browseState.selectedGenres.isEmpty
             )
+
+            if !usingLiveBrowse {
+                SourceHydratingBanner(
+                    sourceID: source.id.rawValue,
+                    isCatalogEmpty: scopedCatalogCount == 0 && browseState.items.isEmpty,
+                    isBrowseLoading: browseState.isLoading,
+                    activeUpstreamIDs: activeUpstreamIDs,
+                    accent: accent,
+                    onOpenWebView: siteWebURL.map { url in
+                        { activeSheet = .webView(url, activeSiteName ?? source.name, source.id) }
+                    }
+                )
+            }
 
             if usingLiveBrowse {
                 if let err = browseState.errorMessage, browseState.items.isEmpty {
@@ -1350,7 +1385,11 @@ struct HomeView: View {
                             .multilineTextAlignment(.center)
                         HStack(spacing: 10) {
                             MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
-                                app.loadBrowseTab(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true)
+                                Task {
+                                    await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
+                                    await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
+                                    await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true)
+                                }
                             }
                             if let siteWebURL {
                                 MeineActionButton(title: "Mở WebView", systemImage: "globe", prominent: false) {
@@ -1870,16 +1909,17 @@ struct HomeView: View {
         selectedUpstreamIDs = cleanIDs
         visibleSiteLimit = 8
 
+        app.sourceHydrationErrors.removeValue(forKey: source.id.rawValue)
         let byUp = app.worksByUpstream(for: source).byUpstream
-        let scopedWorksEmpty: Bool = cleanIDs.isEmpty
+        let anySelectedEmpty: Bool = cleanIDs.isEmpty
             ? source.catalog.isEmpty
-            : cleanIDs.allSatisfy { (byUp[$0]?.isEmpty ?? true) }
+            : cleanIDs.contains { (byUp[$0]?.isEmpty ?? true) }
 
         if supportsBrowse {
             app.loadGenresIfNeeded(sourceID: source.id, upstreamIDs: cleanIDs)
             let existingState = app.browseState(for: source.id, upstreamIDs: cleanIDs)
             let genres = currentSelectedGenres(for: source, activeUpstreamIDs: cleanIDs)
-            if !genres.isEmpty || !existingState.items.isEmpty || !existingState.selectedGenres.isEmpty || scopedWorksEmpty {
+            if !genres.isEmpty || !existingState.items.isEmpty || !existingState.selectedGenres.isEmpty || anySelectedEmpty {
                 app.loadBrowseTab(
                     sourceID: source.id,
                     upstreamIDs: cleanIDs,
@@ -2052,7 +2092,7 @@ struct HomeView: View {
                             await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
                             await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
                             if UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: effectiveUps) {
-                                app.loadBrowseTab(sourceID: source.id, upstreamIDs: effectiveUps, reset: true)
+                                await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: effectiveUps, reset: true)
                             } else {
                                 await app.rehydrateSource(source.id, force: true, upstreamIDs: effectiveUps)
                             }
@@ -2912,35 +2952,55 @@ struct HomeView: View {
                     .font(.subheadline.weight(.semibold))
 
                 ZStack {
-                    if theme.homeBackdropMode == .personalPhoto, let wp = theme.homeWallpaperImage {
-                        let previewImg = theme.homeWallpaperBlurredImage ?? wp
-                        Color.clear
-                            .frame(height: 82)
-                            .overlay {
-                                Image(uiImage: previewImg)
-                                    .resizable()
-                                    .scaledToFill()
+                    let previewScene = Group {
+                        if theme.homeBackdropMode == .personalPhoto, let wp = theme.homeWallpaperImage {
+                            let previewImg = theme.homeWallpaperBlurredImage ?? wp
+                            Color.clear
+                                .frame(height: 92)
+                                .overlay {
+                                    Image(uiImage: previewImg)
+                                        .resizable()
+                                        .scaledToFill()
+                                }
+                                .clipShape(app.theme.cardShape())
+                        } else {
+                            ZStack {
+                                app.theme.cardShape()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: theme.isDarkCanvas
+                                                ? [Color(hex: "#0A1428"), Color(hex: "#161130"), Color(hex: "#081C24")]
+                                                : [Color(hex: "#7DD3FC"), Color(hex: "#FDE68A"), Color(hex: "#C4B5FD")],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                    )
+                                Circle()
+                                    .fill(Color(hex: "#38BDF8").opacity(theme.isDarkCanvas ? 0.65 : 0.72))
+                                    .frame(width: 72, height: 72)
+                                    .offset(x: -92, y: -16)
+                                Circle()
+                                    .fill(Color(hex: "#F472B6").opacity(theme.isDarkCanvas ? 0.55 : 0.65))
+                                    .frame(width: 66, height: 66)
+                                    .offset(x: 96, y: 18)
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color(hex: "#A78BFA").opacity(theme.isDarkCanvas ? 0.48 : 0.58))
+                                    .frame(width: 110, height: 22)
+                                    .rotationEffect(.degrees(-12))
                             }
+                            .frame(height: 92)
                             .clipShape(app.theme.cardShape())
-                    } else {
-                        app.theme.cardShape()
-                            .fill(
-                                LinearGradient(
-                                    colors: theme.isDarkCanvas
-                                        ? [Color(hex: theme.homeEffectPalette.primaryHex).opacity(0.65), Color(hex: "#090D16"), Color(hex: theme.homeEffectPalette.secondaryHex).opacity(0.55)]
-                                        : [Color(hex: "#93C5FD").opacity(0.65), Color(hex: "#FDE68A").opacity(0.55), Color(hex: "#C4B5FD").opacity(0.60)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(height: 82)
+                        }
                     }
 
+                    previewScene
+
+                    // Live optical refraction lens card (`meineLiquidGlassLens` + live `GlassFrostLevel` material!)
                     HStack(spacing: 11) {
                         app.theme.controlShape()
                             .fill(LinearGradient(colors: [app.theme.filledAccentColor, app.theme.primaryColor], startPoint: .topLeading, endPoint: .bottomTrailing))
                             .frame(width: 40, height: 40)
-                            .overlay(Image(systemName: "music.note").font(.subheadline.weight(.bold)).foregroundStyle(app.theme.filledAccentInkColor))
+                            .overlay(Image(systemName: "sparkles").font(.subheadline.weight(.bold)).foregroundStyle(app.theme.filledAccentInkColor))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(theme.uiTemplate.title)
                                 .font(.system(.caption, design: theme.displayFontDesign).weight(.bold))
@@ -2956,8 +3016,20 @@ struct HomeView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .liquidGlassCard(cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
-                    .padding(.horizontal, 12)
+                    .background {
+                        if theme.uiTemplate == .liquidGlass {
+                            previewScene
+                                .meineLiquidGlassLens(
+                                    cornerRadius: app.theme.controlCornerRadius,
+                                    bendStrength: Float(10.5 * (1.0 - theme.clampedGlassOpacity * 0.42)),
+                                    chromaSplit: theme.glassFrost == .clear ? 0.22 : 0.14,
+                                    isDark: theme.isDarkCanvas
+                                )
+                                .clipShape(app.theme.cardShape(cornerRadiusOverride: app.theme.controlCornerRadius))
+                        }
+                    }
+                    .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
+                    .padding(.horizontal, 14)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -3514,11 +3586,13 @@ private struct SourceHydratingBanner: View {
     @Environment(AppModel.self) private var app
     let sourceID: String
     let isCatalogEmpty: Bool
+    var isBrowseLoading: Bool = false
+    var activeUpstreamIDs: Set<String> = []
     let accent: Color
     var onOpenWebView: (() -> Void)? = nil
 
     var body: some View {
-        let isHydrating = app.hydratingSourceIDs.contains(sourceID) || app.loadingSplitCatalogIDs.contains(sourceID)
+        let isHydrating = isBrowseLoading || app.hydratingSourceIDs.contains(sourceID) || app.loadingSplitCatalogIDs.contains(sourceID)
         let sid = SourceID(rawValue: sourceID)
         let sourceObj = app.source(byID: sid)
         let hydrationError = app.sourceHydrationErrors[sourceID]
@@ -3568,7 +3642,22 @@ private struct SourceHydratingBanner: View {
                 } else if isDynamic {
                     HStack(spacing: 10) {
                         MeineActionButton(title: "Thử tải lại", systemImage: "arrow.clockwise", prominent: true) {
-                            Task { await app.rehydrateSource(sid, force: true) }
+                            Task {
+                                app.sourceHydrationErrors.removeValue(forKey: sourceID)
+                                await BrowsePageCache.shared.clear(sourceID: sourceID)
+                                await SourceGenreCache.shared.clear(sourceID: sourceID)
+                                if let src = app.source(byID: sid) {
+                                    let includeNSFW = app.effectiveShowNSFW(for: sid)
+                                    let effectiveUps = activeUpstreamIDs.isEmpty ? app.effectiveUpstreamIDs(for: src) : activeUpstreamIDs
+                                    if UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: includeNSFW, upstreamIDs: effectiveUps) {
+                                        await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true)
+                                    } else {
+                                        await app.rehydrateSource(sid, force: true, upstreamIDs: effectiveUps)
+                                    }
+                                } else {
+                                    await app.rehydrateSource(sid, force: true)
+                                }
+                            }
                         }
                         if let onOpenWebView {
                             MeineActionButton(title: "Mở WebView", systemImage: "globe", prominent: false) {

@@ -159,9 +159,6 @@ struct WorkDetailView: View {
                     } label: {
                         Image(systemName: "globe")
                             .font(.subheadline.weight(.semibold))
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Circle())
-                            .background(.ultraThinMaterial, in: Circle())
                     }
                     .accessibilityLabel("Mở trang gốc trong WebView")
                 }
@@ -226,10 +223,7 @@ struct WorkDetailView: View {
                 }
                 .frame(width: 102, height: 148)
                 .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
-                .overlay(
-                    RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                        .strokeBorder(.white.opacity(0.18), lineWidth: 0.75)
-                )
+                .shadow(color: .black.opacity(0.24), radius: 12, y: 6)
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text(work.title)
@@ -283,6 +277,16 @@ struct WorkDetailView: View {
             return work.kind == .cinema || work.kind == .shortFilm ? "Xem ngay" : "Đọc ngay"
         }()
 
+        let isWorkLevelMangaPlaceholder: Bool = {
+            guard work.kind == .manga, work.episodes.count <= 1, let d = resumeTarget.item.detailURL else { return false }
+            return d.hasPrefix("mangadex://manga/")
+                || d.hasPrefix("cuutruyen://manga/")
+                || d.hasPrefix("otruyen://manga/")
+                || d.hasPrefix("comick://manga|")
+                || d.hasPrefix("wpmanga://manga|")
+        }()
+        let waitingForMangaChapters = loadingDetail && isWorkLevelMangaPlaceholder
+
         let downloadTarget = resumeTarget.item
         let canDownload = app.downloads.isDownloadable(downloadTarget)
 
@@ -292,9 +296,15 @@ struct WorkDetailView: View {
                 onOpenItem(sourceID, resumeTarget.item, resumeTarget.chapterIndex)
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: work.kind == .cinema || work.kind == .shortFilm ? "play.fill" : "book.fill")
-                        .font(.subheadline.weight(.bold))
-                    Text(actionLabel)
+                    if waitingForMangaChapters {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(sourceAccentInk)
+                    } else {
+                        Image(systemName: work.kind == .cinema || work.kind == .shortFilm ? "play.fill" : "book.fill")
+                            .font(.subheadline.weight(.bold))
+                    }
+                    Text(waitingForMangaChapters ? "Đang tải chương…" : actionLabel)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                 }
@@ -822,13 +832,16 @@ struct WorkDetailView: View {
                         selectedEdition = latestEd ?? editions.first
                     }
                 }
-                // Warm the resume/first manga chapter page list + leading 2 pages in background so opening Reader is instant!
+                // Warm the resume/first manga chapter OR Cloud/Drive cinema stream in background so opening Reader/Player is instant!
                 if enriched.kind == .manga {
                     let targetChapter = resolveResumeTarget(for: enriched).item
                     Task.detached(priority: .utility) {
                         let pages = await MangaChapterPageResolver.resolvePages(for: targetChapter, source: src)
                         MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 2)
                     }
+                } else if enriched.kind == .cinema || enriched.kind == .shortFilm || enriched.kind == .music {
+                    let targetEp = resolveResumeTarget(for: enriched).item
+                    prewarmCloudMediaIfNeeded(item: targetEp, sourceIDKey: sourceID.rawValue)
                 }
             } else {
                 detailLoadFailed = true
@@ -838,6 +851,33 @@ struct WorkDetailView: View {
             Task.detached(priority: .utility) {
                 let pages = await MangaChapterPageResolver.resolvePages(for: targetChapter, source: src)
                 MangaRingBufferCache.prewarmLeadingPages(urls: pages, count: 2)
+            }
+        } else if current.kind == .cinema || current.kind == .shortFilm || current.kind == .music {
+            let targetEp = resolveResumeTarget(for: current).item
+            prewarmCloudMediaIfNeeded(item: targetEp, sourceIDKey: sourceID.rawValue)
+        }
+    }
+
+    private func prewarmCloudMediaIfNeeded(item: CatalogItem, sourceIDKey: String) {
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              let raw = item.streamURL,
+              let url = MediaLocator.url(for: raw),
+              !url.isFileURL else { return }
+        let titleHint = item.title
+        let badgeHint = item.badge
+        Task.detached(priority: .utility) {
+            var candidate = url
+            if CloudDriveResolver.isDeferredCloudURL(candidate) {
+                let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
+                guard !Task.isCancelled, deferred.errorMessage == nil else { return }
+                candidate = deferred.url
+            }
+            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isCloudHost(candidate) {
+                await CloudMediaChunkBuffer.shared.prewarm(
+                    url: candidate,
+                    filenameHint: titleHint,
+                    badgeHint: badgeHint
+                )
             }
         }
     }

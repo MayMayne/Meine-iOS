@@ -630,6 +630,7 @@ struct CinemaPlayerView: View {
             verticalOffsetPercent: cueVerticalOffsetPercent,
             chrome: chrome,
             insets: insets,
+            hasCues: !activeCues.isEmpty,
             cueAt: { currentCue(at: $0) }
         )
     }
@@ -642,21 +643,19 @@ struct CinemaPlayerView: View {
                     .aspectRatio(16 / 9, contentMode: .fill)
                     .frame(width: 176, height: 100)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.32), lineWidth: 1))
+                    .overlay(
+                        MeineLiquidGlassRimOverlay(cornerRadius: 14, isDark: true, intensity: 1.0, pressGlow: 0.0)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    )
             }
             Text(label)
                 .font(.title3.monospacedDigit().weight(.bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(
-                    Capsule()
-                        .fill(hudObsidian.opacity(0.84))
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.9))
-                )
+                .meinePlayerGlassCapsule(tone: .pill)
         }
-        .shadow(color: .black.opacity(0.55), radius: 16, y: 6)
+        .shadow(color: .black.opacity(0.45), radius: 16, y: 6)
         .allowsHitTesting(false)
     }
 
@@ -675,13 +674,7 @@ struct CinemaPlayerView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(
-            Capsule()
-                .fill(hudObsidian.opacity(0.84))
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.9))
-        )
-        .shadow(color: .black.opacity(0.5), radius: 14, y: 5)
+        .meinePlayerGlassCapsule(tone: .pill)
         .allowsHitTesting(false)
     }
 
@@ -747,20 +740,15 @@ struct CinemaPlayerView: View {
 
     private func frostedObsidianCapsule(opacity: Double = 0.42) -> some View {
         let shape = app.theme.uiTemplate.pillShape()
-        return shape
-            .fill(hudObsidian.opacity(opacity))
-            .background(.ultraThinMaterial, in: shape)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.85))
+        return Color.clear
+            .meinePlayerGlass(in: shape, cornerRadius: 999, tone: .pill, interactive: true)
     }
 
     private func frostedObsidianCircle(size: CGFloat, opacity: Double = 0.38) -> some View {
         let shape = app.theme.uiTemplate.playOrbShape()
-        return shape
-            .fill(hudObsidian.opacity(opacity))
-            .background(.ultraThinMaterial, in: shape)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.26), lineWidth: 0.85))
+        return Color.clear
+            .meinePlayerGlass(in: shape, cornerRadius: 999, tone: .orb, interactive: true)
             .frame(width: size, height: size)
-            .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
     }
 
     // MARK: - High-Contrast Frosted Obsidian Cinema Chrome (Readable on 100% Pure White Scenes!)
@@ -1105,13 +1093,17 @@ struct CinemaPlayerView: View {
                     sliderPreview: $sliderPreview,
                     hudCyan: hudCyan,
                     onScrubPreview: { target in
-                        guard !host.usingVLC else { return }
+                        // Avoid firing 15+ HTTP Range requests per drag on remote/Drive streams; live preview local files only
+                        guard !host.usingVLC, playURL?.isFileURL == true else { return }
                         host.seek(to: target, tolerance: CMTime(seconds: 0.35, preferredTimescale: 600))
                     },
                     onSeekCommit: { target in
                         app.cinemaSession.pendingSeekTarget = target
                         app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(0.9)
-                        host.seek(to: target, tolerance: .zero)
+                        let tol: CMTime = (playURL?.isFileURL == true)
+                            ? .zero
+                            : CMTime(seconds: 0.5, preferredTimescale: 600)
+                        host.seek(to: target, tolerance: tol)
                         clock.seconds = target
                         subtitleTTS.handleSeek()
                         armHide()
@@ -1227,16 +1219,7 @@ struct CinemaPlayerView: View {
         .padding(.horizontal, 14)
         .padding(.top, 8)
         .padding(.bottom, 6)
-        .background(
-            panelShape
-                .fill(hudObsidian.opacity(0.82))
-                .background(.ultraThinMaterial, in: panelShape)
-                .overlay(
-                    panelShape
-                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
-                )
-        )
-        .shadow(color: .black.opacity(0.50), radius: 16, y: 6)
+        .meinePlayerGlass(in: panelShape, cornerRadius: 20, tone: .hud)
     }
 
     // MARK: - In-Context Drawer 1: Subtitles, Box Styling, OpenSubtitles & Floating Comments
@@ -4533,12 +4516,13 @@ struct CinemaPlayerView: View {
 
     private func playbackTickLoop() async {
         var lastSave = Date.distantPast
-        let tickSeconds = 0.25
 
         while !Task.isCancelled {
             let now = Date()
             if host.usingVLC {
                 host.pollVLCState()
+            } else {
+                host.syncAVPlayerState()
             }
             if scrubLabel == nil && sliderPreview == nil && !isPerformingSmoothSkip {
                 let t = host.currentSeconds()
@@ -4547,13 +4531,17 @@ struct CinemaPlayerView: View {
                     if abs(t - pending) < 0.75 || now >= deadline {
                         app.cinemaSession.pendingSeekTarget = nil
                         app.cinemaSession.pendingSeekDeadline = nil
-                        if t.isFinite && t >= 0 { clock.seconds = t }
-                    } else {
+                        if t.isFinite && t >= 0 && abs(clock.seconds - t) >= 0.18 { clock.seconds = t }
+                    } else if abs(clock.seconds - pending) >= 0.18 {
                         clock.seconds = pending
                     }
-                } else if t.isFinite && t >= 0 {
+                } else if t.isFinite && t >= 0 && abs(clock.seconds - t) >= 0.18 {
                     clock.seconds = t
                 }
+            }
+            let bufSec = host.bufferedEndSeconds()
+            if bufSec.isFinite && bufSec >= 0 && abs(clock.bufferedSeconds - bufSec) >= 0.8 {
+                clock.bufferedSeconds = bufSec
             }
             if subtitleTTS.isEnabled {
                 let voiceOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride
@@ -4588,15 +4576,17 @@ struct CinemaPlayerView: View {
                 }
             }
             let total = host.durationSeconds()
-            if total.isFinite && total > 0 { clock.length = total }
+            if total.isFinite && total > 0 && abs(clock.length - total) >= 0.5 { clock.length = total }
             if !isLiveChannel && clock.length > 30 && skipDetectAttemptedItemID != activeItem.id {
                 triggerRealSkipDetectionIfNeeded(for: activeItem, duration: clock.length)
             }
 
-            // Sync Tier 1 HLS ad-block stats
-            let stats = LocalHLSProxyServer.shared.currentStats()
-            if stats.segments != hlsAdBlockedStats.segments {
-                hlsAdBlockedStats = stats
+            // Sync Tier 1 HLS ad-block stats ONLY for active HLS streams (zero lock traffic on Drive/MP4/MKV!)
+            if host.isLoadedURLHLS {
+                let stats = LocalHLSProxyServer.shared.currentStats()
+                if stats.segments != hlsAdBlockedStats.segments {
+                    hlsAdBlockedStats = stats
+                }
             }
 
             // Expire smooth skip Undo pill cleanly
@@ -4945,7 +4935,7 @@ struct CinemaPlayerView: View {
                 }
             }
 
-            if now.timeIntervalSince(lastSave) >= ResumePolicy.autosaveInterval {
+            if now.timeIntervalSince(lastSave) >= max(ResumePolicy.autosaveInterval, 15.0) {
                 persist()
                 lastSave = now
             }
@@ -5102,6 +5092,7 @@ struct CinemaPlayerView: View {
 final class CinemaPlaybackClock {
     var seconds: Double = 0
     var length: Double = 0
+    var bufferedSeconds: Double = 0
 }
 
 private struct CinemaCaptionOverlay: View {
@@ -5119,13 +5110,23 @@ private struct CinemaCaptionOverlay: View {
     var verticalOffsetPercent: Double
     var chrome: Bool
     var insets: EdgeInsets
+    var hasCues: Bool = true
     var cueAt: (Double) -> SubtitleCue?
 
     var body: some View {
+        // Short-circuit BEFORE reading `clock.seconds` when no captions/STT/hardsub are active -> 0 redraws during 60fps video!
+        if !hasCues && !hardsubOCR.isLiveRunning && !liveSTT.isRunning && liveSTT.displayCaption == nil {
+            Color.clear.allowsHitTesting(false)
+        } else {
+            activeCaptionBody
+        }
+    }
+
+    private var activeCaptionBody: some View {
         let sec = clock.seconds
-        let cue = cueAt(sec)
+        let cue = hasCues ? cueAt(sec) : nil
         let clampedPct = min(85.0, max(2.0, verticalOffsetPercent))
-        GeometryReader { geo in
+        return GeometryReader { geo in
             let safeBottom = max(insets.bottom, 12)
             let safeTop = max(insets.top, 16)
             let usableHeight = max(120, geo.size.height - safeBottom - safeTop - 44)
@@ -5211,12 +5212,30 @@ private struct CinemaFloatingSkipOverlay: View {
 
     private var pillBackground: some View {
         pillShape
-            .fill(Color(hex: "#0D1018").opacity(0.86))
+            .fill(Color(hex: "#0D1018").opacity(0.42))
             .background(.ultraThinMaterial, in: pillShape)
-            .overlay(pillShape.stroke(Color.white.opacity(0.22), lineWidth: 0.9))
+            .overlay(
+                pillShape.stroke(
+                    LinearGradient(
+                        colors: [.white.opacity(0.55), .white.opacity(0.14), .white.opacity(0.32)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
+            )
     }
 
     var body: some View {
+        // Short-circuit BEFORE reading `clock.seconds` when no skip markers/undo/ad prompts exist!
+        if activeSkipMarkers == nil && skipUndoLabel == nil && burnInAdSuggestion == nil {
+            Color.clear.allowsHitTesting(false)
+        } else {
+            activeSkipBody
+        }
+    }
+
+    private var activeSkipBody: some View {
         let sec = clock.seconds
         let len = clock.length
         let introTarget = (smartSkipEnabled && !introSkipCancelledForEpisode && skipUndoLabel == nil)
@@ -5228,7 +5247,7 @@ private struct CinemaFloatingSkipOverlay: View {
             && nextEpisode != nil
             && IntroOutroHint.isInOutro(current: sec, duration: len, markers: activeSkipMarkers)
 
-        VStack {
+        return VStack {
             Spacer()
             VStack(alignment: .trailing, spacing: 10) {
                 if let ad = burnInAdSuggestion {
@@ -5442,6 +5461,7 @@ private struct CinemaTimelineScrubber: View {
         let len = max(clock.length, 1)
         let shownSeconds = min(max(sliderPreview ?? clock.seconds, 0), len)
         let fraction = CGFloat(min(max(shownSeconds / len, 0), 1))
+        let bufferedFrac = CGFloat(min(max(clock.bufferedSeconds / len, 0), 1))
 
         HStack(spacing: 10) {
             Text(TimeCodes.format(shownSeconds))
@@ -5452,10 +5472,18 @@ private struct CinemaTimelineScrubber: View {
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
                 let thumbX = width * fraction
+                let thumbW: CGFloat = isScrubbing ? 28 : 14
+                let thumbH: CGFloat = isScrubbing ? 18 : 14
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(Color.white.opacity(0.24))
+                        .fill(Color.white.opacity(0.20))
                         .frame(height: isScrubbing ? 8 : 5)
+
+                    if bufferedFrac > fraction {
+                        Capsule()
+                            .fill(Color.white.opacity(0.36))
+                            .frame(width: max(4, width * bufferedFrac), height: isScrubbing ? 8 : 5)
+                    }
 
                     Capsule()
                         .fill(
@@ -5467,11 +5495,30 @@ private struct CinemaTimelineScrubber: View {
                         )
                         .frame(width: max(4, thumbX), height: isScrubbing ? 8 : 5)
 
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: isScrubbing ? 18 : 13, height: isScrubbing ? 18 : 13)
-                        .shadow(color: hudCyan.opacity(0.65), radius: isScrubbing ? 6 : 2)
-                        .offset(x: min(max(thumbX - (isScrubbing ? 9 : 6.5), 0), max(0, width - (isScrubbing ? 18 : 13))))
+                    // Liquid Glass expanding lens thumb (liquidglass.onemorethink.dev RangeSlider motif)
+                    Capsule()
+                        .fill(isScrubbing ? Color.white.opacity(0.34) : Color.white)
+                        .background(
+                            Group {
+                                if isScrubbing {
+                                    Capsule().fill(.ultraThinMaterial)
+                                }
+                            }
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                LinearGradient(
+                                    colors: [.white.opacity(0.95), .white.opacity(0.35), hudCyan.opacity(0.65)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: isScrubbing ? 1.2 : 0.6
+                            )
+                        )
+                        .frame(width: thumbW, height: thumbH)
+                        .shadow(color: hudCyan.opacity(isScrubbing ? 0.55 : 0.35), radius: isScrubbing ? 8 : 3, y: 1)
+                        .offset(x: min(max(thumbX - thumbW * 0.5, 0), max(0, width - thumbW)))
+                        .animation(.spring(duration: 0.24, bounce: 0.28), value: isScrubbing)
                 }
                 .frame(height: 44)
                 .contentShape(Rectangle())
@@ -5488,10 +5535,20 @@ private struct CinemaTimelineScrubber: View {
                             }
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 11)
                         .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.84), in: Capsule())
-                        .overlay(Capsule().strokeBorder(hudCyan.opacity(0.55), lineWidth: 0.8))
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(Color.black.opacity(0.38), in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(
+                                LinearGradient(
+                                    colors: [.white.opacity(0.65), hudCyan.opacity(0.55), .white.opacity(0.25)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.9
+                            )
+                        )
                         .fixedSize()
                         .position(x: min(max(thumbX, 56), max(56, width - 56)), y: -16)
                         .allowsHitTesting(false)
@@ -5746,6 +5803,7 @@ final class CinemaPlaybackHost {
     var hasLiveAudioTap = false
     var hasLiveVideoComposition = false
     @ObservationIgnored private var loadedURLIsHLS = false
+    @ObservationIgnored private var loadedURLIsRemote = false
     @ObservationIgnored private var desiredRate: Float = 1.0
     @ObservationIgnored private var baseVolume: Float = 0.85
     @ObservationIgnored private var sleepGain: Float = 1.0
@@ -5769,7 +5827,10 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private var vlcLoadStartedAt: Date?
     @ObservationIgnored private var vlcSessionToken: UInt64 = 0
     @ObservationIgnored private var vlcHasSeenOpening = false
+    @ObservationIgnored private var vlcAudioConfiguredForSession = false
     #endif
+
+    var isLoadedURLHLS: Bool { loadedURLIsHLS }
 
     init() {
         #if canImport(VLCKitSPM)
@@ -5814,28 +5875,64 @@ final class CinemaPlaybackHost {
         // Only skip if we ALREADY called play() for THIS loaded media session (VLCKit 4 stop() is async and can transiently report stale .opening/.playing!)
         if alreadyRequestedForSession && (st == .opening || st == .playing) { return }
         vlcLoadStartedAt = Date()
-        isOpeningStream = true
+        if !isOpeningStream { isOpeningStream = true }
         vlcPlayer.play()
     }
     #endif
+
+    func syncAVPlayerState() {
+        guard !usingVLC, player.currentItem != nil else { return }
+        let status = player.timeControlStatus
+        let waiting = (status == .waitingToPlayAtSpecifiedRate)
+        if isOpeningStream != waiting {
+            isOpeningStream = waiting
+        }
+        let playingNow = (status == .playing || (waiting && player.rate > 0))
+        if isPlaying != playingNow {
+            isPlaying = playingNow
+        }
+    }
+
+    func bufferedEndSeconds() -> Double {
+        if usingVLC { return 0 }
+        guard let item = player.currentItem else { return 0 }
+        let cur = currentSeconds()
+        var bestEnd: Double = 0
+        for val in item.loadedTimeRanges {
+            let r = val.timeRangeValue
+            let start = r.start.seconds
+            let end = start + r.duration.seconds
+            guard start.isFinite, end.isFinite else { continue }
+            if cur >= start - 1.0 && cur <= end + 1.0 {
+                bestEnd = max(bestEnd, end)
+            } else if end > bestEnd && bestEnd == 0 {
+                bestEnd = end
+            }
+        }
+        return bestEnd
+    }
 
     func pollVLCState() {
         #if canImport(VLCKitSPM)
         guard usingVLC else { return }
         let st = vlcPlayer.state
         switch st {
-        case .opening:
+        case .opening, .buffering:
             vlcHasSeenOpening = true
-            vlcErrorOccurred = false
-            if !vlcHasEverPlayed { isOpeningStream = true }
+            if vlcErrorOccurred { vlcErrorOccurred = false }
+            if !vlcHasEverPlayed && !isOpeningStream { isOpeningStream = true }
         case .playing:
-            isOpeningStream = false
-            vlcErrorOccurred = false
+            if isOpeningStream { isOpeningStream = false }
+            if vlcErrorOccurred { vlcErrorOccurred = false }
             vlcHasEverPlayed = true
             pendingVLCPlay = false
-            isPlaying = true
-            applyEffectiveVolume()
-            applyVLCModeEQ()
+            if !isPlaying { isPlaying = true }
+            // Apply VLC volume & equalizer ONLY ONCE per loaded media session (calling 8x/sec tears down libvlc audio filter graph -> stutter!)
+            if !vlcAudioConfiguredForSession {
+                vlcAudioConfiguredForSession = true
+                applyEffectiveVolume()
+                applyVLCModeEQ()
+            }
             if abs(vlcPlayer.rate - desiredRate) > 0.02 {
                 vlcPlayer.rate = desiredRate
             }
@@ -5846,22 +5943,22 @@ final class CinemaPlaybackHost {
                 }
             }
         case .paused:
-            isOpeningStream = false
-            isPlaying = false
+            if isOpeningStream { isOpeningStream = false }
+            if isPlaying { isPlaying = false }
         case .error:
-            isOpeningStream = false
-            isPlaying = false
+            if isOpeningStream { isOpeningStream = false }
+            if isPlaying { isPlaying = false }
             pendingVLCPlay = false
             vlcPlayRequested = false
-            vlcErrorOccurred = true
+            if !vlcErrorOccurred { vlcErrorOccurred = true }
         case .stopped, .stopping:
-            isOpeningStream = false
-            isPlaying = false
+            if isOpeningStream { isOpeningStream = false }
+            if isPlaying { isPlaying = false }
             let elapsed = vlcLoadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
             if !vlcHasEverPlayed && vlcPlayRequested {
                 // Ignore stale asynchronous `.stopped` notifications emitted by the previous `stopAll()`
                 if vlcHasSeenOpening || elapsed > 3.0 {
-                    vlcErrorOccurred = true
+                    if !vlcErrorOccurred { vlcErrorOccurred = true }
                     pendingVLCPlay = false
                     vlcPlayRequested = false
                 }
@@ -5880,19 +5977,21 @@ final class CinemaPlaybackHost {
         #if canImport(VLCKitSPM)
         vlcSessionToken &+= 1
         vlcHasSeenOpening = false
+        vlcAudioConfiguredForSession = false
         #endif
-        hasLiveAudioTap = false
-        hasLiveVideoComposition = false
-        vlcErrorOccurred = false
-        isOpeningStream = true
+        if hasLiveAudioTap { hasLiveAudioTap = false }
+        if hasLiveVideoComposition { hasLiveVideoComposition = false }
+        if vlcErrorOccurred { vlcErrorOccurred = false }
+        if !isOpeningStream { isOpeningStream = true }
         let headerLookupURL = LocalHLSProxyServer.decodeUpstreamURL(from: url)
             ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
             ?? CloudStreamResourceLoader.decodeOriginalURL(from: url)
             ?? url
         loadedURLIsHLS = HLSAdCleaner.isHLSURL(headerLookupURL) || url.absoluteString.contains("/proxy.m3u8")
+        loadedURLIsRemote = !headerLookupURL.isFileURL
         #if canImport(VLCKitSPM)
         if preferVLC {
-            usingVLC = true
+            if !usingVLC { usingVLC = true }
             vlcHasEverPlayed = false
             pendingVLCPlay = false
             vlcPlayRequested = false
@@ -5913,9 +6012,13 @@ final class CinemaPlaybackHost {
                 media?.addOption(":clock-jitter=0")
             } else {
                 // NEVER set `:http-continuous` on VOD: libvlc disables HTTP Range seeking and tail `moov` reads on Drive MP4/MKV!
-                media?.addOption(":network-caching=\(isDriveStream ? 6000 : 5000)")
-                media?.addOption(":file-caching=2000")
+                // With CloudMediaChunkBuffer holding 28 MB ahead in RAM over TCP_NODELAY loopback, 1.5s network-caching starts & seeks fast!
+                media?.addOption(":network-caching=\(isDriveStream ? 1500 : 2500)")
                 media?.addOption(":http-reconnect")
+                media?.addOption(":clock-jitter=0")
+                media?.addOption(":avcodec-hw=any")
+                media?.addOption(":drop-late-frames")
+                media?.addOption(":skip-frames")
             }
             vlcPlayer.media = media
             applyEffectiveVolume()
@@ -5923,7 +6026,7 @@ final class CinemaPlaybackHost {
             return
         }
         #endif
-        usingVLC = false
+        if usingVLC { usingVLC = false }
         let isResourceLoaderStream = url.scheme?.lowercased() == CloudStreamResourceLoader.customScheme
         let asset: AVURLAsset
         if url.isFileURL {
@@ -5970,7 +6073,8 @@ final class CinemaPlaybackHost {
             imageGenerator = nil
         }
 
-        if !isLive {
+        // Suppress background OCR frame-grabber on Drive/Cloud streams to prevent random-access Range seek storms
+        if !isLive && !isDriveStream && !isResourceLoaderStream {
             let ocrGen = AVAssetImageGenerator(asset: asset)
             ocrGen.appliesPreferredTrackTransform = true
             ocrGen.maximumSize = CGSize(width: 640, height: 360)
@@ -5985,7 +6089,8 @@ final class CinemaPlaybackHost {
         if isLive {
             item.preferredForwardBufferDuration = 3.0
         } else {
-            item.preferredForwardBufferDuration = isDriveStream ? 24.0 : 18.0
+            // CloudMediaChunkBuffer already buffers 28 MB (6-8 MB lookahead) in RAM, so 8s AVPlayer forward buffer starts & seeks immediately!
+            item.preferredForwardBufferDuration = isDriveStream ? 8.0 : 12.0
         }
         player.automaticallyWaitsToMinimizeStalling = !isLive && !url.isFileURL
         player.replaceCurrentItem(with: item)
@@ -5996,7 +6101,7 @@ final class CinemaPlaybackHost {
     func isVLCFailedOrStopped(isLive: Bool = false) -> Bool {
         #if canImport(VLCKitSPM)
         guard usingVLC else { return false }
-        pollVLCState()
+        // Do NOT call pollVLCState() again here (already polled once per tick in playbackTickLoop!)
         if vlcErrorOccurred { return true }
         let st = vlcPlayer.state
         if st == .error { return true }
@@ -6073,7 +6178,9 @@ final class CinemaPlaybackHost {
         #if canImport(VLCKitSPM)
         guard usingVLC else { return }
         if currentAudioMode == .standard {
-            vlcPlayer.equalizer = nil
+            if vlcPlayer.equalizer != nil {
+                vlcPlayer.equalizer = nil
+            }
             return
         }
         let vlcEQ = VLCAudioEqualizer()
@@ -6114,21 +6221,24 @@ final class CinemaPlaybackHost {
     func play() {
         #if canImport(VLCKitSPM)
         if usingVLC {
-            vlcErrorOccurred = false
+            if vlcErrorOccurred { vlcErrorOccurred = false }
             pendingVLCPlay = true
             vlcPlayRequested = true
             if vlcDrawableAttached && vlcPlayer.drawable != nil {
                 startVLCPlaybackNow()
-            } else {
+            } else if !isOpeningStream {
                 isOpeningStream = true
             }
             return
         }
         #endif
-        isOpeningStream = false
-        player.play()
-        player.rate = desiredRate
-        isPlaying = true
+        if abs(desiredRate - 1.0) < 0.01 {
+            player.play()
+        } else {
+            player.playImmediately(atRate: desiredRate)
+        }
+        if !isPlaying { isPlaying = true }
+        syncAVPlayerState()
     }
 
     func pause() {
@@ -6137,12 +6247,13 @@ final class CinemaPlaybackHost {
             pendingVLCPlay = false
             vlcPlayRequested = false
             vlcPlayer.pause()
-            isPlaying = false
+            if isPlaying { isPlaying = false }
             return
         }
         #endif
         player.pause()
-        isPlaying = false
+        if isPlaying { isPlaying = false }
+        if isOpeningStream { isOpeningStream = false }
     }
 
     func togglePlayPause() {
@@ -6160,6 +6271,7 @@ final class CinemaPlaybackHost {
         #if canImport(VLCKitSPM)
         vlcSessionToken &+= 1
         vlcHasSeenOpening = false
+        vlcAudioConfiguredForSession = false
         pendingVLCPlay = false
         vlcPlayRequested = false
         pendingVLCSeekSeconds = nil
@@ -6168,12 +6280,12 @@ final class CinemaPlaybackHost {
         vlcPlayer.stop()
         vlcPlayer.media = nil
         #endif
-        isOpeningStream = false
-        vlcErrorOccurred = false
-        isPlaying = false
+        if isOpeningStream { isOpeningStream = false }
+        if vlcErrorOccurred { vlcErrorOccurred = false }
+        if isPlaying { isPlaying = false }
     }
 
-    func seek(to seconds: Double, tolerance: CMTime = .zero) {
+    func seek(to seconds: Double, tolerance: CMTime? = nil) {
         let safe = seconds.isFinite ? max(0, seconds) : 0
         #if canImport(VLCKitSPM)
         if usingVLC {
@@ -6186,7 +6298,8 @@ final class CinemaPlaybackHost {
             return
         }
         #endif
-        player.seek(to: CMTime(seconds: safe, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
+        let resolvedTol = tolerance ?? (loadedURLIsRemote ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero)
+        player.seek(to: CMTime(seconds: safe, preferredTimescale: 600), toleranceBefore: resolvedTol, toleranceAfter: resolvedTol)
     }
 
     func seekAsync(to seconds: Double) async {
@@ -6204,11 +6317,12 @@ final class CinemaPlaybackHost {
         }
         #endif
         guard player.currentItem != nil else { return }
+        let tol: CMTime = loadedURLIsRemote ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             player.seek(
                 to: CMTime(seconds: safe, preferredTimescale: 600),
-                toleranceBefore: .zero,
-                toleranceAfter: .zero
+                toleranceBefore: tol,
+                toleranceAfter: tol
             ) { _ in
                 cont.resume()
             }
@@ -6241,7 +6355,9 @@ final class CinemaPlaybackHost {
         if usingVLC {
             // VLC supports software pre-amp gain up to 200% smoothly
             let vlcVol = Int32(min(200, max(0, (effective * 100.0 * Float(currentVolumeBoost)).rounded())))
-            vlcPlayer.audio?.volume = vlcVol
+            if vlcPlayer.audio?.volume != vlcVol {
+                vlcPlayer.audio?.volume = vlcVol
+            }
             return
         }
         #endif

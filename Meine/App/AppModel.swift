@@ -1547,18 +1547,37 @@ final class AppModel {
         }
 
         invalidateSourceCaches(for: manifestID)
+        clearBrowseStates(for: manifestID)
         removedSourceIDs.remove(sourceKey)
+        sourceHydrationErrors.removeValue(forKey: sourceKey)
         hydratedUpstreamKeys = hydratedUpstreamKeys.filter { !$0.hasPrefix("\(sourceKey)::") }
         if let index = sources.firstIndex(where: { $0.id == manifestID }) {
             var merged = cleanManifest
             merged.passwordProtected = sources[index].passwordProtected || cleanManifest.passwordProtected
             if merged.design == nil { merged.design = sources[index].design }
+            let validUpIDs = Set(merged.upstreams.map(\.id))
             if merged.catalog.isEmpty && !sources[index].catalog.isEmpty {
-                merged.catalog = sources[index].catalog
+                merged.catalog = validUpIDs.isEmpty
+                    ? sources[index].catalog
+                    : sources[index].catalog.filter { item in
+                        validUpIDs.contains { Self.itemMatchesUpstream(item, upstreamID: $0) }
+                    }
             } else {
                 merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[index].catalog)
             }
+            if var sel = activeUpstreamIDsBySource[sourceKey] {
+                sel.removeAll { !validUpIDs.contains($0) }
+                if sel.isEmpty {
+                    activeUpstreamIDsBySource.removeValue(forKey: sourceKey)
+                } else {
+                    activeUpstreamIDsBySource[sourceKey] = sel
+                }
+            }
             sources[index] = merged
+            Task(priority: .utility) {
+                await BrowsePageCache.shared.clear(sourceID: sourceKey)
+                await SourceGenreCache.shared.clear(sourceID: sourceKey)
+            }
         } else {
             sources.append(cleanManifest)
             rebuildSourceIndex()
@@ -1777,6 +1796,13 @@ final class AppModel {
                     self.hydratedUpstreamKeys.insert("\(key)::\(uid)")
                 }
                 self.sourceHydrationErrors.removeValue(forKey: key)
+                // Clear stale browseStates errors for this source so `usingLiveBrowse` never hides freshly loaded manga!
+                let browsePrefix = "\(key)::"
+                for bk in Array(self.browseStates.keys) where bk.hasPrefix(browsePrefix) {
+                    if self.browseStates[bk]?.errorMessage != nil {
+                        self.browseStates[bk]?.errorMessage = nil
+                    }
+                }
                 self.invalidateSourceCaches(for: sourceID)
                 self.sources[commitIdx] = updated
                 let stamp = self.catalogStamp(for: updated)
@@ -4189,14 +4215,13 @@ final class AppModel {
         }
         let targetPage = reset ? 1 : (state.currentPage + 1)
         state.errorMessage = nil
+        state.isLoading = true
+        sourceHydrationErrors.removeValue(forKey: sourceID.rawValue)
 
         let chosenSort = state.sort
         let chosenGenres = state.selectedGenres
         let matchAll = state.genreMatchAll
         let existingItems = reset ? [] : state.items
-        if !reset {
-            state.isLoading = true
-        }
         browseStates[key] = state
 
         activeBrowseTasks[key] = Task<Void, Never> { [weak self] in
@@ -4213,6 +4238,30 @@ final class AppModel {
                 existingItems: existingItems,
                 reset: reset
             )
+        }
+    }
+
+    func loadBrowseTabAndWait(
+        sourceID: SourceID,
+        upstreamIDs: Set<String> = [],
+        sort: SourceBrowseSort? = nil,
+        genres: [SourceGenre]? = nil,
+        genreMatchAll: Bool? = nil,
+        clearGenres: Bool = false,
+        reset: Bool = true
+    ) async {
+        loadBrowseTab(
+            sourceID: sourceID,
+            upstreamIDs: upstreamIDs,
+            sort: sort,
+            genres: genres,
+            genreMatchAll: genreMatchAll,
+            clearGenres: clearGenres,
+            reset: reset
+        )
+        let key = browseStateKey(sourceID: sourceID, upstreamIDs: upstreamIDs)
+        if let t = activeBrowseTasks[key] {
+            await t.value
         }
     }
 
@@ -4869,6 +4918,7 @@ final class AppModel {
             mergedTemplate = blob.mergedTemplate ?? .shelf
             mergedSourceIDs = Set(blob.mergedSourceIDs ?? [])
 
+            var needsV516CachePurge = false
             if !blob.sources.isEmpty {
                 let decoder = JSONDecoder()
                 let isSplit = blob.splitSourceCatalogs == true
@@ -4939,14 +4989,15 @@ final class AppModel {
                     scheduleDebouncedPersist()
                 }
 
-                // One-time v5.15 migration: upgrade default Keiyoushi pack with globally reliable MangaDex VI first,
-                // live NetTruyen Web replacing dead TruyệnGG/OTruyen, clean legacy `manga-*` upstreams, purge stale catalog items & disk caches.
-                let migratedV515Key = "meine.migratedDefaults.v515"
-                var needsV515CachePurge = false
-                if !UserDefaults.standard.bool(forKey: migratedV515Key) {
+                // One-time v5.16 migration: upgrade default Keiyoushi pack with globally reliable MangaDex VI first,
+                // live NetTruyen Web replacing dead TruyệnGG/OTruyen, clean legacy `manga-*` upstreams, purge split disk catalog
+                // so Phase 2a NEVER overwrites with stale dead items, and serialize BrowsePageCache purge before seeding.
+                let migratedV516Key = "meine.migratedDefaults.v516"
+                if !UserDefaults.standard.bool(forKey: migratedV516Key) {
                     let freshKei = MeineStarterSources.keiyoushiDefaultManga()
                     if let idx = migratedSources.firstIndex(where: { $0.id.rawValue == "meine.manga.verified-bundle" }) {
                         let existing = migratedSources[idx]
+                        let keiSID = existing.id.rawValue
                         let freshIDs = Set(freshKei.upstreams.map(\.id))
                         let deadLegacyIDs: Set<String> = [
                             "keiyoushi-otruyen-vi",
@@ -4962,29 +5013,26 @@ final class AppModel {
                                 && !freshIDs.contains(up.id)
                         }
                         let mergedUpstreams = freshKei.upstreams + customUserUpstreams
-                        let validUpIDs = Set(mergedUpstreams.map(\.id))
                         migratedSources[idx].upstreams = mergedUpstreams
                         migratedSources[idx].version = freshKei.version
                         migratedSources[idx].design = freshKei.design
-                        // Purge stale catalog items belonging to removed/dead upstreams
-                        migratedSources[idx].catalog = existing.catalog.filter { item in
-                            validUpIDs.contains { AppModel.itemMatchesUpstream(item, upstreamID: $0) }
+                        // CRITICAL: Clear deferred/pending split catalog + delete old disk split file so Phase 2a does NOT overwrite with dead items!
+                        migratedSources[idx].catalog = []
+                        deferredCatalogIDs.removeAll { $0 == keiSID }
+                        pendingSplitCatalogIDs.remove(keiSID)
+                        let keiSplitURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: keiSID)).json")
+                        if FileManager.default.fileExists(atPath: keiSplitURL.path) {
+                            try? FileManager.default.removeItem(at: keiSplitURL)
                         }
-                        dirtySourceIDs.insert(existing.id.rawValue)
-                        needsV515CachePurge = true
+                        dirtySourceIDs.insert(keiSID)
+                        needsV516CachePurge = true
                     }
-                    UserDefaults.standard.set(true, forKey: migratedV515Key)
+                    UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v515")
+                    UserDefaults.standard.set(true, forKey: migratedV516Key)
                     scheduleDebouncedPersist()
                 }
                 sources = migratedSources
                 rebuildSourceIndex()
-                if needsV515CachePurge {
-                    Task(priority: .userInitiated) {
-                        await BrowsePageCache.shared.clear(sourceID: "meine.manga.verified-bundle")
-                        await SourceGenreCache.shared.clear(sourceID: "meine.manga.verified-bundle")
-                        await CuuTruyenMirrorCache.shared.clearAll()
-                    }
-                }
             }
             progressByKey = Dictionary(uniqueKeysWithValues: blob.progress.map { (progressKey($0.ref), $0) })
             recentSnapshotsCache = nil
@@ -5098,6 +5146,10 @@ final class AppModel {
                 if var sel = activeUpstreamIDsBySource[sid] {
                     let validIDs = Set(src.upstreams.map(\.id))
                     sel.removeAll { !validIDs.contains($0) }
+                    // On v5.16 upgrade, unpin users who were stuck solely on ISP-blocked CuuTruyen -> MangaDex VI
+                    if needsV516CachePurge && sid == "meine.manga.verified-bundle" && sel == ["keiyoushi-cuutruyen-vi"] {
+                        sel = ["keiyoushi-mangadex-vi"]
+                    }
                     if sel.isEmpty {
                         activeUpstreamIDsBySource.removeValue(forKey: sid)
                     } else {
@@ -5122,7 +5174,15 @@ final class AppModel {
             let includeNSFW = effectiveShowNSFW(for: active.id)
             let targetUps = effectiveUpstreamIDs(for: active)
             let upCacheKey: String? = targetUps.isEmpty ? nil : targetUps.sorted().joined(separator: ",")
+            let shouldPurgeKeiCaches = UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v516")
+                && !UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v516.cachePurged")
             Task.detached(priority: .userInitiated) {
+                if shouldPurgeKeiCaches {
+                    await BrowsePageCache.shared.clear(sourceID: "meine.manga.verified-bundle")
+                    await SourceGenreCache.shared.clear(sourceID: "meine.manga.verified-bundle")
+                    await CuuTruyenMirrorCache.shared.clearAll()
+                    UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v516.cachePurged")
+                }
                 CloudHTTPAuthRegistry.shared.registerFromManifest(activeSnap)
                 if !activeSnap.catalog.isEmpty,
                    UpstreamRunner.supportsBrowseTabs(for: activeSnap, includeNSFW: includeNSFW, upstreamIDs: targetUps) {

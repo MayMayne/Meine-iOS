@@ -1320,13 +1320,7 @@ struct MangaReaderView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(
-                    app.theme.uiTemplate.pillShape()
-                        .fill(hudSurface)
-                        .background(.ultraThinMaterial, in: app.theme.uiTemplate.pillShape())
-                        .overlay(app.theme.uiTemplate.pillShape().strokeBorder(hudStroke, lineWidth: 0.9))
-                )
-                .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+                .meinePlayerGlass(in: app.theme.uiTemplate.pillShape(), cornerRadius: 999, tone: .hud)
                 .padding(.horizontal, max(safeInsets.leading, safeInsets.trailing, 14))
                 .padding(.top, max(safeInsets.top, 12) + 6)
 
@@ -1491,17 +1485,7 @@ struct MangaReaderView: View {
                     .padding(.bottom, 4)
                     .padding(.top, (pageCount > 1 || seriesChapters.count > 1) ? 0 : 4)
                 }
-                .background {
-                    let hudCardShape = app.theme.uiTemplate.cardShape()
-                    hudCardShape
-                        .fill(hudSurface)
-                        .background(.ultraThinMaterial, in: hudCardShape)
-                        .overlay(
-                            hudCardShape
-                                .strokeBorder(hudStroke, lineWidth: 0.9)
-                        )
-                }
-                .shadow(color: .black.opacity(0.45), radius: 16, y: 6)
+                .meinePlayerGlass(in: app.theme.uiTemplate.cardShape(), cornerRadius: app.theme.cardCornerRadius, tone: .hud)
                 .padding(.horizontal, max(safeInsets.leading, safeInsets.trailing, 14))
                 .padding(.bottom, max(safeInsets.bottom, 12) + 4)
             }
@@ -1525,12 +1509,7 @@ struct MangaReaderView: View {
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(
-                    app.theme.uiTemplate.pillShape()
-                        .fill(Color(hex: "#0D1018").opacity(0.44))
-                        .background(.ultraThinMaterial, in: app.theme.uiTemplate.pillShape())
-                        .overlay(app.theme.uiTemplate.pillShape().strokeBorder(activeCyan.opacity(0.55), lineWidth: 0.9))
-                )
+                .meinePlayerGlass(in: app.theme.uiTemplate.pillShape(), cornerRadius: 999, tone: .pill)
                 .padding(.trailing, max(safeInsets.trailing, 14) + 6)
                 .padding(.top, max(safeInsets.top, 12) + (chromeVisible ? 64 : 8))
                 .accessibilityLabel("Tự dừng sau \(TimeCodes.format(Double(remainingSeconds))), hẹn \(minutes) phút")
@@ -2333,13 +2312,36 @@ struct MangaReaderView: View {
         let gen = chapterStreamGeneration
 
         let hydrated = app.hydratedEpisodes(forSeriesID: item.seriesID, sourceID: sourceID)
-        let resolved: [CatalogItem]
+        var resolved: [CatalogItem]
         if !hydrated.isEmpty, hydrated.contains(where: { $0.id == item.id }) {
             resolved = hydrated
         } else {
             let catalog = app.sources.first(where: { $0.id == sourceID })?.catalog ?? [item]
             resolved = MangaSeriesResolver.resolveChapters(for: item, in: catalog)
         }
+
+        // If the reader was opened with a manga-level work placeholder (e.g. user tapped "Đọc ngay" before detail finished),
+        // resolve the chapter list immediately so Chapter 1 loads instead of showing 0 pages!
+        let startCandidate = resolved.first(where: { $0.id == item.id }) ?? item
+        if startCandidate.pageURLs.isEmpty,
+           startCandidate.localArchivePath == nil,
+           let d = startCandidate.detailURL,
+           (d.hasPrefix("mangadex://manga/")
+            || d.hasPrefix("cuutruyen://manga/")
+            || d.hasPrefix("otruyen://manga/")
+            || d.hasPrefix("comick://manga|")
+            || d.hasPrefix("wpmanga://manga|")),
+           let src = app.source(byID: sourceID) {
+            let placeholderWork = CatalogWorkGrouper.group(items: [startCandidate], sourceID: sourceID).first
+            if let placeholderWork,
+               let fetched = await UpstreamRunner.fetchWorkDetail(source: src, work: placeholderWork),
+               !fetched.episodes.isEmpty {
+                resolved = fetched.episodes
+                app.registerHydratedEpisodes(fetched.episodes, sourceID: sourceID, workID: startCandidate.seriesID ?? fetched.id)
+            }
+        }
+
+        guard chapterStreamGeneration == gen else { return }
         seriesChapters = resolved
         let startIdx = resolved.firstIndex(where: { $0.id == item.id }) ?? 0
         activeChapterIndex = startIdx

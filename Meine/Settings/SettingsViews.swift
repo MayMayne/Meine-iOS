@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 enum SettingsRoute: Hashable {
     case sources
     case sourceDetail(SourceID)
+    case appearance
     case playerReader
     case ai
     case cache
@@ -28,6 +29,13 @@ struct SettingsRootView: View {
                         symbol: "antenna.radiowaves.left.and.right",
                         title: "Nguồn",
                         detail: "\(app.sources.count) nguồn"
+                    )
+
+                    settingsRow(
+                        route: .appearance,
+                        symbol: "sparkles.rectangle.stack",
+                        title: "Giao diện & Chất liệu",
+                        detail: app.theme.uiTemplate.title
                     )
 
                     settingsRow(
@@ -79,6 +87,8 @@ struct SettingsRootView: View {
                     SourceManagerView()
                 case .sourceDetail(let sourceID):
                     SourceDetailManagementView(sourceID: sourceID)
+                case .appearance:
+                    AppearanceMaterialSettingsView()
                 case .playerReader:
                     PlayerReaderSettingsView()
                 case .ai:
@@ -126,6 +136,157 @@ struct SettingsRootView: View {
             .frame(minHeight: 48)
         }
         .accessibilityLabel("\(title), \(detail)")
+    }
+}
+
+private struct AppearanceMaterialSettingsView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        @Bindable var theme = app.theme
+        List {
+            Section("Xem trước chất liệu trực tiếp") {
+                ZStack {
+                    let previewScene = ZStack {
+                        app.theme.cardShape()
+                            .fill(
+                                LinearGradient(
+                                    colors: theme.isDarkCanvas
+                                        ? [Color(hex: "#0A1428"), Color(hex: "#161130"), Color(hex: "#081C24")]
+                                        : [Color(hex: "#7DD3FC"), Color(hex: "#FDE68A"), Color(hex: "#C4B5FD")],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        Circle()
+                            .fill(Color(hex: "#38BDF8").opacity(0.68))
+                            .frame(width: 78, height: 78)
+                            .offset(x: -95, y: -16)
+                        Circle()
+                            .fill(Color(hex: "#F472B6").opacity(0.60))
+                            .frame(width: 70, height: 70)
+                            .offset(x: 96, y: 18)
+                    }
+                    .frame(height: 104)
+                    .clipShape(app.theme.cardShape())
+
+                    previewScene
+
+                    HStack(spacing: 12) {
+                        app.theme.controlShape()
+                            .fill(app.theme.filledAccentColor)
+                            .frame(width: 40, height: 40)
+                            .overlay(
+                                Image(systemName: theme.uiTemplate.symbol)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(app.theme.filledAccentInkColor)
+                            )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(theme.uiTemplate.title)
+                                .font(.system(.subheadline, design: theme.displayFontDesign).weight(.bold))
+                                .foregroundStyle(theme.inkColor)
+                            Text("\(theme.uiTemplate.tagline) · \(theme.glassFrost.title)")
+                                .font(.caption2)
+                                .foregroundStyle(theme.secondaryInkColor)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background {
+                        if theme.uiTemplate == .liquidGlass {
+                            previewScene
+                                .meineLiquidGlassLens(
+                                    cornerRadius: app.theme.controlCornerRadius,
+                                    bendStrength: Float(10.5 * (1.0 - theme.clampedGlassOpacity * 0.42)),
+                                    chromaSplit: theme.glassFrost == .clear ? 0.22 : 0.14,
+                                    isDark: theme.isDarkCanvas
+                                )
+                                .clipShape(app.theme.cardShape(cornerRadiusOverride: app.theme.controlCornerRadius))
+                        }
+                    }
+                    .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
+                    .padding(.horizontal, 14)
+                }
+                .listRowInsets(EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10))
+                .listRowBackground(Color.clear)
+            }
+
+            Section("Phong cách chất liệu") {
+                ForEach(AppUIStyleTemplate.allCases) { tpl in
+                    let isSelected = theme.uiTemplate == tpl
+                    Button {
+                        HapticTap.forTemplate(tpl)
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                            app.theme.applyUITemplate(tpl)
+                        }
+                        app.persistSoon()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: tpl.symbol)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isSelected ? app.theme.filledAccentColor : .secondary)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(tpl.title)
+                                    .font(.body.weight(isSelected ? .semibold : .regular))
+                                    .foregroundStyle(app.theme.inkColor)
+                                Text(tpl.tagline)
+                                    .font(.caption)
+                                    .foregroundStyle(app.theme.secondaryInkColor)
+                            }
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section("Bề mặt kính (Liquid Glass)") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Độ đục kính")
+                        Spacer()
+                        Text("\(Int((theme.clampedGlassOpacity * 100).rounded()))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: $theme.glassOpacity,
+                        in: 0.0...1.0,
+                        onEditingChanged: { editing in
+                            if !editing { app.persistSoon() }
+                        }
+                    )
+                    .tint(app.theme.filledAccentColor)
+                }
+
+                Picker("Độ nhám kính", selection: $theme.glassFrost) {
+                    ForEach(GlassFrostLevel.allCases) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                .onChange(of: theme.glassFrost) { _, _ in app.persistSoon() }
+
+                Picker("Chất liệu nền ánh kim", selection: $theme.metallicFinish) {
+                    ForEach(MetallicFinish.allCases) { fin in
+                        Text(fin.title).tag(fin)
+                    }
+                }
+                .onChange(of: theme.metallicFinish) { _, _ in app.persistSoon() }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(MetallicCanvasBackground(animated: false))
+        .navigationTitle("Giao diện & Chất liệu")
+        .navigationBarTitleDisplayMode(.inline)
+        .hidesMeineTabBar()
     }
 }
 
@@ -2907,7 +3068,24 @@ private struct AddOrEditAPISheetView: View {
     @State private var didSeed = false
 
     private var restUpstreams: [UpstreamDescriptor] {
-        source.upstreams.filter { $0.kind == .rest || $0.kind == .graphql }
+        source.upstreams.filter {
+            $0.kind == .rest || $0.kind == .graphql || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen || $0.kind == .suwayomi
+        }
+    }
+
+    private func detectedNativeMangaKind(for rawURL: String) -> UpstreamKind? {
+        let lower = rawURL.lowercased()
+        let host = URL(string: rawURL)?.host?.lowercased() ?? ""
+        if host == "mangadex.org" || host.hasSuffix(".mangadex.org") || lower.contains("api.mangadex.org") {
+            return .mangadex
+        }
+        if host.contains("cuutruyen") || lower.contains("cuutruyen.net") || lower.contains("hetcuutruyen.net") {
+            return .cuutruyen
+        }
+        if host == "otruyenapi.com" || host == "otruyen.cc" || host.hasSuffix(".otruyen.cc") {
+            return .otruyen
+        }
+        return nil
     }
 
     var body: some View {
@@ -2928,7 +3106,7 @@ private struct AddOrEditAPISheetView: View {
                 }
 
                 Section("Điểm cuối JSON / REST API") {
-                    TextField("Tên hiển thị (ví dụ: KKPhim / API Dự phòng)", text: $upstreamName)
+                    TextField("Tên hiển thị (ví dụ: KKPhim / MangaDex / API Dự phòng)", text: $upstreamName)
                     TextField("Nhóm mục (ví dụ: Phim · Truyện tranh · Nhạc)", text: $upstreamCategory)
                     Picker("Loại nội dung mặc định", selection: $defaultKind) {
                         ForEach(MediaKind.allCases) { k in
@@ -3055,7 +3233,8 @@ private struct AddOrEditAPISheetView: View {
             .onAppear {
                 guard !didSeed else { return }
                 didSeed = true
-                defaultKind = source.catalog.first?.kind ?? .cinema
+                defaultKind = source.catalog.first?.kind
+                    ?? (source.upstreams.contains(where: { $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .wpManga }) ? .manga : .cinema)
                 upstreamCategory = defaultKind.accessibilityName
                 if let firstRest = restUpstreams.first {
                     selectedUpstreamID = firstRest.id
@@ -3112,14 +3291,16 @@ private struct AddOrEditAPISheetView: View {
             return
         }
         let cfg = up.config.object ?? [:]
-        upstreamName = up.name ?? cfg["name"]?.string ?? ""
+        upstreamName = up.name ?? cfg["name"]?.string ?? cfg["sourceName"]?.string ?? ""
         upstreamCategory = up.category ?? cfg["category"]?.string ?? defaultKind.accessibilityName
-        endpointURL = cfg["listURL"]?.string ?? cfg["baseURL"]?.string ?? cfg["url"]?.string ?? ""
+        endpointURL = cfg["listURL"]?.string ?? cfg["baseURL"]?.string ?? cfg["serverURL"]?.string ?? cfg["url"]?.string ?? ""
         searchURL = cfg["searchURL"]?.string ?? ""
         itemsPath = cfg["itemsPath"]?.string ?? ""
         coverBaseURL = cfg["coverBaseURL"]?.string ?? ""
         if let dk = cfg["defaultKind"]?.string.flatMap(MediaKind.parseFlexible) {
             defaultKind = dk
+        } else if up.kind == .mangadex || up.kind == .cuutruyen || up.kind == .otruyen || up.kind == .suwayomi {
+            defaultKind = .manga
         }
         if let m = cfg["mapping"]?.object {
             titleKey = m["title"]?.string ?? titleKey
@@ -3167,33 +3348,64 @@ private struct AddOrEditAPISheetView: View {
     private func applyAndHydrate() {
         let cleanEndpoint = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanEndpoint.isEmpty else { return }
-        let upID = (selectedUpstreamID == "__new__")
-            ? "api-\(UUID().uuidString.prefix(6).lowercased())"
-            : selectedUpstreamID
+        let existingUpstream = (selectedUpstreamID == "__new__")
+            ? nil
+            : source.upstreams.first(where: { $0.id == selectedUpstreamID })
+        let upID = existingUpstream?.id ?? "api-\(UUID().uuidString.prefix(6).lowercased())"
         let hostTitle = URL(string: cleanEndpoint.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: ""))?.host ?? "Custom API"
         let displayName = upstreamName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? hostTitle : upstreamName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cat = upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultKind.accessibilityName : upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        var cfg: [String: JSONValue] = [
-            "name": .string(displayName),
-            "category": .string(cat),
-            "listURL": .string(cleanEndpoint),
-            "defaultKind": .string(defaultKind.rawValue),
-            "authKeychainID": .string("\(source.id.rawValue)::\(upID)"),
-            "mapping": .object([
+        let inferredKind: UpstreamKind = {
+            if let native = detectedNativeMangaKind(for: cleanEndpoint) {
+                return native
+            }
+            if let existing = existingUpstream,
+               (existing.kind == .mangadex || existing.kind == .cuutruyen || existing.kind == .otruyen || existing.kind == .suwayomi) {
+                return existing.kind
+            }
+            return .rest
+        }()
+        let effectiveKind: MediaKind = (inferredKind == .mangadex || inferredKind == .cuutruyen || inferredKind == .otruyen || inferredKind == .suwayomi)
+            ? .manga
+            : defaultKind
+        let cat = upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? effectiveKind.accessibilityName : upstreamCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var cfg: [String: JSONValue] = existingUpstream?.config.object ?? [:]
+        cfg["name"] = .string(displayName)
+        cfg["sourceName"] = .string(displayName)
+        cfg["category"] = .string(cat)
+        cfg["defaultKind"] = .string(effectiveKind.rawValue)
+        cfg["authKeychainID"] = .string("\(source.id.rawValue)::\(upID)")
+
+        switch inferredKind {
+        case .mangadex:
+            cfg["baseURL"] = .string(LiveMangaSourceEngine.normalizedMangaDexAPIBase(cleanEndpoint))
+            if cfg["lang"]?.string?.isEmpty != false { cfg["lang"] = .string("vi") }
+        case .cuutruyen:
+            let cleanCT = cleanEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            cfg["baseURL"] = .string(cleanCT.contains("/api/v2") ? cleanCT : "\(cleanCT)/api/v2")
+            if cfg["lang"]?.string?.isEmpty != false { cfg["lang"] = .string("vi") }
+        case .otruyen:
+            cfg["baseURL"] = .string(cleanEndpoint)
+            if cfg["lang"]?.string?.isEmpty != false { cfg["lang"] = .string("vi") }
+        case .suwayomi:
+            cfg["serverURL"] = .string(cleanEndpoint)
+        default:
+            cfg["listURL"] = .string(cleanEndpoint)
+            cfg["mapping"] = .object([
                 "id": .string("slug|id|_id"),
                 "title": .string(titleKey.trimmingCharacters(in: .whitespacesAndNewlines)),
                 "coverURL": .string(coverKey.trimmingCharacters(in: .whitespacesAndNewlines)),
                 "streamURL": .string(streamKey.trimmingCharacters(in: .whitespacesAndNewlines)),
                 "detailURL": .string(detailKey.trimmingCharacters(in: .whitespacesAndNewlines))
             ])
-        ]
-        let cleanItems = itemsPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanItems.isEmpty { cfg["itemsPath"] = .string(cleanItems) }
-        let cleanSearch = searchURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanSearch.isEmpty { cfg["searchURL"] = .string(cleanSearch) }
-        let cleanCoverBase = coverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanCoverBase.isEmpty { cfg["coverBaseURL"] = .string(cleanCoverBase) }
+            let cleanItems = itemsPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanItems.isEmpty { cfg["itemsPath"] = .string(cleanItems) }
+            let cleanSearch = searchURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanSearch.isEmpty { cfg["searchURL"] = .string(cleanSearch) }
+            let cleanCoverBase = coverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanCoverBase.isEmpty { cfg["coverBaseURL"] = .string(cleanCoverBase) }
+        }
 
         let hdrs = parsedHeaders()
         let tok = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3214,11 +3426,11 @@ private struct AddOrEditAPISheetView: View {
 
         let descriptor = UpstreamDescriptor(
             id: upID,
-            kind: .rest,
+            kind: inferredKind,
             config: .object(cfg),
             name: displayName,
             category: cat,
-            isNSFW: false,
+            isNSFW: existingUpstream?.isNSFW ?? false,
             enabled: true
         )
 
@@ -3229,11 +3441,22 @@ private struct AddOrEditAPISheetView: View {
             updatedSource.upstreams.append(descriptor)
         }
         app.updateSourceManifest(updatedSource)
+        app.clearBrowseStates(for: updatedSource.id)
+        var selectedSet = app.effectiveUpstreamIDs(for: updatedSource)
+        selectedSet.insert(upID)
+        app.setSelectedUpstreamIDs(selectedSet, for: updatedSource.id, autoHydrate: false)
         HapticTap.success()
         dismiss()
         onApplied()
+        let targetIDs = selectedSet
         Task {
-            await app.rehydrateSource(updatedSource.id, force: true, upstreamIDs: Set([upID]))
+            await BrowsePageCache.shared.clear(sourceID: updatedSource.id.rawValue)
+            await SourceGenreCache.shared.clear(sourceID: updatedSource.id.rawValue)
+            if UpstreamRunner.supportsBrowseTabs(for: updatedSource, includeNSFW: app.effectiveShowNSFW(for: updatedSource.id), upstreamIDs: targetIDs) {
+                await app.loadBrowseTabAndWait(sourceID: updatedSource.id, upstreamIDs: targetIDs, reset: true)
+            } else {
+                await app.rehydrateSource(updatedSource.id, force: true, upstreamIDs: Set([upID]))
+            }
         }
     }
 }

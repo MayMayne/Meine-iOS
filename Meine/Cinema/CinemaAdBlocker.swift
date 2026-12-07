@@ -1141,14 +1141,15 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
+        cfg.networkServiceType = .avStreaming
         cfg.httpMaximumConnectionsPerHost = 12
         cfg.timeoutIntervalForRequest = 30
         // CRITICAL: On iOS CFNetwork, timeoutIntervalForResource = 0 is a 0-second deadline (immediate -1001 timeout!).
         cfg.timeoutIntervalForResource = 86_400
-        cfg.waitsForConnectivity = false
+        cfg.waitsForConnectivity = true
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.media.header.proxy.session"
-        opQueue.maxConcurrentOperationCount = 1
+        opQueue.maxConcurrentOperationCount = 4
         return URLSession(configuration: cfg, delegate: relayDelegate, delegateQueue: opQueue)
     }()
 
@@ -1192,6 +1193,24 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             return true
         }
         return false
+    }
+
+    /// Parses standard HTTP `Range: bytes=start-end` / `bytes=start-` into `(startOffset, exclusiveEndOffset?)`.
+    static func parseByteRange(_ rangeHeader: String?) -> (start: Int64, endExclusive: Int64?)? {
+        guard let raw = rangeHeader?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              raw.hasPrefix("bytes=") else {
+            return nil
+        }
+        let spec = String(raw.dropFirst("bytes=".count)).split(separator: ",").first.map(String.init) ?? ""
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard parts.count == 2, let start = Int64(parts[0]), start >= 0 else { return nil }
+        if parts[1].isEmpty {
+            return (start, nil)
+        }
+        if let endInc = Int64(parts[1]), endInc >= start {
+            return (start, endInc + 1)
+        }
+        return nil
     }
 
     /// Returns `true` when the URL requires custom HTTP headers (`Authorization: Bearer`, `Cookie`, `Origin`, etc.)
@@ -1309,9 +1328,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     }
 
     private func ensureStarted() async -> UInt16 {
-        stateLock.lock()
-        let existing = listeningPort
-        stateLock.unlock()
+        let existing: UInt16 = stateLock.withLock { listeningPort }
         if existing > 0 { return existing }
 
         return await withCheckedContinuation { cont in
@@ -1335,7 +1352,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             queue.async { [weak self] in
                 guard let self else { return }
                 do {
-                    let params = NWParameters.tcp
+                    let tcpOpts = NWProtocolTCP.Options()
+                    tcpOpts.noDelay = true
+                    let params = NWParameters(tls: nil, tcp: tcpOpts)
                     params.allowLocalEndpointReuse = true
                     params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
                     let newListener = try NWListener(using: params)
@@ -1447,14 +1466,33 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 .flatMap { Self.decodeBase64String($0) }
 
             var clientRange: String?
+            var clientWantsClose = false
             for line in lines.dropFirst() {
                 if line.isEmpty { break }
                 if let colon = line.firstIndex(of: ":") {
                     let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                     if name == "range" {
-                        clientRange = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                        clientRange = val
+                    } else if name == "connection" && val.lowercased().contains("close") {
+                        clientWantsClose = true
                     }
                 }
+            }
+
+            // Route Google Drive & Cloud streams through unified CloudMediaChunkBuffer (2 MB parallel read-ahead,
+            // zero 302 redirects via hotCDNURL, zero `dataTask.suspend()` Google resets, HTTP/1.1 keep-alive!).
+            if CloudMediaTypeSniffer.isCloudHost(upstream) || DrivePublicResolver.isGoogleDriveDownloadURL(upstream) {
+                self.serveFromChunkBuffer(
+                    upstream: upstream,
+                    method: method,
+                    rangeHeader: clientRange,
+                    filenameHint: fnHint,
+                    badgeHint: bgHint,
+                    keepAlive: !clientWantsClose,
+                    conn: conn
+                )
+                return
             }
 
             // Reuse any recently recovered confirmed Google Drive URL so subsequent VLC seeks skip HTML re-parsing!
@@ -1478,6 +1516,238 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 didRetryDrive: false,
                 conn: conn
             )
+        }
+    }
+
+    /// Streams Google Drive / Cloud bytes directly from `CloudMediaChunkBuffer` over `TCP_NODELAY` loopback with HTTP/1.1 keep-alive.
+    private func serveFromChunkBuffer(
+        upstream: URL,
+        method: String,
+        rangeHeader: String?,
+        filenameHint: String?,
+        badgeHint: String?,
+        keepAlive: Bool,
+        conn: NWConnection
+    ) {
+        let parsedRange = Self.parseByteRange(rangeHeader)
+        let startOffset = parsedRange?.start ?? 0
+        let requestedEndExclusive = parsedRange?.endExclusive
+        let hasClientRange = (parsedRange != nil)
+        let isHead = (method == "HEAD")
+
+        final class ProxyStreamBox: @unchecked Sendable {
+            let lock = NSLock()
+            var token: CloudMediaChunkBuffer.ReaderToken?
+            var headersSent = false
+            var responseCanKeepAlive = false
+            var closed = false
+            var totalLength: Int64?
+            var mimeType: String = "video/mp4"
+            var pendingQueue: [Data] = []
+            var sending = false
+            var readerDone = false
+            var readerError: Error?
+        }
+
+        let box = ProxyStreamBox()
+        let proxyQueue = self.queue
+
+        func cancelBoxAndConn() {
+            let tok: CloudMediaChunkBuffer.ReaderToken? = box.lock.withLock {
+                if box.closed { return nil }
+                box.closed = true
+                let t = box.token
+                box.token = nil
+                box.pendingQueue.removeAll()
+                return t
+            }
+            if let tok {
+                CloudMediaChunkBuffer.shared.cancelReader(tok)
+            }
+            conn.cancel()
+        }
+
+        func buildHeaders(totalLen: Int64?, mime: String) -> (Data, Bool) {
+            let effectiveStart = startOffset
+            if let totalLen, totalLen > 0 {
+                if effectiveStart >= totalLen {
+                    let payload = Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalLen)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                    return (payload, false)
+                }
+                let endExclusive = min(requestedEndExclusive ?? totalLen, totalLen)
+                let contentLen = max(Int64(0), endExclusive - effectiveStart)
+                let use206 = hasClientRange
+                var lines: [String] = [use206 ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"]
+                lines.append("Content-Type: \(mime)")
+                lines.append("Content-Length: \(contentLen)")
+                if use206 {
+                    lines.append("Content-Range: bytes \(effectiveStart)-\(max(effectiveStart, endExclusive - 1))/\(totalLen)")
+                }
+                lines.append("Accept-Ranges: bytes")
+                let allowKA = keepAlive && (isHead || contentLen > 0)
+                lines.append(allowKA ? "Connection: keep-alive" : "Connection: close")
+                return (Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8), allowKA)
+            } else {
+                var lines: [String] = ["HTTP/1.1 200 OK"]
+                lines.append("Content-Type: \(mime)")
+                lines.append("Accept-Ranges: bytes")
+                lines.append("Connection: close")
+                return (Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8), false)
+            }
+        }
+
+        func flushNextLocked() {
+            guard !box.closed, !box.sending else { return }
+            if !box.pendingQueue.isEmpty {
+                // Coalesce small packets into up to 256 KB loopback writes for minimal syscall overhead
+                var batch = box.pendingQueue.removeFirst()
+                while !box.pendingQueue.isEmpty && batch.count < 262_144 {
+                    batch.append(box.pendingQueue.removeFirst())
+                }
+                box.sending = true
+                box.lock.unlock()
+                conn.send(content: batch, completion: .contentProcessed { err in
+                    if err != nil {
+                        cancelBoxAndConn()
+                        return
+                    }
+                    box.lock.lock()
+                    box.sending = false
+                    flushNextLocked()
+                })
+                return
+            }
+            if box.readerDone {
+                let canKeepAlive = box.responseCanKeepAlive && box.readerError == nil && box.headersSent
+                let hadHeaders = box.headersSent
+                let hadErr = box.readerError != nil
+                box.closed = true
+                box.token = nil
+                box.lock.unlock()
+                if !hadHeaders {
+                    if hadErr {
+                        Self.sendSimple(conn: conn, status: "502 Bad Gateway")
+                    } else {
+                        let (hdr, _) = buildHeaders(totalLen: box.totalLength, mime: box.mimeType)
+                        conn.send(content: hdr, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            conn.cancel()
+                        })
+                    }
+                } else if canKeepAlive {
+                    // Reuse warm loopback TCP socket for libvlc's next HEAD/Range/seek request!
+                    proxyQueue.async { [weak self] in
+                        self?.receiveHTTPHeaders(on: conn, accumulated: Data())
+                    }
+                } else {
+                    conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                        conn.cancel()
+                    })
+                }
+                return
+            }
+            box.lock.unlock()
+        }
+
+        func startBufferReader(resolvedTarget: URL) {
+            let token = CloudMediaChunkBuffer.shared.openReader(
+                for: upstream,
+                resolvedTarget: resolvedTarget,
+                filenameHint: filenameHint,
+                badgeHint: badgeHint,
+                startOffset: startOffset,
+                endOffset: requestedEndExclusive,
+                isContentInfoOnly: isHead,
+                onMetadata: { totalLen, detected in
+                    box.lock.lock()
+                    guard !box.closed else { box.lock.unlock(); return }
+                    box.totalLength = totalLen
+                    box.mimeType = detected.mimeType
+                    if !box.headersSent {
+                        box.headersSent = true
+                        let (hdr, canKA) = buildHeaders(totalLen: totalLen, mime: detected.mimeType)
+                        box.responseCanKeepAlive = canKA
+                        box.pendingQueue.append(hdr)
+                        flushNextLocked()
+                    } else {
+                        box.lock.unlock()
+                    }
+                },
+                onData: { chunk in
+                    guard !isHead, !chunk.isEmpty else { return }
+                    box.lock.lock()
+                    guard !box.closed else { box.lock.unlock(); return }
+                    if !box.headersSent {
+                        box.headersSent = true
+                        let (hdr, canKA) = buildHeaders(totalLen: box.totalLength, mime: box.mimeType)
+                        box.responseCanKeepAlive = canKA
+                        box.pendingQueue.append(hdr)
+                    }
+                    box.pendingQueue.append(chunk)
+                    flushNextLocked()
+                },
+                onComplete: { err in
+                    box.lock.lock()
+                    guard !box.closed else { box.lock.unlock(); return }
+                    box.readerDone = true
+                    box.readerError = err
+                    flushNextLocked()
+                }
+            )
+            let alreadyClosed: Bool = box.lock.withLock {
+                if box.closed { return true }
+                box.token = token
+                return false
+            }
+            if alreadyClosed {
+                CloudMediaChunkBuffer.shared.cancelReader(token)
+            }
+        }
+
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .cancelled, .failed:
+                cancelBoxAndConn()
+            default:
+                break
+            }
+        }
+
+        if !keepAlive {
+            // When not keep-alive, watch for client EOF/RST so seeking cancels the old chunk reader immediately
+            func watchEOF() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { _, _, isComplete, error in
+                    if isComplete || error != nil {
+                        cancelBoxAndConn()
+                    } else {
+                        let done = box.lock.withLock { box.closed }
+                        if !done { watchEOF() }
+                    }
+                }
+            }
+            watchEOF()
+        }
+
+        // If CloudMediaChunkBuffer already has fresh metadata (from boot/prewarm), open immediately in 0ms;
+        // otherwise resolve Google Drive virus-confirm URL once (1-RTT 256 KB probe) before opening!
+        if let snap = CloudMediaChunkBuffer.shared.cachedSnapshot(for: upstream) {
+            startBufferReader(resolvedTarget: snap.canonicalResolvedURL)
+        } else if DrivePublicResolver.isGoogleDriveDownloadURL(upstream) {
+            Task.detached(priority: .userInitiated) {
+                let resolved = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: upstream,
+                    filenameHint: filenameHint,
+                    badgeHint: badgeHint
+                )
+                let closed = box.lock.withLock { box.closed }
+                guard !closed else { return }
+                if resolved.errorMessage != nil {
+                    Self.sendSimple(conn: conn, status: "403 Forbidden")
+                    return
+                }
+                startBufferReader(resolvedTarget: resolved.url)
+            }
+        } else {
+            startBufferReader(resolvedTarget: upstream)
         }
     }
 

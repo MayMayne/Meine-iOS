@@ -742,3 +742,147 @@ static inline float meineHash21(float2 p) {
 
     return half4(half3(clamp(col, 0.01, 0.99)), 1.0h);
 }
+
+static inline float meineRoundedBoxSDF(float2 p, float2 halfSize, float radius) {
+    float r = clamp(radius, 0.0, min(halfSize.x, halfSize.y));
+    float2 q = abs(p) - (halfSize - float2(r));
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+static inline float2 meineRoundedBoxNormal(float2 p, float2 halfSize, float radius) {
+    float r = clamp(radius, 0.0, min(halfSize.x, halfSize.y));
+    float2 inner = max(halfSize - float2(r), float2(0.001));
+    float2 q = abs(p) - inner;
+    float2 sgn = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    float2 grad;
+    if (q.x > 0.0 || q.y > 0.0) {
+        grad = normalize(max(q, float2(0.0001))) * sgn;
+    } else if (q.x > q.y) {
+        grad = float2(sgn.x, 0.0);
+    } else {
+        grad = float2(0.0, sgn.y);
+    }
+    return grad;
+}
+
+/// Zero-clock Analytical SDF Optical Liquid Glass Rim Shader (inspired by liquidglass.onemorethink.dev & iOS 26).
+/// Renders curved Glisse bevel refraction slope, dual-directional specular catchlights, micro prismatic edge dispersion,
+/// soft upper meniscus glow, and interactive press illumination at zero idle CPU cost.
+[[ stitchable ]] half4 meineLiquidGlassRim(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float cornerRadius,
+    float isDark,
+    float intensity,
+    float pressGlow
+) {
+    float2 safeSize = max(size, float2(2.0, 2.0));
+    float2 halfSize = safeSize * 0.5;
+    float2 p = position - halfSize;
+    float2 uv = position / safeSize;
+
+    float d = meineRoundedBoxSDF(p, halfSize, cornerRadius);
+    // Discard outside pixels smoothly
+    float inside = 1.0 - smoothstep(-0.75, 0.65, d);
+    if (inside <= 0.001) {
+        return half4(0.0h);
+    }
+
+    float2 n = meineRoundedBoxNormal(p, halfSize, cornerRadius);
+
+    // Glisse bevel profile from liquidglass.onemorethink.dev: 1 - sqrt((2 - x) * x)
+    float bevelWidth = clamp(min(safeSize.x, safeSize.y) * 0.22, 4.5, 16.0);
+    float x = clamp(-d / bevelWidth, 0.0, 1.0);
+    float bevelSlope = 1.0 - sqrt(max(0.0001, (2.0 - x) * x));
+
+    // Dual-directional optical specular (top-left primary catchlight + bottom-right exit caustic)
+    float2 lightTopLeft = normalize(float2(-0.58, -0.81));
+    float2 lightBotRight = normalize(float2(0.58, 0.81));
+    float specTL = pow(max(dot(n, lightTopLeft), 0.0), 2.1);
+    float specBR = pow(max(dot(n, lightBotRight), 0.0), 2.8) * 0.56;
+    float grazing = 0.20 + 0.80 * max(specTL, specBR);
+
+    // Crisp 1.35pt glass lip + soft curved Fresnel bevel band
+    float lip = 1.0 - smoothstep(0.0, 1.55, abs(d + 0.65));
+    float fresnel = pow(clamp(bevelSlope, 0.0, 1.0), 2.15);
+
+    // Micro optical chromatic dispersion strictly along curved corners/bevel (never neon flat cyan)
+    float cornerFactor = clamp(abs(n.x * n.y) * 2.0, 0.0, 1.0);
+    float dispPhase = (n.x - n.y) * 1.45;
+    float3 prismTint = float3(
+        1.0 + 0.14 * clamp(dispPhase, -1.0, 1.0) * cornerFactor,
+        1.0 + 0.04 * cornerFactor,
+        1.0 - 0.14 * clamp(dispPhase, -1.0, 1.0) * cornerFactor
+    );
+
+    float k = clamp(intensity, 0.0, 1.5);
+    float darkMode = clamp(isDark, 0.0, 1.0);
+
+    // Luminous top meniscus catchlight + crisp specular rim
+    float meniscus = exp(-max(uv.y, 0.0) * 5.8) * (1.0 - smoothstep(0.0, 0.55, abs(uv.x - 0.5))) * mix(0.24, 0.11, darkMode);
+    float rimEnergy = (lip * mix(0.86, 0.54, darkMode) * grazing + fresnel * mix(0.26, 0.18, darkMode) * (0.35 + 0.65 * grazing)) * k;
+
+    // Subtle physical bottom bevel contrast in light mode so glass holds structure on bright canvases
+    float bottomShade = (1.0 - darkMode) * lip * max(dot(n, float2(0.0, 1.0)), 0.0) * 0.11;
+
+    // Interactive press / active lens bloom
+    float radialCenter = length((uv - 0.5) * float2(1.0, 1.35));
+    float bloom = clamp(pressGlow, 0.0, 1.0) * (1.0 - smoothstep(0.0, 0.85, radialCenter)) * mix(0.22, 0.16, darkMode);
+
+    float3 lightRGB = prismTint * (rimEnergy + meniscus + bloom);
+    float outAlpha = clamp((rimEnergy + meniscus * 0.85 + bloom * 0.90 + bottomShade) * inside, 0.0, 0.92);
+
+    // Blend subtle cool contact shadow into the very bottom outer lip in light mode
+    float3 finalRGB = mix(lightRGB, float3(0.08, 0.14, 0.22), clamp(bottomShade / max(outAlpha, 0.001), 0.0, 0.42));
+    // Premultiplied alpha output required by SwiftUI colorEffect
+    return half4(half3(clamp(finalRGB, 0.0, 1.0) * outAlpha), half(outAlpha));
+}
+
+/// True Optical Liquid Glass Refraction Lens Shader (`layerEffect`, bounded hero/preview cards only).
+/// Samples the underlying layer with Glisse curved bezel displacement + chromatic RGB dispersion + Fresnel specular shine.
+[[ stitchable ]] half4 meineLiquidGlassLens(
+    float2 position,
+    SwiftUI::Layer layer,
+    float2 size,
+    float cornerRadius,
+    float bendStrength,
+    float chromaSplit,
+    float isDark
+) {
+    float2 safeSize = max(size, float2(2.0, 2.0));
+    float2 halfSize = safeSize * 0.5;
+    float2 p = position - halfSize;
+
+    float d = meineRoundedBoxSDF(p, halfSize, cornerRadius);
+    if (d > 0.5) {
+        return layer.sample(position);
+    }
+
+    float2 n = meineRoundedBoxNormal(p, halfSize, cornerRadius);
+    float bevelWidth = clamp(min(safeSize.x, safeSize.y) * 0.28, 8.0, 24.0);
+    float x = clamp(-d / bevelWidth, 0.0, 1.0);
+    float bevelSlope = 1.0 - sqrt(max(0.0001, (2.0 - x) * x));
+
+    // Inward lens refraction displacement scaled by bendStrength (max <= 14pt)
+    float2 refractOffset = -n * bevelSlope * clamp(bendStrength, 0.0, 14.0);
+    float split = clamp(chromaSplit, 0.0, 0.35);
+
+    half4 sR = layer.sample(position + refractOffset * (1.0 + split));
+    half4 sG = layer.sample(position + refractOffset);
+    half4 sB = layer.sample(position + refractOffset * (1.0 - split));
+    half4 refracted = half4(sR.r, sG.g, sB.b, sG.a);
+
+    // Directional Fresnel catchlight + exit caustic along the curved glass rim
+    float2 lightTL = normalize(float2(-0.58, -0.81));
+    float2 lightBR = normalize(float2(0.58, 0.81));
+    float specTL = pow(max(dot(n, lightTL), 0.0), 2.2);
+    float specBR = pow(max(dot(n, lightBR), 0.0), 3.0) * 0.50;
+    float lip = 1.0 - smoothstep(0.0, 1.8, abs(d + 0.7));
+    float darkMode = clamp(isDark, 0.0, 1.0);
+    float shine = (lip * mix(0.68, 0.44, darkMode) + pow(bevelSlope, 2.2) * mix(0.24, 0.16, darkMode)) * (0.25 + 0.75 * max(specTL, specBR));
+
+    half3 rgb = clamp(refracted.rgb + half3(shine) * refracted.a, 0.0h, 1.0h);
+    return half4(rgb, refracted.a);
+}
+

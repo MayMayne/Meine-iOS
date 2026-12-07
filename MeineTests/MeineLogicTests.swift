@@ -6957,9 +6957,9 @@ final class MeineLogicTests: XCTestCase {
         let coTruyen = MihonSourceEntry(id: "s1", name: "Cổ Truyện", lang: "vi", baseURL: "https://cotruyenday1.com", mirrorURLs: [])
         XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: coTruyen), .wpManga)
 
-        // 3. Default Keiyoushi pack v5.15 puts globally reliable MangaDex VI first and replaces dead TruyệnGG with live NetTruyen Web
+        // 3. Default Keiyoushi pack v5.16 puts globally reliable MangaDex VI first and replaces dead TruyệnGG with live NetTruyen Web
         let kei = MeineStarterSources.keiyoushiDefaultManga()
-        XCTAssertEqual(kei.version, "5.15")
+        XCTAssertEqual(kei.version, "5.16")
         XCTAssertEqual(kei.upstreams.first?.id, "keiyoushi-mangadex-vi")
         XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-nettruyen-web" })
         XCTAssertFalse(kei.upstreams.contains { $0.id == "keiyoushi-truyengg-web" })
@@ -7136,7 +7136,148 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LyricChibiMascot.mochi.assetName, "ChibiMochi")
         XCTAssertEqual(LyricChibiMascot.usagi.assetName, "ChibiUsagi")
     }
+
+    func testV516CloudMediaChunkBufferDriveKeyingSeedAndRangeParser() throws {
+        // 1. Canonical Drive keying unifies drive.google.com, drive.usercontent.google.com, and googleapis Drive v3 URLs for the same fileID
+        let fid = "1AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+        let u1 = try XCTUnwrap(URL(string: "https://drive.google.com/uc?export=download&id=\(fid)"))
+        let u2 = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=\(fid)&confirm=t&uuid=abc"))
+        let u3 = try XCTUnwrap(URL(string: "https://www.googleapis.com/drive/v3/files/\(fid)?alt=media"))
+        XCTAssertEqual(CloudMediaChunkBuffer.canonicalKey(for: u1), "gdrive:\(fid)")
+        XCTAssertEqual(CloudMediaChunkBuffer.canonicalKey(for: u2), "gdrive:\(fid)")
+        XCTAssertEqual(CloudMediaChunkBuffer.canonicalKey(for: u3), "gdrive:\(fid)")
+
+        // 2. Seeding 256 KB head probe preserves canonical URL while keeping ephemeral googleusercontent.com solely in short-TTL hotCDNURL
+        let hotCDN = try XCTUnwrap(URL(string: "https://doc-0k-12-docs.googleusercontent.com/docs/securesc/token123/file?e=download"))
+        XCTAssertTrue(CloudMediaTypeSniffer.isEphemeralRedirectURL(hotCDN))
+        let mp4Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D]) + Data(repeating: 0xAA, count: 4096)
+        CloudMediaChunkBuffer.shared.seedPrefetchedData(
+            for: u1,
+            resolvedURL: u2,
+            hotCDNURL: hotCDN,
+            contentLength: 100_000_000,
+            detectedType: .mp4,
+            headData: mp4Header,
+            filenameHint: "episode01.mp4"
+        )
+        let snap = try XCTUnwrap(CloudMediaChunkBuffer.shared.cachedSnapshot(for: u2))
+        XCTAssertEqual(snap.canonicalKey, "gdrive:\(fid)")
+        XCTAssertEqual(snap.canonicalResolvedURL, u2)
+        XCTAssertEqual(snap.hotCDNURL, hotCDN)
+        XCTAssertEqual(snap.contentLength, 100_000_000)
+        XCTAssertEqual(snap.detectedType, .mp4)
+        XCTAssertGreaterThanOrEqual(snap.headPrefixBytes, mp4Header.count)
+
+        // 3. HTTP Range parser handles open-ended and closed ranges cleanly for VLCKit loopback keep-alive proxy
+        let closed = try XCTUnwrap(LocalMediaHeaderProxy.parseByteRange("bytes=0-262143"))
+        XCTAssertEqual(closed.start, 0)
+        XCTAssertEqual(closed.endExclusive, 262_144)
+
+        let openEnded = try XCTUnwrap(LocalMediaHeaderProxy.parseByteRange("bytes=2097152-"))
+        XCTAssertEqual(openEnded.start, 2_097_152)
+        XCTAssertNil(openEnded.endExclusive)
+
+        XCTAssertNil(LocalMediaHeaderProxy.parseByteRange("bytes=invalid"))
+    }
+
+    func testV516MangaAPICuuTruyenObjectTagsKeiyoushiMirrorsMangaDexOrderAndCuratedBundle() throws {
+        // 1. CuuTruyen `/tags/popular` returns object `{ data: { common_tags, normal_tags, warning_tags } }`
+        let ctTagsJSON = try XCTUnwrap(JSONValue.decodeFast(from: Data("""
+        {
+          "data": {
+            "common_tags": [{"name": "Action", "slug": "action"}, {"name": "Fantasy", "slug": "fantasy"}],
+            "normal_tags": [{"name": "Comedy", "slug": "comedy"}],
+            "warning_tags": [{"name": "Horror", "slug": "horror"}]
+          }
+        }
+        """.utf8)))
+        let ctGenres = CuuTruyenGenreCache.parseTags(from: ctTagsJSON)
+        XCTAssertEqual(ctGenres.map(\.slug), ["action", "fantasy", "comedy", "horror"])
+
+        // 2. MangaDex VI popular uses `order[rating]=desc` (100% live readable VI chapters) while latest uses `order[latestUploadedChapter]=desc`
+        let viPop = LiveMangaSourceEngine.mangaDexOrderQueryItem(sort: .popular, lang: "vi")
+        XCTAssertEqual(viPop.name, "order[rating]")
+        XCTAssertEqual(viPop.value, "desc")
+        let enPop = LiveMangaSourceEngine.mangaDexOrderQueryItem(sort: .popular, lang: "en")
+        XCTAssertEqual(enPop.name, "order[followedCount]")
+        let viLatest = LiveMangaSourceEngine.mangaDexOrderQueryItem(sort: .latest, lang: "vi")
+        XCTAssertEqual(viLatest.name, "order[latestUploadedChapter]")
+
+        // 3. Keiyoushi v2 index parses `mirrorUrls` cleanly
+        let keiRepoData = Data("""
+        {
+          "meta": { "name": "Keiyoushi", "shortName": "KEI" },
+          "extensions": [
+            {
+              "name": "Cứu Truyện",
+              "pkg": "eu.kanade.tachiyomi.extension.vi.cuutruyen",
+              "versionName": "1.4.2",
+              "sources": [
+                {
+                  "id": "ct-vi",
+                  "name": "Cứu Truyện",
+                  "lang": "vi",
+                  "baseUrl": "https://cuutruyen.net",
+                  "mirrorUrls": ["https://hetcuutruyen.net"]
+                }
+              ]
+            }
+          ]
+        }
+        """.utf8)
+        let parsedRepo = try XCTUnwrap(MihonRepoParser.parse(data: keiRepoData, repoURL: "https://example.com/index.min.json"))
+        let ctSource = try XCTUnwrap(parsedRepo.extensions.first?.sources.first)
+        XCTAssertEqual(ctSource.mirrorURLs, ["https://hetcuutruyen.net"])
+
+        // 4. Curated API bundle drops dead cuutruyen.moe and uses distinct ID so it doesn't overwrite default Keiyoushi 5-site pack
+        let curated = MihonRepoParser.buildCuratedBundleManifest(from: nil)
+        XCTAssertEqual(curated.upstreams.count, 3)
+        XCTAssertNotEqual(curated.id.rawValue, MeineStarterSources.keiyoushiDefaultManga().id.rawValue)
+        let ctMirrors = curated.upstreams.first(where: { $0.kind == .cuutruyen })?.config["mirrors"]?.array?.compactMap(\.string) ?? []
+        XCTAssertTrue(ctMirrors.contains("https://hetcuutruyen.net/api/v2"))
+        XCTAssertFalse(ctMirrors.contains(where: { $0.contains("cuutruyen.moe") }))
+
+        // 5. UpstreamKind decodes API aliases, DynamicAPIConfig falls back to baseURL, and JSONPathResolver unwraps localized title objects
+        let aliasKind = try JSONDecoder().decode(UpstreamKind.self, from: Data("\"mangadexapi\"".utf8))
+        XCTAssertEqual(aliasKind, .mangadex)
+        let ctAlias = try JSONDecoder().decode(UpstreamKind.self, from: Data("\"cuutruyenapi\"".utf8))
+        XCTAssertEqual(ctAlias, .cuutruyen)
+
+        let dynCfg = DynamicAPIConfig.parse(from: .object(["baseURL": .string("https://api.example.com/manga")]))
+        XCTAssertEqual(dynCfg.listURL, "https://api.example.com/manga")
+
+        let localizedRoot: JSONValue = .object([
+            "attributes": .object([
+                "title": .object(["en": .string("Frieren"), "vi": .string("Pháp Sư Tiễn Táng")])
+            ])
+        ])
+        XCTAssertEqual(JSONPathResolver.extractString(from: localizedRoot, path: "attributes.title"), "Pháp Sư Tiễn Táng")
+    }
+
+    @MainActor
+    func testV516LiquidGlassMotionTokensAndSurfaceMath() {
+        let theme = ThemeStore()
+        XCTAssertEqual(theme.uiTemplate, .liquidGlass)
+        XCTAssertEqual(theme.metallicFinish, .none)
+        XCTAssertEqual(theme.glassFrost, .ultraThin)
+        XCTAssertTrue(AppUIStyleTemplate.liquidGlass.usesGlassMaterial)
+        XCTAssertEqual(AppUIStyleTemplate.liquidGlass.cardCornerRadius, 20)
+        XCTAssertEqual(AppUIStyleTemplate.liquidGlass.controlCornerRadius, 14)
+
+        // Verify all 5 frost levels resolve cleanly and distinct materials exist
+        XCTAssertNil(GlassFrostLevel.clear.material)
+        XCTAssertNotNil(GlassFrostLevel.ultraThin.material)
+        XCTAssertNotNil(GlassFrostLevel.thin.material)
+        XCTAssertNotNil(GlassFrostLevel.regular.material)
+        XCTAssertNotNil(GlassFrostLevel.thick.material)
+
+        // Verify optical glass tone enums and shape tokens instantiate cleanly
+        let pillShape = theme.pillShape()
+        XCTAssertEqual(pillShape.kind, .capsule)
+        XCTAssertEqual(MeineMotion.staggerDelay(for: 3), 0)
+    }
 }
+
 
 
 

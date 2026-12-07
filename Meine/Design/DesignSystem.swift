@@ -1365,14 +1365,14 @@ struct SheetFeedbackBanner: View {
     }
 }
 
-// MARK: - GPU-Friendly Motion Tokens (Crisp Springs & Reduced-Motion Safe)
+// MARK: - GPU-Friendly Motion Tokens (Elastic Liquid Springs & Reduced-Motion Safe)
 
 enum MeineMotion {
-    static let revealCurve = Animation.easeOut(duration: 0.18)
+    static let revealCurve = Animation.easeOut(duration: 0.20)
     static let quickState = Animation.easeOut(duration: 0.16)
-    static let drawerSpring = Animation.spring(duration: 0.26, bounce: 0)
-    static let pillSpring = Animation.spring(duration: 0.22, bounce: 0)
-    static let cardPress = Animation.spring(duration: 0.22, bounce: 0)
+    static let drawerSpring = Animation.spring(duration: 0.34, bounce: 0.14)
+    static let pillSpring = Animation.spring(duration: 0.30, bounce: 0.22)
+    static let cardPress = Animation.spring(duration: 0.24, bounce: 0.18)
     static let reducedFade = Animation.easeOut(duration: 0.12)
 
     static func staggerDelay(for index: Int) -> Double {
@@ -1412,7 +1412,7 @@ struct ScrollRevealModifier: ViewModifier {
     }
 }
 
-// MARK: - Crisp Static Home Canvas Backdrops (Zero Continuous Shader Loops)
+// MARK: - Zero-Clock Static Metal & Optical Home Canvas Backdrops (0% Idle CPU)
 
 struct MetallicSilkBackdropView: View {
     var finish: MetallicFinish
@@ -1427,16 +1427,37 @@ struct MetallicSilkBackdropView: View {
         let shadowCol = Color(hex: stops.shadow)
         let specCol = Color(hex: stops.specular)
 
-        LinearGradient(
-            colors: [specCol.opacity(0.96), baseCol, midCol, shadowCol],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+        Group {
+            if !ProcessInfo.processInfo.isLowPowerModeEnabled && finish != .none {
+                Rectangle()
+                    .fill(baseCol)
+                    .visualEffect { content, proxy in
+                        content.colorEffect(
+                            ShaderLibrary.meineMetallicSilk(
+                                .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                .float(1.85),
+                                .color(baseCol),
+                                .color(midCol),
+                                .color(shadowCol),
+                                .color(specCol),
+                                .float(stops.iridescence),
+                                .float(stops.shimmer)
+                            )
+                        )
+                    }
+            } else {
+                LinearGradient(
+                    colors: [specCol.opacity(0.96), baseCol, midCol, shadowCol],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        }
         .ignoresSafeArea()
     }
 }
 
-/// Full-bleed adaptive Home & App Canvas rendered purely with zero-clock static gradients for lag-free UI performance.
+/// Full-bleed adaptive Home & App Canvas rendered with zero-clock static Metal shaders & optical light fields (0% idle CPU).
 struct MetallicCanvasBackground: View {
     @Environment(AppModel.self) private var app
     var animated: Bool = false
@@ -1459,6 +1480,7 @@ struct MetallicCanvasBackground: View {
     private var templateSignatureStaticBackdrop: some View {
         let dark = effectiveDark
         let srcColor = activeSourceBgHex.map(Color.init(hex:))
+        let allowShader = !ProcessInfo.processInfo.isLowPowerModeEnabled
         switch app.theme.uiTemplate {
         case .cinemaOLED:
             ZStack {
@@ -1475,7 +1497,7 @@ struct MetallicCanvasBackground: View {
             let baseCol = dark ? (srcColor ?? Color(hex: "#161A23")) : (srcColor ?? Color(hex: "#E5E8EE"))
             let sheenCol = dark ? Color.white.opacity(0.28) : Color.white.opacity(0.68)
             Group {
-                if !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                if allowShader {
                     Rectangle()
                         .fill(baseCol)
                         .visualEffect { content, proxy in
@@ -1502,7 +1524,7 @@ struct MetallicCanvasBackground: View {
             let paperCol = dark ? (srcColor ?? Color(hex: "#121317")) : (srcColor ?? Color(hex: "#F7F5F0"))
             let fiberCol = dark ? Color.white.opacity(0.45) : Color(hex: "#6B5E4C")
             Group {
-                if !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                if allowShader {
                     Rectangle()
                         .fill(paperCol)
                         .visualEffect { content, proxy in
@@ -1520,72 +1542,218 @@ struct MetallicCanvasBackground: View {
             }
             .ignoresSafeArea()
         case .cyberpunk:
-            LinearGradient(
-                colors: dark
-                    ? [srcColor ?? Color(hex: "#040812"), Color(hex: "#02050B")]
-                    : [srcColor ?? Color(hex: "#EBF5FA"), Color(hex: "#DCEEF5")],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            Group {
+                if allowShader && dark {
+                    Rectangle()
+                        .fill(srcColor ?? Color(hex: "#040812"))
+                        .visualEffect { content, proxy in
+                            content.colorEffect(
+                                ShaderLibrary.meineCyberGrid(
+                                    .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                    .float(1.6),
+                                    .color(Color(hex: "#00F0FF")),
+                                    .color(Color(hex: "#38BDF8"))
+                                )
+                            )
+                        }
+                } else {
+                    LinearGradient(
+                        colors: dark
+                            ? [srcColor ?? Color(hex: "#040812"), Color(hex: "#02050B")]
+                            : [srcColor ?? Color(hex: "#EBF5FA"), Color(hex: "#DCEEF5")],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            }
             .ignoresSafeArea()
         case .y3kChrome:
-            LinearGradient(
-                colors: dark
-                    ? [srcColor ?? Color(hex: "#1A202E"), Color(hex: "#0E121B"), Color(hex: "#1E2638")]
-                    : [srcColor ?? Color(hex: "#EDF1F8"), Color(hex: "#DCE3F0"), Color(hex: "#F4F7FC")],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+            Group {
+                if allowShader && dark {
+                    Rectangle()
+                        .fill(srcColor ?? Color(hex: "#0E121B"))
+                        .visualEffect { content, proxy in
+                            content.colorEffect(
+                                ShaderLibrary.meineY3KMercury(
+                                    .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                    .float(2.1),
+                                    .color(Color(hex: "#0B0E17")),
+                                    .color(Color(hex: "#2B354C")),
+                                    .color(Color(hex: "#E6EEF8"))
+                                )
+                            )
+                        }
+                } else {
+                    LinearGradient(
+                        colors: dark
+                            ? [srcColor ?? Color(hex: "#1A202E"), Color(hex: "#0E121B"), Color(hex: "#1E2638")]
+                            : [srcColor ?? Color(hex: "#EDF1F8"), Color(hex: "#DCE3F0"), Color(hex: "#F4F7FC")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+            }
             .ignoresSafeArea()
         case .frutigerAero:
-            LinearGradient(
-                colors: dark
-                    ? [srcColor ?? Color(hex: "#061B2B"), Color(hex: "#0A2E47"), Color(hex: "#07262E")]
-                    : [srcColor ?? Color(hex: "#E4F7FF"), Color(hex: "#BEEBFF"), Color(hex: "#C8F5E0")],
-                startPoint: .top,
-                endPoint: .bottomTrailing
-            )
+            Group {
+                if allowShader {
+                    let skyTop = dark ? Color(hex: "#061B2B") : Color(hex: "#DCF4FF")
+                    let aquaMid = dark ? Color(hex: "#0B3552") : Color(hex: "#9ADFFF")
+                    let emeraldGlow = dark ? Color(hex: "#0B463F") : Color(hex: "#9BF0CE")
+                    Rectangle()
+                        .fill(skyTop)
+                        .visualEffect { content, proxy in
+                            content.colorEffect(
+                                ShaderLibrary.meineAeroCaustics(
+                                    .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                    .float(1.9),
+                                    .color(skyTop),
+                                    .color(aquaMid),
+                                    .color(emeraldGlow)
+                                )
+                            )
+                        }
+                } else {
+                    LinearGradient(
+                        colors: dark
+                            ? [srcColor ?? Color(hex: "#061B2B"), Color(hex: "#0A2E47"), Color(hex: "#07262E")]
+                            : [srcColor ?? Color(hex: "#E4F7FF"), Color(hex: "#BEEBFF"), Color(hex: "#C8F5E0")],
+                        startPoint: .top,
+                        endPoint: .bottomTrailing
+                    )
+                }
+            }
             .ignoresSafeArea()
         case .neoBrutal:
-            (dark ? (srcColor ?? Color(hex: "#141413")) : (srcColor ?? Color(hex: "#FFF8E7")))
-                .ignoresSafeArea()
+            let paper = dark ? (srcColor ?? Color(hex: "#141413")) : (srcColor ?? Color(hex: "#FFF8E7"))
+            let dot = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518")
+            Group {
+                if allowShader {
+                    Rectangle()
+                        .fill(paper)
+                        .visualEffect { content, proxy in
+                            content.colorEffect(
+                                ShaderLibrary.meineBrutalHalftone(
+                                    .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                    .float(1.4),
+                                    .color(paper),
+                                    .color(dot),
+                                    .color(Color(hex: "#E63946"))
+                                )
+                            )
+                        }
+                } else {
+                    paper
+                }
+            }
+            .ignoresSafeArea()
         case .artDeco:
-            ZStack {
-                LinearGradient(
-                    colors: dark
-                        ? [srcColor ?? Color(hex: "#091F1C"), Color(hex: "#05110F")]
-                        : [srcColor ?? Color(hex: "#F9F4E6"), Color(hex: "#EFE6CE")],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                RadialGradient(
-                    colors: [Color(hex: "#D4AF37").opacity(dark ? 0.14 : 0.12), Color.clear],
-                    center: UnitPoint(x: 0.5, y: 0.16),
-                    startRadius: 10,
-                    endRadius: 340
-                )
+            Group {
+                if allowShader && dark {
+                    Rectangle()
+                        .fill(srcColor ?? Color(hex: "#061412"))
+                        .visualEffect { content, proxy in
+                            content.colorEffect(
+                                ShaderLibrary.meineDecoSunburst(
+                                    .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                    .float(1.5),
+                                    .color(Color(hex: "#071B18")),
+                                    .color(Color(hex: "#D4AF37")),
+                                    .color(Color(hex: "#F5D67B"))
+                                )
+                            )
+                        }
+                } else {
+                    ZStack {
+                        LinearGradient(
+                            colors: dark
+                                ? [srcColor ?? Color(hex: "#091F1C"), Color(hex: "#05110F")]
+                                : [srcColor ?? Color(hex: "#F9F4E6"), Color(hex: "#EFE6CE")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        RadialGradient(
+                            colors: [Color(hex: "#D4AF37").opacity(dark ? 0.14 : 0.12), Color.clear],
+                            center: UnitPoint(x: 0.5, y: 0.16),
+                            startRadius: 10,
+                            endRadius: 340
+                        )
+                    }
+                }
             }
             .ignoresSafeArea()
         case .retroCRT:
-            ZStack {
-                (dark ? (srcColor ?? Color(hex: "#0B0804")) : (srcColor ?? Color(hex: "#FBF3E0")))
-                RadialGradient(
-                    colors: [Color(hex: "#FFB000").opacity(dark ? 0.10 : 0.08), Color.clear],
-                    center: .center,
-                    startRadius: 20,
-                    endRadius: 380
-                )
+            Group {
+                if allowShader && dark {
+                    Rectangle()
+                        .fill(srcColor ?? Color(hex: "#0B0804"))
+                        .visualEffect { content, proxy in
+                            content.colorEffect(
+                                ShaderLibrary.meineAmberCRT(
+                                    .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                    .float(2.2),
+                                    .color(Color(hex: "#0B0804")),
+                                    .color(Color(hex: "#D98A00")),
+                                    .color(Color(hex: "#FFCC4D"))
+                                )
+                            )
+                        }
+                } else {
+                    ZStack {
+                        (dark ? (srcColor ?? Color(hex: "#0B0804")) : (srcColor ?? Color(hex: "#FBF3E0")))
+                        RadialGradient(
+                            colors: [Color(hex: "#FFB000").opacity(dark ? 0.10 : 0.08), Color.clear],
+                            center: .center,
+                            startRadius: 20,
+                            endRadius: 380
+                        )
+                    }
+                }
             }
             .ignoresSafeArea()
         case .liquidGlass:
-            (srcColor ?? (dark ? Color(hex: "#090D16") : app.theme.backgroundColor))
-                .ignoresSafeArea()
+            // Luminous optical light field gives translucent Liquid Glass subtle refracted depth instead of vanishing on flat #FFFFFF/#090D16.
+            ZStack {
+                if let srcColor {
+                    srcColor
+                } else if dark {
+                    LinearGradient(
+                        colors: [Color(hex: "#0A101C"), Color(hex: "#070B14"), Color(hex: "#0B101B")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                } else {
+                    LinearGradient(
+                        colors: [Color(hex: "#F3F7FC"), Color(hex: "#F8F9FC"), Color(hex: "#F2F4FA")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+                RadialGradient(
+                    colors: dark
+                        ? [Color(hex: "#2563EB").opacity(0.14), Color(hex: "#0EA5E9").opacity(0.06), Color.clear]
+                        : [Color(hex: "#BAE6FD").opacity(0.32), Color(hex: "#E0F2FE").opacity(0.14), Color.clear],
+                    center: UnitPoint(x: 0.12, y: 0.06),
+                    startRadius: 20,
+                    endRadius: 420
+                )
+                RadialGradient(
+                    colors: dark
+                        ? [Color(hex: "#6366F1").opacity(0.11), Color.clear]
+                        : [Color(hex: "#DDD6FE").opacity(0.24), Color.clear],
+                    center: UnitPoint(x: 0.88, y: 0.86),
+                    startRadius: 20,
+                    endRadius: 400
+                )
+            }
+            .ignoresSafeArea()
         }
     }
 
     var body: some View {
         let dark = effectiveDark
         let srcColor = activeSourceBgHex.map(Color.init(hex:))
+        let allowShader = !ProcessInfo.processInfo.isLowPowerModeEnabled
         Group {
             switch app.theme.homeBackdropMode {
             case .solidHSB:
@@ -1626,34 +1794,88 @@ struct MetallicCanvasBackground: View {
 
             case .matrixRain:
                 let pal = app.theme.homeEffectPalette
+                let headCol = pal == .albumAuto ? Color(hex: "#B7FFD0") : Color(hex: pal.tertiaryHex)
                 let trailCol = pal == .albumAuto ? Color(hex: "#00E65A") : Color(hex: pal.primaryHex)
-                LinearGradient(
-                    colors: [Color(hex: "#030B06"), trailCol.opacity(0.24), Color(hex: "#020604")],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+                Group {
+                    if allowShader {
+                        Rectangle()
+                            .fill(Color(hex: "#020604"))
+                            .visualEffect { content, proxy in
+                                content.colorEffect(
+                                    ShaderLibrary.meineMatrixRain(
+                                        .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                        .float(2.4),
+                                        .color(headCol),
+                                        .color(trailCol)
+                                    )
+                                )
+                            }
+                    } else {
+                        LinearGradient(
+                            colors: [Color(hex: "#030B06"), trailCol.opacity(0.24), Color(hex: "#020604")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                }
                 .ignoresSafeArea()
 
             case .hollowGradient:
-                let (c0, c1, _) = paletteTri
-                ZStack {
-                    Color(hex: "#05070E")
-                    RadialGradient(
-                        colors: [Color.clear, c0.opacity(0.35), c1.opacity(0.45)],
-                        center: .center,
-                        startRadius: 80,
-                        endRadius: 340
-                    )
+                let (c0, c1, c2) = paletteTri
+                Group {
+                    if allowShader {
+                        Rectangle()
+                            .fill(Color(hex: "#05070E"))
+                            .visualEffect { content, proxy in
+                                content.colorEffect(
+                                    ShaderLibrary.meineHollowGradient(
+                                        .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                        .float(2.2),
+                                        .color(c0),
+                                        .color(c1),
+                                        .color(c2)
+                                    )
+                                )
+                            }
+                    } else {
+                        ZStack {
+                            Color(hex: "#05070E")
+                            RadialGradient(
+                                colors: [Color.clear, c0.opacity(0.35), c1.opacity(0.45)],
+                                center: .center,
+                                startRadius: 80,
+                                endRadius: 340
+                            )
+                        }
+                    }
                 }
                 .ignoresSafeArea()
 
             case .auroraHalo:
-                let (c0, _, _) = paletteTri
-                LinearGradient(
-                    colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
+                let (c0, c1, c2) = paletteTri
+                Group {
+                    if allowShader {
+                        Rectangle()
+                            .fill(Color(hex: "#05070E"))
+                            .visualEffect { content, proxy in
+                                content.colorEffect(
+                                    ShaderLibrary.meineAuroraHalo(
+                                        .float2(Float(max(proxy.size.width, 1)), Float(max(proxy.size.height, 1))),
+                                        .float(2.6),
+                                        .color(c0),
+                                        .color(c1),
+                                        .color(c2)
+                                    )
+                                )
+                            }
+                    } else {
+                        LinearGradient(
+                            colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    }
+                }
                 .ignoresSafeArea()
 
             case .personalPhoto:
@@ -2166,6 +2388,18 @@ struct MeineButtonStyle: ButtonStyle {
                                 endPoint: UnitPoint(x: 0.5, y: 0.34)
                             )
                         )
+                    } else if tpl == .liquidGlass && (role == .primary || role == .secondary) {
+                        shape.fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(role == .primary ? 0.24 : (dark ? 0.14 : 0.55)),
+                                    Color.white.opacity(0.02),
+                                    .clear
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
                     }
                 }
             }
@@ -2203,6 +2437,17 @@ struct MeineButtonStyle: ButtonStyle {
                         ),
                         lineWidth: 1.05
                     )
+                } else if tpl == .liquidGlass {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: role == .primary
+                                ? [Color.white.opacity(0.50), Color.white.opacity(0.12), Color.white.opacity(0.25)]
+                                : [Color.white.opacity(dark ? 0.30 : 0.82), neutralBorder, Color.white.opacity(dark ? 0.12 : 0.40)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.85
+                    )
                 } else if role != .primary {
                     shape.strokeBorder(neutralBorder, lineWidth: borderWidth)
                 }
@@ -2218,7 +2463,9 @@ struct MeineButtonStyle: ButtonStyle {
             )
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
-            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.45)
+            .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.97 : 1.0))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1.0) : 0.45)
+            .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.cardPress, value: configuration.isPressed)
     }
 }
 
@@ -2560,9 +2807,188 @@ private struct HiFiCornerRivetsOverlay: View {
     }
 }
 
+// MARK: - Optical Liquid Glass Primitives (iOS 26 Native `.glassEffect` + Metal Analytical SDF Optics on iOS 18–25)
+
+/// Groups adjacent floating glass chrome elements into a single shared optical glass sampling pass on iOS 26+
+/// while passing through with zero overhead on iOS 18–25.
+struct MeineGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 12
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
+}
+
+/// Zero-clock analytical SDF Fresnel/chromatic rim overlay backed by `meineLiquidGlassRim` Metal shader
+/// (gracefully degrades to crisp hairline gradient in Low Power Mode).
+struct MeineLiquidGlassRimOverlay: View {
+    var cornerRadius: CGFloat
+    var isDark: Bool
+    var intensity: Float = 1.0
+    var pressGlow: Float = 0.0
+
+    var body: some View {
+        if !ProcessInfo.processInfo.isLowPowerModeEnabled {
+            Rectangle()
+                .fill(Color.white.opacity(0.001))
+                .visualEffect { content, proxy in
+                    content.colorEffect(
+                        ShaderLibrary.meineLiquidGlassRim(
+                            .float2(Float(max(proxy.size.width, 2)), Float(max(proxy.size.height, 2))),
+                            .float(Float(cornerRadius)),
+                            .float(isDark ? 1.0 : 0.0),
+                            .float(intensity),
+                            .float(pressGlow)
+                        )
+                    )
+                }
+                .allowsHitTesting(false)
+        } else {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(isDark ? 0.34 : 0.85),
+                            Color.white.opacity(isDark ? 0.06 : 0.14),
+                            Color.white.opacity(isDark ? 0.18 : 0.45)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.85
+                )
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Bounded optical bezel refraction modifier (`layerEffect`) inspired by liquidglass.onemorethink.dev.
+/// Use strictly on small static preview/hero cards (never on scrolling feed cells).
+struct MeineLiquidGlassLensModifier: ViewModifier {
+    var cornerRadius: CGFloat
+    var bendStrength: Float = 9.0
+    var chromaSplit: Float = 0.16
+    var isDark: Bool
+
+    func body(content: Content) -> some View {
+        if !ProcessInfo.processInfo.isLowPowerModeEnabled && bendStrength > 0.2 {
+            content.visualEffect { inner, proxy in
+                inner.layerEffect(
+                    ShaderLibrary.meineLiquidGlassLens(
+                        .float2(Float(max(proxy.size.width, 2)), Float(max(proxy.size.height, 2))),
+                        .float(Float(cornerRadius)),
+                        .float(bendStrength),
+                        .float(chromaSplit),
+                        .float(isDark ? 1.0 : 0.0)
+                    ),
+                    maxSampleOffset: CGSize(width: 18, height: 18)
+                )
+            }
+        } else {
+            content
+        }
+    }
+}
+
+enum MeinePlayerGlassTone: Sendable {
+    case hud        // Floating player transport dock / header cluster
+    case orb        // Circular Play/Pause, Skip, Close glass buttons
+    case pill       // Speed, Audio, Chapter, Quality capsules
+    case clearLens  // Ultra-clear optical lens over artwork
+}
+
+/// Unified optical Liquid Glass modifier shared across Cinema, Audio, Manga, Novel, and Shorts HUDs.
+struct MeinePlayerGlassModifier<S: Shape>: ViewModifier {
+    var shape: S
+    var cornerRadius: CGFloat
+    var tone: MeinePlayerGlassTone
+    var interactive: Bool
+    var tintColor: Color?
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private func resolvedNativeGlass() -> Glass {
+        var g: Glass = (tone == .clearLens) ? .clear : .regular
+        let tintAlpha: Double = {
+            switch tone {
+            case .hud: return 0.22
+            case .orb: return 0.14
+            case .pill: return 0.20
+            case .clearLens: return 0.06
+            }
+        }()
+        if let tintColor {
+            g = g.tint(tintColor.opacity(tintAlpha))
+        } else {
+            g = g.tint(Color(hex: "#0A0F1A").opacity(tintAlpha))
+        }
+        if interactive {
+            g = g.interactive()
+        }
+        return g
+    }
+    #endif
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(resolvedNativeGlass(), in: shape)
+        } else {
+            fallbackGlass(content)
+        }
+        #else
+        fallbackGlass(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallbackGlass(_ content: Content) -> some View {
+        let isLightTint = (tintColor == .white)
+        let fillAlpha: Double = {
+            switch tone {
+            case .hud: return isLightTint ? 0.22 : 0.28
+            case .orb: return isLightTint ? 0.24 : 0.22
+            case .pill: return isLightTint ? 0.24 : 0.26
+            case .clearLens: return 0.12
+            }
+        }()
+        let tint = tintColor ?? Color(hex: "#0A0F1A")
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(tint.opacity(fillAlpha))
+                }
+                .environment(\.colorScheme, isLightTint ? .light : .dark)
+            }
+            .overlay {
+                MeineLiquidGlassRimOverlay(
+                    cornerRadius: cornerRadius,
+                    isDark: !isLightTint,
+                    intensity: tone == .clearLens ? 1.15 : 1.0,
+                    pressGlow: tone == .orb ? 0.18 : 0.0
+                )
+                .clipShape(shape)
+            }
+            .shadow(color: Color.black.opacity(isLightTint ? 0.10 : (tone == .clearLens ? 0.14 : 0.26)), radius: 10, y: 4)
+    }
+}
+
 enum MeineSurfaceRole: Sendable {
     case card
-    /// 120Hz scrolling card role: renders full paradigm tactile fills, gloss meniscus, bevels, scanlines & borders
+    /// 120Hz scrolling card role: renders full paradigm tactile fills, crystal gloss meniscus, bevels, scanlines & borders
     /// WITHOUT per-cell live `CABackdropLayer` blur or unpathed `.shadow(radius: 10)` offscreen passes.
     case scrollCard
     case capsule
@@ -2578,9 +3004,43 @@ private struct MeineSurfaceModifier: ViewModifier {
     var border: Color
     var minBackdropOpacity: Double = 0.0
 
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private func resolvedNativeSurfaceGlass(
+        frost: GlassFrostLevel,
+        opacity: Double,
+        baseTint: Color,
+        hasCustomTint: Bool,
+        dark: Bool,
+        interactive: Bool
+    ) -> Glass {
+        var g: Glass = (frost == .clear) ? .clear : .regular
+        let tintAlpha: Double = {
+            if hasCustomTint {
+                return min(0.32, 0.08 + opacity * 0.26)
+            }
+            if frost == .clear {
+                return dark ? 0.06 : 0.04
+            }
+            // Keep native glass genuinely optical & refractive (never milky opaque!)
+            return dark
+                ? min(0.18, 0.04 + opacity * 0.14)
+                : min(0.16, 0.03 + opacity * 0.13)
+        }()
+        if tintAlpha > 0.01 {
+            g = g.tint(baseTint.opacity(tintAlpha))
+        }
+        if interactive {
+            g = g.interactive()
+        }
+        return g
+    }
+    #endif
+
     func body(content: Content) -> some View {
         let tpl = app?.theme.uiTemplate ?? .liquidGlass
-        let opacity = max(app?.theme.clampedGlassOpacity ?? 0.58, minBackdropOpacity)
+        let userOpacity = app?.theme.clampedGlassOpacity ?? 0.58
+        let opacity = max(userOpacity, minBackdropOpacity)
         let frost = app?.theme.glassFrost ?? .ultraThin
         let dark = colorScheme == .dark
         let customHex = app?.theme.glassTintHex?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2612,11 +3072,97 @@ private struct MeineSurfaceModifier: ViewModifier {
             }
         }()
 
+        let sdfCornerRadius: CGFloat = {
+            switch shape.kind {
+            case .capsule: return 999
+            case .continuous(let r): return r
+            case .chamfered(let c): return c
+            case .steppedDeco(let s): return s
+            }
+        }()
+
+        // True iOS 26 Liquid Glass fast-path for floating & interactive Liquid Glass chrome (no double-glass stacking!)
+        let useNativeIOS26Glass = (tpl == .liquidGlass) && !isScrollFast && (frost != .clear || minBackdropOpacity > 0 || userOpacity >= 0.08)
+
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), useNativeIOS26Glass {
+            content
+                .glassEffect(
+                    resolvedNativeSurfaceGlass(
+                        frost: frost,
+                        opacity: userOpacity,
+                        baseTint: baseTint,
+                        hasCustomTint: hasCustomTint,
+                        dark: dark,
+                        interactive: role == .floatingChrome || role == .capsule
+                    ),
+                    in: shape
+                )
+        } else {
+            legacyOpticalBody(
+                content: content,
+                tpl: tpl,
+                userOpacity: userOpacity,
+                opacity: opacity,
+                frost: frost,
+                dark: dark,
+                hasCustomTint: hasCustomTint,
+                baseTint: baseTint,
+                isScrollFast: isScrollFast,
+                effectiveCut: effectiveCut,
+                shape: shape,
+                sdfCornerRadius: sdfCornerRadius
+            )
+        }
+        #else
+        legacyOpticalBody(
+            content: content,
+            tpl: tpl,
+            userOpacity: userOpacity,
+            opacity: opacity,
+            frost: frost,
+            dark: dark,
+            hasCustomTint: hasCustomTint,
+            baseTint: baseTint,
+            isScrollFast: isScrollFast,
+            effectiveCut: effectiveCut,
+            shape: shape,
+            sdfCornerRadius: sdfCornerRadius
+        )
+        #endif
+    }
+
+    @ViewBuilder
+    private func legacyOpticalBody(
+        content: Content,
+        tpl: AppUIStyleTemplate,
+        userOpacity: Double,
+        opacity: Double,
+        frost: GlassFrostLevel,
+        dark: Bool,
+        hasCustomTint: Bool,
+        baseTint: Color,
+        isScrollFast: Bool,
+        effectiveCut: CGFloat,
+        shape: MeineThemeShape,
+        sdfCornerRadius: CGFloat
+    ) -> some View {
         let fillAlpha: Double = {
+            if tpl == .liquidGlass {
+                if isScrollFast {
+                    if hasCustomTint { return min(0.46, 0.14 + userOpacity * 0.34) }
+                    return dark ? min(0.20, 0.08 + userOpacity * 0.16) : min(0.76, 0.50 + userOpacity * 0.30)
+                }
+                if userOpacity <= 0.01 && minBackdropOpacity <= 0.01 { return 0.0 }
+                if hasCustomTint { return min(0.32, 0.08 + userOpacity * 0.28) }
+                // Decouple tint opacity from heavy `minBackdropOpacity`: let Material provide legibility while tint stays crystal-clear <= 0.22!
+                let baseGlassTint = dark ? (0.06 + userOpacity * 0.16) : (0.08 + userOpacity * 0.18)
+                return min(dark ? 0.22 : 0.24, max(minBackdropOpacity > 0 ? 0.12 : 0.04, baseGlassTint))
+            }
             if minBackdropOpacity > 0 {
                 return max(minBackdropOpacity, opacity * (dark ? 0.86 : 0.92))
             }
-            if tpl != .liquidGlass && !hasCustomTint {
+            if !hasCustomTint {
                 switch tpl {
                 case .cyberpunk: return dark ? (0.76 + opacity * 0.20) : (0.86 + opacity * 0.12)
                 case .y3kChrome: return dark ? (0.74 + opacity * 0.22) : (0.82 + opacity * 0.14)
@@ -2631,21 +3177,19 @@ private struct MeineSurfaceModifier: ViewModifier {
                 }
             }
             if opacity <= 0.01 { return 0.0 }
-            if hasCustomTint { return opacity * (dark ? 0.62 : 0.60) }
-            if isScrollFast { return dark ? max(0.44, opacity * 0.64) : max(0.62, opacity * 0.78) }
-            return dark ? (opacity * 0.62) : (opacity * 0.74)
+            return opacity * (dark ? 0.62 : 0.60)
         }()
 
         let materialAlpha: Double = {
             if isScrollFast { return 0.0 }
             guard tpl.usesGlassMaterial else { return 0.0 }
-            if minBackdropOpacity > 0 { return max(0.75, opacity) }
-            guard frost.material != nil, opacity >= 0.08 else { return 0.0 }
-            return min(1.0, opacity)
+            if minBackdropOpacity > 0 { return max(0.88, opacity) }
+            guard frost.material != nil, userOpacity >= 0.06 else { return 0.0 }
+            return min(1.0, max(0.72, userOpacity))
         }()
 
         let shadowCol = isScrollFast && tpl != .neoBrutal ? Color.clear : surfaceShadowColor(for: tpl, dark: dark)
-        let shadowRadius: CGFloat = (shadowCol == .clear || tpl == .minimalInk || tpl == .cinemaOLED || tpl == .neoBrutal) ? 0 : 10
+        let shadowRadius: CGFloat = (shadowCol == .clear || tpl == .minimalInk || tpl == .cinemaOLED || tpl == .neoBrutal) ? 0 : (tpl == .liquidGlass ? 14 : 10)
 
         content
             .background {
@@ -2659,7 +3203,6 @@ private struct MeineSurfaceModifier: ViewModifier {
                     }
                     // Paradigm-distinct tactile base material construction
                     if tpl == .y3kChrome && !hasCustomTint {
-                        // 5-stop sharp metallic S-curve horizon sheen
                         shape.fill(
                             LinearGradient(
                                 stops: dark
@@ -2681,7 +3224,6 @@ private struct MeineSurfaceModifier: ViewModifier {
                                 endPoint: .bottomTrailing
                             )
                         )
-                        // Sharp top metallic reflection band
                         shape.fill(
                             LinearGradient(
                                 colors: [Color.white.opacity(dark ? 0.26 : 0.72), Color.clear],
@@ -2690,7 +3232,6 @@ private struct MeineSurfaceModifier: ViewModifier {
                             )
                         )
                     } else if tpl == .frutigerAero && !hasCustomTint {
-                        // Translucent aqua gel body + crisp 2007 top-half curved glossy meniscus + emerald/cyan bottom caustic
                         shape.fill(
                             LinearGradient(
                                 colors: dark
@@ -2720,7 +3261,6 @@ private struct MeineSurfaceModifier: ViewModifier {
                             )
                         )
                     } else if tpl == .hiFiStudio && !hasCustomTint {
-                        // Machined anodized brushed-metal surface with subtle studio top-catch light
                         shape.fill(
                             LinearGradient(
                                 stops: dark
@@ -2750,15 +3290,26 @@ private struct MeineSurfaceModifier: ViewModifier {
                             TactileScanlineOverlay(color: Color(hex: "#00F0FF").opacity(dark ? 0.055 : 0.03), spacing: 4.0)
                                 .clipShape(shape)
                         }
+                    } else if tpl == .liquidGlass && isScrollFast && !hasCustomTint {
+                        // 120Hz Crystal Surface: zero live blur, crisp vertical luminous gradient catching ambient light
+                        shape.fill(
+                            LinearGradient(
+                                colors: dark
+                                    ? [Color.white.opacity(0.115), Color.white.opacity(0.055)]
+                                    : [Color.white.opacity(0.86), Color(hex: "#F5F8FD").opacity(0.72)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
                     } else if fillAlpha > 0.005 {
                         shape.fill(baseTint.opacity(fillAlpha))
                         if tpl == .liquidGlass && !hasCustomTint {
-                            // Subtle luminous glass specular sheen catching top-left light
+                            // Whisper-light top-left glass reflection meniscus
                             shape.fill(
                                 LinearGradient(
                                     stops: [
-                                        .init(color: Color.white.opacity(dark ? 0.16 : 0.62), location: 0.0),
-                                        .init(color: Color.white.opacity(dark ? 0.04 : 0.16), location: 0.35),
+                                        .init(color: Color.white.opacity(dark ? 0.14 : 0.42), location: 0.0),
+                                        .init(color: Color.white.opacity(dark ? 0.03 : 0.10), location: 0.32),
                                         .init(color: Color.clear, location: 1.0)
                                     ],
                                     startPoint: .topLeading,
@@ -2865,43 +3416,41 @@ private struct MeineSurfaceModifier: ViewModifier {
                         dark ? Color.white.opacity(0.20) : Color.black.opacity(0.16),
                         lineWidth: 1.0
                     )
+                } else if tpl == .liquidGlass && !isScrollFast && !hasCustomTint {
+                    // True optical SDF Fresnel rim + dual specular catchlights + subtle corner prism dispersion
+                    MeineLiquidGlassRimOverlay(
+                        cornerRadius: sdfCornerRadius,
+                        isDark: dark,
+                        intensity: role == .floatingChrome ? 1.12 : 0.96,
+                        pressGlow: 0.0
+                    )
+                    .clipShape(shape)
                 } else {
-                    let edgeHighlight: Color = hasCustomTint
-                        ? baseTint.opacity(0.22 + opacity * 0.42)
-                        : (dark ? Color.white.opacity(0.32 + opacity * 0.16) : Color.white.opacity(0.86))
-                    ZStack {
-                        if tpl == .liquidGlass && !hasCustomTint {
-                            shape.inset(by: 1.0).strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        Color(hex: "#7DD3FC").opacity(dark ? 0.24 : 0.30),
-                                        .clear,
-                                        Color.white.opacity(dark ? 0.16 : 0.45)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 0.75
-                            )
-                        }
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: tpl == .liquidGlass && !hasCustomTint
-                                    ? [edgeHighlight, Color(hex: "#7DD3FC").opacity(dark ? 0.34 : 0.42), edgeHighlight.opacity(0.38)]
-                                    : [edgeHighlight, border.opacity(0.40 + opacity * 0.28), edgeHighlight.opacity(0.35)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: hasCustomTint ? 0.95 : tpl.borderWidth
-                        )
-                    }
+                    // 120Hz Crystal Surface bevel hairline (scrollCard) or custom tinted glass border
+                    let topEdge: Color = hasCustomTint
+                        ? baseTint.opacity(0.32 + userOpacity * 0.36)
+                        : (dark ? Color.white.opacity(0.28) : Color.white.opacity(0.92))
+                    let midEdge: Color = hasCustomTint
+                        ? border.opacity(0.36)
+                        : (dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
+                    let botEdge: Color = hasCustomTint
+                        ? baseTint.opacity(0.20)
+                        : (dark ? Color.white.opacity(0.15) : Color.white.opacity(0.54))
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [topEdge, midEdge, botEdge],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: hasCustomTint ? 0.95 : 0.8
+                    )
                 }
             }
             .shadow(
                 color: (role == .scrollCard || (shadowRadius <= 0 && tpl != .neoBrutal)) ? .clear : shadowCol,
                 radius: role == .scrollCard ? 0 : shadowRadius,
                 x: (role == .scrollCard || tpl != .neoBrutal) ? 0 : 4.0,
-                y: role == .scrollCard ? 0 : (tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 3 : 0))
+                y: role == .scrollCard ? 0 : (tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 4 : 0))
             )
     }
 
@@ -2918,7 +3467,7 @@ private struct MeineSurfaceModifier: ViewModifier {
         case .y3kChrome:
             return dark ? Color(hex: "#A5B4FC").opacity(0.14) : .clear
         case .liquidGlass:
-            return Color.black.opacity(dark ? 0.22 : 0.06)
+            return Color.black.opacity(dark ? 0.28 : 0.08)
         default:
             return .clear
         }
@@ -3035,6 +3584,54 @@ extension View {
 
     func liquidGlassCapsule(border: Color = .primary.opacity(0.08), minBackdropOpacity: Double = 0.0) -> some View {
         modifier(MeineSurfaceModifier(role: .capsule, cornerRadius: 22, border: border, minBackdropOpacity: minBackdropOpacity))
+    }
+
+    func meinePlayerGlass<S: Shape>(
+        in shape: S,
+        cornerRadius: CGFloat = 999,
+        tone: MeinePlayerGlassTone = .hud,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        modifier(MeinePlayerGlassModifier(shape: shape, cornerRadius: cornerRadius, tone: tone, interactive: interactive, tintColor: tint))
+    }
+
+    func meinePlayerGlassCapsule(
+        tone: MeinePlayerGlassTone = .pill,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        modifier(MeinePlayerGlassModifier(shape: Capsule(style: .continuous), cornerRadius: 999, tone: tone, interactive: interactive, tintColor: tint))
+    }
+
+    func meinePlayerGlassCircle(
+        tone: MeinePlayerGlassTone = .orb,
+        interactive: Bool = true,
+        tint: Color? = nil
+    ) -> some View {
+        modifier(MeinePlayerGlassModifier(shape: Circle(), cornerRadius: 999, tone: tone, interactive: interactive, tintColor: tint))
+    }
+
+    func meineLiquidGlassLens(
+        cornerRadius: CGFloat = 20,
+        bendStrength: Float = 9.0,
+        chromaSplit: Float = 0.16,
+        isDark: Bool = false
+    ) -> some View {
+        modifier(MeineLiquidGlassLensModifier(cornerRadius: cornerRadius, bendStrength: bendStrength, chromaSplit: chromaSplit, isDark: isDark))
+    }
+
+    @ViewBuilder
+    func meineGlassEffectID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.glassEffectID(id, in: namespace)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }
 

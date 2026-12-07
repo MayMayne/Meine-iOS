@@ -224,33 +224,1326 @@ enum CloudMediaTypeSniffer {
     }
 }
 
+// MARK: - Unified 2MB Parallel Read-Ahead Chunk Buffer (Shared by AVPlayer & VLCKit)
+
+/// High-throughput, bounded-RAM streaming chunk cache & parallel read-ahead engine for Google Drive & Cloud video/audio.
+/// Features:
+/// - Canonical `gdrive:<fileID>` keying so prewarm, AVPlayer, and VLCKit share metadata, hot CDN URLs, and cached chunks (0 duplicate probes)
+/// - Aligned 2 MB chunks with progressive packet streaming (playback starts immediately on first packets, never waits for 2 MB)
+/// - 3 parallel speculative read-ahead workers (6–8 MB ahead in RAM) defeating Google Drive single-connection throttling
+/// - Short-TTL (210s) in-RAM `hotCDNURL` fast-path skipping per-chunk `drive.usercontent.google.com` 302 redirects, with transparent fallback on 401/403/404/410/HTML
+/// - Never cancels bounded Range `URLSessionDataTask` inside `didReceive data`, preserving HTTP/2 & TLS keep-alive pooling
+/// - Pinned Head 2 MB + Tail 2 MB (MP4 `moov` / MKV `Cues`), 28 MB RAM cap per stream, auto-purged on memory warning
+final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = CloudMediaChunkBuffer()
+
+    static let chunkSize: Int64 = 2 * 1024 * 1024 // 2 MB aligned chunks
+    static let maxChunksPerStream = 14 // 28 MB RAM cap per active stream
+    static let maxCachedStreams = 3
+    static let readAheadCount = 3 // 6 MB parallel lookahead ahead of cursor
+    static let hotCDNTTL: TimeInterval = 210 // 3.5 min in-RAM direct CDN fast-path
+
+    struct ReaderToken: Hashable, Sendable {
+        let streamKey: String
+        let readerID: UInt64
+    }
+
+    struct StreamMetadataSnapshot: Sendable {
+        let canonicalKey: String
+        let canonicalResolvedURL: URL
+        let hotCDNURL: URL?
+        let contentLength: Int64?
+        let detectedType: CloudMediaTypeSniffer.DetectedType?
+        let cachedChunkCount: Int
+        let headPrefixBytes: Int
+    }
+
+    private final class ActiveReader {
+        let id: UInt64
+        let streamKey: String
+        let startOffset: Int64
+        var cursor: Int64
+        let endOffset: Int64?
+        let isContentInfoOnly: Bool
+        var deliveredMetadata = false
+        var finished = false
+        var cancelled = false
+        let onMetadata: (@Sendable (Int64?, CloudMediaTypeSniffer.DetectedType) -> Void)?
+        let onData: @Sendable (Data) -> Void
+        let onComplete: @Sendable (Error?) -> Void
+
+        init(
+            id: UInt64,
+            streamKey: String,
+            startOffset: Int64,
+            endOffset: Int64?,
+            isContentInfoOnly: Bool,
+            onMetadata: (@Sendable (Int64?, CloudMediaTypeSniffer.DetectedType) -> Void)?,
+            onData: @escaping @Sendable (Data) -> Void,
+            onComplete: @escaping @Sendable (Error?) -> Void
+        ) {
+            self.id = id
+            self.streamKey = streamKey
+            self.startOffset = startOffset
+            self.cursor = startOffset
+            self.endOffset = endOffset
+            self.isContentInfoOnly = isContentInfoOnly
+            self.onMetadata = onMetadata
+            self.onData = onData
+            self.onComplete = onComplete
+        }
+    }
+
+    private final class ChunkFetch {
+        let streamKey: String
+        let chunkIndex: Int
+        let startByte: Int64
+        var expectedEndByte: Int64
+        let usedHotCDN: Bool
+        let retryCount: Int
+        let didRecoverDrive: Bool
+        weak var task: URLSessionDataTask?
+        var taskID: Int = 0
+        var responseStatus: Int = 0
+        var responseContentType: String?
+        var responseContentDisposition: String?
+        var parsedTotalLength: Int64?
+        var isHTML = false
+        var skipLeadingBytes: Int64 = 0
+        var receivedServerTotal: Bool = false
+        var data = Data()
+        var htmlBuffer = Data()
+        var sniffedType: CloudMediaTypeSniffer.DetectedType?
+        var cancelledExplicitly = false
+        var cancelledForHTMLCap = false
+        var serverIgnoredRange = false
+
+        init(
+            streamKey: String,
+            chunkIndex: Int,
+            startByte: Int64,
+            expectedEndByte: Int64,
+            usedHotCDN: Bool,
+            retryCount: Int,
+            didRecoverDrive: Bool
+        ) {
+            self.streamKey = streamKey
+            self.chunkIndex = chunkIndex
+            self.startByte = startByte
+            self.expectedEndByte = expectedEndByte
+            self.usedHotCDN = usedHotCDN
+            self.retryCount = retryCount
+            self.didRecoverDrive = didRecoverDrive
+        }
+    }
+
+    private final class StreamState {
+        let canonicalKey: String
+        var originalURL: URL
+        var canonicalResolvedURL: URL
+        var hotCDNURL: URL?
+        var hotCDNExpiresAt: Date = .distantPast
+        var filenameHint: String?
+        var badgeHint: String?
+        var contentLength: Int64?
+        var detectedType: CloudMediaTypeSniffer.DetectedType?
+        var headPrefixData: Data?
+        var chunks: [Int: Data] = [:]
+        var chunkLRU: [Int] = []
+        var inFlight: [Int: ChunkFetch] = [:]
+        var readers: [UInt64: ActiveReader] = [:]
+        var resolvedAt: Date = Date()
+        var isResolvingDrive: Bool = false
+        var pendingDriveWaiterChunks: Set<Int> = []
+
+        init(
+            canonicalKey: String,
+            originalURL: URL,
+            canonicalResolvedURL: URL,
+            filenameHint: String?,
+            badgeHint: String?
+        ) {
+            self.canonicalKey = canonicalKey
+            self.originalURL = originalURL
+            self.canonicalResolvedURL = canonicalResolvedURL
+            self.filenameHint = filenameHint
+            self.badgeHint = badgeHint
+        }
+
+        func activeHotCDN(now: Date = Date()) -> URL? {
+            guard let url = hotCDNURL, now < hotCDNExpiresAt else { return nil }
+            return url
+        }
+
+        func lastChunkIndex() -> Int? {
+            guard let len = contentLength, len > 0 else { return nil }
+            return Int((len - 1) / CloudMediaChunkBuffer.chunkSize)
+        }
+
+        func storeCompletedChunk(_ index: Int, data: Data) {
+            guard !data.isEmpty else { return }
+            chunks[index] = data
+            if let existing = chunkLRU.firstIndex(of: index) {
+                chunkLRU.remove(at: existing)
+            }
+            chunkLRU.append(index)
+            if index == 0 {
+                // Full Chunk 0 supersedes initial 256 KB probe prefix
+                headPrefixData = nil
+            }
+            let tailIdx = lastChunkIndex()
+            let activeReaderChunks: Set<Int> = Set(readers.values.map { Int($0.cursor / CloudMediaChunkBuffer.chunkSize) })
+            while chunks.count > CloudMediaChunkBuffer.maxChunksPerStream {
+                if let evictPos = chunkLRU.firstIndex(where: { idx in
+                    idx != 0 && idx != tailIdx && !activeReaderChunks.contains(idx)
+                }) {
+                    let evicted = chunkLRU.remove(at: evictPos)
+                    chunks.removeValue(forKey: evicted)
+                } else if let first = chunkLRU.first {
+                    chunkLRU.removeFirst()
+                    chunks.removeValue(forKey: first)
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    private let lock = NSLock()
+    private var streams: [String: StreamState] = [:]
+    private var streamOrder: [String] = []
+    private var fetchesByTaskID: [Int: ChunkFetch] = [:]
+    private var nextReaderID: UInt64 = 1
+    private let callbackQueue = DispatchQueue(label: "app.meine.cloud.chunk.callbacks", qos: .userInitiated)
+
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
+        cfg.networkServiceType = .avStreaming
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.timeoutIntervalForRequest = 24
+        cfg.timeoutIntervalForResource = 86_400
+        cfg.waitsForConnectivity = true
+        let opQueue = OperationQueue()
+        opQueue.name = "app.meine.cloud.chunk.net"
+        opQueue.maxConcurrentOperationCount = 4
+        opQueue.qualityOfService = .userInitiated
+        return URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
+    }()
+
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.purgeAll()
+        }
+    }
+
+    static func canonicalKey(for url: URL) -> String {
+        if let fid = DrivePublicResolver.extractFileID(from: url), !fid.isEmpty {
+            return "gdrive:\(fid)"
+        }
+        return url.absoluteString
+    }
+
+    /// Seeds metadata, hot CDN redirect target, and initial 256 KB head bytes captured during 1-RTT Drive resolution.
+    func seedPrefetchedData(
+        for originalURL: URL,
+        resolvedURL: URL,
+        hotCDNURL: URL?,
+        contentLength: Int64?,
+        detectedType: CloudMediaTypeSniffer.DetectedType?,
+        headData: Data?,
+        filenameHint: String? = nil,
+        badgeHint: String? = nil
+    ) {
+        let key = Self.canonicalKey(for: originalURL)
+        lock.lock()
+        let state = getOrCreateStreamLocked(
+            key: key,
+            originalURL: originalURL,
+            resolvedURL: resolvedURL,
+            filenameHint: filenameHint,
+            badgeHint: badgeHint
+        )
+        if !CloudMediaTypeSniffer.isEphemeralRedirectURL(resolvedURL) {
+            state.canonicalResolvedURL = resolvedURL
+        }
+        if let hotCDNURL {
+            state.hotCDNURL = hotCDNURL
+            state.hotCDNExpiresAt = Date().addingTimeInterval(Self.hotCDNTTL)
+        }
+        if let contentLength, contentLength > 0 {
+            state.contentLength = contentLength
+        }
+        if let detectedType {
+            state.detectedType = detectedType
+        }
+        if let headData, !headData.isEmpty {
+            if let totalLen = state.contentLength, Int64(headData.count) >= min(totalLen, Self.chunkSize) {
+                state.storeCompletedChunk(0, data: Data(headData.prefix(Int(min(totalLen, Self.chunkSize)))))
+            } else if state.chunks[0] == nil && headData.count > (state.headPrefixData?.count ?? 0) {
+                state.headPrefixData = headData
+            }
+        }
+        state.resolvedAt = Date()
+        lock.unlock()
+    }
+
+    func cachedSnapshot(for url: URL) -> StreamMetadataSnapshot? {
+        let key = Self.canonicalKey(for: url)
+        let now = Date()
+        lock.lock()
+        defer { lock.unlock() }
+        guard let state = streams[key], now.timeIntervalSince(state.resolvedAt) < 600 else { return nil }
+        return StreamMetadataSnapshot(
+            canonicalKey: key,
+            canonicalResolvedURL: state.canonicalResolvedURL,
+            hotCDNURL: state.activeHotCDN(now: now),
+            contentLength: state.contentLength,
+            detectedType: state.detectedType,
+            cachedChunkCount: state.chunks.count,
+            headPrefixBytes: state.headPrefixData?.count ?? (state.chunks[0]?.count ?? 0)
+        )
+    }
+
+    /// Pre-warms Drive confirmation + hot CDN + Chunk 0 (+ Tail chunk for MP4/MOV/MKV) before the user taps Play.
+    func prewarm(url: URL, filenameHint: String? = nil, badgeHint: String? = nil) async {
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        var canonical = url
+        if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
+            let res = await DrivePublicResolver.resolveDirectPlayableURL(
+                for: url,
+                filenameHint: filenameHint,
+                badgeHint: badgeHint
+            )
+            guard !Task.isCancelled, res.errorMessage == nil else { return }
+            canonical = res.url
+        }
+        guard !Task.isCancelled else { return }
+
+        let key = Self.canonicalKey(for: url)
+        var tasksToResume: [URLSessionDataTask] = []
+        lock.lock()
+        let state = getOrCreateStreamLocked(
+            key: key,
+            originalURL: url,
+            resolvedURL: canonical,
+            filenameHint: filenameHint,
+            badgeHint: badgeHint
+        )
+        if state.chunks[0] == nil && state.inFlight[0] == nil {
+            if let t = startChunkFetchLocked(state: state, chunkIndex: 0, retryCount: 0, didRecoverDrive: false) {
+                tasksToResume.append(t)
+            }
+        }
+        // If we already learned total contentLength > 4 MB from the 1-RTT probe, warm the final Tail chunk too (MP4 moov / MKV Cues)!
+        if let len = state.contentLength, len > Self.chunkSize * 2,
+           let tailIdx = state.lastChunkIndex(), tailIdx > 0,
+           state.chunks[tailIdx] == nil && state.inFlight[tailIdx] == nil {
+            if let t = startChunkFetchLocked(state: state, chunkIndex: tailIdx, retryCount: 0, didRecoverDrive: false) {
+                tasksToResume.append(t)
+            }
+        }
+        lock.unlock()
+        for t in tasksToResume { t.resume() }
+    }
+
+    /// Opens a streaming reader backed by the 2 MB parallel read-ahead chunk ring buffer.
+    func openReader(
+        for url: URL,
+        resolvedTarget: URL? = nil,
+        filenameHint: String? = nil,
+        badgeHint: String? = nil,
+        startOffset: Int64,
+        endOffset: Int64?,
+        isContentInfoOnly: Bool = false,
+        onMetadata: (@Sendable (Int64?, CloudMediaTypeSniffer.DetectedType) -> Void)? = nil,
+        onData: @escaping @Sendable (Data) -> Void,
+        onComplete: @escaping @Sendable (Error?) -> Void
+    ) -> ReaderToken {
+        let key = Self.canonicalKey(for: url)
+        let safeStart = max(Int64(0), startOffset)
+        var workItems: [() -> Void] = []
+        var tasksToResume: [URLSessionDataTask] = []
+        var tasksToCancel: [URLSessionDataTask] = []
+
+        lock.lock()
+        let state = getOrCreateStreamLocked(
+            key: key,
+            originalURL: url,
+            resolvedURL: resolvedTarget ?? url,
+            filenameHint: filenameHint,
+            badgeHint: badgeHint
+        )
+        let rid = nextReaderID
+        nextReaderID &+= 1
+        let reader = ActiveReader(
+            id: rid,
+            streamKey: key,
+            startOffset: safeStart,
+            endOffset: endOffset,
+            isContentInfoOnly: isContentInfoOnly,
+            onMetadata: onMetadata,
+            onData: onData,
+            onComplete: onComplete
+        )
+        state.readers[rid] = reader
+        pumpReaderLocked(state: state, reader: reader, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+        lock.unlock()
+
+        for t in tasksToCancel { t.cancel() }
+        for t in tasksToResume { t.resume() }
+        if !workItems.isEmpty {
+            callbackQueue.async {
+                for item in workItems { item() }
+            }
+        }
+        return ReaderToken(streamKey: key, readerID: rid)
+    }
+
+    func cancelReader(_ token: ReaderToken) {
+        lock.lock()
+        if let state = streams[token.streamKey], let reader = state.readers.removeValue(forKey: token.readerID) {
+            reader.cancelled = true
+            reader.finished = true
+        }
+        lock.unlock()
+        // Intentionally do NOT cancel in-flight Chunk 0 / read-ahead fetches here:
+        // letting bounded 2 MB chunks complete keeps HTTP/2 TLS sockets warm and fills RAM for immediate follow-up reads!
+    }
+
+    func cancelAllReadersAndPrefetches() {
+        var tasksToCancel: [URLSessionDataTask] = []
+        var readersToComplete: [ActiveReader] = []
+        lock.lock()
+        for state in streams.values {
+            for r in state.readers.values where !r.finished {
+                r.cancelled = true
+                r.finished = true
+                readersToComplete.append(r)
+            }
+            state.readers.removeAll()
+            for fetch in state.inFlight.values {
+                fetch.cancelledExplicitly = true
+                if let t = fetch.task { tasksToCancel.append(t) }
+                fetchesByTaskID.removeValue(forKey: fetch.taskID)
+            }
+            state.inFlight.removeAll()
+            state.pendingDriveWaiterChunks.removeAll()
+            state.isResolvingDrive = false
+        }
+        lock.unlock()
+        for t in tasksToCancel { t.cancel() }
+        if !readersToComplete.isEmpty {
+            let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+            callbackQueue.async {
+                for r in readersToComplete { r.onComplete(err) }
+            }
+        }
+    }
+
+    func invalidate(for url: URL) {
+        let key = Self.canonicalKey(for: url)
+        var tasksToCancel: [URLSessionDataTask] = []
+        lock.lock()
+        if let state = streams.removeValue(forKey: key) {
+            for fetch in state.inFlight.values {
+                fetch.cancelledExplicitly = true
+                if let t = fetch.task { tasksToCancel.append(t) }
+                fetchesByTaskID.removeValue(forKey: fetch.taskID)
+            }
+        }
+        streamOrder.removeAll { $0 == key }
+        lock.unlock()
+        for t in tasksToCancel { t.cancel() }
+    }
+
+    func purgeAll() {
+        var tasksToCancel: [URLSessionDataTask] = []
+        lock.lock()
+        for state in streams.values {
+            for fetch in state.inFlight.values {
+                fetch.cancelledExplicitly = true
+                if let t = fetch.task { tasksToCancel.append(t) }
+            }
+        }
+        streams.removeAll()
+        streamOrder.removeAll()
+        fetchesByTaskID.removeAll()
+        lock.unlock()
+        for t in tasksToCancel { t.cancel() }
+    }
+
+    // MARK: - Internal Locked Engine
+
+    private func getOrCreateStreamLocked(
+        key: String,
+        originalURL: URL,
+        resolvedURL: URL,
+        filenameHint: String?,
+        badgeHint: String?
+    ) -> StreamState {
+        if let existing = streams[key] {
+            if !CloudMediaTypeSniffer.isEphemeralRedirectURL(resolvedURL),
+               resolvedURL != existing.originalURL {
+                existing.canonicalResolvedURL = resolvedURL
+            }
+            if existing.filenameHint == nil, let fn = filenameHint { existing.filenameHint = fn }
+            if existing.badgeHint == nil, let bg = badgeHint { existing.badgeHint = bg }
+            if let idx = streamOrder.firstIndex(of: key) { streamOrder.remove(at: idx) }
+            streamOrder.append(key)
+            return existing
+        }
+        let canon = CloudMediaTypeSniffer.isEphemeralRedirectURL(resolvedURL) ? originalURL : resolvedURL
+        let created = StreamState(
+            canonicalKey: key,
+            originalURL: originalURL,
+            canonicalResolvedURL: canon,
+            filenameHint: filenameHint,
+            badgeHint: badgeHint
+        )
+        streams[key] = created
+        streamOrder.append(key)
+        while streamOrder.count > Self.maxCachedStreams {
+            let oldest = streamOrder.removeFirst()
+            if let oldState = streams[oldest], oldState.readers.isEmpty {
+                for fetch in oldState.inFlight.values {
+                    fetch.cancelledExplicitly = true
+                    fetch.task?.cancel()
+                    fetchesByTaskID.removeValue(forKey: fetch.taskID)
+                }
+                streams.removeValue(forKey: oldest)
+            } else {
+                // Keep active stream at tail if still being read
+                streamOrder.append(oldest)
+                break
+            }
+        }
+        return created
+    }
+
+    private func pumpAllReadersLocked(
+        state: StreamState,
+        callbacks: inout [() -> Void],
+        tasksToResume: inout [URLSessionDataTask],
+        tasksToCancel: inout [URLSessionDataTask]
+    ) {
+        let activeReaders = Array(state.readers.values)
+        for reader in activeReaders where !reader.finished && !reader.cancelled {
+            pumpReaderLocked(
+                state: state,
+                reader: reader,
+                callbacks: &callbacks,
+                tasksToResume: &tasksToResume,
+                tasksToCancel: &tasksToCancel
+            )
+        }
+    }
+
+    private func pumpReaderLocked(
+        state: StreamState,
+        reader: ActiveReader,
+        callbacks: inout [() -> Void],
+        tasksToResume: inout [URLSessionDataTask],
+        tasksToCancel: inout [URLSessionDataTask]
+    ) {
+        guard !reader.finished && !reader.cancelled else { return }
+
+        // 1) Deliver metadata as soon as contentLength or detectedType is ready
+        if !reader.deliveredMetadata, let type = state.detectedType, (state.contentLength != nil || reader.startOffset > 0) {
+            reader.deliveredMetadata = true
+            let len = state.contentLength
+            if let onMeta = reader.onMetadata {
+                callbacks.append { onMeta(len, type) }
+            }
+        }
+
+        if reader.isContentInfoOnly {
+            if reader.deliveredMetadata {
+                reader.finished = true
+                state.readers.removeValue(forKey: reader.id)
+                let cb = reader.onComplete
+                callbacks.append { cb(nil) }
+                return
+            }
+            if state.chunks[0] == nil && state.inFlight[0] == nil && !state.isResolvingDrive {
+                if let t = startChunkFetchLocked(state: state, chunkIndex: 0, retryCount: 0, didRecoverDrive: false) {
+                    tasksToResume.append(t)
+                }
+            }
+            return
+        }
+
+        // 2) Compute effective upper bound clamped to known file length
+        var targetEnd: Int64? = reader.endOffset
+        if let totalLen = state.contentLength {
+            if let tEnd = targetEnd {
+                targetEnd = min(tEnd, totalLen)
+            } else {
+                targetEnd = totalLen
+            }
+            if reader.cursor >= totalLen {
+                if !reader.deliveredMetadata {
+                    let fallbackType = state.detectedType ?? Self.fallbackDetectedType(for: state)
+                    reader.deliveredMetadata = true
+                    if let onMeta = reader.onMetadata {
+                        callbacks.append { onMeta(totalLen, fallbackType) }
+                    }
+                }
+                reader.finished = true
+                state.readers.removeValue(forKey: reader.id)
+                let cb = reader.onComplete
+                callbacks.append { cb(nil) }
+                return
+            }
+        }
+
+        // 3) Drain all available bytes sequentially from headPrefixData, completed chunks, or in-flight chunks
+        var progressed = true
+        while progressed && !reader.finished && !reader.cancelled {
+            progressed = false
+            if let tEnd = targetEnd, reader.cursor >= tEnd {
+                if !reader.deliveredMetadata, let onMeta = reader.onMetadata {
+                    reader.deliveredMetadata = true
+                    let fallbackType = state.detectedType ?? Self.fallbackDetectedType(for: state)
+                    let len = state.contentLength
+                    callbacks.append { onMeta(len, fallbackType) }
+                }
+                reader.finished = true
+                state.readers.removeValue(forKey: reader.id)
+                let cb = reader.onComplete
+                callbacks.append { cb(nil) }
+                let nextChunk = Int(reader.cursor / Self.chunkSize)
+                scheduleReadAheadLocked(state: state, fromChunk: nextChunk, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+                return
+            }
+
+            // Fast-path A: initial 256 KB seeded prefix from 1-RTT Drive probe (serves bytes 0..<256KB in 0ms!)
+            if state.chunks[0] == nil,
+               let prefix = state.headPrefixData,
+               (reader.onMetadata == nil || reader.deliveredMetadata || state.contentLength != nil),
+               reader.cursor < Int64(prefix.count) {
+                if !reader.deliveredMetadata, let onMeta = reader.onMetadata {
+                    reader.deliveredMetadata = true
+                    let detected = state.detectedType ?? Self.fallbackDetectedType(for: state)
+                    let len = state.contentLength
+                    callbacks.append { onMeta(len, detected) }
+                }
+                let availEnd = min(Int64(prefix.count), targetEnd ?? Int64(prefix.count))
+                if availEnd > reader.cursor {
+                    let slice = Data(prefix[Int(reader.cursor)..<Int(availEnd)])
+                    reader.cursor = availEnd
+                    let onData = reader.onData
+                    callbacks.append { onData(slice) }
+                    progressed = true
+                    continue
+                }
+            }
+
+            let chunkIdx = Int(reader.cursor / Self.chunkSize)
+            let chunkStart = Int64(chunkIdx) * Self.chunkSize
+            let localOffset = Int(reader.cursor - chunkStart)
+
+            // Fast-path B: completed aligned 2 MB chunk in RAM
+            if let chunkData = state.chunks[chunkIdx] {
+                if let pos = state.chunkLRU.firstIndex(of: chunkIdx) {
+                    state.chunkLRU.remove(at: pos)
+                    state.chunkLRU.append(chunkIdx)
+                }
+                if localOffset < chunkData.count {
+                    let chunkAvailEnd = chunkStart + Int64(chunkData.count)
+                    let takeEnd = min(chunkAvailEnd, targetEnd ?? chunkAvailEnd)
+                    let takeCount = Int(takeEnd - reader.cursor)
+                    if takeCount > 0 {
+                        let slice = Data(chunkData[localOffset..<(localOffset + takeCount)])
+                        reader.cursor = takeEnd
+                        let onData = reader.onData
+                        callbacks.append { onData(slice) }
+                        progressed = true
+                        continue
+                    }
+                } else {
+                    // Hit EOF inside short final chunk
+                    reader.finished = true
+                    state.readers.removeValue(forKey: reader.id)
+                    let cb = reader.onComplete
+                    callbacks.append { cb(nil) }
+                    return
+                }
+            }
+
+            // Fast-path C: progressive streaming directly from in-flight chunk buffer (0ms packet forwarding!)
+            if let fetch = state.inFlight[chunkIdx], !fetch.isHTML, fetch.responseStatus < 400 {
+                if localOffset < fetch.data.count {
+                    let inFlightAvailEnd = chunkStart + Int64(fetch.data.count)
+                    let takeEnd = min(inFlightAvailEnd, targetEnd ?? inFlightAvailEnd)
+                    let takeCount = Int(takeEnd - reader.cursor)
+                    if takeCount > 0 {
+                        let slice = Data(fetch.data[localOffset..<(localOffset + takeCount)])
+                        reader.cursor = takeEnd
+                        let onData = reader.onData
+                        callbacks.append { onData(slice) }
+                        progressed = true
+                        continue
+                    }
+                }
+            }
+        }
+
+        if let tEnd = targetEnd, reader.cursor >= tEnd {
+            reader.finished = true
+            state.readers.removeValue(forKey: reader.id)
+            let cb = reader.onComplete
+            callbacks.append { cb(nil) }
+            // Still schedule read-ahead past this bounded AVPlayer request so the next request hits RAM in 0ms!
+            let nextChunk = Int(reader.cursor / Self.chunkSize)
+            scheduleReadAheadLocked(state: state, fromChunk: nextChunk, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+            return
+        }
+
+        // 4) Ensure the required chunk at `reader.cursor` is downloading + schedule parallel read-ahead!
+        let neededChunk = Int(reader.cursor / Self.chunkSize)
+        if state.isResolvingDrive {
+            state.pendingDriveWaiterChunks.insert(neededChunk)
+            return
+        }
+
+        // Cancel stale far-away speculative prefetch chunks that no reader needs anymore (frees connections on seek!)
+        cancelStalePrefetchesLocked(state: state, aroundChunk: neededChunk, tasksToCancel: &tasksToCancel)
+
+        if state.chunks[neededChunk] == nil && state.inFlight[neededChunk] == nil {
+            if let t = startChunkFetchLocked(state: state, chunkIndex: neededChunk, retryCount: 0, didRecoverDrive: false) {
+                tasksToResume.append(t)
+            }
+        }
+
+        // Schedule speculative parallel read-ahead chunks (neededChunk + 1 ... + readAheadCount)
+        scheduleReadAheadLocked(state: state, fromChunk: neededChunk + 1, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+    }
+
+    private func cancelStalePrefetchesLocked(
+        state: StreamState,
+        aroundChunk center: Int,
+        tasksToCancel: inout [URLSessionDataTask]
+    ) {
+        let readerChunks: Set<Int> = Set(state.readers.values.map { Int($0.cursor / Self.chunkSize) })
+        let tailIdx = state.lastChunkIndex()
+        let staleIndices = state.inFlight.keys.filter { idx in
+            guard idx != 0, idx != tailIdx else { return false }
+            guard !readerChunks.contains(idx) else { return false }
+            return idx < center - 1 || idx > center + Self.readAheadCount + 1
+        }
+        for idx in staleIndices {
+            if let fetch = state.inFlight.removeValue(forKey: idx) {
+                fetch.cancelledExplicitly = true
+                fetchesByTaskID.removeValue(forKey: fetch.taskID)
+                if let t = fetch.task { tasksToCancel.append(t) }
+            }
+        }
+    }
+
+    private func scheduleReadAheadLocked(
+        state: StreamState,
+        fromChunk startChunk: Int,
+        tasksToResume: inout [URLSessionDataTask],
+        tasksToCancel: inout [URLSessionDataTask]
+    ) {
+        guard !state.isResolvingDrive else { return }
+        let maxChunkIdx: Int? = state.lastChunkIndex()
+        // Limit total simultaneous network tasks per stream to 4 (active chunk + 3 parallel read-ahead workers)
+        let maxConcurrentFetches = Self.readAheadCount + 1
+        var target = max(0, startChunk)
+        let upper = startChunk + Self.readAheadCount
+        while target < upper && state.inFlight.count < maxConcurrentFetches {
+            if let maxIdx = maxChunkIdx, target > maxIdx { break }
+            if state.chunks[target] == nil && state.inFlight[target] == nil {
+                if let t = startChunkFetchLocked(state: state, chunkIndex: target, retryCount: 0, didRecoverDrive: false) {
+                    tasksToResume.append(t)
+                }
+            }
+            target += 1
+        }
+    }
+
+    private func startChunkFetchLocked(
+        state: StreamState,
+        chunkIndex: Int,
+        retryCount: Int,
+        didRecoverDrive: Bool
+    ) -> URLSessionDataTask? {
+        let chunkStart = Int64(chunkIndex) * Self.chunkSize
+        let rawEnd = chunkStart + Self.chunkSize
+        let chunkEnd: Int64
+        if let totalLen = state.contentLength, totalLen > 0 {
+            if chunkStart >= totalLen { return nil }
+            chunkEnd = min(rawEnd, totalLen)
+        } else {
+            chunkEnd = rawEnd
+        }
+
+        let hot = state.activeHotCDN()
+        let targetURL = hot ?? state.canonicalResolvedURL
+        let usedHot = (hot != nil)
+
+        var req = URLRequest(url: targetURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 24
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.setValue("bytes=\(chunkStart)-\(chunkEnd - 1)", forHTTPHeaderField: "Range")
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            req.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+                forHTTPHeaderField: "User-Agent"
+            )
+        }
+
+        let fetch = ChunkFetch(
+            streamKey: state.canonicalKey,
+            chunkIndex: chunkIndex,
+            startByte: chunkStart,
+            expectedEndByte: chunkEnd,
+            usedHotCDN: usedHot,
+            retryCount: retryCount,
+            didRecoverDrive: didRecoverDrive
+        )
+        let task = session.dataTask(with: req)
+        fetch.task = task
+        fetch.taskID = task.taskIdentifier
+        state.inFlight[chunkIndex] = fetch
+        fetchesByTaskID[task.taskIdentifier] = fetch
+        return task
+    }
+
+    private static func fallbackDetectedType(for state: StreamState) -> CloudMediaTypeSniffer.DetectedType {
+        CloudMediaTypeSniffer.infer(
+            filenameHint: state.filenameHint,
+            badgeHint: state.badgeHint,
+            upstreamURL: state.originalURL
+        ) ?? CloudMediaTypeSniffer.DetectedType(
+            mimeType: "video/mp4",
+            uti: UTType.mpeg4Movie.identifier,
+            fileExtension: "mp4"
+        )
+    }
+
+    // MARK: - URLSessionDataDelegate
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        SafeRedirectDelegate.shared.urlSession(
+            session,
+            task: task,
+            willPerformHTTPRedirection: response,
+            newRequest: request,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.allow)
+            return
+        }
+
+        let status = http.statusCode
+        let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let disp = http.value(forHTTPHeaderField: "Content-Disposition")
+        var totalLen = CloudStreamResourceLoader.parseTotalContentLength(from: http)
+        if totalLen == nil, status == 200, http.expectedContentLength > 0 {
+            totalLen = http.expectedContentLength
+        }
+        let isHTML = ctype.contains("text/html") || ctype.contains("application/xhtml+xml")
+
+        var workItems: [() -> Void] = []
+        var tasksToResume: [URLSessionDataTask] = []
+        var tasksToCancel: [URLSessionDataTask] = []
+        var shouldCancelTask = false
+
+        lock.lock()
+        guard let fetch = fetchesByTaskID[dataTask.taskIdentifier],
+              let state = streams[fetch.streamKey] else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+
+        if fetch.cancelledExplicitly {
+            shouldCancelTask = true
+        } else {
+            fetch.responseStatus = status
+            fetch.responseContentType = ctype
+            fetch.responseContentDisposition = disp
+            fetch.isHTML = isHTML
+
+            if !isHTML && (200..<300).contains(status) {
+                if let totalLen, totalLen > 0 {
+                    fetch.parsedTotalLength = totalLen
+                    fetch.receivedServerTotal = true
+                    state.contentLength = totalLen
+                    fetch.expectedEndByte = min(fetch.expectedEndByte, totalLen)
+                }
+                // Capture direct CDN redirect URL (e.g. `doc-*.googleusercontent.com/.../securesc`) into short-TTL RAM fast-path!
+                if let finalURL = http.url, !finalURL.absoluteString.isEmpty {
+                    if CloudMediaTypeSniffer.isEphemeralRedirectURL(finalURL) {
+                        state.hotCDNURL = finalURL
+                        state.hotCDNExpiresAt = Date().addingTimeInterval(Self.hotCDNTTL)
+                    } else if finalURL != state.originalURL {
+                        state.canonicalResolvedURL = finalURL
+                    }
+                }
+                if status == 200 && fetch.startByte > 0 {
+                    fetch.skipLeadingBytes = fetch.startByte
+                    fetch.serverIgnoredRange = true
+                } else if status == 200 && fetch.startByte == 0, let totalLen, totalLen > Self.chunkSize {
+                    fetch.serverIgnoredRange = true
+                }
+                if state.detectedType == nil,
+                   let headerInferred = CloudMediaTypeSniffer.infer(
+                        dataPrefix: nil,
+                        serverContentType: ctype,
+                        contentDisposition: disp,
+                        filenameHint: state.filenameHint,
+                        badgeHint: state.badgeHint,
+                        upstreamURL: state.originalURL
+                   ) {
+                    if fetch.chunkIndex > 0 {
+                        state.detectedType = headerInferred
+                    }
+                    fetch.sniffedType = headerInferred
+                }
+                state.resolvedAt = Date()
+                if state.detectedType != nil && state.contentLength != nil {
+                    pumpAllReadersLocked(state: state, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+                }
+            }
+        }
+        lock.unlock()
+
+        for t in tasksToCancel { t.cancel() }
+        for t in tasksToResume { t.resume() }
+        if !workItems.isEmpty {
+            callbackQueue.async {
+                for item in workItems { item() }
+            }
+        }
+        completionHandler(shouldCancelTask ? .cancel : .allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+
+        var workItems: [() -> Void] = []
+        var tasksToResume: [URLSessionDataTask] = []
+        var tasksToCancel: [URLSessionDataTask] = []
+        var shouldCancelThisTask = false
+
+        lock.lock()
+        guard let fetch = fetchesByTaskID[dataTask.taskIdentifier],
+              let state = streams[fetch.streamKey] else {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+
+        if fetch.cancelledExplicitly {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+
+        if fetch.isHTML || fetch.responseStatus >= 400 {
+            if fetch.htmlBuffer.count < 131_072 {
+                fetch.htmlBuffer.append(data.prefix(131_072 - fetch.htmlBuffer.count))
+            }
+            if fetch.htmlBuffer.count >= 131_072 {
+                fetch.cancelledForHTMLCap = true
+                shouldCancelThisTask = true
+            }
+            lock.unlock()
+            if shouldCancelThisTask { dataTask.cancel() }
+            return
+        }
+
+        var usable = data
+        if fetch.skipLeadingBytes > 0 {
+            let toDrop = min(fetch.skipLeadingBytes, Int64(usable.count))
+            fetch.skipLeadingBytes -= toDrop
+            if toDrop >= Int64(usable.count) {
+                lock.unlock()
+                return
+            }
+            usable = Data(usable.dropFirst(Int(toDrop)))
+        }
+
+        let maxBytesForChunk = Int(max(0, fetch.expectedEndByte - fetch.startByte))
+        let remainingAllowance = max(0, maxBytesForChunk - fetch.data.count)
+        if remainingAllowance > 0 {
+            if usable.count <= remainingAllowance {
+                fetch.data.append(usable)
+            } else {
+                fetch.data.append(usable.prefix(remainingAllowance))
+            }
+        }
+
+        // Only cancel early if the server IGNORED Range (HTTP 200 full-file dump) and we already filled this chunk!
+        // For bounded 206 Range requests, NEVER cancel inside didReceive data so HTTP/2 & TLS sockets stay pooled!
+        if fetch.serverIgnoredRange && fetch.data.count >= maxBytesForChunk {
+            fetch.cancelledExplicitly = true
+            shouldCancelThisTask = true
+            state.inFlight.removeValue(forKey: fetch.chunkIndex)
+            fetchesByTaskID.removeValue(forKey: fetch.taskID)
+            state.storeCompletedChunk(fetch.chunkIndex, data: fetch.data)
+        }
+
+        // Magic-byte sniffing at Chunk 0 as soon as >= 12 bytes arrive
+        if fetch.chunkIndex == 0 && (state.detectedType == nil || fetch.sniffedType == nil) && fetch.data.count >= 12 {
+            let inferred = CloudMediaTypeSniffer.infer(
+                dataPrefix: Data(fetch.data.prefix(256)),
+                serverContentType: fetch.responseContentType,
+                contentDisposition: fetch.responseContentDisposition,
+                filenameHint: state.filenameHint,
+                badgeHint: state.badgeHint,
+                upstreamURL: state.originalURL
+            ) ?? Self.fallbackDetectedType(for: state)
+            fetch.sniffedType = inferred
+            state.detectedType = inferred
+        }
+
+        // Immediately stream newly received packets to any waiting AVPlayer / VLCKit readers!
+        pumpAllReadersLocked(state: state, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+        lock.unlock()
+
+        if shouldCancelThisTask { dataTask.cancel() }
+        for t in tasksToCancel { t.cancel() }
+        for t in tasksToResume { t.resume() }
+        if !workItems.isEmpty {
+            callbackQueue.async {
+                for item in workItems { item() }
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        var workItems: [() -> Void] = []
+        var tasksToResume: [URLSessionDataTask] = []
+        var tasksToCancel: [URLSessionDataTask] = []
+        var triggerDriveRecovery: (streamKey: String, origURL: URL, html: String, status: Int, chunkIndex: Int, filenameHint: String?, badgeHint: String?)? = nil
+        var delayedRetryChunk: (streamKey: String, chunkIndex: Int, retryCount: Int, didRecover: Bool)? = nil
+
+        lock.lock()
+        guard let fetch = fetchesByTaskID.removeValue(forKey: task.taskIdentifier),
+              let state = streams[fetch.streamKey] else {
+            lock.unlock()
+            return
+        }
+        if state.inFlight[fetch.chunkIndex] === fetch {
+            state.inFlight.removeValue(forKey: fetch.chunkIndex)
+        }
+
+        if fetch.cancelledExplicitly {
+            lock.unlock()
+            return
+        }
+
+        let status = fetch.responseStatus
+        let isHTML = fetch.isHTML
+        let htmlText = String(data: fetch.htmlBuffer, encoding: .utf8) ?? ""
+
+        // 1) Hot CDN URL expired (401/403/404/410/HTML/network drop) -> clear hotCDNURL & immediately retry canonical URL!
+        let hotFailed = fetch.usedHotCDN && (
+            isHTML || status == 401 || status == 403 || status == 404 || status == 410 || error != nil
+        )
+        if hotFailed && fetch.retryCount < 2 {
+            state.hotCDNURL = nil
+            state.hotCDNExpiresAt = .distantPast
+            if let t = startChunkFetchLocked(
+                state: state,
+                chunkIndex: fetch.chunkIndex,
+                retryCount: fetch.retryCount + 1,
+                didRecoverDrive: fetch.didRecoverDrive
+            ) {
+                tasksToResume.append(t)
+            }
+            lock.unlock()
+            for t in tasksToResume { t.resume() }
+            return
+        }
+
+        // 2) Canonical Drive URL returned HTML virus interstitial or 403 -> run deduplicated Drive recovery once!
+        if (isHTML || status == 403), !fetch.didRecoverDrive {
+            state.hotCDNURL = nil
+            state.hotCDNExpiresAt = .distantPast
+            state.pendingDriveWaiterChunks.insert(fetch.chunkIndex)
+            if !state.isResolvingDrive {
+                state.isResolvingDrive = true
+                triggerDriveRecovery = (
+                    streamKey: state.canonicalKey,
+                    origURL: state.originalURL,
+                    html: htmlText,
+                    status: status,
+                    chunkIndex: fetch.chunkIndex,
+                    filenameHint: state.filenameHint,
+                    badgeHint: state.badgeHint
+                )
+            }
+            lock.unlock()
+            if let rec = triggerDriveRecovery {
+                runDriveRecovery(rec)
+            }
+            return
+        }
+
+        // 3) Transient network/5xx error -> retry up to 2x with brief backoff before failing waiting readers!
+        let isCancelledErr = (error as NSError?)?.domain == NSURLErrorDomain && (error as NSError?)?.code == NSURLErrorCancelled
+        let isTransientFailure = (status >= 500 || status == 429 || (error != nil && !isCancelledErr && !fetch.cancelledForHTMLCap))
+        if isTransientFailure && fetch.retryCount < 2 && !state.readers.isEmpty {
+            state.hotCDNURL = nil
+            state.hotCDNExpiresAt = .distantPast
+            delayedRetryChunk = (
+                streamKey: state.canonicalKey,
+                chunkIndex: fetch.chunkIndex,
+                retryCount: fetch.retryCount + 1,
+                didRecover: fetch.didRecoverDrive
+            )
+            lock.unlock()
+            if let retry = delayedRetryChunk {
+                let delayMs = retry.retryCount == 1 ? 250 : 700
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                    self?.executeDelayedChunkRetry(retry)
+                }
+            }
+            return
+        }
+
+        // 4) Hard HTTP >= 400 or transport error -> fail readers blocked on this chunk
+        if status >= 400 || (error != nil && !fetch.cancelledForHTMLCap) {
+            let err: Error
+            if status >= 400 {
+                let msg = CloudStreamResourceLoader.diagnosticErrorMessage(status: status, html: htmlText)
+                err = NSError(
+                    domain: "app.meine.cloudstream",
+                    code: status,
+                    userInfo: [NSLocalizedDescriptionKey: msg, "httpStatus": status]
+                )
+            } else {
+                err = error ?? NSError(domain: "app.meine.cloudstream", code: -1)
+            }
+            failReadersOnChunkLocked(state: state, chunkIndex: fetch.chunkIndex, error: err, callbacks: &workItems)
+            lock.unlock()
+            if !workItems.isEmpty {
+                callbackQueue.async {
+                    for item in workItems { item() }
+                }
+            }
+            return
+        }
+
+        // 5) Happy path completion: commit chunk into RAM cache & pump all readers + read-ahead!
+        if state.detectedType == nil {
+            state.detectedType = fetch.sniffedType ?? CloudMediaTypeSniffer.infer(
+                dataPrefix: fetch.chunkIndex == 0 ? Data(fetch.data.prefix(256)) : nil,
+                serverContentType: fetch.responseContentType,
+                contentDisposition: fetch.responseContentDisposition,
+                filenameHint: state.filenameHint,
+                badgeHint: state.badgeHint,
+                upstreamURL: state.originalURL
+            ) ?? Self.fallbackDetectedType(for: state)
+        }
+        if !fetch.data.isEmpty {
+            if state.contentLength == nil && Int64(fetch.data.count) < Self.chunkSize {
+                // Short chunk reveals exact total file length
+                state.contentLength = fetch.startByte + Int64(fetch.data.count)
+            }
+            state.storeCompletedChunk(fetch.chunkIndex, data: fetch.data)
+        } else if state.contentLength == nil {
+            state.contentLength = fetch.startByte
+        }
+
+        pumpAllReadersLocked(state: state, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+        lock.unlock()
+
+        for t in tasksToCancel { t.cancel() }
+        for t in tasksToResume { t.resume() }
+        if !workItems.isEmpty {
+            callbackQueue.async {
+                for item in workItems { item() }
+            }
+        }
+    }
+
+    private func executeDelayedChunkRetry(_ retry: (streamKey: String, chunkIndex: Int, retryCount: Int, didRecover: Bool)) {
+        var taskToResume: URLSessionDataTask?
+        lock.lock()
+        if let state = streams[retry.streamKey],
+           state.chunks[retry.chunkIndex] == nil,
+           state.inFlight[retry.chunkIndex] == nil,
+           !state.readers.isEmpty {
+            taskToResume = startChunkFetchLocked(
+                state: state,
+                chunkIndex: retry.chunkIndex,
+                retryCount: retry.retryCount,
+                didRecoverDrive: retry.didRecover
+            )
+        }
+        lock.unlock()
+        taskToResume?.resume()
+    }
+
+    private func failReadersOnChunkLocked(
+        state: StreamState,
+        chunkIndex: Int,
+        error: Error,
+        callbacks: inout [() -> Void]
+    ) {
+        let affected = state.readers.values.filter { r in
+            !r.finished && (r.isContentInfoOnly || Int(r.cursor / Self.chunkSize) == chunkIndex)
+        }
+        for r in affected {
+            r.finished = true
+            state.readers.removeValue(forKey: r.id)
+            let cb = r.onComplete
+            callbacks.append { cb(error) }
+        }
+    }
+
+    private func runDriveRecovery(_ rec: (streamKey: String, origURL: URL, html: String, status: Int, chunkIndex: Int, filenameHint: String?, badgeHint: String?)) {
+        let orig = rec.origURL
+        let lowerHTML = rec.html.lowercased()
+        let rk = DrivePublicResolver.resourceKey(from: orig.absoluteString)
+        let fid = DrivePublicResolver.extractFileID(from: orig)
+        // CRITICAL: Parse virus-scan confirm form BEFORE checking `servicelogin` (public Google pages include a Sign-In header link!).
+        let confirmedFromHTML = DrivePublicResolver.parseConfirmDownloadURL(fromHTML: rec.html, fallbackFileID: fid, resourceKey: rk)
+
+        if confirmedFromHTML == nil {
+            if lowerHTML.contains("quota exceeded") || lowerHTML.contains("too many users have viewed") || lowerHTML.contains("quá nhiều người dùng") {
+                finishDriveRecoveryWithError(
+                    streamKey: rec.streamKey,
+                    code: 429,
+                    message: "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác."
+                )
+                return
+            }
+            if lowerHTML.contains("accounts.google.com") || lowerHTML.contains("servicelogin") {
+                finishDriveRecoveryWithError(
+                    streamKey: rec.streamKey,
+                    code: 403,
+                    message: "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'."
+                )
+                return
+            }
+        }
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            await DrivePublicResolver.invalidateCachedDirectURL(for: orig.absoluteString)
+            if let fid {
+                await DrivePublicResolver.invalidateCachedDirectURL(for: "gdrive:\(fid)")
+            }
+            var nextURL: URL? = confirmedFromHTML
+            var resolvedError: String? = nil
+            if nextURL == nil && (DrivePublicResolver.isGoogleDriveDownloadURL(orig) || (orig.host?.lowercased().contains("googleusercontent.com") ?? false)) {
+                let cleanCanonical = fid.flatMap { DrivePublicResolver.directDownload(fileID: $0, resourceKey: rk) } ?? orig
+                await DrivePublicResolver.invalidateCachedDirectURL(for: cleanCanonical.absoluteString)
+                let refreshed = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: cleanCanonical,
+                    filenameHint: rec.filenameHint,
+                    badgeHint: rec.badgeHint
+                )
+                resolvedError = refreshed.errorMessage
+                nextURL = refreshed.url
+            }
+
+            if let errMsg = resolvedError {
+                self.finishDriveRecoveryWithError(
+                    streamKey: rec.streamKey,
+                    code: rec.status > 0 ? rec.status : 403,
+                    message: errMsg
+                )
+                return
+            }
+            guard let retryURL = nextURL else {
+                self.finishDriveRecoveryWithError(
+                    streamKey: rec.streamKey,
+                    code: rec.status > 0 ? rec.status : 502,
+                    message: CloudStreamResourceLoader.diagnosticErrorMessage(status: rec.status, html: rec.html)
+                )
+                return
+            }
+
+            var tasksToResume: [URLSessionDataTask] = []
+            self.lock.lock()
+            if let state = self.streams[rec.streamKey] {
+                if !CloudMediaTypeSniffer.isEphemeralRedirectURL(retryURL) {
+                    state.canonicalResolvedURL = retryURL
+                }
+                state.hotCDNURL = nil
+                state.hotCDNExpiresAt = .distantPast
+                state.isResolvingDrive = false
+                let pending = state.pendingDriveWaiterChunks.sorted()
+                state.pendingDriveWaiterChunks.removeAll()
+                for cIdx in pending where state.chunks[cIdx] == nil && state.inFlight[cIdx] == nil {
+                    if let t = self.startChunkFetchLocked(state: state, chunkIndex: cIdx, retryCount: 0, didRecoverDrive: true) {
+                        tasksToResume.append(t)
+                    }
+                }
+            }
+            self.lock.unlock()
+            for t in tasksToResume { t.resume() }
+        }
+    }
+
+    private func finishDriveRecoveryWithError(streamKey: String, code: Int, message: String) {
+        let err = NSError(
+            domain: "app.meine.cloudstream",
+            code: code,
+            userInfo: [NSLocalizedDescriptionKey: message, "httpStatus": code]
+        )
+        var workItems: [() -> Void] = []
+        lock.lock()
+        if let state = streams[streamKey] {
+            state.isResolvingDrive = false
+            state.pendingDriveWaiterChunks.removeAll()
+            for r in state.readers.values where !r.finished {
+                r.finished = true
+                let cb = r.onComplete
+                workItems.append { cb(err) }
+            }
+            state.readers.removeAll()
+        }
+        lock.unlock()
+        if !workItems.isEmpty {
+            callbackQueue.async {
+                for item in workItems { item() }
+            }
+        }
+    }
+}
+
 // MARK: - In-Process Streaming AVAssetResourceLoaderDelegate for Google Drive & Cloud Streams
 
 /// Streams progressive Google Drive & Cloud video/audio directly to `AVPlayer` via `meine-stream://`
-/// without loopback socket port loss during PiP/network handoff and without full-file RAM buffering.
-/// Features:
-/// - Incremental `URLSessionDataDelegate` byte chunk forwarding (O(chunk) RAM on 4GB+ movies)
-/// - Head 512KB + Tail 512KB MP4/MOV `moov` atom fast-start cache (bounded <= 6MB total)
-/// - Google Drive >100MB HTML virus-scan form auto-confirmation & mid-stream 403/HTML recovery
-/// - Magic-byte container sniffing at offset 0 only, overriding generic `application/octet-stream`
+/// backed by `CloudMediaChunkBuffer` (2 MB aligned parallel read-ahead, hot CDN URL fast-path, pinned head/tail).
 final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     static let customScheme = "meine-stream"
     static let shared = CloudStreamResourceLoader()
-
-    private static let cacheHeadWindowBytes = 524_288 // 512 KB
-    private static let cacheTailWindowBytes = 524_288 // 512 KB
-    private static let maxCachedStreams = 5
-
-    private struct StreamMeta {
-        var originalURL: URL
-        var resolvedURL: URL
-        var contentLength: Int64?
-        var detectedType: CloudMediaTypeSniffer.DetectedType
-        var headData: Data?
-        var tailOffset: Int64
-        var tailData: Data?
-        var resolvedAt: Date
-    }
 
     fileprivate struct StreamRequestDescriptor: Sendable {
         let originalURL: URL
@@ -258,549 +1551,45 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         let badgeHint: String?
     }
 
-    fileprivate struct QueuedColdProbe {
-        let requestBox: LoadingRequestBox
-        let descriptor: StreamRequestDescriptor
-        let startOffset: Int64
-        let endOffset: Int64?
-        let wantsAllToEnd: Bool
-        let isContentInfoRequest: Bool
-    }
-
-    fileprivate final class PendingStreamTransfer: @unchecked Sendable {
-        let loadingRequest: AVAssetResourceLoadingRequest
-        let descriptor: StreamRequestDescriptor
-        let startOffset: Int64
-        let requestedEndOffset: Int64?
-        let upstreamEndOffset: Int64?
-        let wantsAllToEnd: Bool
-        let isContentInfoRequest: Bool
-        let isHeadPrefetchProbe: Bool
-        let didRetryAfterAuthOrHTML: Bool
-        weak var task: URLSessionDataTask?
-        let lock = NSLock()
-        var currentOffset: Int64
-        var skipLeadingBytes: Int64 = 0
-        var isCancelled = false
-        var cancelledByHTMLBufferLimit = false
-        var responseStatusCode: Int = 0
-        var responseContentType: String?
-        var responseContentDisposition: String?
-        var parsedContentLength: Int64?
-        var detectedHTMLPayload = false
-        var sniffBuffer = Data()
-        var htmlBuffer = Data()
-        var finalizedInfo = false
-        var finalizedType: CloudMediaTypeSniffer.DetectedType?
-        var resolvedFinalURL: URL
-        var capturedHead = Data()
-        var capturingHead = false
-        var capturedTail = Data()
-        var capturingTailStart: Int64 = -1
-        var deliveredDataToClient = false
-        var finishedClientRequest = false
-
-        init(
-            loadingRequest: AVAssetResourceLoadingRequest,
-            descriptor: StreamRequestDescriptor,
-            startOffset: Int64,
-            requestedEndOffset: Int64?,
-            upstreamEndOffset: Int64?,
-            wantsAllToEnd: Bool,
-            isContentInfoRequest: Bool,
-            isHeadPrefetchProbe: Bool,
-            resolvedURL: URL,
-            didRetry: Bool
-        ) {
-            self.loadingRequest = loadingRequest
-            self.descriptor = descriptor
-            self.startOffset = startOffset
-            self.currentOffset = startOffset
-            self.requestedEndOffset = requestedEndOffset
-            self.upstreamEndOffset = upstreamEndOffset
-            self.wantsAllToEnd = wantsAllToEnd
-            self.isContentInfoRequest = isContentInfoRequest
-            self.isHeadPrefetchProbe = isHeadPrefetchProbe
-            self.resolvedFinalURL = resolvedURL
-            self.didRetryAfterAuthOrHTML = didRetry
-            self.capturingHead = (startOffset == 0)
-        }
-    }
-
-    private final class TransferDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-        weak var owner: CloudStreamResourceLoader?
-        private let lock = NSLock()
-        private var transfers: [Int: PendingStreamTransfer] = [:]
-
-        func register(_ transfer: PendingStreamTransfer, taskID: Int) {
-            lock.lock()
-            transfers[taskID] = transfer
-            lock.unlock()
-        }
-
-        func transfer(forTaskID id: Int) -> PendingStreamTransfer? {
-            lock.lock()
-            let t = transfers[id]
-            lock.unlock()
-            return t
-        }
-
-        @discardableResult
-        func remove(taskID id: Int) -> PendingStreamTransfer? {
-            lock.lock()
-            let t = transfers.removeValue(forKey: id)
-            lock.unlock()
-            return t
-        }
-
-        func cancel(loadingRequest: AVAssetResourceLoadingRequest) {
-            lock.lock()
-            let matching = transfers.first(where: { $0.value.loadingRequest === loadingRequest })
-            if let id = matching?.key {
-                transfers.removeValue(forKey: id)
-            }
-            lock.unlock()
-            if let transfer = matching?.value {
-                transfer.lock.lock()
-                transfer.isCancelled = true
-                let t = transfer.task
-                transfer.task = nil
-                transfer.lock.unlock()
-                t?.cancel()
-            }
-        }
-
-        func cancelAll() {
-            lock.lock()
-            let all = Array(transfers.values)
-            transfers.removeAll()
-            lock.unlock()
-            for transfer in all {
-                transfer.lock.lock()
-                transfer.isCancelled = true
-                let t = transfer.task
-                transfer.task = nil
-                transfer.lock.unlock()
-                t?.cancel()
-            }
-        }
-
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
-        ) {
-            SafeRedirectDelegate.shared.urlSession(
-                session,
-                task: task,
-                willPerformHTTPRedirection: response,
-                newRequest: request,
-                completionHandler: completionHandler
-            )
-        }
-
-        func urlSession(
-            _ session: URLSession,
-            dataTask: URLSessionDataTask,
-            didReceive response: URLResponse,
-            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-        ) {
-            guard let transfer = transfer(forTaskID: dataTask.taskIdentifier) else {
-                completionHandler(.cancel)
-                return
-            }
-            guard let http = response as? HTTPURLResponse else {
-                completionHandler(.allow)
-                return
-            }
-
-            let status = http.statusCode
-            let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            let disp = http.value(forHTTPHeaderField: "Content-Disposition")
-            var totalLen = CloudStreamResourceLoader.parseTotalContentLength(from: http)
-            if totalLen == nil, status == 200, http.expectedContentLength > 0 {
-                totalLen = http.expectedContentLength
-            }
-
-            transfer.lock.lock()
-            let cancelled = transfer.isCancelled
-            transfer.responseStatusCode = status
-            transfer.responseContentType = ctype
-            transfer.responseContentDisposition = disp
-            if let totalLen, totalLen > 0 {
-                transfer.parsedContentLength = totalLen
-                if transfer.startOffset >= max(0, totalLen - Int64(CloudStreamResourceLoader.cacheTailWindowBytes)) {
-                    transfer.capturingTailStart = transfer.startOffset
-                }
-            }
-            // If upstream ignored Range and returned HTTP 200 for a non-zero seek, skip leading bytes instead of corrupting demuxer!
-            if status == 200 && transfer.startOffset > 0 {
-                transfer.skipLeadingBytes = transfer.startOffset
-            } else {
-                transfer.skipLeadingBytes = 0
-            }
-            // Keep canonical non-ephemeral target URL (NEVER overwrite with single-use `securesc` CDN redirects!)
-            if let finalRespURL = http.url,
-               !finalRespURL.absoluteString.isEmpty,
-               !CloudMediaTypeSniffer.isEphemeralRedirectURL(finalRespURL) {
-                transfer.resolvedFinalURL = finalRespURL
-            }
-            let isHTML = ctype.contains("text/html") || ctype.contains("application/xhtml+xml")
-            if isHTML {
-                transfer.detectedHTMLPayload = true
-            }
-            // Pre-populate contentInformationRequest from response headers when non-HTML & non-error so 0-byte edge responses still have valid info.
-            if !isHTML && status < 400, let infoReq = transfer.loadingRequest.contentInformationRequest {
-                if let totalLen, totalLen > 0 {
-                    infoReq.contentLength = totalLen
-                }
-                infoReq.isByteRangeAccessSupported = true
-                if let headerInferred = CloudMediaTypeSniffer.infer(
-                    dataPrefix: nil,
-                    serverContentType: ctype,
-                    contentDisposition: disp,
-                    filenameHint: transfer.descriptor.filenameHint,
-                    badgeHint: transfer.descriptor.badgeHint,
-                    upstreamURL: transfer.descriptor.originalURL
-                ) {
-                    infoReq.contentType = headerInferred.uti
-                    if transfer.startOffset > 0 {
-                        transfer.finalizedType = headerInferred
-                        transfer.finalizedInfo = true
-                    }
-                }
-            }
-            transfer.lock.unlock()
-
-            if cancelled {
-                completionHandler(.cancel)
-                return
-            }
-
-            // Allow small error/HTML snippet to inspect or recover cleanly on completion without feeding HTML to AVPlayer
-            if status == 401 || status == 403 || status == 404 || status == 429 || status >= 500 {
-                completionHandler(.allow)
-                return
-            }
-
-            completionHandler(.allow)
-        }
-
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            guard !data.isEmpty, let transfer = transfer(forTaskID: dataTask.taskIdentifier), let owner else { return }
-
-            transfer.lock.lock()
-            if transfer.isCancelled {
-                transfer.lock.unlock()
-                dataTask.cancel()
-                return
-            }
-            let isHTML = transfer.detectedHTMLPayload
-            let status = transfer.responseStatusCode
-            if isHTML || status >= 400 {
-                if transfer.htmlBuffer.count < 131_072 {
-                    transfer.htmlBuffer.append(data.prefix(131_072 - transfer.htmlBuffer.count))
-                }
-                let hitLimit = transfer.htmlBuffer.count >= 131_072
-                if hitLimit {
-                    transfer.cancelledByHTMLBufferLimit = true
-                }
-                transfer.lock.unlock()
-                if hitLimit {
-                    dataTask.cancel()
-                }
-                return
-            }
-
-            // Skip leading bytes cleanly if upstream answered HTTP 200 to a Range seek with startOffset > 0
-            var usableData = data
-            if transfer.skipLeadingBytes > 0 {
-                let toDrop = min(transfer.skipLeadingBytes, Int64(usableData.count))
-                transfer.skipLeadingBytes -= toDrop
-                if toDrop >= Int64(usableData.count) {
-                    transfer.lock.unlock()
-                    return
-                }
-                usableData = Data(usableData.dropFirst(Int(toDrop)))
-            }
-
-            // ONLY collect magic bytes at offset 0 (never sniff arbitrary mid-file seek bytes!)
-            if transfer.startOffset == 0 && transfer.sniffBuffer.count < 256 {
-                transfer.sniffBuffer.append(usableData.prefix(256 - transfer.sniffBuffer.count))
-            }
-            if transfer.capturingHead && transfer.capturedHead.count < CloudStreamResourceLoader.cacheHeadWindowBytes {
-                let remaining = CloudStreamResourceLoader.cacheHeadWindowBytes - transfer.capturedHead.count
-                transfer.capturedHead.append(usableData.prefix(remaining))
-            }
-            if transfer.capturingTailStart >= 0 && transfer.capturedTail.count < CloudStreamResourceLoader.cacheTailWindowBytes {
-                let remaining = CloudStreamResourceLoader.cacheTailWindowBytes - transfer.capturedTail.count
-                transfer.capturedTail.append(usableData.prefix(remaining))
-            }
-
-            let canFinalizeMagic = (transfer.startOffset > 0) || (transfer.sniffBuffer.count >= 12)
-            let shouldFinalizeInfo = !transfer.finalizedInfo && canFinalizeMagic
-            if shouldFinalizeInfo {
-                let inferred = CloudMediaTypeSniffer.infer(
-                    dataPrefix: transfer.startOffset == 0 ? transfer.sniffBuffer : nil,
-                    serverContentType: transfer.responseContentType,
-                    contentDisposition: transfer.responseContentDisposition,
-                    filenameHint: transfer.descriptor.filenameHint,
-                    badgeHint: transfer.descriptor.badgeHint,
-                    upstreamURL: transfer.descriptor.originalURL
-                ) ?? CloudMediaTypeSniffer.DetectedType(
-                    mimeType: "video/mp4",
-                    uti: UTType.mpeg4Movie.identifier,
-                    fileExtension: "mp4"
-                )
-                transfer.finalizedType = inferred
-                transfer.finalizedInfo = true
-                if let infoReq = transfer.loadingRequest.contentInformationRequest {
-                    infoReq.contentType = inferred.uti
-                    if let len = transfer.parsedContentLength, len > 0 {
-                        infoReq.contentLength = len
-                        infoReq.isByteRangeAccessSupported = true
-                    } else {
-                        infoReq.isByteRangeAccessSupported = false
-                    }
-                }
-            }
-
-            let dataReq = transfer.loadingRequest.dataRequest
-            let currentOffset = transfer.currentOffset
-            let targetEnd = transfer.requestedEndOffset
-            let isHeadPrefetch = transfer.isHeadPrefetchProbe
-            let alreadyFinishedClient = transfer.finishedClientRequest
-            let headFilled = transfer.capturedHead.count >= CloudStreamResourceLoader.cacheHeadWindowBytes
-            let sniffReady = transfer.finalizedInfo
-            transfer.currentOffset += Int64(usableData.count)
-            let newOffset = transfer.currentOffset
-            transfer.lock.unlock()
-
-            if transfer.loadingRequest.isCancelled {
-                transfer.lock.lock()
-                transfer.isCancelled = true
-                transfer.lock.unlock()
-                _ = remove(taskID: dataTask.taskIdentifier)
-                dataTask.cancel()
-                return
-            }
-
-            if let dataReq, !alreadyFinishedClient {
-                if let targetEnd {
-                    if currentOffset < targetEnd {
-                        let maxWanted = Int(min(Int64(usableData.count), targetEnd - currentOffset))
-                        if maxWanted > 0 {
-                            let chunk = maxWanted == usableData.count ? usableData : Data(usableData.prefix(maxWanted))
-                            dataReq.respond(with: chunk)
-                            transfer.lock.lock()
-                            transfer.deliveredDataToClient = true
-                            transfer.lock.unlock()
-                        }
-                    }
-                    if newOffset >= targetEnd {
-                        // On AVPlayer's initial 2-byte probe (`isHeadPrefetch`), finish client as soon as BOTH
-                        // requested bytes are delivered AND magic bytes (>=12B) are sniffed, even if chunk 1 was < 12B!
-                        if !isHeadPrefetch || sniffReady {
-                            transfer.lock.lock()
-                            let shouldFinishNow = !transfer.finishedClientRequest
-                            if shouldFinishNow {
-                                transfer.finishedClientRequest = true
-                                if !isHeadPrefetch {
-                                    transfer.isCancelled = true
-                                }
-                            }
-                            transfer.lock.unlock()
-                            if shouldFinishNow {
-                                owner.persistCachedSlice(from: transfer)
-                                if !transfer.loadingRequest.isFinished {
-                                    transfer.loadingRequest.finishLoading()
-                                }
-                                if !isHeadPrefetch {
-                                    _ = remove(taskID: dataTask.taskIdentifier)
-                                    dataTask.cancel()
-                                }
-                            }
-                        }
-                    }
-                } else if transfer.wantsAllToEnd {
-                    dataReq.respond(with: usableData)
-                    transfer.lock.lock()
-                    transfer.deliveredDataToClient = true
-                    transfer.lock.unlock()
-                }
-            } else if isHeadPrefetch && alreadyFinishedClient {
-                // Keep warming the 512KB head cache in background after finishing AVPlayer's 2-byte initial probe!
-                if headFilled {
-                    owner.persistCachedSlice(from: transfer)
-                    transfer.lock.lock()
-                    transfer.isCancelled = true
-                    transfer.lock.unlock()
-                    _ = remove(taskID: dataTask.taskIdentifier)
-                    dataTask.cancel()
-                }
-            } else if transfer.isContentInfoRequest && sniffReady {
-                if !alreadyFinishedClient {
-                    owner.persistCachedSlice(from: transfer)
-                    transfer.lock.lock()
-                    transfer.finishedClientRequest = true
-                    transfer.lock.unlock()
-                    if !transfer.loadingRequest.isFinished {
-                        transfer.loadingRequest.finishLoading()
-                    }
-                }
-                if headFilled {
-                    owner.persistCachedSlice(from: transfer)
-                    transfer.lock.lock()
-                    transfer.isCancelled = true
-                    transfer.lock.unlock()
-                    _ = remove(taskID: dataTask.taskIdentifier)
-                    dataTask.cancel()
-                }
-            }
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            guard let transfer = remove(taskID: task.taskIdentifier), let owner else { return }
-
-            transfer.lock.lock()
-            let explicitlyCancelled = transfer.isCancelled
-            let cancelledForHTMLCap = transfer.cancelledByHTMLBufferLimit
-            let status = transfer.responseStatusCode
-            let isHTML = transfer.detectedHTMLPayload
-            let htmlData = transfer.htmlBuffer
-            let retryAlreadyDone = transfer.didRetryAfterAuthOrHTML
-            let alreadyFinishedClient = transfer.finishedClientRequest
-            if !transfer.finalizedInfo && !isHTML && status < 400 {
-                let inferred = CloudMediaTypeSniffer.infer(
-                    dataPrefix: transfer.startOffset == 0 ? transfer.sniffBuffer : nil,
-                    serverContentType: transfer.responseContentType,
-                    contentDisposition: transfer.responseContentDisposition,
-                    filenameHint: transfer.descriptor.filenameHint,
-                    badgeHint: transfer.descriptor.badgeHint,
-                    upstreamURL: transfer.descriptor.originalURL
-                ) ?? CloudMediaTypeSniffer.DetectedType(
-                    mimeType: "video/mp4",
-                    uti: UTType.mpeg4Movie.identifier,
-                    fileExtension: "mp4"
-                )
-                transfer.finalizedType = inferred
-                transfer.finalizedInfo = true
-                if let infoReq = transfer.loadingRequest.contentInformationRequest {
-                    infoReq.contentType = inferred.uti
-                    infoReq.isByteRangeAccessSupported = true
-                    if let len = transfer.parsedContentLength, len > 0 {
-                        infoReq.contentLength = len
-                    }
-                }
-            }
-            transfer.lock.unlock()
-
-            if explicitlyCancelled {
-                return
-            }
-
-            if alreadyFinishedClient {
-                owner.persistCachedSlice(from: transfer)
-                return
-            }
-
-            // CRITICAL: Check HTML virus-scan / 403 / >=400 recovery BEFORE checking NSURLErrorCancelled
-            // because cancelling the task once `htmlBuffer >= 131_072` emits NSURLErrorCancelled!
-            if (isHTML || status == 403), !retryAlreadyDone {
-                let htmlText = String(data: htmlData, encoding: .utf8) ?? ""
-                owner.handleHTMLOrAuthRecovery(transfer: transfer, html: htmlText, statusCode: status)
-                return
-            }
-
-            if status >= 400 {
-                let htmlText = String(data: htmlData, encoding: .utf8) ?? ""
-                let msg = CloudStreamResourceLoader.diagnosticErrorMessage(status: status, html: htmlText)
-                let err = NSError(
-                    domain: "app.meine.cloudstream",
-                    code: status,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: msg,
-                        "httpStatus": status
-                    ]
-                )
-                transfer.loadingRequest.finishLoading(with: err)
-                return
-            }
-
-            if let nsErr = error as NSError?, nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled && !cancelledForHTMLCap {
-                if !transfer.loadingRequest.isFinished && !transfer.loadingRequest.isCancelled {
-                    transfer.loadingRequest.finishLoading(with: nsErr)
-                }
-                return
-            }
-
-            if let error, !cancelledForHTMLCap {
-                transfer.loadingRequest.finishLoading(with: error)
-                return
-            }
-
-            owner.persistCachedSlice(from: transfer)
-            if !transfer.loadingRequest.isFinished {
-                transfer.loadingRequest.finishLoading()
-            }
-        }
-    }
-
     fileprivate final class LoadingRequestBox: @unchecked Sendable {
         let value: AVAssetResourceLoadingRequest
         init(_ value: AVAssetResourceLoadingRequest) { self.value = value }
     }
 
+    fileprivate struct QueuedColdProbe {
+        let requestBox: LoadingRequestBox
+        let descriptor: StreamRequestDescriptor
+        let startOffset: Int64
+        let endOffset: Int64?
+        let isContentInfoOnly: Bool
+    }
+
     let loaderQueue = DispatchQueue(label: "app.meine.cloud.resource.loader", qos: .userInitiated)
-    private let metaLock = NSLock()
-    private var metaCache: [String: StreamMeta] = [:]
-    private var metaOrder: [String] = []
+    private let stateLock = NSLock()
+    private var activeTokens: [ObjectIdentifier: CloudMediaChunkBuffer.ReaderToken] = [:]
     private var inFlightDriveProbes: [String: [QueuedColdProbe]] = [:]
-    private let delegate = TransferDelegate()
-    private lazy var session: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.urlCache = nil
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpCookieStorage = HTTPCookieStorage.shared
-        cfg.httpShouldSetCookies = true
-        cfg.httpMaximumConnectionsPerHost = 6
-        cfg.timeoutIntervalForRequest = 25
-        // CRITICAL: On iOS CFNetwork, timeoutIntervalForResource = 0 is a 0-second deadline (immediate -1001 timeout!).
-        cfg.timeoutIntervalForResource = 86_400
-        let opQueue = OperationQueue()
-        opQueue.name = "app.meine.cloud.resource.loader.net"
-        opQueue.maxConcurrentOperationCount = 1
-        opQueue.underlyingQueue = loaderQueue
-        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: opQueue)
-    }()
 
     private override init() {
         super.init()
-        delegate.owner = self
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.purgeCaches()
-        }
     }
 
     func purgeCaches() {
-        metaLock.lock()
-        metaCache.removeAll()
-        metaOrder.removeAll()
-        metaLock.unlock()
+        CloudMediaChunkBuffer.shared.purgeAll()
     }
 
     func cancelActiveTransfers() {
-        delegate.cancelAll()
-        metaLock.lock()
+        stateLock.lock()
+        let tokens = Array(activeTokens.values)
+        activeTokens.removeAll()
         let dropped = inFlightDriveProbes.values.flatMap { $0 }
         inFlightDriveProbes.removeAll()
-        metaLock.unlock()
+        stateLock.unlock()
+
+        for tok in tokens {
+            CloudMediaChunkBuffer.shared.cancelReader(tok)
+        }
+        CloudMediaChunkBuffer.shared.cancelAllReadersAndPrefetches()
+
         if !dropped.isEmpty {
             let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
             loaderQueue.async {
@@ -884,82 +1673,33 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
             return false
         }
 
-        let cacheKey = descriptor.originalURL.absoluteString
-        let now = Date()
-        metaLock.lock()
-        let cachedMeta = metaCache[cacheKey].flatMap { now.timeIntervalSince($0.resolvedAt) < 600 ? $0 : nil }
-        metaLock.unlock()
-
-        // Fast-path: Serve cached content info and Head/Tail 512KB byte windows in 0ms!
-        if let meta = cachedMeta {
-            if let infoReq = loadingRequest.contentInformationRequest {
-                infoReq.contentType = meta.detectedType.uti
-                if let len = meta.contentLength, len > 0 {
-                    infoReq.contentLength = len
-                    infoReq.isByteRangeAccessSupported = true
-                } else {
-                    infoReq.isByteRangeAccessSupported = false
-                }
-            }
-
-            if let dataReq = loadingRequest.dataRequest {
-                let reqOffset = dataReq.requestedOffset
-                let reqLen = Int64(dataReq.requestedLength)
-                let reqEnd = reqOffset + reqLen
-                if !dataReq.requestsAllDataToEndOfResource {
-                    if let head = meta.headData, reqOffset >= 0, reqEnd <= Int64(head.count) {
-                        let startIdx = Int(reqOffset)
-                        let endIdx = Int(reqEnd)
-                        dataReq.respond(with: Data(head[startIdx..<endIdx]))
-                        loadingRequest.finishLoading()
-                        return true
-                    }
-                    if let tail = meta.tailData,
-                       meta.tailOffset >= 0,
-                       reqOffset >= meta.tailOffset,
-                       reqEnd <= meta.tailOffset + Int64(tail.count) {
-                        let startIdx = Int(reqOffset - meta.tailOffset)
-                        let endIdx = Int(reqEnd - meta.tailOffset)
-                        dataReq.respond(with: Data(tail[startIdx..<endIdx]))
-                        loadingRequest.finishLoading()
-                        return true
-                    }
-                }
-            } else if loadingRequest.contentInformationRequest != nil {
-                loadingRequest.finishLoading()
-                return true
-            }
-        }
-
-        let resolvedTarget = cachedMeta?.resolvedURL ?? descriptor.originalURL
         let dataReq = loadingRequest.dataRequest
         let startOffset = max(Int64(0), dataReq?.requestedOffset ?? 0)
         let wantsAllToEnd = dataReq?.requestsAllDataToEndOfResource ?? false
+        let isContentInfoOnly = (dataReq == nil && loadingRequest.contentInformationRequest != nil)
+        let endOffset: Int64? = {
+            if let dataReq, !wantsAllToEnd, dataReq.requestedLength > 0 {
+                return startOffset + Int64(dataReq.requestedLength)
+            }
+            return nil
+        }()
 
-        let endOffset: Int64?
-        if let dataReq, !wantsAllToEnd, dataReq.requestedLength > 0 {
-            endOffset = startOffset + Int64(dataReq.requestedLength)
-        } else if dataReq == nil && loadingRequest.contentInformationRequest != nil {
-            // ContentInfo probe: pull Head 512KB once to sniff container magic bytes + moov header + total Content-Range
-            endOffset = Int64(Self.cacheHeadWindowBytes)
-        } else {
-            endOffset = nil
-        }
+        // Check if CloudMediaChunkBuffer already holds fresh Drive metadata (e.g. from boot() or WorkDetailView prewarm!)
+        let snapshot = CloudMediaChunkBuffer.shared.cachedSnapshot(for: descriptor.originalURL)
+        let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: descriptor.originalURL)
 
-        // First-time Google Drive probe: deduplicate concurrent cold probes so >100MB virus-scan form is resolved once
-        if cachedMeta == nil && DrivePublicResolver.isGoogleDriveDownloadURL(descriptor.originalURL) {
+        if snapshot == nil && DrivePublicResolver.isGoogleDriveDownloadURL(descriptor.originalURL) {
             let queued = QueuedColdProbe(
                 requestBox: LoadingRequestBox(loadingRequest),
                 descriptor: descriptor,
                 startOffset: startOffset,
                 endOffset: endOffset,
-                wantsAllToEnd: wantsAllToEnd,
-                isContentInfoRequest: (dataReq == nil && loadingRequest.contentInformationRequest != nil)
+                isContentInfoOnly: isContentInfoOnly
             )
-            metaLock.lock()
-            let alreadyProbing = inFlightDriveProbes[cacheKey] != nil
-            inFlightDriveProbes[cacheKey, default: []].append(queued)
-            metaLock.unlock()
+            stateLock.lock()
+            let alreadyProbing = inFlightDriveProbes[canonicalKey] != nil
+            inFlightDriveProbes[canonicalKey, default: []].append(queued)
+            stateLock.unlock()
 
             if alreadyProbing {
                 return true
@@ -974,9 +1714,9 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
                 )
                 self.loaderQueue.async { [weak self] in
                     guard let self else { return }
-                    self.metaLock.lock()
-                    let waiters = self.inFlightDriveProbes.removeValue(forKey: cacheKey) ?? []
-                    self.metaLock.unlock()
+                    self.stateLock.lock()
+                    let waiters = self.inFlightDriveProbes.removeValue(forKey: canonicalKey) ?? []
+                    self.stateLock.unlock()
 
                     for waiter in waiters {
                         let req = waiter.requestBox.value
@@ -990,15 +1730,13 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
                             req.finishLoading(with: err)
                             continue
                         }
-                        self.startNetworkTransfer(
+                        self.attachChunkBufferReader(
                             loadingRequest: req,
                             descriptor: waiter.descriptor,
-                            targetURL: resolved.url,
+                            resolvedTarget: resolved.url,
                             startOffset: waiter.startOffset,
                             endOffset: waiter.endOffset,
-                            wantsAllToEnd: waiter.wantsAllToEnd,
-                            isContentInfoRequest: waiter.isContentInfoRequest,
-                            didRetry: false
+                            isContentInfoOnly: waiter.isContentInfoOnly
                         )
                     }
                 }
@@ -1006,249 +1744,88 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
             return true
         }
 
-        startNetworkTransfer(
+        attachChunkBufferReader(
             loadingRequest: loadingRequest,
             descriptor: descriptor,
-            targetURL: resolvedTarget,
+            resolvedTarget: snapshot?.canonicalResolvedURL ?? descriptor.originalURL,
             startOffset: startOffset,
             endOffset: endOffset,
-            wantsAllToEnd: wantsAllToEnd,
-            isContentInfoRequest: dataReq == nil && loadingRequest.contentInformationRequest != nil,
-            didRetry: false
+            isContentInfoOnly: isContentInfoOnly
         )
         return true
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel loadingRequest: AVAssetResourceLoadingRequest) {
-        delegate.cancel(loadingRequest: loadingRequest)
+        let objID = ObjectIdentifier(loadingRequest)
+        stateLock.lock()
+        let token = activeTokens.removeValue(forKey: objID)
+        stateLock.unlock()
+        if let token {
+            CloudMediaChunkBuffer.shared.cancelReader(token)
+        }
     }
 
-    // MARK: Internals
-
-    private func startNetworkTransfer(
+    private func attachChunkBufferReader(
         loadingRequest: AVAssetResourceLoadingRequest,
         descriptor: StreamRequestDescriptor,
-        targetURL: URL,
+        resolvedTarget: URL,
         startOffset: Int64,
         endOffset: Int64?,
-        wantsAllToEnd: Bool,
-        isContentInfoRequest: Bool,
-        didRetry: Bool
+        isContentInfoOnly: Bool
     ) {
-        // AVPlayer's initial probe typically asks for BOTH contentInformationRequest AND bytes 0..1 (`requestedLength == 2`).
-        // Expand upstream Range to 512KB so we sniff full container magic bytes + warm the head cache in 1 round-trip!
-        let isHeadPrefetchProbe = (startOffset == 0)
-            && !wantsAllToEnd
-            && loadingRequest.contentInformationRequest != nil
-            && (endOffset.map { $0 <= 4096 } ?? false)
-        let upstreamEndOffset: Int64? = isHeadPrefetchProbe
-            ? Int64(Self.cacheHeadWindowBytes)
-            : endOffset
+        let reqBox = LoadingRequestBox(loadingRequest)
+        let objID = ObjectIdentifier(loadingRequest)
 
-        var req = URLRequest(url: targetURL)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 25
-        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
-        if req.value(forHTTPHeaderField: "User-Agent") == nil {
-            req.setValue(
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
-                forHTTPHeaderField: "User-Agent"
-            )
-        }
-        if let upstreamEndOffset, upstreamEndOffset > startOffset {
-            req.setValue("bytes=\(startOffset)-\(upstreamEndOffset - 1)", forHTTPHeaderField: "Range")
-        } else if startOffset > 0 {
-            req.setValue("bytes=\(startOffset)-", forHTTPHeaderField: "Range")
-        } else if wantsAllToEnd {
-            req.setValue("bytes=0-", forHTTPHeaderField: "Range")
-        } else {
-            req.setValue("bytes=0-\(Self.cacheHeadWindowBytes - 1)", forHTTPHeaderField: "Range")
-        }
-
-        let transfer = PendingStreamTransfer(
-            loadingRequest: loadingRequest,
-            descriptor: descriptor,
+        let token = CloudMediaChunkBuffer.shared.openReader(
+            for: descriptor.originalURL,
+            resolvedTarget: resolvedTarget,
+            filenameHint: descriptor.filenameHint,
+            badgeHint: descriptor.badgeHint,
             startOffset: startOffset,
-            requestedEndOffset: endOffset,
-            upstreamEndOffset: upstreamEndOffset,
-            wantsAllToEnd: wantsAllToEnd,
-            isContentInfoRequest: isContentInfoRequest,
-            isHeadPrefetchProbe: isHeadPrefetchProbe,
-            resolvedURL: targetURL,
-            didRetry: didRetry
-        )
-
-        let task = session.dataTask(with: req)
-        transfer.lock.lock()
-        transfer.task = task
-        transfer.lock.unlock()
-        delegate.register(transfer, taskID: task.taskIdentifier)
-        task.resume()
-    }
-
-    fileprivate func persistCachedSlice(from transfer: PendingStreamTransfer) {
-        transfer.lock.lock()
-        let key = transfer.descriptor.originalURL.absoluteString
-        let candidateResolved = transfer.resolvedFinalURL
-        let resolvedURL = CloudMediaTypeSniffer.isEphemeralRedirectURL(candidateResolved)
-            ? transfer.descriptor.originalURL
-            : candidateResolved
-        let len = transfer.parsedContentLength
-        let head = transfer.capturedHead.isEmpty ? nil : transfer.capturedHead
-        let tail = transfer.capturedTail.isEmpty ? nil : transfer.capturedTail
-        let tailOffset = transfer.capturingTailStart
-        let inferred = transfer.finalizedType ?? CloudMediaTypeSniffer.infer(
-            dataPrefix: transfer.startOffset == 0 ? transfer.sniffBuffer : nil,
-            serverContentType: transfer.responseContentType,
-            contentDisposition: transfer.responseContentDisposition,
-            filenameHint: transfer.descriptor.filenameHint,
-            badgeHint: transfer.descriptor.badgeHint,
-            upstreamURL: transfer.descriptor.originalURL
-        )
-        let startedAtZero = (transfer.startOffset == 0)
-        transfer.lock.unlock()
-
-        metaLock.lock()
-        var existing = metaCache[key] ?? StreamMeta(
-            originalURL: transfer.descriptor.originalURL,
-            resolvedURL: resolvedURL,
-            contentLength: len,
-            detectedType: inferred ?? CloudMediaTypeSniffer.DetectedType(
-                mimeType: "video/mp4",
-                uti: UTType.mpeg4Movie.identifier,
-                fileExtension: "mp4"
-            ),
-            headData: nil,
-            tailOffset: -1,
-            tailData: nil,
-            resolvedAt: Date()
-        )
-        if !CloudMediaTypeSniffer.isEphemeralRedirectURL(resolvedURL) {
-            existing.resolvedURL = resolvedURL
-        }
-        existing.resolvedAt = Date()
-        if let len, len > 0 { existing.contentLength = len }
-        if let inferred, startedAtZero || existing.headData == nil {
-            existing.detectedType = inferred
-        }
-        if let head, (existing.headData == nil || head.count > (existing.headData?.count ?? 0)) {
-            existing.headData = head
-        }
-        if let tail, tailOffset >= 0 {
-            existing.tailOffset = tailOffset
-            existing.tailData = tail
-        }
-        metaCache[key] = existing
-        if let idx = metaOrder.firstIndex(of: key) { metaOrder.remove(at: idx) }
-        metaOrder.append(key)
-        while metaOrder.count > Self.maxCachedStreams {
-            let evicted = metaOrder.removeFirst()
-            metaCache.removeValue(forKey: evicted)
-        }
-        metaLock.unlock()
-    }
-
-    fileprivate func handleHTMLOrAuthRecovery(transfer: PendingStreamTransfer, html: String, statusCode: Int) {
-        let orig = transfer.descriptor.originalURL
-        let lowerHTML = html.lowercased()
-        let rk = DrivePublicResolver.resourceKey(from: orig.absoluteString)
-        let fid = DrivePublicResolver.extractFileID(from: orig)
-        // CRITICAL: Parse Drive virus-scan confirm form FIRST, because public Google pages often include a ServiceLogin link in header!
-        let confirmedFromHTML = DrivePublicResolver.parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fid, resourceKey: rk)
-
-        if confirmedFromHTML == nil {
-            if lowerHTML.contains("quota exceeded") || lowerHTML.contains("too many users have viewed") || lowerHTML.contains("quá nhiều người dùng") {
-                let err = NSError(
-                    domain: "app.meine.cloudstream",
-                    code: 429,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "Tệp Google Drive đã vượt giới hạn lượt tải 24 giờ của Google. Hãy thử lại sau hoặc dùng bản sao khác.",
-                        "httpStatus": 429
-                    ]
-                )
-                transfer.loadingRequest.finishLoading(with: err)
-                return
-            }
-            if lowerHTML.contains("accounts.google.com") || lowerHTML.contains("servicelogin") {
-                let err = NSError(
-                    domain: "app.meine.cloudstream",
-                    code: 403,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "Tệp Google Drive yêu cầu quyền truy cập. Hãy bật 'Bất kỳ ai có đường liên kết đều có thể xem'.",
-                        "httpStatus": 403
-                    ]
-                )
-                transfer.loadingRequest.finishLoading(with: err)
-                return
-            }
-        }
-
-        // Attempt transparent Drive HTML confirm or cache invalidation + 1 clean retry using canonical Drive URL
-        let descriptor = transfer.descriptor
-        let reqBox = LoadingRequestBox(transfer.loadingRequest)
-        let savedStart = transfer.startOffset
-        let savedEnd = transfer.requestedEndOffset
-        let savedWantsAll = transfer.wantsAllToEnd
-        let savedIsInfo = transfer.isContentInfoRequest
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            let cacheKey = orig.absoluteString
-            self.metaLock.lock()
-            self.metaCache.removeValue(forKey: cacheKey)
-            self.metaLock.unlock()
-
-            await DrivePublicResolver.invalidateCachedDirectURL(for: cacheKey)
-            var nextURL: URL? = confirmedFromHTML
-            var resolvedError: String? = nil
-            if nextURL == nil && (DrivePublicResolver.isGoogleDriveDownloadURL(orig) || (orig.host?.lowercased().contains("googleusercontent.com") ?? false)) {
-                let cleanCanonical = fid.flatMap { DrivePublicResolver.directDownload(fileID: $0, resourceKey: rk) } ?? orig
-                await DrivePublicResolver.invalidateCachedDirectURL(for: cleanCanonical.absoluteString)
-                let refreshed = await DrivePublicResolver.resolveDirectPlayableURL(
-                    for: cleanCanonical,
-                    filenameHint: descriptor.filenameHint,
-                    badgeHint: descriptor.badgeHint
-                )
-                resolvedError = refreshed.errorMessage
-                nextURL = refreshed.url
-            }
-            self.loaderQueue.async { [weak self] in
-                guard let self else { return }
-                let req = reqBox.value
-                guard !req.isCancelled, !req.isFinished else { return }
-                if let errMsg = resolvedError {
-                    let err = NSError(
-                        domain: "app.meine.cloudstream",
-                        code: statusCode > 0 ? statusCode : 403,
-                        userInfo: [NSLocalizedDescriptionKey: errMsg, "httpStatus": statusCode > 0 ? statusCode : 403]
-                    )
-                    req.finishLoading(with: err)
-                    return
+            endOffset: endOffset,
+            isContentInfoOnly: isContentInfoOnly,
+            onMetadata: { [weak self] totalLen, detected in
+                self?.loaderQueue.async {
+                    let req = reqBox.value
+                    guard !req.isCancelled, !req.isFinished else { return }
+                    if let infoReq = req.contentInformationRequest {
+                        infoReq.contentType = detected.uti
+                        if let totalLen, totalLen > 0 {
+                            infoReq.contentLength = totalLen
+                            infoReq.isByteRangeAccessSupported = true
+                        } else {
+                            infoReq.isByteRangeAccessSupported = false
+                        }
+                    }
                 }
-                guard let retryURL = nextURL else {
-                    let err = NSError(
-                        domain: "app.meine.cloudstream",
-                        code: statusCode > 0 ? statusCode : 502,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: Self.diagnosticErrorMessage(status: statusCode, html: html),
-                            "httpStatus": statusCode > 0 ? statusCode : 502
-                        ]
-                    )
-                    req.finishLoading(with: err)
-                    return
+            },
+            onData: { [weak self] chunk in
+                self?.loaderQueue.async {
+                    let req = reqBox.value
+                    guard !req.isCancelled, !req.isFinished else { return }
+                    req.dataRequest?.respond(with: chunk)
                 }
-                self.startNetworkTransfer(
-                    loadingRequest: req,
-                    descriptor: descriptor,
-                    targetURL: retryURL,
-                    startOffset: savedStart,
-                    endOffset: savedEnd,
-                    wantsAllToEnd: savedWantsAll,
-                    isContentInfoRequest: savedIsInfo,
-                    didRetry: true
-                )
+            },
+            onComplete: { [weak self] err in
+                self?.loaderQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.stateLock.lock()
+                    self.activeTokens.removeValue(forKey: objID)
+                    self.stateLock.unlock()
+                    let req = reqBox.value
+                    guard !req.isCancelled, !req.isFinished else { return }
+                    if let err {
+                        req.finishLoading(with: err)
+                    } else {
+                        req.finishLoading()
+                    }
+                }
             }
-        }
+        )
+
+        stateLock.lock()
+        activeTokens[objID] = token
+        stateLock.unlock()
     }
 
     static func parseTotalContentLength(from http: HTTPURLResponse) -> Int64? {

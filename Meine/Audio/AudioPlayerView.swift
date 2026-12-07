@@ -1049,11 +1049,7 @@ struct AudioPlayerView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .frame(maxWidth: maxWidth)
-        .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(stageInk.opacity(0.18), lineWidth: 0.8)
-        )
+        .meinePlayerGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous), cornerRadius: 24, tone: .hud)
     }
 
     private func landscapeHUDIconButton(
@@ -1812,36 +1808,48 @@ struct AudioPlayerView: View {
             .allowsHitTesting(false)
 
         case .bokehOrbs:
-            let (c0, _, _) = resolvedEffectTriColors()
-            LinearGradient(colors: [Color(hex: "#080C18"), c0.opacity(0.28), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            let (c0, c1, c2) = resolvedEffectTriColors()
+            AudioLiveShaderBackdropView(
+                kind: .bokehOrbs,
+                c0: c0,
+                c1: c1,
+                c2: c2,
+                c3: c2,
+                paused: !engine.playing || reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+            )
 
         case .nebulaMist:
-            let (_, c1, _) = resolvedEffectTriColors()
-            LinearGradient(colors: [Color(hex: "#070914"), c1.opacity(0.32), Color(hex: "#05070E")], startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            let (c0, c1, c2) = resolvedEffectTriColors()
+            AudioLiveShaderBackdropView(
+                kind: .nebulaMist,
+                c0: c0,
+                c1: c1,
+                c2: c2,
+                c3: c2,
+                paused: !engine.playing || reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+            )
 
         case .prismWave:
-            let (_, _, c2) = resolvedEffectTriColors()
-            LinearGradient(colors: [Color(hex: "#070B16"), c2.opacity(0.30), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            let (c0, c1, c2) = resolvedEffectTriColors()
+            AudioLiveShaderBackdropView(
+                kind: .prismWave,
+                c0: c0,
+                c1: c1,
+                c2: c2,
+                c3: c2,
+                paused: !engine.playing || reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+            )
 
         case .hollowGradient:
-            let (c0, c1, _) = resolvedEffectTriColors()
-            ZStack {
-                Color(hex: "#05070E")
-                RadialGradient(
-                    colors: [Color.clear, c0.opacity(0.35), c1.opacity(0.45)],
-                    center: .center,
-                    startRadius: min(size.width, size.height) * 0.24,
-                    endRadius: max(size.width, size.height) * 0.65
-                )
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
+            let (c0, c1, c2) = resolvedEffectTriColors()
+            AudioLiveShaderBackdropView(
+                kind: .hollowGradient,
+                c0: c0,
+                c1: c1,
+                c2: c2,
+                c3: c2,
+                paused: !engine.playing || reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+            )
 
         case .metallicSilk:
             let chosenFinish = app.theme.metallicFinish == .none ? .pearlOpal : app.theme.metallicFinish
@@ -1858,18 +1866,29 @@ struct AudioPlayerView: View {
             .allowsHitTesting(false)
 
         case .auroraHalo:
-            let (c0, _, _) = resolvedEffectTriColors()
-            LinearGradient(colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")], startPoint: .topLeading, endPoint: .bottomTrailing)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            let (c0, c1, c2) = resolvedEffectTriColors()
+            AudioLiveShaderBackdropView(
+                kind: .auroraHalo,
+                c0: c0,
+                c1: c1,
+                c2: c2,
+                c3: c2,
+                paused: !engine.playing || reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+            )
 
         case .fluidMesh:
             let c0 = meshColors.indices.contains(0) ? meshColors[0] : Color(hex: "#16324F")
             let c1 = meshColors.indices.contains(1) ? meshColors[1] : Color(hex: "#219EBC")
             let c2 = meshColors.indices.contains(2) ? meshColors[2] : Color(hex: "#0D1B2A")
-            LinearGradient(colors: [c0, c1, c2], startPoint: .topLeading, endPoint: .bottomTrailing)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            let c3 = meshColors.indices.contains(3) ? meshColors[3] : c1.opacity(0.85)
+            AudioLiveShaderBackdropView(
+                kind: .fluidMesh,
+                c0: c0,
+                c1: c1,
+                c2: c2,
+                c3: c3,
+                paused: !engine.playing || reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+            )
 
         case .solidHSB:
             app.theme.backgroundColor.ignoresSafeArea()
@@ -2229,195 +2248,193 @@ struct AudioPlayerView: View {
                 .frame(width: 36, height: 4.5)
                 .accessibilityHidden(true)
 
-            HStack(spacing: 8) {
-                Button {
-                    HapticTap.light()
-                    persist()
-                    dismiss()
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(stageInk)
-                        .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Thu gọn trình phát")
-
-                Spacer(minLength: 4)
-
-                Button {
-                    toggleLandscapeRotation(toLandscape: true)
-                } label: {
-                    Image(systemName: "rectangle.landscape.rotate")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(stageInk)
-                        .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Xoay ngang toàn màn hình")
-
-                Menu {
-                    Section("Âm thanh") {
-                        Button {
-                            activeModal = .audioMode
-                        } label: {
-                            Label("Chế độ nhạc (8D · Vinahouse · Phonk…)", systemImage: "headphones")
-                        }
-                        Button {
-                            toggleAutomix()
-                        } label: {
-                            Label(
-                                app.audioAutomixEnabled ? "Tắt DJ Automix" : "Bật DJ Automix",
-                                systemImage: "infinity"
-                            )
-                        }
-                        Button {
-                            activeModal = .eq
-                        } label: {
-                            Label("Equalizer 10 dải", systemImage: "slider.vertical.3")
-                        }
-                        Button {
-                            activeModal = .mixStudio
-                        } label: {
-                            Label("Cắt, ghép & tự Mix", systemImage: "scissors")
-                        }
+            MeineGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.light()
+                        persist()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(stageInk)
+                            .frame(width: 40, height: 40)
+                            .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-                    Section("Hiển thị & Lời") {
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Thu gọn trình phát")
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        toggleLandscapeRotation(toLandscape: true)
+                    } label: {
+                        Image(systemName: "rectangle.landscape.rotate")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(stageInk)
+                            .frame(width: 40, height: 40)
+                            .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Xoay ngang toàn màn hình")
+
+                    Menu {
+                        Section("Âm thanh") {
+                            Button {
+                                activeModal = .audioMode
+                            } label: {
+                                Label("Chế độ nhạc (8D · Vinahouse · Phonk…)", systemImage: "headphones")
+                            }
+                            Button {
+                                toggleAutomix()
+                            } label: {
+                                Label(
+                                    app.audioAutomixEnabled ? "Tắt DJ Automix" : "Bật DJ Automix",
+                                    systemImage: "infinity"
+                                )
+                            }
+                            Button {
+                                activeModal = .eq
+                            } label: {
+                                Label("Equalizer 10 dải", systemImage: "slider.vertical.3")
+                            }
+                            Button {
+                                activeModal = .mixStudio
+                            } label: {
+                                Label("Cắt, ghép & tự Mix", systemImage: "scissors")
+                            }
+                        }
+                        Section("Hiển thị & Lời") {
+                            Button {
+                                activeModal = .style
+                            } label: {
+                                Label("Mẫu phát · Nền động · Ảnh bìa", systemImage: "paintbrush.pointed")
+                            }
+                            Menu {
+                                ForEach(LyricDisplayStyle.effectStyles) { style in
+                                    Button {
+                                        switchLyricStyle(to: style)
+                                    } label: {
+                                        Label(style.title, systemImage: style.symbol)
+                                    }
+                                }
+                                Divider()
+                                Button {
+                                    enterImmersiveFullScreenLyrics()
+                                } label: {
+                                    Label("Toàn màn hình (\(activeLyricEffect.title))", systemImage: "arrow.up.left.and.arrow.down.right")
+                                }
+                            } label: {
+                                Label("Mở lời · \(LyricDisplayStyle.effectStyles.count) hiệu ứng", systemImage: "text.quote")
+                            }
+                            Button {
+                                sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
+                                activeModal = .share
+                            } label: {
+                                Label("Tạo thiệp lời nhạc", systemImage: "text.quote")
+                            }
+                            Button {
+                                activeModal = .lyricImport
+                            } label: {
+                                Label("Nhập tệp lời", systemImage: "doc.badge.plus")
+                            }
+                        }
+                        Section("Lưu & Tải về") {
+                            let isDownloaded = app.downloads.isDownloaded(sourceID: currentSourceID, itemID: current.id)
+                            Button {
+                                HapticTap.light()
+                                if isDownloaded {
+                                    app.showHUD("Đã có sẵn trên máy")
+                                } else {
+                                    app.downloads.download(sourceID: currentSourceID, item: current) { msg in
+                                        app.showHUD(msg)
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    isDownloaded ? "Đã tải offline" : "Tải về nghe offline",
+                                    systemImage: isDownloaded ? "checkmark.circle.fill" : "arrow.down.circle"
+                                )
+                            }
+                            Button {
+                                activeModal = .addToPlaylist
+                            } label: {
+                                Label("Thêm vào Playlist", systemImage: "text.badge.plus")
+                            }
+                            Button {
+                                app.toggleVault(sourceID: currentSourceID, item: current)
+                            } label: {
+                                Label(
+                                    app.inVault(sourceID: currentSourceID, item: current) ? "Bỏ khỏi Thư viện" : "Lưu vào Thư viện",
+                                    systemImage: app.inVault(sourceID: currentSourceID, item: current) ? "bookmark.fill" : "bookmark"
+                                )
+                            }
+                            Button {
+                                activeModal = .sleep
+                            } label: {
+                                Label("Hẹn giờ tắt", systemImage: "moon.zzz")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(stageInk)
+                            .frame(width: 40, height: 40)
+                            .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Tuỳ chọn trình phát nhạc")
+                }
+                .overlay(alignment: .center) {
+                    Menu {
+                        Section("Phong cách trình phát") {
+                            ForEach(AudioPlayerTemplate.allCases) { tpl in
+                                Button {
+                                    HapticTap.selection()
+                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                        playerTemplate = tpl
+                                    }
+                                    app.audioPlayerTemplate = tpl
+                                    app.persistSoon()
+                                } label: {
+                                    if playerTemplate == tpl {
+                                        Label(tpl.title, systemImage: "checkmark")
+                                    } else {
+                                        Label(tpl.title, systemImage: tpl.symbol)
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
                         Button {
                             activeModal = .style
                         } label: {
-                            Label("Mẫu phát · Nền động · Ảnh bìa", systemImage: "paintbrush.pointed")
+                            Label("Nền động & Ảnh bìa", systemImage: "paintbrush.pointed")
                         }
-                        Menu {
-                            ForEach(LyricDisplayStyle.effectStyles) { style in
-                                Button {
-                                    switchLyricStyle(to: style)
-                                } label: {
-                                    Label(style.title, systemImage: style.symbol)
-                                }
-                            }
-                            Divider()
-                            Button {
-                                enterImmersiveFullScreenLyrics()
-                            } label: {
-                                Label("Toàn màn hình (\(activeLyricEffect.title))", systemImage: "arrow.up.left.and.arrow.down.right")
-                            }
-                        } label: {
-                            Label("Mở lời · \(LyricDisplayStyle.effectStyles.count) hiệu ứng", systemImage: "text.quote")
-                        }
-                        Button {
-                            sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
-                            activeModal = .share
-                        } label: {
-                            Label("Tạo thiệp lời nhạc", systemImage: "text.quote")
-                        }
-                        Button {
-                            activeModal = .lyricImport
-                        } label: {
-                            Label("Nhập tệp lời", systemImage: "doc.badge.plus")
-                        }
-                    }
-                    Section("Lưu & Tải về") {
-                        let isDownloaded = app.downloads.isDownloaded(sourceID: currentSourceID, itemID: current.id)
-                        Button {
-                            HapticTap.light()
-                            if isDownloaded {
-                                app.showHUD("Đã có sẵn trên máy")
-                            } else {
-                                app.downloads.download(sourceID: currentSourceID, item: current) { msg in
-                                    app.showHUD(msg)
-                                }
-                            }
-                        } label: {
-                            Label(
-                                isDownloaded ? "Đã tải offline" : "Tải về nghe offline",
-                                systemImage: isDownloaded ? "checkmark.circle.fill" : "arrow.down.circle"
-                            )
-                        }
-                        Button {
-                            activeModal = .addToPlaylist
-                        } label: {
-                            Label("Thêm vào Playlist", systemImage: "text.badge.plus")
-                        }
-                        Button {
-                            app.toggleVault(sourceID: currentSourceID, item: current)
-                        } label: {
-                            Label(
-                                app.inVault(sourceID: currentSourceID, item: current) ? "Bỏ khỏi Thư viện" : "Lưu vào Thư viện",
-                                systemImage: app.inVault(sourceID: currentSourceID, item: current) ? "bookmark.fill" : "bookmark"
-                            )
-                        }
-                        Button {
-                            activeModal = .sleep
-                        } label: {
-                            Label("Hẹn giờ tắt", systemImage: "moon.zzz")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(stageInk)
-                        .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Tuỳ chọn trình phát nhạc")
-            }
-            .overlay(alignment: .center) {
-                Menu {
-                    Section("Phong cách trình phát") {
-                        ForEach(AudioPlayerTemplate.allCases) { tpl in
-                            Button {
-                                HapticTap.selection()
-                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                    playerTemplate = tpl
-                                }
-                                app.audioPlayerTemplate = tpl
-                                app.persistSoon()
-                            } label: {
-                                if playerTemplate == tpl {
-                                    Label(tpl.title, systemImage: "checkmark")
-                                } else {
-                                    Label(tpl.title, systemImage: tpl.symbol)
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button {
-                        activeModal = .style
                     } label: {
-                        Label("Nền động & Ảnh bìa", systemImage: "paintbrush.pointed")
+                        HStack(spacing: 6) {
+                            Image(systemName: playerTemplate.symbol)
+                                .font(.caption.weight(.semibold))
+                            Text(playerTemplate.shortName)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .opacity(0.72)
+                        }
+                        .foregroundStyle(stageInk)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 38)
+                        .meinePlayerGlassCapsule(tone: .pill, interactive: true, tint: isLightStageBackdrop ? .white : nil)
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: playerTemplate.symbol)
-                            .font(.caption.weight(.semibold))
-                        Text(playerTemplate.shortName)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .opacity(0.72)
-                    }
-                    .foregroundStyle(stageInk)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 8)
-                    .frame(minHeight: 38)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(stageInk.opacity(0.16), lineWidth: 0.7))
+                    .accessibilityLabel("Đổi mẫu trình phát nhạc")
                 }
-                .accessibilityLabel("Đổi mẫu trình phát nhạc")
             }
         }
         .foregroundStyle(stageInk)
@@ -9385,4 +9402,57 @@ private struct AudioLandscapeProgressHairline: View {
         .transition(.opacity)
     }
 }
+
+private struct AudioLiveShaderBackdropView: View {
+    enum Kind {
+        case bokehOrbs
+        case nebulaMist
+        case prismWave
+        case hollowGradient
+        case auroraHalo
+        case fluidMesh
+    }
+
+    var kind: Kind
+    var c0: Color
+    var c1: Color
+    var c2: Color
+    var c3: Color
+    var paused: Bool
+
+    @State private var startDate = Date()
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { ctx in
+            let elapsed: Float = paused
+                ? 2.4
+                : Float(ctx.date.timeIntervalSince(startDate).truncatingRemainder(dividingBy: 3600.0) + 2.4)
+            Rectangle()
+                .fill(Color(hex: "#05070E"))
+                .visualEffect { content, proxy in
+                    let w = Float(max(proxy.size.width, 1))
+                    let h = Float(max(proxy.size.height, 1))
+                    let shader: Shader
+                    switch kind {
+                    case .bokehOrbs:
+                        shader = ShaderLibrary.meineBokehOrbs(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .nebulaMist:
+                        shader = ShaderLibrary.meineNebulaMist(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .prismWave:
+                        shader = ShaderLibrary.meinePrismWave(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .hollowGradient:
+                        shader = ShaderLibrary.meineHollowGradient(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .auroraHalo:
+                        shader = ShaderLibrary.meineAuroraHalo(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .fluidMesh:
+                        shader = ShaderLibrary.meineFluidMesh(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2), .color(c3))
+                    }
+                    return content.colorEffect(shader)
+                }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
 
