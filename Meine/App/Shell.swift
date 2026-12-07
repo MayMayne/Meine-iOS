@@ -790,6 +790,110 @@ struct HomeView: View {
         return max(2, base)
     }
 
+    @ViewBuilder
+    private func homeSheetContent(for sheet: HomeSheet) -> some View {
+        switch sheet {
+        case .addSource:
+            SourceImportSheet()
+        case .designStudio(let src):
+            SourceDesignStudioSheet(source: src)
+        case .manageSource(let sid):
+            NavigationStack {
+                SourceDetailManagementView(sourceID: sid, isPresentedInSheet: true)
+            }
+        case .mergedConfig:
+            MergedHubConfigSheet()
+        case .createPlaylist:
+            CreateCollectionSheet()
+        case .addToPlaylist(let sid, let item):
+            AddToPlaylistSheet(sourceID: sid, item: item)
+        case .theme:
+            DrawerChrome { homeThemeDrawer }
+                .presentationDetents([.medium, .large])
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+        case .sitePicker(let sid):
+            let currentUps = app.source(byID: sid).map { src in
+                let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                let inter = selectedUpstreamIDs.intersection(valid)
+                return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
+            } ?? selectedUpstreamIDs
+            SourceSitePickerSheet(
+                sourceID: sid,
+                initialUpstreamIDs: currentUps,
+                onOpenWebView: { webURL, title in
+                    activeSheet = nil
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        activeSheet = .webView(webURL, title, sid)
+                    }
+                },
+                onBrowseKeiyoushi: {
+                    activeSheet = nil
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        activeSheet = .addSource
+                    }
+                }
+            ) { committedIDs in
+                if let src = app.source(byID: sid) {
+                    applySiteSelection(for: src, upstreamIDs: committedIDs)
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .meineSheetPresentation()
+        case .genrePicker(let sid):
+            if let src = app.source(byID: sid) {
+                let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                let activeIDs = {
+                    let inter = selectedUpstreamIDs.intersection(valid)
+                    return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
+                }()
+                let liveGenres = currentSelectedGenres(for: src, activeUpstreamIDs: activeIDs)
+                SourceGenrePickerSheet(
+                    sourceID: sid,
+                    activeUpstreamIDs: activeIDs,
+                    initialSelectedGenres: liveGenres,
+                    initialMatchAll: genreMatchAll
+                ) { committedGenres, matchAll in
+                    applyGenreSelection(for: src, activeUpstreamIDs: activeIDs, genres: committedGenres, matchAll: matchAll)
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+            }
+        case .webView(let url, let title, let sid):
+            SourceWebViewSheet(url: url, title: title) {
+                Task {
+                    await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
+                    await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
+                    let effectiveUps: Set<String> = {
+                        guard let src = app.source(byID: sid) else { return selectedUpstreamIDs }
+                        let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                        let scoped = selectedUpstreamIDs.intersection(valid)
+                        return scoped.isEmpty ? app.effectiveUpstreamIDs(for: src) : scoped
+                    }()
+                    if let src = app.source(byID: sid),
+                       UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id), upstreamIDs: effectiveUps) {
+                        await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true)
+                    } else {
+                        await app.rehydrateSource(sid, force: true, upstreamIDs: effectiveUps)
+                    }
+                }
+            }
+        case .liveTVHub:
+            LiveTVHubView { sid, channel in
+                activeSheet = nil
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(220))
+                    homePath.append(Route.item(sid.rawValue, channel.id, nil))
+                }
+            }
+        }
+    }
+
     var body: some View {
         let resolvedScheme = app.effectiveColorScheme
         let activeSource = app.selectedHomeSource
@@ -913,106 +1017,7 @@ struct HomeView: View {
             }
             .navigationDestination(for: Route.self) { routeDestination($0) }
             .sheet(item: $activeSheet) { sheet in
-                switch sheet {
-                case .addSource:
-                    SourceImportSheet()
-                case .designStudio(let src):
-                    SourceDesignStudioSheet(source: src)
-                case .manageSource(let sid):
-                    NavigationStack {
-                        SourceDetailManagementView(sourceID: sid, isPresentedInSheet: true)
-                    }
-                case .mergedConfig:
-                    MergedHubConfigSheet()
-                case .createPlaylist:
-                    CreateCollectionSheet()
-                case .addToPlaylist(let sid, let item):
-                    AddToPlaylistSheet(sourceID: sid, item: item)
-                case .theme:
-                    DrawerChrome { homeThemeDrawer }
-                        .presentationDetents([.medium, .large])
-                        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                        .presentationDragIndicator(.visible)
-                        .meineSheetPresentation()
-                case .sitePicker(let sid):
-                    let currentUps = app.source(byID: sid).map { src in
-                        let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
-                        let inter = selectedUpstreamIDs.intersection(valid)
-                        return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
-                    } ?? selectedUpstreamIDs
-                    SourceSitePickerSheet(
-                        sourceID: sid,
-                        initialUpstreamIDs: currentUps,
-                        onOpenWebView: { webURL, title in
-                            activeSheet = nil
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(220))
-                                activeSheet = .webView(webURL, title, sid)
-                            }
-                        },
-                        onBrowseKeiyoushi: {
-                            activeSheet = nil
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(220))
-                                activeSheet = .importSource
-                            }
-                        }
-                    ) { committedIDs in
-                        if let src = app.source(byID: sid) {
-                            applySiteSelection(for: src, upstreamIDs: committedIDs)
-                        }
-                    }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .meineSheetPresentation()
-                case .genrePicker(let sid):
-                    if let src = app.source(byID: sid) {
-                        let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
-                        let activeIDs = {
-                            let inter = selectedUpstreamIDs.intersection(valid)
-                            return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
-                        }()
-                        let liveGenres = currentSelectedGenres(for: src, activeUpstreamIDs: activeIDs)
-                        SourceGenrePickerSheet(
-                            sourceID: sid,
-                            activeUpstreamIDs: activeIDs,
-                            initialSelectedGenres: liveGenres,
-                            initialMatchAll: genreMatchAll
-                        ) { committedGenres, matchAll in
-                            applyGenreSelection(for: src, activeUpstreamIDs: activeIDs, genres: committedGenres, matchAll: matchAll)
-                        }
-                        .presentationDetents([.medium, .large])
-                        .presentationDragIndicator(.visible)
-                        .meineSheetPresentation()
-                    }
-                case .webView(let url, let title, let sid):
-                    SourceWebViewSheet(url: url, title: title) {
-                        Task {
-                            await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
-                            await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
-                            let effectiveUps: Set<String> = {
-                                guard let src = app.source(byID: sid) else { return selectedUpstreamIDs }
-                                let valid = Set(src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
-                                let scoped = selectedUpstreamIDs.intersection(valid)
-                                return scoped.isEmpty ? app.effectiveUpstreamIDs(for: src) : scoped
-                            }()
-                            if let src = app.source(byID: sid),
-                               UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id), upstreamIDs: effectiveUps) {
-                                await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true)
-                            } else {
-                                await app.rehydrateSource(sid, force: true, upstreamIDs: effectiveUps)
-                            }
-                        }
-                    }
-                case .liveTVHub:
-                    LiveTVHubView { sid, channel in
-                        activeSheet = nil
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(220))
-                            homePath.append(Route.item(sid.rawValue, channel.id, nil))
-                        }
-                    }
-                }
+                homeSheetContent(for: sheet)
             }
             .task { await app.refreshSourceETags() }
             .task(id: app.selectedHomeSource?.id) {
@@ -1510,7 +1515,7 @@ struct HomeView: View {
 
                         Button {
                             HapticTap.light()
-                            activeSheet = .importSource
+                            activeSheet = .addSource
                         } label: {
                             Label("Thêm / Duyệt kho trang web (Keiyoushi 100+ trang VI)", systemImage: "plus.circle")
                                 .font(.caption.weight(.semibold))
