@@ -4108,7 +4108,7 @@ final class AppModel {
         return browseStateKey(sourceID: sourceID, upstreamIDs: ids)
     }
 
-    private func clearBrowseStates(for sourceID: SourceID) {
+    func clearBrowseStates(for sourceID: SourceID) {
         let base = sourceID.rawValue
         let prefix = "\(base)::"
         browseStates = browseStates.filter { $0.key != base && !$0.key.hasPrefix(prefix) }

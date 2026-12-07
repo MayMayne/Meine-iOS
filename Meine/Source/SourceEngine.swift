@@ -7292,34 +7292,25 @@ struct DynamicAPIConfig: Sendable, Equatable {
     var lyricsPath: String? = nil
 
     static func parse(from config: JSONValue) -> DynamicAPIConfig {
-        let listURL = config["listURL"]?.string
-            ?? config["listUrl"]?.string
-            ?? config["list_url"]?.string
-            ?? config["catalogURL"]?.string
-            ?? config["url"]?.string
-            ?? config["baseURL"]?.string
-            ?? config["baseUrl"]?.string
-        let searchURL = config["searchURL"]?.string
-            ?? config["searchUrl"]?.string
-            ?? config["search_url"]?.string
-        let detailURL = config["detailURL"]?.string
-            ?? config["detailUrl"]?.string
-            ?? config["detail_url"]?.string
-        let popularURL = config["popularURL"]?.string
-            ?? config["popularUrl"]?.string
-            ?? config["popular_url"]?.string
-        let latestURL = config["latestURL"]?.string
-            ?? config["latestUrl"]?.string
-            ?? config["latest_url"]?.string
-        var genreURL = config["genreURL"]?.string
-            ?? config["genreUrl"]?.string
-            ?? config["genre_url"]?.string
-            ?? config["categoryURL"]?.string
-        var genresURL = config["genresURL"]?.string
-            ?? config["genresUrl"]?.string
-            ?? config["genres_url"]?.string
-            ?? config["categoriesURL"]?.string
-        if let seedStr = listURL ?? popularURL ?? latestURL ?? detailURL ?? searchURL,
+        func firstString(_ keys: String...) -> String? {
+            for key in keys {
+                if let value = config[key]?.string {
+                    return value
+                }
+            }
+            return nil
+        }
+
+        let listURL: String? = firstString("listURL", "listUrl", "list_url", "catalogURL", "url", "baseURL", "baseUrl")
+        let searchURL: String? = firstString("searchURL", "searchUrl", "search_url")
+        let detailURL: String? = firstString("detailURL", "detailUrl", "detail_url")
+        let popularURL: String? = firstString("popularURL", "popularUrl", "popular_url")
+        let latestURL: String? = firstString("latestURL", "latestUrl", "latest_url")
+        var genreURL: String? = firstString("genreURL", "genreUrl", "genre_url", "categoryURL")
+        var genresURL: String? = firstString("genresURL", "genresUrl", "genres_url", "categoriesURL")
+
+        let seedCandidates: [String?] = [listURL, popularURL, latestURL, detailURL, searchURL]
+        if let seedStr = seedCandidates.compactMap({ $0 }).first,
            let seedURL = URL(string: seedStr.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: "")),
            let scheme = seedURL.scheme, let host = seedURL.host?.lowercased() {
             let origin = "\(scheme)://\(host)"
@@ -7334,19 +7325,11 @@ struct DynamicAPIConfig: Sendable, Equatable {
                 if genreURL?.isEmpty != false { genreURL = "\(origin)/api/films/the-loai/{genreSlug}?page={page}" }
             }
         }
-        let webURL = config["webURL"]?.string
-            ?? config["webUrl"]?.string
-            ?? config["web_url"]?.string
-            ?? config["siteURL"]?.string
-        let lyricsURL = config["lyricsURL"]?.string
-            ?? config["lyricsUrl"]?.string
-            ?? config["lyrics_url"]?.string
-            ?? config["lyricsEndpoint"]?.string
-        let lyricsPath = config["lyricsPath"]?.string
-            ?? config["lyrics_path"]?.string
-            ?? config["lyricsField"]?.string
-        let method = (config["method"]?.string ?? "GET").uppercased()
-        let detailMethod = (config["detailMethod"]?.string ?? config["detail_method"]?.string)?.uppercased()
+        let webURL: String? = firstString("webURL", "webUrl", "web_url", "siteURL")
+        let lyricsURL: String? = firstString("lyricsURL", "lyricsUrl", "lyrics_url", "lyricsEndpoint")
+        let lyricsPath: String? = firstString("lyricsPath", "lyrics_path", "lyricsField")
+        let method = (firstString("method") ?? "GET").uppercased()
+        let detailMethod = firstString("detailMethod", "detail_method")?.uppercased()
 
         var headers: [String: String] = [:]
         if let hdrObj = config["headers"]?.object {
@@ -7355,31 +7338,20 @@ struct DynamicAPIConfig: Sendable, Equatable {
             }
         }
 
-        let bodyTemplate = config["bodyTemplate"]?.string ?? config["body"]?.string
-        let detailBodyTemplate = config["detailBodyTemplate"]?.string ?? config["detail_body_template"]?.string
-        let itemsPath = config["itemsPath"]?.string
-            ?? config["items_path"]?.string
-            ?? config["dataPath"]?.string
-            ?? config["listPath"]?.string
-            ?? ""
-        let searchItemsPath = config["searchItemsPath"]?.string
-            ?? config["search_items_path"]?.string
+        let bodyTemplate: String? = firstString("bodyTemplate", "body")
+        let detailBodyTemplate: String? = firstString("detailBodyTemplate", "detail_body_template")
+        let itemsPath: String = firstString("itemsPath", "items_path", "dataPath", "listPath") ?? ""
+        let searchItemsPath: String? = firstString("searchItemsPath", "search_items_path")
 
-        let kindRaw = config["defaultKind"]?.string
-            ?? config["kind"]?.string
-            ?? config["mediaKind"]?.string
-            ?? ""
+        let kindRaw: String = firstString("defaultKind", "kind", "mediaKind") ?? ""
         let defaultKind = MediaKind.parseFlexible(kindRaw) ?? .cinema
 
-        let coverBaseURL = config["coverBaseURL"]?.string
-            ?? config["cover_base_url"]?.string
-            ?? config["imageBaseURL"]?.string
-            ?? config["cdnImage"]?.string
-        let streamBaseURL = config["streamBaseURL"]?.string
-            ?? config["stream_base_url"]?.string
+        let coverBaseURL: String? = firstString("coverBaseURL", "cover_base_url", "imageBaseURL", "cdnImage")
+        let streamBaseURL: String? = firstString("streamBaseURL", "stream_base_url")
 
         var mapping: [String: String] = [:]
-        if let mapObj = (config["mapping"] ?? config["fieldMap"] ?? config["fields"])?.object {
+        let mapValue = config["mapping"] ?? config["fieldMap"] ?? config["fields"]
+        if let mapObj = mapValue?.object {
             for (k, v) in mapObj {
                 if let s = v.stringified { mapping[k] = s }
             }
