@@ -7151,12 +7151,14 @@ final class MeineLogicTests: XCTestCase {
         let hotCDN = try XCTUnwrap(URL(string: "https://doc-0k-12-docs.googleusercontent.com/docs/securesc/token123/file?e=download"))
         XCTAssertTrue(CloudMediaTypeSniffer.isEphemeralRedirectURL(hotCDN))
         let mp4Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D]) + Data(repeating: 0xAA, count: 4096)
+        let mp4Type = try XCTUnwrap(CloudMediaTypeSniffer.infer(dataPrefix: mp4Header, filenameHint: "episode01.mp4"))
+        XCTAssertEqual(mp4Type.fileExtension, "mp4")
         CloudMediaChunkBuffer.shared.seedPrefetchedData(
             for: u1,
             resolvedURL: u2,
             hotCDNURL: hotCDN,
             contentLength: 100_000_000,
-            detectedType: .mp4,
+            detectedType: mp4Type,
             headData: mp4Header,
             filenameHint: "episode01.mp4"
         )
@@ -7165,7 +7167,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(snap.canonicalResolvedURL, u2)
         XCTAssertEqual(snap.hotCDNURL, hotCDN)
         XCTAssertEqual(snap.contentLength, 100_000_000)
-        XCTAssertEqual(snap.detectedType, .mp4)
+        XCTAssertEqual(snap.detectedType, mp4Type)
         XCTAssertGreaterThanOrEqual(snap.headPrefixBytes, mp4Header.count)
 
         // 3. HTTP Range parser handles open-ended and closed ranges cleanly for VLCKit loopback keep-alive proxy
