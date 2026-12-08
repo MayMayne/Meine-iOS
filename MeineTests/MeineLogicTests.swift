@@ -7566,7 +7566,7 @@ final class MeineLogicTests: XCTestCase {
 
         let vtv1 = try XCTUnwrap(parsedM3U.items.first(where: { $0.title == "VTV1 HD" }))
         XCTAssertEqual(vtv1.mirrors.count, 1)
-        XCTAssertEqual(vtv1.mirrors.first?.streamURL, "https://cdn2.example.com/live/vtv1/backup.m3u8")
+        XCTAssertEqual(vtv1.mirrors.first, "https://cdn2.example.com/live/vtv1/backup.m3u8")
         XCTAssertEqual(vtv1.httpHeaders?["User-Agent"], "IPTVPlayer/2.0")
         XCTAssertEqual(vtv1.httpHeaders?["Referer"], "https://tv.example.com/")
         XCTAssertEqual(vtv1.httpHeaders?["Authorization"], "Bearer tok123")
@@ -7579,7 +7579,7 @@ final class MeineLogicTests: XCTestCase {
         let vodItem = try XCTUnwrap(parsedM3U.items.first(where: { $0.title == "Movie Tokenized" }))
         XCTAssertEqual(vodItem.badge, "VOD")
 
-        // LocalMediaHeaderProxy live HLS playlist rewriter (relative segment, absolute variant, #EXT-X-KEY URI)
+        // LocalMediaHeaderProxy live HLS playlist rewriter (relative segment, absolute variant, #EXT-X-KEY URI + cross-host header propagation)
         let rawHLS = """
         #EXTM3U
         #EXT-X-VERSION:3
@@ -7596,9 +7596,10 @@ final class MeineLogicTests: XCTestCase {
             port: 18999,
             registerHeaders: ["Referer": "https://origin.example.com/"]
         )
-        XCTAssertTrue(rewrittenHLS.contains("http://127.0.0.1:18999/stream?u="))
-        XCTAssertTrue(rewrittenHLS.contains("URI=\"http://127.0.0.1:18999/stream?u="))
-        XCTAssertTrue(rewrittenHLS.contains("other-cdn.example.com"))
+        XCTAssertTrue(rewrittenHLS.contains("http://127.0.0.1:18999/relay.ts?u="))
+        XCTAssertTrue(rewrittenHLS.contains("URI=\"http://127.0.0.1:18999/relay.key?u="))
+        let crossHostSeg = try XCTUnwrap(URL(string: "https://other-cdn.example.com/seg002.ts"))
+        XCTAssertEqual(CloudHTTPAuthRegistry.shared.headers(for: crossHostSeg)["Referer"], "https://origin.example.com/")
 
         // HLSAdCleaner MUST NOT strip segments or break #EXT-X-MEDIA-SEQUENCE on live playlists (!hasEndList)
         let livePlaylist = """
@@ -7613,9 +7614,9 @@ final class MeineLogicTests: XCTestCase {
         """
         let liveCleaned = HLSAdCleaner.cleanMediaPlaylist(livePlaylist, baseURL: hlsBase)
         XCTAssertEqual(liveCleaned.removedSegments, 0)
-        XCTAssertTrue(liveCleaned.playlist.contains("#EXT-X-MEDIA-SEQUENCE:4201"))
-        XCTAssertTrue(liveCleaned.playlist.contains("https://origin.example.com/live/ch1/chunk_4201.ts"))
-        XCTAssertTrue(liveCleaned.playlist.contains("https://origin.example.com/live/ch1/chunk_4202.ts"))
+        XCTAssertTrue(liveCleaned.cleanedPlaylist.contains("#EXT-X-MEDIA-SEQUENCE:4201"))
+        XCTAssertTrue(liveCleaned.cleanedPlaylist.contains("https://origin.example.com/live/ch1/chunk_4201.ts"))
+        XCTAssertTrue(liveCleaned.cleanedPlaylist.contains("https://origin.example.com/live/ch1/chunk_4202.ts"))
 
         // Zero-allocation ASCII XMLTV date parser (UTC, +0700, -0500)
         let dUTC = try XCTUnwrap(IPTVEPGStore.parseXMLTVDate("20261207120000 +0000"))
