@@ -914,12 +914,20 @@ final class AppModel {
     @ObservationIgnored private var privateVaultLoaded = false
     @ObservationIgnored private var activeScopedURLs: [String: URL] = [:]
     @ObservationIgnored private var backgroundAdvanceTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundPrefetchTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundAutomixTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundAutomixArmedTrackID: String?
     @ObservationIgnored private var metadataHarvestTasks: [String: Task<Void, Never>] = [:]
 
     func tickBackgroundAudio(now: Date) {
-        guard let currentTrack = activeAudioItem, audioEngine.playing else { return }
+        guard let currentTrack = activeAudioItem else { return }
+        // Check `shouldAdvance` BEFORE `guard audioEngine.playing` because track completion flips `playing = false`!
+        if audioEngine.shouldAdvance {
+            audioEngine.shouldAdvance = false
+            advanceBackgroundAudio()
+            return
+        }
+        guard audioEngine.playing else { return }
         let effectiveCrossfade = audioAutomixEnabled ? 0 : audioCrossfade
         audioEngine.tick(date: now, crossfade: effectiveCrossfade, replayGain: audioReplayGainEnabled)
         audioEngine.syncAutomixState()
@@ -1085,6 +1093,8 @@ final class AppModel {
 
     private func playBackgroundTrack(_ track: CatalogItem, seek: Double = 0) {
         backgroundAdvanceTask?.cancel()
+        backgroundPrefetchTask?.cancel()
+        backgroundPrefetchTask = nil
         backgroundAutomixTask?.cancel()
         backgroundAutomixArmedTrackID = nil
         activeAutomixNextIndex = nil
@@ -1112,24 +1122,39 @@ final class AppModel {
                 ambientLayer: audioAmbientLayer,
                 ambientLevel: audioAmbientLevel
             )
-            audioEngine.play(item: playable, seek: seek, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled, sourceIDKey: sid.rawValue) { _ in }
+            audioEngine.play(item: playable, seek: seek, bands: audioBands, bass: audioBassBoost, replayGain: audioReplayGainEnabled, sourceIDKey: sid.rawValue) { [weak self] msg in
+                self?.showHUD(msg)
+            }
             publishBackgroundNowPlaying()
             let following = resolvedNextBackgroundIndex().flatMap { backgroundEntry(at: $0)?.item }
             let automixOn = audioAutomixEnabled
-            Task.detached(priority: .utility) { [weak self] in
-                let saved = await AudioStreamCache.shared.cacheInBackground(item: track)
-                if let saved {
-                    await Task { @MainActor [weak self] in
-                        guard let self, self.activeAudioItem?.id == trackID else { return }
-                        if self.audioEngine.requiresLocalEngineFallback {
-                            await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: track)
-                        } else if automixOn {
-                            await self.audioEngine.ensureLocalStudioEngine(localURL: saved, originalItem: track)
-                        }
-                    }.value
+            let isCloudTrack = track.streamURL.flatMap(MediaLocator.url).map {
+                !$0.isFileURL && (CloudDriveResolver.isDeferredCloudURL($0) || DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isCloudHost($0))
+            } ?? false
+            backgroundPrefetchTask = Task(priority: .utility) { [weak self] in
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled else { return }
+                let needsLocalFile = await MainActor.run { [weak self] in
+                    guard let self, self.activeAudioItem?.id == trackID else { return false }
+                    return self.audioEngine.requiresLocalEngineFallback || automixOn
                 }
+                if needsLocalFile || !isCloudTrack {
+                    let saved = await AudioStreamCache.shared.cacheInBackground(item: track, sourceIDKey: sid.rawValue)
+                    guard !Task.isCancelled else { return }
+                    if let saved {
+                        await MainActor.run { [weak self] in
+                            guard let self, self.activeAudioItem?.id == trackID else { return }
+                            if self.audioEngine.requiresLocalEngineFallback {
+                                Task { await self.audioEngine.upgradeToLocalDSPIfNeeded(localURL: saved, originalItem: track) }
+                            } else if automixOn {
+                                Task { await self.audioEngine.ensureLocalStudioEngine(localURL: saved, originalItem: track) }
+                            }
+                        }
+                    }
+                }
+                guard !Task.isCancelled else { return }
                 if let following, following.id != track.id {
-                    await AudioStreamCache.shared.prefetchNext(item: following)
+                    await AudioStreamCache.shared.prefetchNext(item: following, sourceIDKey: sid.rawValue)
                 }
             }
         }
@@ -1150,6 +1175,14 @@ final class AppModel {
     init() {
         sources = MeineStarterSources.defaultSources()
         presets = AIPresetTemplate.defaultLibrary()
+        audioEngine.onHUDMessage = { [weak self] msg in
+            self?.showHUD(msg)
+        }
+        audioEngine.onTrackDidFinish = { [weak self] in
+            guard let self, !self.isAudioPlayerVisible else { return }
+            self.audioEngine.shouldAdvance = false
+            self.advanceBackgroundAudio()
+        }
         downloads.activeLinkedProfileProvider = { [weak self] in
             self?.activeLinkedStorageProfile
         }
@@ -2094,11 +2127,17 @@ final class AppModel {
     }
 
     private static func isRateLimitedDriveURL(_ raw: String?) -> Bool {
-        guard let raw, let host = URL(string: raw)?.host?.lowercased() else { return false }
-        return host == "drive.google.com"
+        guard let raw, !raw.isEmpty else { return false }
+        if raw.lowercased().hasPrefix("meine-cloud://") { return true }
+        guard let url = URL(string: raw), let host = url.host?.lowercased() else { return false }
+        if host == "drive.google.com"
             || host == "docs.google.com"
+            || host == "www.googleapis.com"
             || host.hasSuffix(".googleusercontent.com")
-            || host == "drive.usercontent.google.com"
+            || host == "drive.usercontent.google.com" {
+            return true
+        }
+        return CloudMediaTypeSniffer.isCloudHost(url)
     }
 
     /// Harvests embedded MP4/ID3 artwork, title, artist, album, duration, and lyrics for a source's music tracks

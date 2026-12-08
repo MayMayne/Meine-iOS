@@ -5813,7 +5813,7 @@ struct AudioPlayerView: View {
             app.showHUD("Đã tắt DJ Automix")
         } else {
             app.showHUD("Đã bật Automix (\(Int(app.audioAutomixDuration.rounded()))s)")
-            scheduleBackgroundCacheAndPrefetch(currentTrack: current)
+            scheduleBackgroundCacheAndPrefetch(currentTrack: current, sourceIDKey: currentSourceID.rawValue)
         }
     }
 
@@ -6174,10 +6174,11 @@ struct AudioPlayerView: View {
                     .activeUpstreams(includeNSFW: true)
                     .compactMap { DynamicAPIConfig.parse(from: $0.config).lyricsPath }
                     .first(where: { !$0.isEmpty })
+                let sidRaw = currentSourceID.rawValue
                 loadingLyrics = true
                 lyricOptionLoadTask = Task {
                     var resolved = false
-                    if let rawData = await Self.fetchLyricData(from: url) {
+                    if let rawData = await Self.fetchLyricData(from: url, sourceIDKey: sidRaw) {
                         let unwrappedText = LyricsAPIResolver.extractLyrics(from: rawData, lyricsPath: sourceLyricsPath)
                         let effectiveData = unwrappedText.map { Data($0.utf8) } ?? rawData
                         let hintName = url.lastPathComponent.isEmpty ? rawURL : url.lastPathComponent
@@ -6356,7 +6357,13 @@ struct AudioPlayerView: View {
                 updateNowPlaying()
                 return
             }
-            var artReq = URLRequest(url: url)
+            var fetchArtURL = url
+            if CloudDriveResolver.isDeferredCloudURL(fetchArtURL) {
+                let resolved = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(fetchArtURL, sourceIDKey: currentSourceID.rawValue)
+                guard !Task.isCancelled, current.id == trackID, resolved.errorMessage == nil else { return }
+                fetchArtURL = resolved.url
+            }
+            var artReq = URLRequest(url: fetchArtURL)
             artReq.timeoutInterval = 14
             CloudHTTPAuthRegistry.shared.apply(to: &artReq)
             if let (data, _) = try? await MeineNetwork.imageSession.data(for: artReq) {
@@ -6538,7 +6545,7 @@ struct AudioPlayerView: View {
                 foundEmbeddedLyrics = true
             }
 
-            // Phase 3 (< 2ms local / < 300ms remote): Direct binary header/trailer embedded lyrics parser
+            // Phase 3 (< 2ms local / 0-RTT from CloudMediaChunkBuffer head bytes / bounded probe for non-Drive):
             let localOrCachedURL: URL? = await {
                 if let offline = app.downloads.localMediaURL(sourceID: sid, itemID: trackID) { return offline }
                 if let fileURL = rawStreamURL, fileURL.isFileURL { return fileURL }
@@ -6568,15 +6575,21 @@ struct AudioPlayerView: View {
                 loadingLyrics = false
             }
 
-            // Phase 4 (Background fallback): Only query AVURLAsset when we still need artwork, tags, or missed embedded lyrics
+            // Phase 4 (Background fallback): Reuse the active streaming AVURLAsset (NEVER open a 2nd raw Drive AVURLAsset!)
             let needsAssetProbe = !foundEmbeddedLyrics || artworkImage == nil || track.artist == nil
             if needsAssetProbe {
+                let isRemoteCloudURL: Bool = {
+                    guard let remoteURL = rawStreamURL, !remoteURL.isFileURL else { return false }
+                    return CloudDriveResolver.isDeferredCloudURL(remoteURL)
+                        || DrivePublicResolver.isGoogleDriveDownloadURL(remoteURL)
+                        || CloudMediaTypeSniffer.isCloudHost(remoteURL)
+                }()
                 let asset: AVURLAsset?
                 if let activeAsset {
                     asset = activeAsset
                 } else if let localOrCachedURL {
                     asset = AVURLAsset(url: localOrCachedURL)
-                } else if let remoteURL = rawStreamURL {
+                } else if let remoteURL = rawStreamURL, !isRemoteCloudURL {
                     var baseOpts: [String: Any] = [:]
                     if let mime = AudioFormatSupport.mimeType(forBadge: track.badge, url: remoteURL) {
                         baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
@@ -6659,7 +6672,7 @@ struct AudioPlayerView: View {
                                   album: track.album,
                                   duration: trackDuration.map { Int($0.rounded()) }
                               ) else { continue }
-                        if let rawData = await Self.fetchLyricData(from: url),
+                        if let rawData = await Self.fetchLyricData(from: url, sourceIDKey: sid.rawValue),
                            let unwrapped = LyricsAPIResolver.extractLyrics(from: rawData, lyricsPath: cfg.lyricsPath) {
                             guard !Task.isCancelled, current.id == trackID else { return }
                             if registerAPILyrics(unwrapped, idPrefix: "api-lyrics", sourceLabel: "Lyrics API") {
@@ -6685,7 +6698,7 @@ struct AudioPlayerView: View {
         }
     }
 
-    private static func fetchLyricData(from url: URL) async -> Data? {
+    private static func fetchLyricData(from url: URL, sourceIDKey: String? = nil) async -> Data? {
         if url.isFileURL {
             _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 8)
             return await Task.detached(priority: .userInitiated) {
@@ -6699,8 +6712,15 @@ struct AudioPlayerView: View {
             return cached
         }
 
-        var candidates: [URL] = [url]
-        if let fileID = DrivePublicResolver.extractFileID(from: url) {
+        var primaryURL = url
+        if CloudDriveResolver.isDeferredCloudURL(primaryURL) {
+            let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(primaryURL, sourceIDKey: sourceIDKey)
+            guard d.errorMessage == nil else { return nil }
+            primaryURL = d.url
+        }
+
+        var candidates: [URL] = [primaryURL]
+        if let fileID = DrivePublicResolver.extractFileID(from: primaryURL) {
             if let fast = DrivePublicResolver.directDownload(fileID: fileID), !candidates.contains(fast) {
                 candidates.append(fast)
             }
@@ -6790,6 +6810,8 @@ struct AudioPlayerView: View {
 
     private func playCurrent(seek: Double) {
         playTask?.cancel()
+        metadataTask?.cancel()
+        prefetchTask?.cancel()
         lyricLoopRange = nil
         scrubPreview = nil
         dspCacheTask?.cancel()
@@ -6817,9 +6839,9 @@ struct AudioPlayerView: View {
         app.activeAudioQueue = queue
         app.activeAudioQueueIndex = queueIndex
 
-        // Start artwork AND instant offline/local/embedded lyrics discovery IMMEDIATELY (parallel with playback!)
+        // Start artwork immediately (separate image cache/session), while lyrics/metadata run right AFTER `engine.play`
+        // so Phase 4 reuses the NEW track's active streaming `AVURLAsset` instead of racing a 2nd Drive connection!
         loadArtworkAndColors(for: track)
-        loadLyricsAndMetadata(for: track)
 
         playTask = Task {
             let offlineLocal = app.downloads.localMediaURL(sourceID: sid, itemID: trackID)
@@ -6854,10 +6876,12 @@ struct AudioPlayerView: View {
                let raw = playableItem.streamURL,
                var url = MediaLocator.url(for: raw),
                !url.isFileURL {
+                PlaybackBandwidthGate.setActive(true)
                 if CloudDriveResolver.isDeferredCloudURL(url) {
                     let deferredRes = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(url, sourceIDKey: sid.rawValue)
                     guard !Task.isCancelled, current.id == trackID else { return }
                     if let err = deferredRes.errorMessage {
+                        PlaybackBandwidthGate.setActive(false)
                         app.showHUD(err)
                         return
                     }
@@ -6872,6 +6896,7 @@ struct AudioPlayerView: View {
                     )
                     guard !Task.isCancelled, current.id == trackID else { return }
                     if let err = driveRes.errorMessage {
+                        PlaybackBandwidthGate.setActive(false)
                         app.showHUD(err)
                         return
                     }
@@ -6887,11 +6912,20 @@ struct AudioPlayerView: View {
                 ambientLayer: ambientLayer,
                 ambientLevel: ambientLevel
             )
-            engine.play(item: playableItem, seek: seek, bands: bands, bass: bassBoost, replayGain: replayGainEnabled, sourceIDKey: sid.rawValue) { msg in
+            engine.play(
+                item: playableItem,
+                seek: seek,
+                bands: bands,
+                bass: bassBoost,
+                replayGain: replayGainEnabled,
+                sourceIDKey: sid.rawValue,
+                alreadyResolved: true
+            ) { msg in
                 app.showHUD(msg)
             }
             updateNowPlaying()
-            scheduleBackgroundCacheAndPrefetch(currentTrack: track)
+            loadLyricsAndMetadata(for: playableItem)
+            scheduleBackgroundCacheAndPrefetch(currentTrack: playableItem, sourceIDKey: sid.rawValue)
         }
     }
 
@@ -6907,15 +6941,23 @@ struct AudioPlayerView: View {
         updateNowPlaying()
     }
 
-    private func scheduleBackgroundCacheAndPrefetch(currentTrack: CatalogItem) {
+    private func scheduleBackgroundCacheAndPrefetch(currentTrack: CatalogItem, sourceIDKey: String) {
         prefetchTask?.cancel()
         let trackID = currentTrack.id
         let alreadyLocal = engine.isUsingLocalDSPEngine
         let automixOn = app.audioAutomixEnabled
         let nextTrack: CatalogItem? = nextIndex(forward: true).flatMap { queue.indices.contains($0) ? queue[$0] : nil }
+        let isCloudTrack = currentTrack.streamURL.flatMap(MediaLocator.url).map {
+            !$0.isFileURL && (CloudDriveResolver.isDeferredCloudURL($0) || DrivePublicResolver.isGoogleDriveDownloadURL($0) || CloudMediaTypeSniffer.isCloudHost($0))
+        } ?? false
+
         prefetchTask = Task(priority: .utility) {
-            if !alreadyLocal {
-                let saved = await AudioStreamCache.shared.cacheInBackground(item: currentTrack)
+            // Delay 4s so the active track starts & stabilizes with 100% of network bandwidth (0 T=0ms storm!)
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, current.id == trackID else { return }
+            let needsLocalFile = engine.requiresLocalEngineFallback || automixOn
+            if !alreadyLocal && (needsLocalFile || !isCloudTrack) {
+                let saved = await AudioStreamCache.shared.cacheInBackground(item: currentTrack, sourceIDKey: sourceIDKey)
                 guard !Task.isCancelled else { return }
                 if let saved, current.id == trackID, (engine.requiresLocalEngineFallback || automixOn) {
                     if engine.requiresLocalEngineFallback {
@@ -6929,7 +6971,7 @@ struct AudioPlayerView: View {
                 }
             }
             if !Task.isCancelled, let nextTrack, nextTrack.id != currentTrack.id {
-                await AudioStreamCache.shared.prefetchNext(item: nextTrack)
+                await AudioStreamCache.shared.prefetchNext(item: nextTrack, sourceIDKey: sourceIDKey)
             }
         }
     }
@@ -7774,11 +7816,11 @@ final class AudioPlaybackEngine {
         return isAnyEffectRequested
     }
 
-    /// True once AVPlayer has been playing for >= 0.8s without the streaming tap firing while effects are active (at most once per stream generation).
+    /// True once AVPlayer has been playing for >= 0.8s after attaching the streaming tap without live frames flowing (at most once per stream generation).
     var needsAutoFallbackUpgrade: Bool {
         guard requiresLocalEngineFallback, playing, !isBuffering else { return false }
         guard fallbackAttemptedStreamGen != streamGeneration else { return false }
-        guard let started = streamPlaybackStartedAt else { return false }
+        guard let started = tapAttachStartedAt ?? streamPlaybackStartedAt else { return false }
         return Date().timeIntervalSince(started) >= 0.8
     }
 
@@ -7786,13 +7828,18 @@ final class AudioPlaybackEngine {
         fallbackAttemptedStreamGen = streamGeneration
     }
 
+    @ObservationIgnored var onTrackDidFinish: (() -> Void)?
+    @ObservationIgnored var onHUDMessage: ((String) -> Void)?
     @ObservationIgnored let dspProcessor = MeineAudioDSPProcessor()
 
     @ObservationIgnored private var player: AVPlayer?
     @ObservationIgnored private var tapHandle: StreamingAudioTapBridge.TapHandle?
     @ObservationIgnored private var streamPlaybackStartedAt: Date?
+    @ObservationIgnored private var tapAttachStartedAt: Date?
     @ObservationIgnored private var fallbackAttemptedStreamGen: UInt64?
     @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var stalledObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var failedEndObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var routeChangeObserver: NSObjectProtocol?
@@ -7800,8 +7847,10 @@ final class AudioPlaybackEngine {
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
     @ObservationIgnored private var tapAttachTask: Task<Void, Never>?
+    @ObservationIgnored private var stallRecoveryTask: Task<Void, Never>?
     @ObservationIgnored private var localEngineStartTask: Task<Void, Never>?
     @ObservationIgnored private var deferredResolveTask: Task<Void, Never>?
+    @ObservationIgnored private var activeStreamURL: URL?
 
     @ObservationIgnored private var remainingMirrors: [URL] = []
     @ObservationIgnored private var originalStreamURL: URL?
@@ -7888,6 +7937,8 @@ final class AudioPlaybackEngine {
     deinit {
         if let policyObserver { NotificationCenter.default.removeObserver(policyObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let stalledObserver { NotificationCenter.default.removeObserver(stalledObserver) }
+        if let failedEndObserver { NotificationCenter.default.removeObserver(failedEndObserver) }
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
         if let routeChangeObserver { NotificationCenter.default.removeObserver(routeChangeObserver) }
         if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
@@ -7990,6 +8041,34 @@ final class AudioPlaybackEngine {
         dspProcessor.updateParameters(params)
     }
 
+    /// Lazily attaches real-time `MTAudioProcessingTap` ONLY when DSP effects are actually requested
+    /// (zero extra AVAsset track probes or CoreAudio tap overhead when playback is flat!).
+    private func attachStreamingTapIfNeeded() {
+        guard !usingEngine, !usingVLC, isAnyEffectRequested,
+              tapHandle == nil, tapAttachTask == nil,
+              let asset = activeURLAsset,
+              let playerItem = player?.currentItem else { return }
+        let gen = streamGeneration
+        let proc = self.dspProcessor
+        tapAttachStartedAt = Date()
+        tapAttachTask = Task { [weak self] in
+            let preparedTap = await StreamingAudioTapBridge.prepareAudioMix(for: asset, processor: proc)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.streamGeneration == gen, self.player?.currentItem === playerItem else { return }
+                self.tapAttachTask = nil
+                if let preparedTap {
+                    playerItem.audioMix = preparedTap.mix
+                    self.tapHandle = preparedTap.handle
+                    self.tapAttachStartedAt = Date()
+                    self.log("TAP", "MTAudioProcessingTap lazily attached; awaiting live Float32 frames")
+                } else {
+                    self.log("TAP", "MTAudioProcessingTap unsupported for stream; local hot-swap armed")
+                }
+            }
+        }
+    }
+
     func applyAudioMode(
         spatial: SpatialAudioMode,
         speed: AudioSpeedPreset,
@@ -8009,6 +8088,7 @@ final class AudioPlaybackEngine {
         }
 
         syncDSPParameters()
+        attachStreamingTapIfNeeded()
 
         if usingEngine {
             let r = effectiveVarispeedRate
@@ -8052,6 +8132,7 @@ final class AudioPlaybackEngine {
     func setCustomReverbMix(_ mix: Float) {
         customReverbMix = min(max(mix, 0), 0.78)
         syncDSPParameters()
+        attachStreamingTapIfNeeded()
     }
 
     func clearCustomReverbOverride() {
@@ -8293,6 +8374,7 @@ final class AudioPlaybackEngine {
         bass: Float,
         replayGain: Bool,
         sourceIDKey: String? = nil,
+        alreadyResolved: Bool = false,
         hud: (String) -> Void
     ) {
         stop()
@@ -8330,7 +8412,7 @@ final class AudioPlaybackEngine {
 
         if let url,
            !url.isFileURL,
-           (CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url)) {
+           (CloudDriveResolver.isDeferredCloudURL(url) || (!alreadyResolved && DrivePublicResolver.isGoogleDriveDownloadURL(url))) {
             let gen = streamGeneration
             let targetItemID = item.id
             let targetTitle = item.title
@@ -8340,6 +8422,7 @@ final class AudioPlaybackEngine {
             let bassCopy = self.lastBass
             self.isBuffering = true
             self.playing = true
+            PlaybackBandwidthGate.setActive(true)
             deferredResolveTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 var resolvedURL = url
@@ -8347,9 +8430,11 @@ final class AudioPlaybackEngine {
                     let res = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(resolvedURL, sourceIDKey: srcKey)
                     guard !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
                     if let err = res.errorMessage {
+                        PlaybackBandwidthGate.setActive(false)
                         self.isBuffering = false
                         self.playing = false
                         self.log("STREAM_ERR", err)
+                        self.onHUDMessage?(err)
                         return
                     }
                     resolvedURL = res.url
@@ -8362,9 +8447,11 @@ final class AudioPlaybackEngine {
                     )
                     guard !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
                     if let err = driveRes.errorMessage {
+                        PlaybackBandwidthGate.setActive(false)
                         self.isBuffering = false
                         self.playing = false
                         self.log("STREAM_ERR", err)
+                        self.onHUDMessage?(err)
                         return
                     }
                     resolvedURL = driveRes.url
@@ -8378,7 +8465,8 @@ final class AudioPlaybackEngine {
                         vlcURL = await LocalMediaHeaderProxy.shared.relayedURL(
                             for: vlcURL,
                             filenameHint: targetTitle,
-                            badgeHint: targetBadge
+                            badgeHint: targetBadge,
+                            isAudio: true
                         )
                         guard !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
                     }
@@ -8403,11 +8491,13 @@ final class AudioPlaybackEngine {
                 let bassCopy = self.lastBass
                 self.isBuffering = true
                 self.playing = true
+                PlaybackBandwidthGate.setActive(true)
                 deferredResolveTask = Task { @MainActor [weak self] in
                     let relayed = await LocalMediaHeaderProxy.shared.relayedURL(
                         for: url,
                         filenameHint: targetTitle,
-                        badgeHint: targetBadge
+                        badgeHint: targetBadge,
+                        isAudio: true
                     )
                     guard let self, !Task.isCancelled, self.streamGeneration == gen, self.loadedItemID == targetItemID else { return }
                     self.startVLC(url: relayed, seek: seek, bands: bandsCopy, bass: bassCopy)
@@ -8479,8 +8569,13 @@ final class AudioPlaybackEngine {
         usingVLC = false
         streamingTapActive = false
         tapHandle = nil
+        tapAttachStartedAt = nil
         streamPlaybackStartedAt = nil
+        activeStreamURL = url
         isBuffering = true
+        if !url.isFileURL {
+            PlaybackBandwidthGate.setActive(true)
+        }
         if seek > 0 {
             pendingSeekTarget = seek
             pendingSeekDeadline = Date().addingTimeInterval(4.0)
@@ -8496,10 +8591,13 @@ final class AudioPlaybackEngine {
         )
         let asset: AVURLAsset
         if useResourceLoader {
+            // Audio ALWAYS uses `meine-stream://` (`isAudio: true`, 4 MB single-lane HTTP/3 stride, NVMe cache)
+            // so Lock Screen pause -> hours later -> resume NEVER breaks from a suspended loopback `NWListener`!
             let loaderURL = CloudStreamResourceLoader.resourceLoaderURL(
                 for: url,
                 filenameHint: lastTitle,
-                badgeHint: badge
+                badgeHint: badge,
+                isAudio: true
             )
             asset = AVURLAsset(url: loaderURL, options: nil)
             asset.resourceLoader.setDelegate(
@@ -8535,32 +8633,22 @@ final class AudioPlaybackEngine {
         }
         self.activeURLAsset = asset
         let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = 12.0
+        // Start with tight 3s forward buffer for instant startup, ramping smoothly to 12s once playing!
+        playerItem.preferredForwardBufferDuration = url.isFileURL ? 2.0 : 3.0
         playerItem.audioTimePitchAlgorithm = .varispeed
 
         let player = AVPlayer(playerItem: playerItem)
-        player.automaticallyWaitsToMinimizeStalling = false
+        // CRITICAL: Keep stall minimization ON for remote Drive/Cloud streams so AVPlayer automatically re-buffers
+        // and resumes on transient jitter instead of freezing silently forever!
+        player.automaticallyWaitsToMinimizeStalling = !url.isFileURL
         self.player = player
         playing = true
         applyVolume(force: true)
-        observeEnd(player, generation: gen)
+        observeEnd(player, streamURL: url, generation: gen)
 
-        // Prepare real-time MTAudioProcessingTap and ONLY attach if streamGeneration still matches!
-        let proc = self.dspProcessor
-        tapAttachTask?.cancel()
-        tapAttachTask = Task { [weak self] in
-            let preparedTap = await StreamingAudioTapBridge.prepareAudioMix(for: asset, processor: proc)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.streamGeneration == gen, self.player?.currentItem === playerItem else { return }
-                if let preparedTap {
-                    playerItem.audioMix = preparedTap.mix
-                    self.tapHandle = preparedTap.handle
-                    self.log("TAP", "MTAudioProcessingTap attached; awaiting live Float32 frame verification")
-                } else {
-                    self.log("TAP", "MTAudioProcessingTap unsupported for stream; local hot-swap armed")
-                }
-            }
+        // Lazily attach MTAudioProcessingTap ONLY if user actually has EQ/Spatial/Vibe DSP effects active!
+        if isAnyEffectRequested {
+            attachStreamingTapIfNeeded()
         }
 
         statusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -8578,25 +8666,26 @@ final class AudioPlaybackEngine {
                         self.seekRequestID &+= 1
                         let reqID = self.seekRequestID
                         self.pendingSeekTarget = initialSeek
-                        self.pendingSeekDeadline = Date().addingTimeInterval(1.2)
+                        self.pendingSeekDeadline = Date().addingTimeInterval(1.5)
                         self.seconds = initialSeek
                         self.effectiveAudioSeconds = initialSeek
+                        let tol = url.isFileURL ? CMTime.zero : CMTime(seconds: 0.5, preferredTimescale: 600)
                         self.player?.seek(
                             to: CMTime(seconds: initialSeek, preferredTimescale: 600),
-                            toleranceBefore: .zero,
-                            toleranceAfter: .zero
+                            toleranceBefore: tol,
+                            toleranceAfter: tol
                         ) { [weak self] _ in
                             Task { @MainActor [weak self] in
                                 guard let self, self.streamGeneration == gen, self.seekRequestID == reqID else { return }
                                 self.pendingSeekTarget = nil
                                 self.pendingSeekDeadline = nil
                                 if self.playing {
-                                    self.player?.playImmediately(atRate: self.effectiveVarispeedRate)
+                                    self.player?.rate = self.effectiveVarispeedRate
                                 }
                             }
                         }
                     } else if self.playing {
-                        self.player?.playImmediately(atRate: self.effectiveVarispeedRate)
+                        self.player?.rate = self.effectiveVarispeedRate
                     }
                 case .failed:
                     self.log("STREAM_ERR", "AVPlayer failed: \(errDesc ?? "unknown")")
@@ -8613,9 +8702,16 @@ final class AudioPlaybackEngine {
                 guard let self, self.streamGeneration == gen else { return }
                 if !self.playing {
                     self.isBuffering = false
+                    PlaybackBandwidthGate.setActive(false)
                 } else if st == .playing {
                     self.isBuffering = false
+                    self.stallRecoveryTask?.cancel()
+                    self.stallRecoveryTask = nil
+                    PlaybackBandwidthGate.setActive(false)
                     if self.streamPlaybackStartedAt == nil { self.streamPlaybackStartedAt = Date() }
+                    if !url.isFileURL, let curItem = pl.currentItem, curItem.preferredForwardBufferDuration < 11.5 {
+                        curItem.preferredForwardBufferDuration = 12.0
+                    }
                 } else {
                     self.isBuffering = (st == .waitingToPlayAtSpecifiedRate || itemStatus == .unknown)
                 }
@@ -8623,7 +8719,8 @@ final class AudioPlaybackEngine {
         }
 
         if seek <= 0 {
-            player.playImmediately(atRate: effectiveVarispeedRate)
+            // Use `rate = ...` (NOT `playImmediately`) so `automaticallyWaitsToMinimizeStalling = true` is honored!
+            player.rate = effectiveVarispeedRate
         }
         Task { await loadDuration(player, generation: gen) }
     }
@@ -8632,15 +8729,23 @@ final class AudioPlaybackEngine {
         tapAttachTask?.cancel()
         tapAttachTask = nil
         tapHandle = nil
+        tapAttachStartedAt = nil
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
         streamingTapActive = false
         streamPlaybackStartedAt = nil
         fallbackAttemptedStreamGen = nil
+        activeStreamURL = nil
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
+        if let stalledObserver { NotificationCenter.default.removeObserver(stalledObserver) }
+        stalledObserver = nil
+        if let failedEndObserver { NotificationCenter.default.removeObserver(failedEndObserver) }
+        failedEndObserver = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -8650,26 +8755,60 @@ final class AudioPlaybackEngine {
     private func handleStreamFailure(failedURL: URL, error: Error? = nil, generation: UInt64) {
         guard streamGeneration == generation else { return }
         clearStreamPlayerAndObservers()
+
+        let rawOrig = CloudStreamResourceLoader.decodeOriginalURL(from: failedURL) ?? failedURL
+        // Extract structured cloudstream error if present
+        var httpStatus: Int?
+        var errorMessage: String?
+        if let nsErr = error as NSError? {
+            var cur: NSError? = nsErr
+            var depth = 0
+            while let e = cur, depth < 8 {
+                depth += 1
+                if e.domain == "app.meine.cloudstream" {
+                    httpStatus = (e.userInfo["httpStatus"] as? Int) ?? e.code
+                    errorMessage = e.localizedDescription
+                    break
+                }
+                if httpStatus == nil, let st = e.userInfo["httpStatus"] as? Int {
+                    httpStatus = st
+                }
+                cur = e.userInfo[NSUnderlyingErrorKey] as? NSError
+            }
+        }
+        if httpStatus == nil, let rec = CloudMediaChunkBuffer.shared.lastTerminalError(for: rawOrig) {
+            httpStatus = rec.httpStatus
+            errorMessage = rec.message
+        }
+
+        // Always invalidate poisoned Drive / chunk-buffer state BEFORE switching mirrors or falling back to VLC!
+        CloudMediaChunkBuffer.shared.invalidate(for: rawOrig)
+        if let fid = DrivePublicResolver.extractFileID(from: rawOrig) {
+            Task.detached(priority: .userInitiated) {
+                await DrivePublicResolver.invalidateCachedDirectURL(for: rawOrig.absoluteString)
+                await DrivePublicResolver.invalidateCachedDirectURL(for: "gdrive:\(fid)")
+            }
+        }
+
         if let nextMirror = remainingMirrors.first {
             remainingMirrors.removeFirst()
             log("FAILOVER", "Switching to mirror \(nextMirror.host ?? "url")")
             startFastStreaming(url: nextMirror, badge: lastBadge, seek: lastSeek)
             return
         }
-        if let nsErr = error as NSError? {
-            let status = (nsErr.userInfo["httpStatus"] as? Int)
-                ?? (nsErr.domain == "app.meine.cloudstream" ? nsErr.code : nil)
-            if let status, [401, 403, 404, 429].contains(status) {
-                log("FAILOVER_STOP", "HTTP \(status) terminal cloud error — skipping VLC fallback: \(nsErr.localizedDescription)")
-                isBuffering = false
-                preparingLocalDSP = false
-                playing = false
-                return
-            }
+        if let status = httpStatus, [401, 403, 404, 429].contains(status) {
+            let msg = errorMessage ?? "Không thể tải nhạc từ nguồn đám mây (HTTP \(status))."
+            log("FAILOVER_STOP", "HTTP \(status) terminal cloud error — skipping VLC fallback: \(msg)")
+            PlaybackBandwidthGate.setActive(false)
+            isBuffering = false
+            preparingLocalDSP = false
+            playing = false
+            onHUDMessage?(msg)
+            return
         }
         #if canImport(VLCKitSPM)
         log("FAILOVER", "Falling back to VLCKit decoder")
-        let targetURL = originalStreamURL ?? CloudStreamResourceLoader.decodeOriginalURL(from: failedURL) ?? failedURL
+        let targetURL = originalStreamURL ?? rawOrig
         let seekSec = lastSeek
         let bandsCopy = lastBands
         let bassCopy = lastBass
@@ -8681,20 +8820,31 @@ final class AudioPlaybackEngine {
             var finalURL = targetURL
             if CloudDriveResolver.isDeferredCloudURL(finalURL) {
                 let deferredRes = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(finalURL, sourceIDKey: srcKey)
-                guard self.streamGeneration == generation, deferredRes.errorMessage == nil else {
+                guard self.streamGeneration == generation else { return }
+                if let err = deferredRes.errorMessage {
+                    PlaybackBandwidthGate.setActive(false)
                     self.isBuffering = false
                     self.playing = false
+                    self.onHUDMessage?(err)
                     return
                 }
                 finalURL = deferredRes.url
             }
             if DrivePublicResolver.isGoogleDriveDownloadURL(finalURL) {
+                await DrivePublicResolver.invalidateCachedDirectURL(for: finalURL.absoluteString)
                 let resolved = await DrivePublicResolver.resolveDirectPlayableURL(
                     for: finalURL,
                     filenameHint: titleHint,
                     badgeHint: badgeHint
                 )
                 guard self.streamGeneration == generation else { return }
+                if let err = resolved.errorMessage {
+                    PlaybackBandwidthGate.setActive(false)
+                    self.isBuffering = false
+                    self.playing = false
+                    self.onHUDMessage?(err)
+                    return
+                }
                 finalURL = resolved.url
             }
             let hdrs = CloudHTTPAuthRegistry.shared.headers(for: finalURL)
@@ -8702,16 +8852,19 @@ final class AudioPlaybackEngine {
                 finalURL = await LocalMediaHeaderProxy.shared.relayedURL(
                     for: finalURL,
                     filenameHint: titleHint,
-                    badgeHint: badgeHint
+                    badgeHint: badgeHint,
+                    isAudio: true
                 )
                 guard self.streamGeneration == generation else { return }
             }
             self.startVLC(url: finalURL, seek: seekSec, bands: bandsCopy, bass: bassCopy)
         }
         #else
+        PlaybackBandwidthGate.setActive(false)
         isBuffering = false
         preparingLocalDSP = false
         playing = false
+        onHUDMessage?(errorMessage ?? "Không thể phát bài hát này từ nguồn đám mây.")
         #endif
     }
 
@@ -8723,10 +8876,10 @@ final class AudioPlaybackEngine {
         let vlcResolved = CloudHTTPAuthRegistry.shared.vlcMediaURLAndOptions(for: url)
         let media = VLCMedia(url: vlcResolved.url)
         for opt in vlcResolved.options { media?.addOption(opt) }
-        media?.addOption(":network-caching=4000")
-        media?.addOption(":file-caching=2000")
+        // Fast 1.2s network caching (NOT 4s freeze!) and NEVER `:http-continuous` (which breaks Range seeking & duration on VOD audio!)
+        media?.addOption(":network-caching=1200")
+        media?.addOption(":file-caching=600")
         media?.addOption(":http-reconnect")
-        media?.addOption(":http-continuous")
         vp.media = media
         applyVLCEQ(to: vp, bands: bands, bass: bass)
         self.vlcPlayer = vp
@@ -8813,7 +8966,7 @@ final class AudioPlaybackEngine {
         } else {
             player?.currentItem?.audioTimePitchAlgorithm = .varispeed
             if player?.currentItem?.status == .readyToPlay || pendingSeekTarget == nil {
-                player?.playImmediately(atRate: effectiveVarispeedRate)
+                player?.rate = effectiveVarispeedRate
             }
         }
         playing = true
@@ -8831,6 +8984,13 @@ final class AudioPlaybackEngine {
         localEngineStartTask = nil
         deferredResolveTask?.cancel()
         deferredResolveTask = nil
+        if let orig = originalStreamURL, !orig.isFileURL {
+            CloudMediaChunkBuffer.shared.cancelStream(for: orig)
+        }
+        if let active = activeStreamURL, !active.isFileURL, active != originalStreamURL {
+            CloudMediaChunkBuffer.shared.cancelStream(for: active)
+        }
+        PlaybackBandwidthGate.setActive(false)
         lastTitle = nil
         clearStreamPlayerAndObservers()
         if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
@@ -8884,7 +9044,8 @@ final class AudioPlaybackEngine {
         #if canImport(VLCKitSPM)
         if usingVLC {
             pendingSeekDeadline = Date().addingTimeInterval(0.45)
-            vlcPlayer?.time = VLCTime(int: Int32(target * 1000))
+            let ms = Int32(min(max(0, target * 1000.0), Double(Int32.max)))
+            vlcPlayer?.time = VLCTime(int: ms)
             return
         }
         #endif
@@ -8892,11 +9053,13 @@ final class AudioPlaybackEngine {
             pendingSeekDeadline = Date().addingTimeInterval(0.40)
             ringCore?.seek(to: target)
         } else if let player, player.currentItem?.status == .readyToPlay {
-            pendingSeekDeadline = Date().addingTimeInterval(1.0)
+            pendingSeekDeadline = Date().addingTimeInterval(1.2)
+            let isLocal = activeStreamURL?.isFileURL == true
+            let tol: CMTime = isLocal ? .zero : CMTime(seconds: 0.5, preferredTimescale: 600)
             player.seek(
                 to: CMTime(seconds: target, preferredTimescale: 600),
-                toleranceBefore: .zero,
-                toleranceAfter: .zero
+                toleranceBefore: tol,
+                toleranceAfter: tol
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.seekRequestID == reqID else { return }
@@ -8914,6 +9077,7 @@ final class AudioPlaybackEngine {
         self.lastBands = bands.count == 10 ? bands : Array(repeating: 0, count: 10)
         self.lastBass = bass
         syncDSPParameters()
+        attachStreamingTapIfNeeded()
         #if canImport(VLCKitSPM)
         if usingVLC, let vp = vlcPlayer {
             applyVLCEQ(to: vp, bands: self.lastBands, bass: bass)
@@ -8971,7 +9135,8 @@ final class AudioPlaybackEngine {
                 if let target = activePendingSeek, target > 0.5, vp.isSeekable {
                     let curSec = Double(vp.time.intValue) / 1000.0
                     if curSec < 0 || abs(curSec - target) > 0.8 {
-                        vp.time = VLCTime(int: Int32(target * 1000))
+                        let clampedMs = Int32(min(max(0, target * 1000.0), Double(Int32.max)))
+                        vp.time = VLCTime(int: clampedMs)
                     }
                 }
             }
@@ -9041,6 +9206,7 @@ final class AudioPlaybackEngine {
             if core.consumeDidFinish() {
                 shouldAdvance = true
                 playing = false
+                onTrackDidFinish?()
             }
         } else if let item = player?.currentItem {
             // Confirm verified live tap execution from real Float32 render callback!
@@ -9261,20 +9427,76 @@ final class AudioPlaybackEngine {
         duration = 30
         seconds = seek
         effectiveAudioSeconds = seek
-        observeEnd(player, generation: gen)
+        observeEnd(player, streamURL: nil, generation: gen)
     }
 
-    private func observeEnd(_ player: AVPlayer, generation gen: UInt64) {
+    private func observeEnd(_ player: AVPlayer, streamURL: URL?, generation gen: UInt64) {
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let stalledObserver { NotificationCenter.default.removeObserver(stalledObserver) }
+        if let failedEndObserver { NotificationCenter.default.removeObserver(failedEndObserver) }
+        endObserver = nil
+        stalledObserver = nil
+        failedEndObserver = nil
+
+        guard let item = player.currentItem else { return }
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
-            object: player.currentItem,
+            object: item,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.streamGeneration == gen else { return }
                 self.shouldAdvance = true
                 self.playing = false
+                self.onTrackDidFinish?()
+            }
+        }
+        stalledObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.streamGeneration == gen, self.playing else { return }
+                self.isBuffering = true
+                self.log("STALL", "AVPlayer playback stalled — arming auto-resume & 15s recovery")
+                self.stallRecoveryTask?.cancel()
+                self.stallRecoveryTask = Task { @MainActor [weak self] in
+                    for _ in 0..<15 {
+                        try? await Task.sleep(for: .seconds(1))
+                        guard let self, !Task.isCancelled, self.streamGeneration == gen else { return }
+                        if !self.playing { return }
+                        if self.player?.timeControlStatus == .playing {
+                            self.isBuffering = false
+                            return
+                        }
+                        if self.player?.currentItem?.isPlaybackLikelyToKeepUp == true {
+                            self.player?.rate = self.effectiveVarispeedRate
+                            return
+                        }
+                    }
+                    guard let self, !Task.isCancelled, self.streamGeneration == gen, self.playing else { return }
+                    if self.player?.timeControlStatus != .playing, let failURL = streamURL ?? self.originalStreamURL {
+                        self.log("STALL_TIMEOUT", "Audio stalled >15s — triggering stream recovery")
+                        self.lastSeek = max(self.lastSeek, self.seconds)
+                        self.handleStreamFailure(failedURL: failURL, error: self.player?.currentItem?.error, generation: gen)
+                    }
+                }
+            }
+        }
+        failedEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor [weak self] in
+                guard let self, self.streamGeneration == gen else { return }
+                if let failURL = streamURL ?? self.originalStreamURL {
+                    self.log("STREAM_ERR", "AVPlayerItemFailedToPlayToEndTime: \(err?.localizedDescription ?? "unknown")")
+                    self.lastSeek = max(self.lastSeek, self.seconds)
+                    self.handleStreamFailure(failedURL: failURL, error: err ?? self.player?.currentItem?.error, generation: gen)
+                }
             }
         }
     }

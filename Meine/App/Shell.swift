@@ -291,11 +291,12 @@ private struct BackgroundAudioTickerHost: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
+        let shouldRun = (app.audioEngine.playing || app.audioEngine.shouldAdvance) && !app.isAudioPlayerVisible
         Color.clear
             .frame(width: 0, height: 0)
-            .task(id: app.audioEngine.playing && !app.isAudioPlayerVisible) {
-                guard app.audioEngine.playing && !app.isAudioPlayerVisible else { return }
-                while !Task.isCancelled && app.audioEngine.playing && !app.isAudioPlayerVisible {
+            .task(id: shouldRun) {
+                guard shouldRun else { return }
+                while !Task.isCancelled && (app.audioEngine.playing || app.audioEngine.shouldAdvance) && !app.isAudioPlayerVisible {
                     app.tickBackgroundAudio(now: Date())
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }

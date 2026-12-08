@@ -62,6 +62,11 @@ enum ResumePolicy {
 }
 
 enum TimeCodes {
+    enum OutroInput: Equatable, Sendable {
+        case fromEnd(Double)
+        case atTimestamp(Double)
+    }
+
     static func format(_ seconds: Double) -> String {
         let total = max(0, Int(seconds.rounded(.down)))
         let h = total / 3600
@@ -77,6 +82,94 @@ enum TimeCodes {
         let parts = duration.components
         let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
         return format(seconds)
+    }
+
+    /// Parses a strictly non-negative manual timestamp string into seconds.
+    /// Supports `MM:SS` (`01:30`, `90:00`), `HH:MM:SS` (`1:02:05`), optional `.frac` with `:`,
+    /// plain seconds (`90`), dot/comma shorthand (`1.30`, `1.02.30`), and unit notation (`1m30s`, `1p30s`, `1h2m3s`).
+    static func parse(_ raw: String) -> Double? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "：", with: ":")
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.hasPrefix("-") || cleaned.hasPrefix("−") { return nil }
+
+        // 1) Colon-separated `MM:SS` or `HH:MM:SS` (spaces around `:` allowed)
+        if cleaned.contains(":") {
+            let parts = cleaned.split(separator: ":", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2 || parts.count == 3 else { return nil }
+            if parts.count == 2 {
+                guard let m = Int(parts[0]), m >= 0,
+                      let s = Double(parts[1]), s.isFinite, s >= 0, s < 60 else { return nil }
+                return Double(m) * 60.0 + s
+            } else {
+                guard let h = Int(parts[0]), h >= 0,
+                      let m = Int(parts[1]), m >= 0, m < 60,
+                      let s = Double(parts[2]), s.isFinite, s >= 0, s < 60 else { return nil }
+                return Double(h) * 3600.0 + Double(m) * 60.0 + s
+            }
+        }
+
+        // 2) Unit notation (`1h2m3s`, `1m30s`, `1p30s`, `1p30`, `90s`, `90g`)
+        let lower = cleaned.lowercased().replacingOccurrences(of: " ", with: "")
+        if lower.rangeOfCharacter(from: CharacterSet(charactersIn: "hmpsg")) != nil {
+            let pattern = #"^(?:(\d+)h)?(?:(\d+)[mp])?(?:(\d+(?:\.\d+)?)[sg]?)?$"#
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: lower, range: NSRange(location: 0, length: (lower as NSString).length)) {
+                let ns = lower as NSString
+                let hStr = match.range(at: 1).location != NSNotFound ? ns.substring(with: match.range(at: 1)) : nil
+                let mStr = match.range(at: 2).location != NSNotFound ? ns.substring(with: match.range(at: 2)) : nil
+                let sStr = match.range(at: 3).location != NSNotFound ? ns.substring(with: match.range(at: 3)) : nil
+                guard hStr != nil || mStr != nil || sStr != nil else { return nil }
+                let h = hStr.flatMap(Double.init) ?? 0
+                let m = mStr.flatMap(Double.init) ?? 0
+                let s = sStr.flatMap(Double.init) ?? 0
+                if (hStr != nil && m >= 60) || ((hStr != nil || mStr != nil) && s >= 60) { return nil }
+                return h * 3600.0 + m * 60.0 + s
+            }
+            return nil
+        }
+
+        // 3) Dot or comma shorthand (`1.30`, `22.45`, `1.02.30`) ONLY when every group after first is 2 digits < 60
+        let sepChar: Character? = cleaned.contains(".") ? "." : (cleaned.contains(",") ? "," : nil)
+        if let sep = sepChar {
+            let parts = cleaned.split(separator: sep, omittingEmptySubsequences: false).map(String.init)
+            if (parts.count == 2 || parts.count == 3),
+               parts.dropFirst().allSatisfy({ $0.count == 2 && $0.allSatisfy(\.isNumber) }) {
+                if parts.count == 2 {
+                    guard let m = Int(parts[0]), m >= 0,
+                          let s = Int(parts[1]), s >= 0, s < 60 else { return nil }
+                    return Double(m * 60 + s)
+                } else {
+                    guard let h = Int(parts[0]), h >= 0,
+                          let m = Int(parts[1]), m >= 0, m < 60,
+                          let s = Int(parts[2]), s >= 0, s < 60 else { return nil }
+                    return Double(h * 3600 + m * 60 + s)
+                }
+            }
+            return nil
+        }
+
+        // 4) Plain non-negative integer seconds (`90`, `0`)
+        guard cleaned.allSatisfy(\.isNumber), let secs = Double(cleaned), secs.isFinite, secs >= 0 else {
+            return nil
+        }
+        return secs
+    }
+
+    /// Parses an Outro field entry: leading `-`/`−` means offset from episode end (`-01:30`),
+    /// otherwise an absolute timestamp on the current episode (`22:30`).
+    static func parseOutro(_ raw: String) -> OutroInput? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("-") || trimmed.hasPrefix("−") {
+            let body = String(trimmed.dropFirst())
+            guard let secs = parse(body), secs > 0 else { return nil }
+            return .fromEnd(secs)
+        }
+        guard let secs = parse(trimmed), secs > 0 else { return nil }
+        return .atTimestamp(secs)
     }
 }
 

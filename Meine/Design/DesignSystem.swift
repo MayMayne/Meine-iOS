@@ -4375,6 +4375,7 @@ struct DrawerChrome<C: View>: View {
                     .padding(.bottom, 30)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .preferredColorScheme(app.effectiveColorScheme)
     }

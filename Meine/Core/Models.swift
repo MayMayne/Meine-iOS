@@ -664,6 +664,8 @@ struct SeriesSkipMarkers: Codable, Hashable, Sendable {
     var introEnd: Double?
     /// Seconds remaining before episode end when Outro begins (handles varying episode runtimes accurately!).
     var outroOffsetFromEnd: Double?
+    /// Optional fixed absolute Outro timestamp used only when episode duration is unknown at entry time.
+    var outroStart: Double?
     var autoSkipIntro: Bool
     var autoNextOnOutro: Bool
 
@@ -672,6 +674,7 @@ struct SeriesSkipMarkers: Codable, Hashable, Sendable {
         introStart: Double? = nil,
         introEnd: Double? = nil,
         outroOffsetFromEnd: Double? = nil,
+        outroStart: Double? = nil,
         autoSkipIntro: Bool = true,
         autoNextOnOutro: Bool = true
     ) {
@@ -679,6 +682,7 @@ struct SeriesSkipMarkers: Codable, Hashable, Sendable {
         self.introStart = introStart
         self.introEnd = introEnd
         self.outroOffsetFromEnd = outroOffsetFromEnd
+        self.outroStart = outroStart
         self.autoSkipIntro = autoSkipIntro
         self.autoNextOnOutro = autoNextOnOutro
     }
@@ -690,8 +694,9 @@ struct SeriesSkipMarkers: Codable, Hashable, Sendable {
     }
 
     var hasOutroMarker: Bool {
-        guard let offset = outroOffsetFromEnd else { return false }
-        return offset >= 5
+        if let offset = outroOffsetFromEnd, offset >= 5 { return true }
+        if let fixed = outroStart, fixed > 0 { return true }
+        return false
     }
 }
 

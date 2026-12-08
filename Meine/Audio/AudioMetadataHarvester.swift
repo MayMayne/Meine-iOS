@@ -92,9 +92,19 @@ actor AudioMetadataHarvester {
     }
 
     /// Reads MP4/ID3/FLAC metadata headers (cover art, title, artist, album, duration, embedded lyrics)
-    /// using local file / cached track / HTTP Byte-Range AVURLAsset with strict 3-way concurrency throttling.
+    /// using local file / cached track / HTTP Byte-Range AVURLAsset with strict concurrency throttling & bandwidth gating.
     func harvest(item: CatalogItem, force: Bool = false) async -> HarvestedAudioMetadata? {
         guard item.kind == .music else { return nil }
+        // Never compete with active cinema/audio streaming or spam rate-limited Cloud/Drive APIs!
+        if !force && PlaybackBandwidthGate.isActive { return nil }
+        if let raw = item.streamURL {
+            if raw.lowercased().hasPrefix("meine-cloud://") { return nil }
+            if let u = MediaLocator.url(for: raw),
+               !u.isFileURL,
+               (DrivePublicResolver.isGoogleDriveDownloadURL(u) || CloudMediaTypeSniffer.isCloudHost(u)) {
+                return nil
+            }
+        }
         let key = stableHash(for: item)
         if !force && completedKeys.contains(key) {
             if let existingArt = cachedArtworkURL(for: item) {
@@ -115,7 +125,7 @@ actor AudioMetadataHarvester {
 
         await acquireSlot()
         defer { releaseSlot() }
-        if Task.isCancelled { return nil }
+        if Task.isCancelled || (!force && PlaybackBandwidthGate.isActive) { return nil }
 
         let assetURL: URL?
         if let cachedLocal = await AudioStreamCache.shared.cachedURL(for: item) {

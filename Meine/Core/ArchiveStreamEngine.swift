@@ -1007,6 +1007,26 @@ enum LocalFolderScanner {
     }
 
     /// Scans a single local file (e.g. opened from Files / Share Sheet) into a playable `CatalogItem`.
+    /// Resolves a stable series identifier for local episodic videos (`Tap 01.mp4`, `S01E01.mkv`, etc.).
+    /// Only climbs from `parent` to its parent when `parent` is a dedicated Season folder (`Season 1`, `Mùa 1`, `Phần 2`, `SS1`),
+    /// preventing sibling shows inside a shared root folder from colliding!
+    static func resolvedVideoSeriesName(parent: URL, rootName: String, season: Int?, episode: Int?) -> String? {
+        guard season != nil || episode != nil else { return nil }
+        let parentName = parent.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !parentName.isEmpty else { return nil }
+        let isSeasonDir = parentName.range(
+            of: #"^(?:season|mùa|mua|phần|phan|ss|s)[\s._-]*\d+$"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+        if isSeasonDir {
+            let grandParent = parent.deletingLastPathComponent().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !grandParent.isEmpty {
+                return grandParent
+            }
+        }
+        return parentName
+    }
+
     static func scanSingleFile(_ fileURL: URL, rootFolderName: String? = nil) -> CatalogItem? {
         let ext = fileURL.pathExtension.lowercased()
         let parent = fileURL.deletingLastPathComponent()
@@ -1022,7 +1042,7 @@ enum LocalFolderScanner {
                 in: parent,
                 names: ["poster.jpg", "poster.png", "poster.webp", "cover.jpg", "cover.png", "cover.webp", "folder.jpg", "folder.png"]
             )
-            let seriesName = parsed.season != nil ? parent.deletingLastPathComponent().lastPathComponent : nil
+            let seriesName = resolvedVideoSeriesName(parent: parent, rootName: rootName, season: parsed.season, episode: parsed.episode)
             return CatalogItem(
                 id: "local-vid-\(stableID(fileURL))",
                 title: parsed.title,
@@ -1445,7 +1465,7 @@ enum LocalFolderScanner {
             if videoExts.contains(ext) {
                 let subURL = sidecarIndex.matchedSubtitleURL(for: fileURL)
                 let poster = sidecarIndex.posterByDir[dirKey]
-                let seriesName = parsed.season != nil ? parent.deletingLastPathComponent().lastPathComponent : nil
+                let seriesName = resolvedVideoSeriesName(parent: parent, rootName: rootName, season: parsed.season, episode: parsed.episode)
                 let baseSub = parsed.year.map { "\($0) · Cục bộ" }
                     ?? (parsed.season.map { "Mùa \($0) · Tập \(parsed.episode ?? 1)" } ?? "Video cục bộ")
                 items.append(CatalogItem(
@@ -2843,7 +2863,7 @@ enum LazyZIPArchiveEngine {
             }
 
             if LocalFolderScanner.videoExts.contains(ext) {
-                let series = parsed.season != nil && !parentName.isEmpty ? parentName : nil
+                let series = (parsed.season != nil || parsed.episode != nil) && !parentName.isEmpty ? parentName : nil
                 let sub = parsed.year.map { "\($0) · ZIP trực tiếp" }
                     ?? (parsed.season.map { "Mùa \($0) · Tập \(parsed.episode ?? 1)" } ?? "Video ZIP · Stream nhanh")
                 items.append(CatalogItem(

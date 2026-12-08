@@ -1189,38 +1189,88 @@ actor AudioStreamCache {
 
     func cachedURL(for item: CatalogItem) -> URL? {
         let remote = item.streamURL.flatMap(MediaLocator.url)
-        let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: remote)
-        let candidate = fileURL(cacheKey: cacheKey(for: item), ext: ext)
-        guard FileManager.default.fileExists(atPath: candidate.path),
-              let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
-              let size = attrs[.size] as? Int64, size > 4096 else {
-            return nil
+        let key = cacheKey(for: item)
+        let preferredExt = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: remote)
+        var candidateExts = [preferredExt]
+        for fallbackExt in ["mp3", "m4a", "flac", "aac", "wav", "ogg", "aiff", "caf"] where !candidateExts.contains(fallbackExt) {
+            candidateExts.append(fallbackExt)
         }
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: candidate.path)
-        return candidate
+        for ext in candidateExts {
+            let candidate = fileURL(cacheKey: key, ext: ext)
+            if FileManager.default.fileExists(atPath: candidate.path),
+               let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
+               let size = attrs[.size] as? Int64, size > 4096 {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: candidate.path)
+                return candidate
+            }
+        }
+        return nil
     }
 
-    /// Downloads remote audio track in background (with automatic mirror failover) without blocking streaming playback.
-    /// Concurrent callers for the same track await the same in-flight task instead of colliding.
+    /// Downloads remote audio track in background with cooperative cancellation, zero-byte materialization from
+    /// `CloudMediaChunkBuffer`'s NVMe extent cache, deferred/Drive confirm resolution, and magic-byte extension sniffing.
     @discardableResult
-    func cacheInBackground(item: CatalogItem) async -> URL? {
+    func cacheInBackground(item: CatalogItem, sourceIDKey: String? = nil) async -> URL? {
         if let existing = cachedURL(for: item) { return existing }
         guard let raw = item.streamURL, let primaryURL = MediaLocator.url(for: raw), !primaryURL.isFileURL else { return nil }
         let key = cacheKey(for: item)
-        if let existingTask = inFlightTasks[key] {
-            return await existingTask.value
+
+        // Zero-network fast path: if the stream engine already cached 100% of this track in NVMe `.seg`, copy locally in <5ms!
+        let snapType = CloudMediaChunkBuffer.shared.cachedSnapshot(for: primaryURL)?.detectedType
+        let exportExt = snapType?.fileExtension ?? AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: primaryURL)
+        let exportDest = fileURL(cacheKey: key, ext: exportExt)
+        if await CloudMediaChunkBuffer.shared.exportCompleteLocalCopy(for: primaryURL, to: exportDest) {
+            evictIfNeeded()
+            return exportDest
         }
 
-        let ext = AudioFormatSupport.preferredFileExtension(forBadge: item.badge, url: primaryURL)
-        let destination = fileURL(cacheKey: key, ext: ext)
-        let candidates: [URL] = [primaryURL] + item.mirrors.compactMap(MediaLocator.url).filter { !$0.isFileURL && $0 != primaryURL }
+        if let existingTask = inFlightTasks[key] {
+            return await withTaskCancellationHandler {
+                await existingTask.value
+            } onCancel: {
+                existingTask.cancel()
+            }
+        }
+
+        let dir = directoryURL
+        let baseCandidates: [URL] = [primaryURL] + item.mirrors.compactMap(MediaLocator.url).filter { !$0.isFileURL && $0 != primaryURL }
         let session = downloadSession
+        let titleHint = item.title
+        let badgeHint = item.badge
 
         let downloadTask = Task<URL?, Never> {
-            for candidate in candidates {
+            for rawCandidate in baseCandidates {
                 guard !Task.isCancelled else { return nil }
+                var candidate = rawCandidate
+                if CloudDriveResolver.isDeferredCloudURL(candidate) {
+                    let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
+                    guard !Task.isCancelled, deferred.errorMessage == nil else { continue }
+                    candidate = deferred.url
+                }
+                if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
+                    let driveRes = await DrivePublicResolver.resolveDirectPlayableURL(
+                        for: candidate,
+                        filenameHint: titleHint,
+                        badgeHint: badgeHint
+                    )
+                    guard !Task.isCancelled, driveRes.errorMessage == nil else { continue }
+                    candidate = driveRes.url
+                }
+                guard !Task.isCancelled else { return nil }
+
+                // Check NVMe export again after resolving deferred URLs!
+                let resolvedSnapExt = CloudMediaChunkBuffer.shared.cachedSnapshot(for: candidate)?.detectedType?.fileExtension
+                    ?? AudioFormatSupport.preferredFileExtension(forBadge: badgeHint, url: candidate)
+                let resolvedExportDest = dir.appendingPathComponent("\(key).\(resolvedSnapExt)")
+                if await CloudMediaChunkBuffer.shared.exportCompleteLocalCopy(for: candidate, to: resolvedExportDest) {
+                    return resolvedExportDest
+                }
+
                 var req = URLRequest(url: candidate)
                 req.timeoutInterval = 120
+                if CloudMediaTypeSniffer.isGoogleHTTPSHost(candidate) {
+                    req.assumesHTTP3Capable = true
+                }
                 req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
 
@@ -1235,15 +1285,25 @@ actor AudioStreamCache {
                        ct.contains("text/html") {
                         continue
                     }
+                    var sniffedHead = Data()
                     if let handle = try? FileHandle(forReadingFrom: tmpURL) {
-                        let head = (try? handle.read(upToCount: 64)) ?? Data()
+                        sniffedHead = (try? handle.read(upToCount: 384)) ?? Data()
                         try? handle.close()
-                        if let textHead = String(data: head, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                        if let textHead = String(data: sniffedHead.prefix(64), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                            textHead.hasPrefix("<!doctype html") || textHead.hasPrefix("<html") {
                             continue
                         }
                     }
                     guard !Task.isCancelled else { return nil }
+                    let realExt = CloudMediaTypeSniffer.infer(
+                        dataPrefix: sniffedHead,
+                        serverContentType: http.value(forHTTPHeaderField: "Content-Type"),
+                        contentDisposition: http.value(forHTTPHeaderField: "Content-Disposition"),
+                        filenameHint: titleHint,
+                        badgeHint: badgeHint,
+                        upstreamURL: candidate
+                    )?.fileExtension ?? AudioFormatSupport.preferredFileExtension(forBadge: badgeHint, url: candidate)
+                    let destination = dir.appendingPathComponent("\(key).\(realExt)")
                     try? FileManager.default.removeItem(at: destination)
                     try FileManager.default.moveItem(at: tmpURL, to: destination)
                     return destination
@@ -1254,7 +1314,11 @@ actor AudioStreamCache {
             return nil
         }
         inFlightTasks[key] = downloadTask
-        let saved = await downloadTask.value
+        let saved = await withTaskCancellationHandler {
+            await downloadTask.value
+        } onCancel: {
+            downloadTask.cancel()
+        }
         inFlightTasks.removeValue(forKey: key)
         if saved != nil {
             evictIfNeeded()
@@ -1262,12 +1326,18 @@ actor AudioStreamCache {
         return saved
     }
 
-    /// Prefetches the next track's lyrics and audio gently in the background.
-    func prefetchNext(item: CatalogItem) async {
+    /// Prefetches the next track's lyrics and (for non-rate-limited or idle links) gently caches audio in the background.
+    func prefetchNext(item: CatalogItem, sourceIDKey: String? = nil) async {
+        guard !Task.isCancelled else { return }
         if let rawLyrics = item.lyricsURL, let lURL = MediaLocator.url(for: rawLyrics), !lURL.isFileURL {
             let key = "lyrics:\(lURL.absoluteString)"
             if await LRUDiskCache.shared.get(key: key) == nil {
-                var req = URLRequest(url: lURL)
+                var target = lURL
+                if CloudDriveResolver.isDeferredCloudURL(target) {
+                    let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(target, sourceIDKey: sourceIDKey)
+                    if d.errorMessage == nil { target = d.url }
+                }
+                var req = URLRequest(url: target)
                 req.timeoutInterval = 14
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
                 if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
@@ -1276,7 +1346,17 @@ actor AudioStreamCache {
                 }
             }
         }
-        _ = await cacheInBackground(item: item)
+        guard !Task.isCancelled else { return }
+        // Avoid pre-downloading entire multi-track Google Drive albums in background (prevents 429 quota bans!);
+        // for Drive/Cloud next tracks, only run a lightweight 16 KB metadata prewarm!
+        if let raw = item.streamURL, let url = MediaLocator.url(for: raw), !url.isFileURL,
+           (CloudDriveResolver.isDeferredCloudURL(url) || DrivePublicResolver.isGoogleDriveDownloadURL(url) || CloudMediaTypeSniffer.isCloudHost(url)) {
+            if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
+                await CloudMediaChunkBuffer.shared.prewarm(url: url, filenameHint: item.title, badgeHint: item.badge)
+            }
+            return
+        }
+        _ = await cacheInBackground(item: item, sourceIDKey: sourceIDKey)
     }
 
     func usageBytes() -> Int {
@@ -2527,20 +2607,31 @@ enum FastEmbeddedLyricReader {
         return nil
     }
 
-    /// Lightweight HTTP Range header probe (192 KB max, 4.5s timeout) for instant remote embedded lyrics.
+    /// Lightweight HTTP Range header probe (192 KB max, OOM-proof, auth-aware) for instant remote embedded lyrics.
+    /// Reads from `CloudMediaChunkBuffer`'s cached head bytes first (0 network requests!) before issuing any probe.
     static func readRemoteHeader(url: URL) async -> String? {
         guard !url.isFileURL else { return readLocal(url: url) }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 4.5
-        req.setValue("bytes=0-196607", forHTTPHeaderField: "Range")
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              !data.isEmpty else {
+        if CloudDriveResolver.isDeferredCloudURL(url) { return nil }
+        if let bufferedHead = CloudMediaChunkBuffer.shared.cachedHeadBytes(for: url, maxBytes: 196_608),
+           let fromCache = extract(from: bufferedHead) {
+            return fromCache
+        }
+        // Avoid firing an extra concurrent network request against Google Drive while audio is actively streaming!
+        if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
             return nil
         }
-        return extract(from: data)
+        guard let probed = await CloudMediaChunkBuffer.shared.probePrefix(
+            url: url,
+            maxBinaryBytes: 196_608,
+            maxHTMLBytes: 8_192,
+            timeout: 4.5
+        ),
+              (200..<300).contains(probed.response.statusCode),
+              !(probed.response.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("text/html"),
+              !probed.data.isEmpty else {
+            return nil
+        }
+        return extract(from: probed.data)
     }
 
     /// Extracts embedded lyrics directly from raw header/trailer bytes across ID3v2, MP4/M4A, FLAC/OGG, and Lyrics3v2/APEv2.

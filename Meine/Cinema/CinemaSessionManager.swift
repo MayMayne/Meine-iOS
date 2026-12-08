@@ -131,6 +131,11 @@ final class CinemaSessionManager {
             return false
         }()
         let alreadyActive = sameItem && isHealthyActive
+        if !alreadyActive {
+            // Never leak a prior episode's seek lock into a newly opened episode!
+            pendingSeekTarget = nil
+            pendingSeekDeadline = nil
+        }
         activeSourceID = sourceID
         activeItem = item
         isMiniPlayerActive = false
@@ -236,6 +241,54 @@ final class CinemaSessionManager {
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
+        if phase == .active, activeItem != nil, !host.usingVLC {
+            // If iOS suspended LocalMediaHeaderProxy's NWListener while paused in background,
+            // transparently rebind AVPlayerItem to the fresh loopback port at the current timestamp (<30ms from NVMe cache)!
+            if let asset = host.player.currentItem?.asset as? AVURLAsset,
+               let loadedURL = Optional(asset.url),
+               (loadedURL.host == "127.0.0.1" || loadedURL.host == "localhost"),
+               loadedURL.path.hasPrefix("/relay"),
+               let oldPort = loadedURL.port,
+               oldPort != Int(LocalMediaHeaderProxy.shared.currentListeningPort()),
+               let upstream = LocalMediaHeaderProxy.decodeUpstreamURL(from: loadedURL) {
+                let resumeSec = host.currentSeconds()
+                let wasPlaying = host.isPlaying
+                let titleHint = activeItem?.title
+                let badgeHint = activeItem?.badge
+                let isDrive = host.isLoadedURLDriveStream
+                Task { @MainActor [weak self] in
+                    guard let self, !self.host.usingVLC, self.activeItem != nil else { return }
+                    let rebound = await LocalMediaHeaderProxy.shared.relayedURL(
+                        for: upstream,
+                        filenameHint: titleHint,
+                        badgeHint: badgeHint
+                    )
+                    let effective: URL
+                    if rebound.host == "127.0.0.1" {
+                        effective = rebound
+                    } else {
+                        effective = CloudStreamResourceLoader.resourceLoaderURL(
+                            for: upstream,
+                            filenameHint: titleHint,
+                            badgeHint: badgeHint
+                        )
+                    }
+                    self.host.load(
+                        url: effective,
+                        preferVLC: false,
+                        isLive: false,
+                        badge: badgeHint,
+                        isDriveStream: isDrive
+                    )
+                    if resumeSec > 0.5 {
+                        self.pendingSeekTarget = resumeSec
+                        self.pendingSeekDeadline = Date().addingTimeInterval(3.5)
+                        self.host.seek(to: resumeSec, tolerance: CMTime(seconds: 1.0, preferredTimescale: 600))
+                    }
+                    if wasPlaying { self.host.play() }
+                }
+            }
+        }
         #if canImport(VLCKitSPM)
         guard host.usingVLC else { return }
         if phase == .background {

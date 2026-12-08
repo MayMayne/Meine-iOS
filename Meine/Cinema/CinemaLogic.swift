@@ -490,15 +490,33 @@ enum IntroOutroHint {
         return nil
     }
 
+    /// Resolves the Outro start second for an episode of `duration`.
+    /// Prefers `outroOffsetFromEnd` (auto-adapting across episodes of different lengths, guarding short clips),
+    /// falling back to fixed `outroStart` only when duration was unknown at capture time.
+    static func resolvedOutroStart(duration: Double, markers: SeriesSkipMarkers?) -> Double? {
+        guard let markers, markers.hasOutroMarker else { return nil }
+        if let offsetFromEnd = markers.outroOffsetFromEnd, offsetFromEnd >= 5 {
+            guard duration > offsetFromEnd + 5 else { return nil }
+            return duration - offsetFromEnd
+        }
+        if let fixed = markers.outroStart, fixed > 0 {
+            if duration > 10 {
+                guard fixed < duration - 1 else { return nil }
+                return fixed
+            }
+            return fixed
+        }
+        return nil
+    }
+
     /// Evaluates whether playback has entered the series' real or custom Outro zone.
     static func isInOutro(current: Double, duration: Double, markers: SeriesSkipMarkers?) -> Bool {
         guard duration > 10, current >= 0, current < duration else { return false }
-        if let markers, markers.hasOutroMarker, let offsetFromEnd = markers.outroOffsetFromEnd {
-            let outroStart = max(0, duration - offsetFromEnd)
-            return current >= outroStart
+        guard let outroStart = resolvedOutroStart(duration: duration, markers: markers) else {
+            // Strictly never guess outro/credits without real chapter/AniSkip or user markers.
+            return false
         }
-        // Strictly never guess outro/credits without real chapter/AniSkip or user markers.
-        return false
+        return current >= outroStart
     }
 }
 

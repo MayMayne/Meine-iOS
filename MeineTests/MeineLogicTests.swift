@@ -7919,4 +7919,246 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(selected, ["site-a", "site-b-nsfw"])
         XCTAssertEqual(app.activeUpstreamIDsBySource[sid.rawValue], ["site-a", "site-b-nsfw"])
     }
+
+    @MainActor
+    func testV521ZeroCrashDriveTransportAudioAndSkipMarkers() throws {
+        // 1. Regression proof for v5.20 Int64.max overflow crash: pullPaced: false & true at cursor == 0 AND cursor > 0!
+        let testFileID = "v521OverflowRegressionTest001"
+        let driveURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=\(testFileID)&export=download"))
+        CloudMediaChunkBuffer.shared.invalidate(for: driveURL)
+        defer { CloudMediaChunkBuffer.shared.invalidate(for: driveURL) }
+
+        var sampleMP4 = Data([
+            0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // 24-byte `ftyp`
+            0x69, 0x73, 0x6F, 0x6D, 0x00, 0x00, 0x02, 0x00,
+            0x69, 0x73, 0x6F, 0x6D, 0x6D, 0x70, 0x34, 0x31
+        ])
+        for i in 24..<8192 {
+            sampleMP4.append(UInt8(i & 0xFF))
+        }
+        let detectedType = try XCTUnwrap(CloudMediaTypeSniffer.infer(dataPrefix: sampleMP4))
+        CloudMediaChunkBuffer.shared.seedPrefetchedData(
+            for: driveURL,
+            resolvedURL: driveURL,
+            hotCDNURL: nil,
+            contentLength: Int64(sampleMP4.count),
+            detectedType: detectedType,
+            headData: sampleMP4,
+            filenameHint: "sample.mp4"
+        )
+
+        final class ReaderCaptureBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var metaBeforeData = false
+            var sawData = false
+            var received = Data()
+            var token: CloudMediaChunkBuffer.ReaderToken?
+            func recordMeta() {
+                lock.lock()
+                if !sawData { metaBeforeData = true }
+                lock.unlock()
+            }
+            func appendData(_ chunk: Data) -> CloudMediaChunkBuffer.ReaderToken? {
+                lock.lock()
+                sawData = true
+                received.append(chunk)
+                let t = token
+                lock.unlock()
+                return t
+            }
+            func setToken(_ t: CloudMediaChunkBuffer.ReaderToken) {
+                lock.lock()
+                token = t
+                lock.unlock()
+            }
+            func currentToken() -> CloudMediaChunkBuffer.ReaderToken? {
+                lock.lock()
+                let t = token
+                lock.unlock()
+                return t
+            }
+            func snapshot() -> (metaBeforeData: Bool, data: Data) {
+                lock.lock()
+                let res = (metaBeforeData, received)
+                lock.unlock()
+                return res
+            }
+        }
+
+        // Reader A: pullPaced == false starting at cursor > 0 (deterministically trapped with Int64 overflow in v5.20!)
+        let expNonPull = expectation(description: "non-pull-paced reader completes cleanly from non-zero cursor")
+        let boxA = ReaderCaptureBox()
+        let q = DispatchQueue(label: "test.v521.reader")
+        _ = CloudMediaChunkBuffer.shared.openReader(
+            for: driveURL,
+            startOffset: 1024,
+            endOffset: 8192,
+            isContentInfoOnly: false,
+            pullPaced: false,
+            profile: .video,
+            callbackQueueOverride: q,
+            onMetadata: { len, dt in
+                XCTAssertEqual(len, 8192)
+                XCTAssertEqual(dt.fileExtension, "mp4")
+                boxA.recordMeta()
+            },
+            onData: { chunk in
+                _ = boxA.appendData(chunk)
+            },
+            onComplete: { err in
+                XCTAssertNil(err)
+                expNonPull.fulfill()
+            }
+        )
+        wait(for: [expNonPull], timeout: 3.0)
+        let snapA = boxA.snapshot()
+        XCTAssertTrue(snapA.metaBeforeData, "Metadata callback must strictly precede first data callback")
+        XCTAssertEqual(snapA.data, Data(sampleMP4[1024..<8192]))
+
+        // Reader B: pullPaced == true from non-zero offset with bounded 1024-byte slices
+        let expPull = expectation(description: "pull-paced reader delivers exact slices cleanly")
+        let boxB = ReaderCaptureBox()
+        let pullTok = CloudMediaChunkBuffer.shared.openReader(
+            for: driveURL,
+            startOffset: 512,
+            endOffset: 4608,
+            isContentInfoOnly: false,
+            pullPaced: true,
+            profile: .audio,
+            callbackQueueOverride: q,
+            onMetadata: { _, _ in
+                if let tok = boxB.currentToken() {
+                    CloudMediaChunkBuffer.shared.requestNextSlice(tok, maxBytes: 1024)
+                }
+            },
+            onData: { chunk in
+                if let tok = boxB.appendData(chunk) {
+                    CloudMediaChunkBuffer.shared.requestNextSlice(tok, maxBytes: 1024)
+                }
+            },
+            onComplete: { err in
+                XCTAssertNil(err)
+                expPull.fulfill()
+            }
+        )
+        boxB.setToken(pullTok)
+        CloudMediaChunkBuffer.shared.requestNextSlice(pullTok, maxBytes: 1024)
+        wait(for: [expPull], timeout: 3.0)
+        XCTAssertEqual(boxB.snapshot().data, Data(sampleMP4[512..<4608]))
+
+        // Overflow guards on AVAssetResourceLoader & Range parser
+        XCTAssertNil(CloudStreamResourceLoader.safeEndOffset(startOffset: 100, requestedLength: Int.max, wantsAllToEnd: false))
+        XCTAssertEqual(CloudStreamResourceLoader.safeEndOffset(startOffset: 100, requestedLength: 0, wantsAllToEnd: false), 100)
+        XCTAssertEqual(CloudStreamResourceLoader.safeEndOffset(startOffset: 100, requestedLength: 4096, wantsAllToEnd: false), 4196)
+        XCTAssertNil(CloudStreamResourceLoader.safeEndOffset(startOffset: 100, requestedLength: 4096, wantsAllToEnd: true))
+        let maxRange = try XCTUnwrap(LocalMediaHeaderProxy.parseByteRange("bytes=0-\(Int64.max)"))
+        XCTAssertEqual(maxRange.start, 0)
+        XCTAssertNil(maxRange.endExclusive)
+
+        // 2. MP4MoovLocator (non-faststart 32-bit & 64-bit largesize `mdat` -> exact `moov` offset; faststart -> nil)
+        var nonFaststart32 = Data([
+            0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D, 0x00, 0x00, 0x00, 0x00, // 16B `ftyp`
+            0x00, 0x10, 0x00, 0x00, 0x6D, 0x64, 0x61, 0x74 // 1 MB `mdat` at offset 16 -> moov at 16 + 1_048_576
+        ])
+        nonFaststart32.append(Data(repeating: 0, count: 32))
+        XCTAssertEqual(MP4MoovLocator.locateTailMoovOffset(in: nonFaststart32, totalLength: 2_000_000), 1_048_592)
+
+        var nonFaststart64 = Data([
+            0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D, 0x00, 0x00, 0x00, 0x00, // 16B `ftyp`
+            0x00, 0x00, 0x00, 0x01, 0x6D, 0x64, 0x61, 0x74, // 64-bit `mdat` (`size32 == 1`)
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00  // largesize = 4 GiB (4_294_967_296)
+        ])
+        nonFaststart64.append(Data(repeating: 0, count: 16))
+        XCTAssertEqual(MP4MoovLocator.locateTailMoovOffset(in: nonFaststart64, totalLength: 4_300_000_000), 4_294_967_312)
+
+        var faststartHead = Data([
+            0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x10, 0x00, 0x6D, 0x6F, 0x6F, 0x76 // `moov` BEFORE `mdat`
+        ])
+        faststartHead.append(Data(repeating: 0, count: 16))
+        XCTAssertNil(MP4MoovLocator.locateTailMoovOffset(in: faststartHead, totalLength: 2_000_000))
+
+        // 3. CloudExtentMap (append-only coalescing, binary lookup, crash-safe pruning)
+        var extentMap = CloudExtentMap()
+        extentMap.insert(CloudDiskExtent(logicalStart: 0, logicalEnd: 4096, physicalOffset: 0))
+        extentMap.insert(CloudDiskExtent(logicalStart: 4096, logicalEnd: 8192, physicalOffset: 4096))
+        XCTAssertEqual(extentMap.extents.count, 1, "Contiguous physical+logical extents must coalesce")
+        XCTAssertEqual(extentMap.contiguousEnd(from: 0), 8192)
+        XCTAssertTrue(extentMap.coversCompletely(totalLength: 8192))
+        let hit = try XCTUnwrap(extentMap.lookup(at: 2048, maxBytes: 1024))
+        XCTAssertEqual(hit.physicalOffset, 2048)
+        XCTAssertEqual(hit.length, 1024)
+        extentMap.insert(CloudDiskExtent(logicalStart: 100_000, logicalEnd: 104_096, physicalOffset: 8192))
+        extentMap.pruneCorrupted(actualPhysicalSize: 8192)
+        XCTAssertEqual(extentMap.extents.count, 1, "Unwritten tail extent past physical file size must be pruned")
+
+        // 4. Complete Audio MIME/UTI Sniffer + Ephemeral Redirect Detection + Audio ResourceLoader URL
+        let aacByExt = try XCTUnwrap(CloudMediaTypeSniffer.fromExtension("aac"))
+        XCTAssertEqual(aacByExt.mimeType, "audio/aac")
+        XCTAssertEqual(aacByExt.fileExtension, "aac")
+        let adtsMagic = Data([0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 0x00])
+        XCTAssertEqual(CloudMediaTypeSniffer.infer(dataPrefix: adtsMagic)?.mimeType, "audio/aac")
+        let aiffMagic = Data("FORM\u{00}\u{00}\u{00}\u{20}AIFF".utf8)
+        XCTAssertEqual(CloudMediaTypeSniffer.infer(dataPrefix: aiffMagic)?.mimeType, "audio/aiff")
+        let cafMagic = Data("caff\u{00}\u{01}\u{00}\u{00}".utf8)
+        XCTAssertEqual(CloudMediaTypeSniffer.infer(dataPrefix: cafMagic)?.mimeType, "audio/x-caf")
+        let id3Flac = Data([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        XCTAssertEqual(CloudMediaTypeSniffer.infer(dataPrefix: id3Flac, badgeHint: "FLAC")?.fileExtension, "flac")
+        let isomM4A = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D])
+        XCTAssertEqual(CloudMediaTypeSniffer.infer(dataPrefix: isomM4A, badgeHint: "M4A")?.mimeType, "audio/mp4")
+        XCTAssertTrue(CloudMediaTypeSniffer.isEphemeralRedirectURL(try XCTUnwrap(URL(string: "https://my.1drv.com/dl?tempauth=abc"))))
+        XCTAssertTrue(CloudMediaTypeSniffer.isEphemeralRedirectURL(try XCTUnwrap(URL(string: "https://s3.amazonaws.com/b/f.mp4?X-Amz-Signature=deadbeef"))))
+        XCTAssertTrue(CloudMediaTypeSniffer.isGoogleHTTPSHost(driveURL))
+        let audioLoaderURL = CloudStreamResourceLoader.resourceLoaderURL(for: driveURL, filenameHint: "Track", badgeHint: "DRIVE", isAudio: true)
+        XCTAssertEqual(audioLoaderURL.pathExtension, "m4a")
+        XCTAssertTrue(audioLoaderURL.absoluteString.contains("mp=a"))
+
+        // 5. Intro/Outro Manual Timestamp Parser, Short-Clip Guard, Fixed Outro Fallback, Non-Clobbering Merge & Local Folder SeriesID
+        XCTAssertEqual(TimeCodes.parse("01:30"), 90)
+        XCTAssertEqual(TimeCodes.parse("1:02:05"), 3725)
+        XCTAssertEqual(TimeCodes.parse("90:00"), 5400)
+        XCTAssertEqual(TimeCodes.parse("01:30.5"), 90.5)
+        XCTAssertEqual(TimeCodes.parse("90"), 90)
+        XCTAssertEqual(TimeCodes.parse("1p30s"), 90)
+        XCTAssertEqual(TimeCodes.parse("1.30"), 90)
+        XCTAssertNil(TimeCodes.parse("-01:30"))
+        XCTAssertNil(TimeCodes.parse("1.5"))
+        XCTAssertNil(TimeCodes.parse("01:60"))
+        XCTAssertEqual(TimeCodes.parseOutro("-01:30"), .fromEnd(90))
+        XCTAssertEqual(TimeCodes.parseOutro("22:30"), .atTimestamp(1350))
+
+        let shortClipMarkers = SeriesSkipMarkers(seriesKey: "s1", outroOffsetFromEnd: 90)
+        XCTAssertNil(IntroOutroHint.resolvedOutroStart(duration: 80, markers: shortClipMarkers), "Outro offset > clip duration must not fire at 0s")
+        XCTAssertEqual(IntroOutroHint.resolvedOutroStart(duration: 1440, markers: shortClipMarkers), 1350)
+
+        let fixedOutroMarkers = SeriesSkipMarkers(seriesKey: "s2", outroStart: 1320)
+        XCTAssertTrue(fixedOutroMarkers.hasOutroMarker)
+        XCTAssertEqual(IntroOutroHint.resolvedOutroStart(duration: 1440, markers: fixedOutroMarkers), 1320)
+        XCTAssertTrue(IntroOutroHint.isInOutro(current: 1330, duration: 1440, markers: fixedOutroMarkers))
+
+        // Legacy SeriesSkipMarkers JSON without `outroStart` decodes cleanly
+        let legacyJSON = #"{"seriesKey":"s3","introStart":10,"introEnd":95,"outroOffsetFromEnd":85,"autoSkipIntro":true,"autoNextOnOutro":true}"#
+        let decodedLegacy = try JSONDecoder().decode(SeriesSkipMarkers.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decodedLegacy.outroStart)
+        XCTAssertEqual(decodedLegacy.outroOffsetFromEnd, 85)
+
+        // Non-clobbering merge: partial manual introStart must NEVER be wiped by auto-detected chapters!
+        let partialManual = SeriesSkipMarkers(seriesKey: "s4", introStart: 120, introEnd: nil)
+        let autoChapters = SeriesSkipMarkers(seriesKey: "s4", introStart: 0, introEnd: 90, outroOffsetFromEnd: 85, autoSkipIntro: false, autoNextOnOutro: false)
+        let mergedPartial = try XCTUnwrap(CinemaPlayerView.mergeSkipMarkers(manual: partialManual, auto: autoChapters))
+        XCTAssertEqual(mergedPartial.introStart, 120, "Manual introStart must never be overwritten by auto-detect")
+        XCTAssertNil(mergedPartial.introEnd, "Auto-detect must not attach its introEnd to a conflicting manual introStart")
+        XCTAssertEqual(mergedPartial.outroOffsetFromEnd, 85)
+
+        let autoOnly = try XCTUnwrap(CinemaPlayerView.mergeSkipMarkers(manual: nil, auto: autoChapters))
+        XCTAssertFalse(autoOnly.autoSkipIntro, "Auto-only markers must preserve autoSkipIntro == false")
+
+        // Local episodic folder seriesID resolution (seasonless + season subfolder + movie)
+        let seasonlessParent = URL(fileURLWithPath: "/Videos/One Piece")
+        XCTAssertEqual(LocalFolderScanner.resolvedVideoSeriesName(parent: seasonlessParent, rootName: "Videos", season: nil, episode: 1), "One Piece")
+        let seasonSubdir = URL(fileURLWithPath: "/Videos/One Piece/Season 1")
+        XCTAssertEqual(LocalFolderScanner.resolvedVideoSeriesName(parent: seasonSubdir, rootName: "Videos", season: 1, episode: 1), "One Piece")
+        let movieDir = URL(fileURLWithPath: "/Videos/Movies")
+        XCTAssertNil(LocalFolderScanner.resolvedVideoSeriesName(parent: movieDir, rootName: "Videos", season: nil, episode: nil))
+    }
 }

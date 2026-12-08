@@ -32,6 +32,7 @@ struct CinemaPlayerView: View {
 
     // Smooth Per-Series Intro/Outro Auto-Skip & Undo
     @State private var introSkipCancelledForEpisode = false
+    @State private var didSkipIntroForEpisode = false
     @State private var outroSkipCancelledForEpisode = false
     @State private var introCountdownRemaining: Double?
     @State private var outroCountdownRemaining: Double?
@@ -403,6 +404,7 @@ struct CinemaPlayerView: View {
             initialTranslations: subtitleTranslator.translatedByCueID,
             accentColor: app.theme.filledAccentColor,
             onSeekTo: { sec in
+                handleManualSeekForSkipFlags(target: sec)
                 host.seek(to: sec)
                 clock.seconds = sec
                 subtitleTTS.handleSeek()
@@ -685,6 +687,7 @@ struct CinemaPlayerView: View {
             clock: clock,
             smartSkipEnabled: smartSkipEnabled,
             introSkipCancelledForEpisode: introSkipCancelledForEpisode,
+            didSkipIntroForEpisode: didSkipIntroForEpisode,
             outroSkipCancelledForEpisode: outroSkipCancelledForEpisode,
             sleepEndOfEpisode: sleepEndOfEpisode,
             activeSkipMarkers: activeSkipMarkers,
@@ -719,7 +722,7 @@ struct CinemaPlayerView: View {
             onTriggerIntroSkip: { target in
                 HapticTap.medium()
                 introCountdownRemaining = nil
-                performSmoothSkip(to: target, label: "Đã bỏ qua Intro", undoable: true)
+                performSmoothSkip(to: target, label: "Đã bỏ qua Intro", undoable: true, isIntroSkip: true)
             },
             onCancelIntroSkip: {
                 HapticTap.light()
@@ -730,6 +733,13 @@ struct CinemaPlayerView: View {
                 HapticTap.medium()
                 outroCountdownRemaining = nil
                 smoothSwitchToEpisode(next)
+            },
+            onFinishStandaloneOutro: {
+                HapticTap.medium()
+                outroCountdownRemaining = nil
+                outroSkipCancelledForEpisode = true
+                let endTarget = max(0, clock.length - 0.5)
+                performSmoothSkip(to: endTarget, label: "Đã bỏ qua Outro", undoable: true)
             },
             onCancelOutroSkip: {
                 HapticTap.light()
@@ -1077,6 +1087,7 @@ struct CinemaPlayerView: View {
                     clock: clock,
                     sliderPreview: $sliderPreview,
                     hudCyan: hudCyan,
+                    skipMarkers: activeSkipMarkers,
                     onScrubPreview: { target in
                         // Avoid firing 15+ HTTP Range requests per drag on remote/Drive streams; live preview local files only
                         guard !host.usingVLC, playURL?.isFileURL == true else { return }
@@ -1085,6 +1096,7 @@ struct CinemaPlayerView: View {
                     onSeekCommit: { target in
                         quickSeekDebounceTask?.cancel()
                         quickSeekDebounceTask = nil
+                        handleManualSeekForSkipFlags(target: target)
                         app.cinemaSession.pendingSeekTarget = target
                         app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
                         let tol: CMTime = (playURL?.isFileURL == true)
@@ -2195,21 +2207,51 @@ struct CinemaPlayerView: View {
                 }
 
             case .adsMarkers:
-                // 3. Per-Series Custom Intro / Outro Markers
+                // 3. Per-Series Custom Intro / Outro Markers (Locked Display + Manual Timestamp Input)
+                let manualMarkers = app.skipMarkers(for: seriesSkipKey)
+                let effectiveDuration = clock.length > 10 ? clock.length : (activeItem.duration ?? 0)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Label("Intro & Outro", systemImage: "scissors")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        if markers != nil {
-                            Text("Đã lưu")
+                        if manualMarkers != nil {
+                            Text("Đã khóa thủ công")
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(app.theme.successColor)
+                        } else if autoDetectedSkipMarkers != nil {
+                            Text("Tự nhận diện")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
                         }
                     }
 
-                    if let m = markers {
-                        HStack(spacing: 10) {
+                    if !smartSkipEnabled {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(app.theme.warningColor)
+                            Text("Tự bỏ qua Intro/Outro đang tắt ở mục Phát.")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Bật ngay") {
+                                HapticTap.light()
+                                smartSkipEnabled = true
+                                app.cinemaDefaults.smartSkipEnabled = true
+                                app.persistSoon()
+                            }
+                            .font(.caption2.weight(.bold))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(app.theme.warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                    }
+
+                    if let m = markers,
+                       (m.introStart != nil || m.introEnd != nil || m.hasOutroMarker) {
+                        HStack(spacing: 8) {
                             if let end = m.introEnd {
                                 let start = m.introStart ?? 0
                                 Label("Intro \(TimeCodes.format(start))–\(TimeCodes.format(end))", systemImage: "forward.fill")
@@ -2217,9 +2259,25 @@ struct CinemaPlayerView: View {
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 5)
                                     .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                            } else if let start = m.introStart {
+                                Label("Đầu Intro \(TimeCodes.format(start)) → chưa đặt cuối", systemImage: "forward.fill")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(app.theme.warningColor)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(app.theme.warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                             }
-                            if let outro = m.outroOffsetFromEnd {
-                                Label("Outro -\(TimeCodes.format(outro))", systemImage: "forward.end.fill")
+                            if let outroOffset = m.outroOffsetFromEnd, outroOffset >= 5 {
+                                let absPreview = effectiveDuration > outroOffset + 5
+                                    ? " (≈ \(TimeCodes.format(effectiveDuration - outroOffset)))"
+                                    : ""
+                                Label("Outro -\(TimeCodes.format(outroOffset))\(absPreview)", systemImage: "forward.end.fill")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                            } else if let fixedOutro = m.outroStart, fixedOutro > 0 {
+                                Label("Outro từ \(TimeCodes.format(fixedOutro))", systemImage: "forward.end.fill")
                                     .font(.caption2.monospacedDigit().weight(.semibold))
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 5)
@@ -2230,36 +2288,69 @@ struct CinemaPlayerView: View {
 
                     CinemaIntroTimestampButtons(
                         clock: clock,
+                        savedMarkers: manualMarkers,
+                        accentColor: app.theme.filledAccentColor,
                         onCaptureIntroStart: { captureIntroStart() },
                         onCaptureIntroEnd: { captureIntroEnd() },
                         onCaptureOutroStart: { captureOutroStart() }
                     )
 
+                    CinemaSkipMarkersEditor(
+                        savedMarkers: manualMarkers,
+                        episodeDuration: effectiveDuration,
+                        accentColor: app.theme.filledAccentColor,
+                        chipFill: app.theme.chipUnselectedFill,
+                        borderColor: app.theme.hairlineBorderColor,
+                        cornerRadius: app.theme.controlCornerRadius,
+                        onSave: { introStart, introEnd, outroOffsetFromEnd, outroStart in
+                            saveManualSkipMarkers(
+                                introStart: introStart,
+                                introEnd: introEnd,
+                                outroOffsetFromEnd: outroOffsetFromEnd,
+                                outroStart: outroStart
+                            )
+                        }
+                    )
+
                     Toggle("Tự bỏ qua Intro", isOn: Binding(
-                        get: { activeSkipMarkers?.autoSkipIntro ?? false },
+                        get: { manualMarkers?.autoSkipIntro ?? activeSkipMarkers?.autoSkipIntro ?? false },
                         set: { enabled in
-                            var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+                            var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
                             m.autoSkipIntro = enabled
+                            if enabled {
+                                smartSkipEnabled = true
+                                app.cinemaDefaults.smartSkipEnabled = true
+                            }
+                            didSkipIntroForEpisode = false
+                            introSkipCancelledForEpisode = false
                             app.saveSkipMarkers(m)
                         }
                     ))
                     .tint(app.theme.filledAccentColor)
 
                     Toggle("Tự chuyển tập khi hết phim", isOn: Binding(
-                        get: { activeSkipMarkers?.autoNextOnOutro ?? false },
+                        get: { manualMarkers?.autoNextOnOutro ?? activeSkipMarkers?.autoNextOnOutro ?? false },
                         set: { enabled in
-                            var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+                            var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
                             m.autoNextOnOutro = enabled
+                            if enabled {
+                                smartSkipEnabled = true
+                                app.cinemaDefaults.smartSkipEnabled = true
+                            }
+                            outroSkipCancelledForEpisode = false
                             app.saveSkipMarkers(m)
                         }
                     ))
                     .tint(app.theme.filledAccentColor)
 
-                    if markers != nil {
+                    if manualMarkers != nil || autoDetectedSkipMarkers != nil {
                         Button(role: .destructive) {
                             HapticTap.light()
                             app.clearSkipMarkers(for: seriesSkipKey)
                             autoDetectedSkipMarkers = nil
+                            didSkipIntroForEpisode = false
+                            introSkipCancelledForEpisode = false
+                            outroSkipCancelledForEpisode = false
                             introCountdownRemaining = nil
                             outroCountdownRemaining = nil
                             app.showHUD("Đã xóa mốc Intro / Outro")
@@ -3381,6 +3472,7 @@ struct CinemaPlayerView: View {
                         if !isLiveChannel, let target = scrubTarget {
                             quickSeekDebounceTask?.cancel()
                             quickSeekDebounceTask = nil
+                            handleManualSeekForSkipFlags(target: target)
                             app.cinemaSession.pendingSeekTarget = target
                             app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
                             host.seek(to: target)
@@ -3531,19 +3623,26 @@ struct CinemaPlayerView: View {
 
     private var activeSeriesKey: String { seriesSkipKey }
 
+    /// Non-clobbering merge of user-saved manual markers with optional chapter/AniSkip auto-detected markers.
+    /// Manual markers ALWAYS take strict precedence (never overwritten by auto-detected markers, and auto-detect never forces autoSkipIntro ON).
+    static func mergeSkipMarkers(manual: SeriesSkipMarkers?, auto: SeriesSkipMarkers?) -> SeriesSkipMarkers? {
+        if let manual {
+            var combined = manual
+            if combined.introStart == nil && combined.introEnd == nil, let a = auto, a.hasIntroRange {
+                combined.introStart = a.introStart
+                combined.introEnd = a.introEnd
+            }
+            if !combined.hasOutroMarker, let a = auto, a.hasOutroMarker {
+                combined.outroOffsetFromEnd = a.outroOffsetFromEnd
+                combined.outroStart = a.outroStart
+            }
+            return combined
+        }
+        return auto
+    }
+
     private var activeSkipMarkers: SeriesSkipMarkers? {
-        let manual = app.skipMarkers(for: seriesSkipKey)
-        let auto = autoDetectedSkipMarkers
-        guard manual != nil || auto != nil else { return nil }
-        var combined = manual ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
-        if combined.introEnd == nil, let a = auto, a.hasIntroRange {
-            combined.introStart = a.introStart
-            combined.introEnd = a.introEnd
-        }
-        if combined.outroOffsetFromEnd == nil, let a = auto, a.hasOutroMarker {
-            combined.outroOffsetFromEnd = a.outroOffsetFromEnd
-        }
-        return combined
+        Self.mergeSkipMarkers(manual: app.skipMarkers(for: seriesSkipKey), auto: autoDetectedSkipMarkers)
     }
 
     private func triggerRealSkipDetectionIfNeeded(for target: CatalogItem, duration: Double) {
@@ -3624,39 +3723,120 @@ struct CinemaPlayerView: View {
     }
 
     private func captureIntroStart() {
-        var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
-        m.introStart = max(0, clock.seconds)
-        if let end = m.introEnd, end <= (m.introStart ?? 0) + 2 {
+        let startSec = max(0, clock.seconds)
+        var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+        m.introStart = startSec
+        if let end = m.introEnd, end <= startSec + 1.5 {
             m.introEnd = nil
         }
+        smartSkipEnabled = true
+        app.cinemaDefaults.smartSkipEnabled = true
+        didSkipIntroForEpisode = false
+        introSkipCancelledForEpisode = false
         app.saveSkipMarkers(m)
-        app.showHUD("Đã đặt đầu Intro tại \(TimeCodes.format(clock.seconds))")
+        app.showHUD("Đã khóa đầu Intro tại \(TimeCodes.format(startSec))")
     }
 
     private func captureIntroEnd() {
         let endSec = max(2, clock.seconds)
-        var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
-        if m.introStart == nil || (m.introStart ?? 0) >= endSec - 1 {
+        var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+        if let existingStart = m.introStart, existingStart >= endSec - 1 {
+            app.showHUD("Hết Intro (\(TimeCodes.format(endSec))) phải lớn hơn đầu Intro (\(TimeCodes.format(existingStart))) ít nhất 2 giây")
+            return
+        }
+        if m.introStart == nil {
             m.introStart = 0
         }
         m.introEnd = endSec
+        smartSkipEnabled = true
+        app.cinemaDefaults.smartSkipEnabled = true
+        didSkipIntroForEpisode = false
+        introSkipCancelledForEpisode = false
         app.saveSkipMarkers(m)
         app.showHUD("Đã lưu mốc Intro (\(TimeCodes.format(m.introStart ?? 0)) → \(TimeCodes.format(endSec))) cho cả bộ phim")
     }
 
     private func captureOutroStart() {
-        let total = max(clock.length, clock.seconds + 10)
-        let remaining = max(5, total - clock.seconds)
-        var m = activeSkipMarkers ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
-        m.outroOffsetFromEnd = remaining
+        let sec = max(1, clock.seconds)
+        let dur = clock.length > 10 ? clock.length : (activeItem.duration ?? 0)
+        var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+        if dur > sec + 5 {
+            let remaining = dur - sec
+            m.outroOffsetFromEnd = remaining
+            m.outroStart = nil
+            app.showHUD("Đã lưu mốc Outro (-\(TimeCodes.format(remaining)) cuối tập · từ \(TimeCodes.format(sec)))")
+        } else if dur > 10 && dur <= sec + 5 {
+            app.showHUD("Mốc Outro cần cách cuối tập ít nhất 5 giây")
+            return
+        } else {
+            // Duration hasn't resolved yet: lock exact timestamp instead of saving a bogus -10s offset!
+            m.outroStart = sec
+            m.outroOffsetFromEnd = nil
+            app.showHUD("Đã khóa mốc Outro từ \(TimeCodes.format(sec))")
+        }
+        smartSkipEnabled = true
+        app.cinemaDefaults.smartSkipEnabled = true
+        outroSkipCancelledForEpisode = false
         app.saveSkipMarkers(m)
-        app.showHUD("Đã lưu mốc Outro (\(TimeCodes.format(remaining)) cuối tập) cho cả bộ phim")
+    }
+
+    private func saveManualSkipMarkers(
+        introStart: Double?,
+        introEnd: Double?,
+        outroOffsetFromEnd: Double?,
+        outroStart: Double?
+    ) {
+        var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+        m.introStart = introStart
+        m.introEnd = introEnd
+        if let offset = outroOffsetFromEnd, offset >= 5 {
+            m.outroOffsetFromEnd = offset
+            m.outroStart = nil
+        } else if let fixed = outroStart, fixed > 0 {
+            m.outroStart = fixed
+            m.outroOffsetFromEnd = nil
+        } else {
+            m.outroOffsetFromEnd = nil
+            m.outroStart = nil
+        }
+        smartSkipEnabled = true
+        app.cinemaDefaults.smartSkipEnabled = true
+        didSkipIntroForEpisode = false
+        introSkipCancelledForEpisode = false
+        outroSkipCancelledForEpisode = false
+        introCountdownRemaining = nil
+        outroCountdownRemaining = nil
+        app.saveSkipMarkers(m)
+        app.showHUD("Đã lưu mốc Intro / Outro thủ công cho cả bộ phim")
+    }
+
+    /// Updates episode skip guards cleanly whenever the user manually seeks/scrubs so re-testing markers always works
+    /// while scrubbing deliberately into an Intro doesn't immediately eject the user!
+    private func handleManualSeekForSkipFlags(target: Double) {
+        introCountdownRemaining = nil
+        outroCountdownRemaining = nil
+        guard let markers = activeSkipMarkers else { return }
+        if markers.hasIntroRange, let end = markers.introEnd {
+            let start = max(0, markers.introStart ?? 0)
+            if target < max(0, start - 0.5) {
+                didSkipIntroForEpisode = false
+                introSkipCancelledForEpisode = false
+            } else if target >= start && target < end - 0.8 {
+                // User deliberately scrubbed inside Intro — suppress auto-eject, keep manual button available if desired
+                introSkipCancelledForEpisode = true
+            }
+        }
+        if let outroStart = IntroOutroHint.resolvedOutroStart(duration: clock.length, markers: markers),
+           target < max(0, outroStart - 5.0) {
+            outroSkipCancelledForEpisode = false
+        }
     }
 
     private func performQuickSeekDelta(_ delta: Double) {
         let base = app.cinemaSession.pendingSeekTarget ?? clock.seconds
         let upper = clock.length > 1 ? clock.length : max(base + max(0, delta), 1)
         let target = min(upper, max(0, base + delta))
+        handleManualSeekForSkipFlags(target: target)
         clock.seconds = target
         app.cinemaSession.pendingSeekTarget = target
         app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
@@ -3678,13 +3858,16 @@ struct CinemaPlayerView: View {
         }
     }
 
-    private func performSmoothSkip(to target: Double, label: String, undoable: Bool) {
+    private func performSmoothSkip(to target: Double, label: String, undoable: Bool, isIntroSkip: Bool = false) {
         guard !isPerformingSmoothSkip else { return }
         quickSeekDebounceTask?.cancel()
         quickSeekDebounceTask = nil
         let clampedTarget = max(0, clock.length > 1 ? min(target, clock.length - 0.5) : target)
         let origin = clock.seconds
         isPerformingSmoothSkip = true
+        if isIntroSkip {
+            didSkipIntroForEpisode = true
+        }
         introCountdownRemaining = nil
         clock.seconds = clampedTarget
         app.cinemaSession.pendingSeekTarget = clampedTarget
@@ -3696,9 +3879,9 @@ struct CinemaPlayerView: View {
                 host.setTransitionGain(1.0)
                 isPerformingSmoothSkip = false
             }
-            // Start keyframe seek IMMEDIATELY with zero pre-sleep while gently ducking audio to avoid pop
+            // Start exact-landing skip seek IMMEDIATELY while gently ducking audio to avoid pop
             host.setTransitionGain(0.15)
-            await host.seekAsync(to: clampedTarget)
+            await host.seekAsync(to: clampedTarget, exact: isIntroSkip)
             clock.seconds = clampedTarget
 
             if undoable {
@@ -4023,7 +4206,10 @@ struct CinemaPlayerView: View {
             syncSubtitleTranslator()
         }
         clock.length = target.duration ?? 0
+        app.cinemaSession.pendingSeekTarget = nil
+        app.cinemaSession.pendingSeekDeadline = nil
         introSkipCancelledForEpisode = false
+        didSkipIntroForEpisode = false
         outroSkipCancelledForEpisode = false
         introCountdownRemaining = nil
         outroCountdownRemaining = nil
@@ -4344,8 +4530,9 @@ struct CinemaPlayerView: View {
             PlaybackBandwidthGate.setActive(!playable.isFileURL)
 
             // Tier 1: Route VOD HLS .m3u8 playlists through our Ad Cleaner Proxy (NEVER intercept Live IPTV streams!)
-            // Route progressive Cloud/Drive AVPlayer streams via in-process CloudStreamResourceLoader (`meine-stream://`)
-            // and relay VLCKit streams with headers + MIME/extension sniffing via LocalMediaHeaderProxy (`/relay.<ext>`).
+            // Route progressive Google Drive / Cloud VOD streams for BOTH AVPlayer & VLCKit through pull-paced
+            // `LocalMediaHeaderProxy` (`127.0.0.1`, OS kernel TCP backpressure, NVMe extent cache, HTTP/3 strides, dual-socket turbo),
+            // bypassing directly to HTTPS ONLY when AirPlay is active on a headerless public Drive URL!
             var effectiveURL = playable
             if !targetIsLive && !isTorrStream && app.cinemaHLSAdBlockEnabled && isHLS {
                 effectiveURL = await LocalHLSProxyServer.shared.proxiedURL(for: playable)
@@ -4359,8 +4546,8 @@ struct CinemaPlayerView: View {
                     )
                 }
             } else if !preferVLC && CloudStreamResourceLoader.shouldUseResourceLoader(for: playable, isLive: targetIsLive, isHLS: isHLS) {
-                effectiveURL = CloudStreamResourceLoader.resourceLoaderURL(
-                    for: playable,
+                effectiveURL = await prepareCinemaAVURL(
+                    from: playable,
                     filenameHint: target.title,
                     badgeHint: target.badge
                 )
@@ -4384,6 +4571,8 @@ struct CinemaPlayerView: View {
             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
             host.configureColorPreset(app.effectiveCinemaColorPreset(forSeriesKey: activeSeriesKey), attachNow: false)
             if !targetIsLive, let mark = savedResume {
+                app.cinemaSession.pendingSeekTarget = mark.seconds
+                app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(4.0)
                 host.seek(to: mark.seconds)
                 clock.seconds = mark.seconds
                 if let toast = mark.toast { app.showHUD(toast) }
@@ -4404,8 +4593,28 @@ struct CinemaPlayerView: View {
         }
     }
 
+    /// Routes progressive Drive/Cloud VOD streams for Cinema `AVPlayer` via pull-paced `LocalMediaHeaderProxy` (`127.0.0.1`)
+    /// for automatic OS kernel TCP backpressure (zero `FigByteStream` RAM bloat while paused), falling back to `meine-stream://` if loopback fails.
+    private func prepareCinemaAVURL(from upstream: URL, filenameHint: String? = nil, badgeHint: String? = nil) async -> URL {
+        let relayed = await LocalMediaHeaderProxy.shared.relayedURL(
+            for: upstream,
+            filenameHint: filenameHint,
+            badgeHint: badgeHint
+        )
+        if relayed.host == "127.0.0.1" {
+            return relayed
+        }
+        return CloudStreamResourceLoader.resourceLoaderURL(
+            for: upstream,
+            filenameHint: filenameHint,
+            badgeHint: badgeHint
+        )
+    }
+
     private func prepareVLCURL(from url: URL, filenameHint: String? = nil, badgeHint: String? = nil) async -> (url: URL, errorMessage: String?) {
-        var out = CloudStreamResourceLoader.decodeOriginalURL(from: url) ?? url
+        var out = LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
+            ?? CloudStreamResourceLoader.decodeOriginalURL(from: url)
+            ?? url
         if CloudDriveResolver.isDeferredCloudURL(out) {
             let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(out, sourceIDKey: sourceID.rawValue)
             if let err = deferred.errorMessage { return (out, err) }
@@ -4439,13 +4648,20 @@ struct CinemaPlayerView: View {
         return (out, nil)
     }
 
-    private static func unwrapAVPlayerErrorInfo(item: AVPlayerItem?) -> (httpStatus: Int?, message: String?) {
+    private static func unwrapAVPlayerErrorInfo(item: AVPlayerItem?) -> (httpStatus: Int?, message: String?, isLoopbackConnRefused: Bool) {
         var current: NSError? = item?.error as NSError?
         var bestStatus: Int?
         var bestMessage: String?
+        var isLoopbackConnRefused = false
+        let itemURL = (item?.asset as? AVURLAsset)?.url
+        let isLocalRelay = (itemURL?.host == "127.0.0.1" || itemURL?.host == "localhost") && (itemURL?.path.hasPrefix("/relay") == true)
+
         var depth = 0
         while let err = current, depth < 8 {
             depth += 1
+            if isLocalRelay && err.domain == NSURLErrorDomain && (err.code == NSURLErrorCannotConnectToHost || err.code == NSURLErrorNetworkConnectionLost) {
+                isLoopbackConnRefused = true
+            }
             if err.domain == "app.meine.cloudstream" {
                 bestStatus = (err.userInfo["httpStatus"] as? Int) ?? err.code
                 bestMessage = err.localizedDescription
@@ -4471,7 +4687,16 @@ struct CinemaPlayerView: View {
                 }
             }
         }
-        return (bestStatus, bestMessage)
+        // Recover structured Vietnamese Drive/Cloud error messages even when AVPlayer streamed via `127.0.0.1` loopback!
+        if let itemURL,
+           let upstream = LocalMediaHeaderProxy.decodeUpstreamURL(from: itemURL)
+               ?? CloudStreamResourceLoader.decodeOriginalURL(from: itemURL),
+           let recorded = CloudMediaChunkBuffer.shared.lastTerminalError(for: upstream) {
+            bestStatus = recorded.httpStatus
+            bestMessage = recorded.message
+            isLoopbackConnRefused = false
+        }
+        return (bestStatus, bestMessage, isLoopbackConnRefused)
     }
 
     private static func fetchSubtitleText(from url: URL) async -> String? {
@@ -4673,15 +4898,17 @@ struct CinemaPlayerView: View {
 
             if !isResolvingStream, (avFailed || vlcFailed), playbackErrorMessage == nil, let url = playURL {
                 let failGen = bootGeneration
-                let unwrapped: (httpStatus: Int?, message: String?) = avFailed
+                let unwrapped: (httpStatus: Int?, message: String?, isLoopbackConnRefused: Bool) = avFailed
                     ? Self.unwrapAVPlayerErrorInfo(item: host.player.currentItem)
-                    : (httpStatus: nil, message: nil)
+                    : (httpStatus: nil, message: nil, isLoopbackConnRefused: false)
                 let avHTTPStatus = unwrapped.httpStatus
                 let avMsg = unwrapped.message
                 let avMsgLower = (avMsg ?? "").lowercased()
                 let isTerminalHTTP = avHTTPStatus.map { [401, 403, 404, 429].contains($0) } ?? false
                 let isQuotaMsg = avMsgLower.contains("giới hạn") || avMsgLower.contains("quota")
-                let rawOrigURL = CloudStreamResourceLoader.decodeOriginalURL(from: url) ?? url
+                let rawOrigURL = LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
+                    ?? CloudStreamResourceLoader.decodeOriginalURL(from: url)
+                    ?? url
                 let isCloudDriveURL = !rawOrigURL.isFileURL && (
                     DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) || CloudMediaTypeSniffer.isCloudHost(rawOrigURL)
                 )
@@ -4690,6 +4917,35 @@ struct CinemaPlayerView: View {
                     badge: activeItem.badge,
                     contentType: cachedResolvedContentType
                 )
+
+                // Fast local loopback port-rebind recovery when iOS suspended NWListener during background pause
+                // (rebinds to fresh 127.0.0.1 port in <30ms from NVMe cache WITHOUT evicting Drive cache or flipping to VLC!).
+                if avFailed && unwrapped.isLoopbackConnRefused && !isLiveChannel && liveFailoverAttempts < 2 {
+                    liveFailoverAttempts += 1
+                    let resumeSec = clock.seconds
+                    let reboundURL = await prepareCinemaAVURL(
+                        from: rawOrigURL,
+                        filenameHint: activeItem.title,
+                        badgeHint: activeItem.badge
+                    )
+                    guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                    host.load(
+                        url: reboundURL,
+                        preferVLC: false,
+                        isLive: false,
+                        badge: activeItem.badge,
+                        contentType: cachedResolvedContentType,
+                        isDriveStream: isCloudDriveURL
+                    )
+                    host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                    if resumeSec > 1 {
+                        app.cinemaSession.pendingSeekTarget = resumeSec
+                        app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
+                        host.seek(to: resumeSec, tolerance: CMTime(seconds: 1.0, preferredTimescale: 600))
+                    }
+                    host.play()
+                    continue
+                }
 
                 let canLiveReconnect = isLiveChannel && app.cinemaDefaults.iptvAutoReconnect && liveFailoverAttempts < 4
                 let canVODAutoRecover = !isLiveChannel && engineMode == .auto && liveFailoverAttempts < 2
@@ -4805,7 +5061,8 @@ struct CinemaPlayerView: View {
                                 guard !Task.isCancelled && bootGeneration == failGen else { continue }
                                 readyMirror = prep.url
                             } else if !HLSAdCleaner.isHLSURL(resolvedMirror) && CloudStreamResourceLoader.shouldUseResourceLoader(for: resolvedMirror, isLive: false, isHLS: false) {
-                                readyMirror = CloudStreamResourceLoader.resourceLoaderURL(for: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                readyMirror = await prepareCinemaAVURL(from: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
                             } else {
                                 readyMirror = resolvedMirror
                             }
@@ -4839,6 +5096,7 @@ struct CinemaPlayerView: View {
                             let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(freshURL, sourceIDKey: sourceID.rawValue)
                             guard !Task.isCancelled && bootGeneration == failGen else { continue }
                             if let err = d.errorMessage {
+                                PlaybackBandwidthGate.setActive(false)
                                 playbackErrorMessage = err
                                 host.stopAll()
                                 continue
@@ -4853,6 +5111,7 @@ struct CinemaPlayerView: View {
                             )
                             guard !Task.isCancelled && bootGeneration == failGen else { continue }
                             if let err = dRes.errorMessage {
+                                PlaybackBandwidthGate.setActive(false)
                                 playbackErrorMessage = err
                                 host.stopAll()
                                 continue
@@ -4867,13 +5126,15 @@ struct CinemaPlayerView: View {
                             let prep = await prepareVLCURL(from: freshURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
                             guard !Task.isCancelled && bootGeneration == failGen else { continue }
                             if let err = prep.errorMessage {
+                                PlaybackBandwidthGate.setActive(false)
                                 playbackErrorMessage = err
                                 host.stopAll()
                                 continue
                             }
                             readyURL = prep.url
                         } else if !HLSAdCleaner.isHLSURL(freshURL) && CloudStreamResourceLoader.shouldUseResourceLoader(for: freshURL, isLive: false, isHLS: false) {
-                            readyURL = CloudStreamResourceLoader.resourceLoaderURL(for: freshURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            readyURL = await prepareCinemaAVURL(from: freshURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
                         } else {
                             readyURL = freshURL
                         }
@@ -4901,6 +5162,7 @@ struct CinemaPlayerView: View {
                         let prep = await prepareVLCURL(from: rawOrigURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
                         guard !Task.isCancelled && bootGeneration == failGen else { continue }
                         if let err = prep.errorMessage {
+                            PlaybackBandwidthGate.setActive(false)
                             playbackErrorMessage = err
                             host.stopAll()
                             continue
@@ -4930,6 +5192,7 @@ struct CinemaPlayerView: View {
                             )
                             guard !Task.isCancelled && bootGeneration == failGen else { continue }
                             if let err = resolved.errorMessage {
+                                PlaybackBandwidthGate.setActive(false)
                                 playbackErrorMessage = err
                                 host.stopAll()
                                 continue
@@ -4938,9 +5201,13 @@ struct CinemaPlayerView: View {
                             avContentType = resolved.contentType ?? avContentType
                         }
                         let isHLS = HLSAdCleaner.isHLSURL(avURL)
-                        let loadURL = (!isHLS && CloudStreamResourceLoader.shouldUseResourceLoader(for: avURL, isLive: false, isHLS: false))
-                            ? CloudStreamResourceLoader.resourceLoaderURL(for: avURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
-                            : avURL
+                        let loadURL: URL
+                        if !isHLS && CloudStreamResourceLoader.shouldUseResourceLoader(for: avURL, isLive: false, isHLS: false) {
+                            loadURL = await prepareCinemaAVURL(from: avURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                        } else {
+                            loadURL = avURL
+                        }
                         host.load(
                             url: loadURL,
                             preferVLC: false,
@@ -4954,10 +5221,12 @@ struct CinemaPlayerView: View {
                         host.play()
                         app.showHUD("Đã chuyển trình phát mặc định (AVPlayer)")
                     } else {
+                        PlaybackBandwidthGate.setActive(false)
                         playbackErrorMessage = "Không thể phát tệp video định dạng mở rộng từ nguồn này. Hãy kiểm tra liên kết hoặc thử lại."
                         host.stopAll()
                     }
                 } else {
+                    PlaybackBandwidthGate.setActive(false)
                     if let detail = avMsg, !detail.isEmpty, avFailed {
                         playbackErrorMessage = "Trình phát mặc định không mở được luồng (\(detail)). Thử chuyển sang trình phát Mở rộng (VLC)."
                     } else if vlcFailed {
@@ -5034,13 +5303,18 @@ struct CinemaPlayerView: View {
                 }
             }
 
-            // Smooth Per-Series Intro Auto-Skip Countdown (only auto-counts when user saved series markers with autoSkipIntro enabled!)
+            // Smooth Per-Series Intro Auto-Skip Countdown (only auto-counts when actively playing, not buffering, and options drawer closed!)
             if !isLiveChannel,
                smartSkipEnabled,
+               activeModal != .options,
                !introSkipCancelledForEpisode,
+               !didSkipIntroForEpisode,
                !isPerformingSmoothSkip,
                skipUndoContext == nil,
                host.isPlaying,
+               !host.isBuffering,
+               !host.isOpeningStream,
+               clock.length > 10,
                let markers = activeSkipMarkers,
                markers.hasIntroRange,
                markers.autoSkipIntro,
@@ -5049,12 +5323,13 @@ struct CinemaPlayerView: View {
                     let nextRem = rem - tickSeconds
                     if nextRem <= 0 {
                         introCountdownRemaining = nil
-                        performSmoothSkip(to: target, label: "Đã bỏ qua Intro", undoable: true)
+                        performSmoothSkip(to: target, label: "Đã bỏ qua Intro", undoable: true, isIntroSkip: true)
                     } else {
                         introCountdownRemaining = nextRem
                     }
                 } else {
-                    introCountdownRemaining = 3.0
+                    let availableSpan = max(0, target - clock.seconds)
+                    introCountdownRemaining = min(3.0, max(0.8, availableSpan * 0.45))
                 }
             } else if introCountdownRemaining != nil {
                 introCountdownRemaining = nil
@@ -5063,10 +5338,14 @@ struct CinemaPlayerView: View {
             // Smooth Outro Auto-Next Episode Countdown (strictly requires real detected or manual outro markers)
             if !isLiveChannel,
                smartSkipEnabled,
+               activeModal != .options,
                !outroSkipCancelledForEpisode,
                !sleepEndOfEpisode,
                !isPerformingSmoothSkip,
                host.isPlaying,
+               !host.isBuffering,
+               !host.isOpeningStream,
+               clock.length > 10,
                let next = nextEpisode,
                let markers = activeSkipMarkers,
                markers.hasOutroMarker,
@@ -5388,6 +5667,7 @@ private struct CinemaFloatingSkipOverlay: View {
     var clock: CinemaPlaybackClock
     var smartSkipEnabled: Bool
     var introSkipCancelledForEpisode: Bool
+    var didSkipIntroForEpisode: Bool
     var outroSkipCancelledForEpisode: Bool
     var sleepEndOfEpisode: Bool
     var activeSkipMarkers: SeriesSkipMarkers?
@@ -5409,6 +5689,7 @@ private struct CinemaFloatingSkipOverlay: View {
     var onTriggerIntroSkip: (Double) -> Void
     var onCancelIntroSkip: () -> Void
     var onSwitchNextEpisode: (CatalogItem) -> Void
+    var onFinishStandaloneOutro: () -> Void
     var onCancelOutroSkip: () -> Void
 
     var body: some View {
@@ -5423,13 +5704,12 @@ private struct CinemaFloatingSkipOverlay: View {
     private var activeSkipBody: some View {
         let sec = clock.seconds
         let len = clock.length
-        let introTarget = (smartSkipEnabled && !introSkipCancelledForEpisode && skipUndoLabel == nil)
+        let introTarget = (smartSkipEnabled && !introSkipCancelledForEpisode && !didSkipIntroForEpisode && skipUndoLabel == nil)
             ? IntroOutroHint.introSkipTarget(current: sec, duration: len, markers: activeSkipMarkers)
             : nil
         let showOutro = smartSkipEnabled
             && !outroSkipCancelledForEpisode
             && !sleepEndOfEpisode
-            && nextEpisode != nil
             && IntroOutroHint.isInOutro(current: sec, duration: len, markers: activeSkipMarkers)
 
         return VStack {
@@ -5555,57 +5835,96 @@ private struct CinemaFloatingSkipOverlay: View {
                     .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
 
-                if showOutro, let next = nextEpisode {
-                    HStack(spacing: 10) {
-                        if let rem = outroCountdownRemaining {
-                            ZStack {
-                                Circle().stroke(Color.white.opacity(0.22), lineWidth: 2.2)
-                                Circle()
-                                    .trim(from: 0, to: CGFloat(min(max(rem / 5.0, 0), 1)))
-                                    .stroke(hudCyan, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                                    .rotationEffect(.degrees(-90))
-                                    .animation(reduceMotion ? nil : .linear(duration: 0.25), value: rem)
-                                Text("\(max(1, Int(ceil(rem))))")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(.white)
+                if showOutro {
+                    if let next = nextEpisode {
+                        HStack(spacing: 10) {
+                            if let rem = outroCountdownRemaining {
+                                ZStack {
+                                    Circle().stroke(Color.white.opacity(0.22), lineWidth: 2.2)
+                                    Circle()
+                                        .trim(from: 0, to: CGFloat(min(max(rem / 5.0, 0), 1)))
+                                        .stroke(hudCyan, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                                        .rotationEffect(.degrees(-90))
+                                        .animation(reduceMotion ? nil : .linear(duration: 0.25), value: rem)
+                                    Text("\(max(1, Int(ceil(rem))))")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                }
+                                .frame(width: 24, height: 24)
                             }
-                            .frame(width: 24, height: 24)
-                        }
 
-                        Button {
-                            onSwitchNextEpisode(next)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "forward.end.fill")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(hudCyan)
-                                Text("Tập tiếp: \(next.title)")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            onCancelOutroSkip()
-                        } label: {
-                            Text("Ở lại")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.82))
-                                .padding(.horizontal, 8)
+                            Button {
+                                onSwitchNextEpisode(next)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "forward.end.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(hudCyan)
+                                    Text("Tập tiếp: \(next.title)")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                }
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                onCancelOutroSkip()
+                            } label: {
+                                Text("Ở lại")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(0.82))
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 8)
+                        .meinePlayerGlassCapsule(tone: .pill, interactive: true)
+                        .overlay(Capsule().strokeBorder(hudCyan.opacity(0.55), lineWidth: 0.9))
+                        .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+                    } else {
+                        // Standalone film / final episode: still honor user's Outro marker visually!
+                        HStack(spacing: 10) {
+                            Button {
+                                onFinishStandaloneOutro()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "forward.end.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(hudCyan)
+                                    Text("Bỏ qua Outro")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                onCancelOutroSkip()
+                            } label: {
+                                Text("Ở lại")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(0.82))
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.leading, 14)
+                        .padding(.trailing, 8)
+                        .meinePlayerGlassCapsule(tone: .pill, interactive: true)
+                        .overlay(Capsule().strokeBorder(hudCyan.opacity(0.55), lineWidth: 0.9))
+                        .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                     }
-                    .padding(.leading, 14)
-                    .padding(.trailing, 8)
-                    .meinePlayerGlassCapsule(tone: .pill, interactive: true)
-                    .overlay(Capsule().strokeBorder(hudCyan.opacity(0.55), lineWidth: 0.9))
-                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -5624,6 +5943,7 @@ private struct CinemaTimelineScrubber: View {
     var clock: CinemaPlaybackClock
     @Binding var sliderPreview: Double?
     var hudCyan: Color
+    var skipMarkers: SeriesSkipMarkers? = nil
     var onScrubPreview: ((Double) -> Void)? = nil
     var onSeekCommit: (Double) -> Void
 
@@ -5639,6 +5959,7 @@ private struct CinemaTimelineScrubber: View {
         let shownSeconds = min(max(sliderPreview ?? clock.seconds, 0), len)
         let fraction = CGFloat(min(max(shownSeconds / len, 0), 1))
         let bufferedFrac = CGFloat(min(max(clock.bufferedSeconds / len, 0), 1))
+        let trackH: CGFloat = isScrubbing ? 8 : 5
 
         HStack(spacing: 10) {
             Text(TimeCodes.format(shownSeconds))
@@ -5654,12 +5975,35 @@ private struct CinemaTimelineScrubber: View {
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(Color.white.opacity(0.20))
-                        .frame(height: isScrubbing ? 8 : 5)
+                        .frame(height: trackH)
 
                     if bufferedFrac > fraction {
                         Capsule()
                             .fill(Color.white.opacity(0.36))
-                            .frame(width: max(4, width * bufferedFrac), height: isScrubbing ? 8 : 5)
+                            .frame(width: max(4, width * bufferedFrac), height: trackH)
+                    }
+
+                    // Locked Intro & Outro marker highlight zones (stay anchored cleanly as playhead crosses them!)
+                    if clock.length > 10, let m = skipMarkers {
+                        if m.hasIntroRange, let end = m.introEnd {
+                            let sFrac = CGFloat(min(max((m.introStart ?? 0) / len, 0), 1))
+                            let eFrac = CGFloat(min(max(end / len, sFrac), 1))
+                            let segW = max(3, (eFrac - sFrac) * width)
+                            Capsule()
+                                .fill(Color.orange.opacity(0.82))
+                                .frame(width: segW, height: trackH)
+                                .offset(x: sFrac * width)
+                                .allowsHitTesting(false)
+                        }
+                        if let outroStart = IntroOutroHint.resolvedOutroStart(duration: clock.length, markers: m) {
+                            let oFrac = CGFloat(min(max(outroStart / len, 0), 1))
+                            let segW = max(3, (1 - oFrac) * width)
+                            Capsule()
+                                .fill(Color.yellow.opacity(0.75))
+                                .frame(width: segW, height: trackH)
+                                .offset(x: oFrac * width)
+                                .allowsHitTesting(false)
+                        }
                     }
 
                     Capsule()
@@ -5670,7 +6014,7 @@ private struct CinemaTimelineScrubber: View {
                                 endPoint: .trailing
                             )
                         )
-                        .frame(width: max(4, thumbX), height: isScrubbing ? 8 : 5)
+                        .frame(width: max(4, thumbX), height: trackH)
 
                     // Liquid Glass expanding lens thumb (liquidglass.onemorethink.dev RangeSlider motif)
                     Capsule()
@@ -5786,6 +6130,8 @@ private struct CinemaTimelineScrubber: View {
 
 private struct CinemaIntroTimestampButtons: View {
     var clock: CinemaPlaybackClock
+    var savedMarkers: SeriesSkipMarkers?
+    var accentColor: Color
     var onCaptureIntroStart: () -> Void
     var onCaptureIntroEnd: () -> Void
     var onCaptureOutroStart: () -> Void
@@ -5793,45 +6139,361 @@ private struct CinemaIntroTimestampButtons: View {
     var body: some View {
         let sec = clock.seconds
         let len = clock.length
-        HStack(spacing: 8) {
+        let introStartLabel = savedMarkers?.introStart.map(TimeCodes.format) ?? "Chạm để đặt"
+        let introEndLabel = savedMarkers?.introEnd.map(TimeCodes.format) ?? "Chạm để đặt"
+        let outroLabel: String = {
+            if let offset = savedMarkers?.outroOffsetFromEnd, offset >= 5 {
+                return "-\(TimeCodes.format(offset))"
+            }
+            if let fixed = savedMarkers?.outroStart, fixed > 0 {
+                return TimeCodes.format(fixed)
+            }
+            return "Chạm để đặt"
+        }()
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("Đang phát: \(TimeCodes.format(sec))\(len > 1 ? " / \(TimeCodes.format(len))" : "") · Chạm để khóa mốc tại đây")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    HapticTap.light()
+                    onCaptureIntroStart()
+                } label: {
+                    VStack(spacing: 2) {
+                        HStack(spacing: 3) {
+                            if savedMarkers?.introStart != nil {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(accentColor)
+                            }
+                            Text("Đầu Intro").font(.caption2.weight(.semibold))
+                        }
+                        Text(introStartLabel)
+                            .font(.caption2.monospacedDigit().weight(savedMarkers?.introStart != nil ? .bold : .regular))
+                            .foregroundStyle(savedMarkers?.introStart != nil ? accentColor : .secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                Button {
+                    HapticTap.medium()
+                    onCaptureIntroEnd()
+                } label: {
+                    VStack(spacing: 2) {
+                        HStack(spacing: 3) {
+                            if savedMarkers?.introEnd != nil {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(accentColor)
+                            }
+                            Text("Hết Intro").font(.caption2.weight(.semibold))
+                        }
+                        Text(introEndLabel)
+                            .font(.caption2.monospacedDigit().weight(savedMarkers?.introEnd != nil ? .bold : .regular))
+                            .foregroundStyle(savedMarkers?.introEnd != nil ? accentColor : .secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                Button {
+                    HapticTap.light()
+                    onCaptureOutroStart()
+                } label: {
+                    VStack(spacing: 2) {
+                        HStack(spacing: 3) {
+                            if savedMarkers?.hasOutroMarker == true {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(accentColor)
+                            }
+                            Text("Đầu Outro").font(.caption2.weight(.semibold))
+                        }
+                        Text(outroLabel)
+                            .font(.caption2.monospacedDigit().weight(savedMarkers?.hasOutroMarker == true ? .bold : .regular))
+                            .foregroundStyle(savedMarkers?.hasOutroMarker == true ? accentColor : .secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+            }
+        }
+    }
+}
+
+/// Isolated manual timestamp editor that NEVER observes `clock.seconds` (zero 4 Hz Vietnamese IME/cursor jitter!).
+/// Supports `MM:SS`, `HH:MM:SS`, `1p30s`, `1.30`, and `-01:30` (from end) for Outro, automatically converting
+/// positive Outro timestamps (`22:30`) to duration-adaptive `outroOffsetFromEnd` when episode duration is known!
+private struct CinemaSkipMarkersEditor: View {
+    var savedMarkers: SeriesSkipMarkers?
+    var episodeDuration: Double
+    var accentColor: Color
+    var chipFill: Color
+    var borderColor: Color
+    var cornerRadius: CGFloat
+    var onSave: (_ introStart: Double?, _ introEnd: Double?, _ outroOffsetFromEnd: Double?, _ outroStart: Double?) -> Void
+
+    private enum Field: Hashable {
+        case introStart, introEnd, outro
+    }
+
+    @State private var isExpanded = false
+    @State private var introStartDraft = ""
+    @State private var introEndDraft = ""
+    @State private var outroDraft = ""
+    @State private var validationError: String? = nil
+    @FocusState private var focusedField: Field?
+
+    private var outroPreviewHint: String? {
+        let trimmed = outroDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let parsed = TimeCodes.parseOutro(trimmed) else { return nil }
+        switch parsed {
+        case .fromEnd(let offset):
+            if episodeDuration > offset + 5 {
+                return "↳ Bắt đầu lúc \(TimeCodes.format(episodeDuration - offset)) trên tập này (-\(TimeCodes.format(offset)) cuối tập)"
+            }
+            return "↳ Tự kích hoạt trước cuối tập \(TimeCodes.format(offset))"
+        case .atTimestamp(let ts):
+            if episodeDuration > ts + 5 {
+                let offset = episodeDuration - ts
+                return "↳ Tự quy đổi thành -\(TimeCodes.format(offset)) cuối tập (khớp mọi tập dài/ngắn khác nhau)"
+            }
+            return "↳ Khóa mốc Outro cố định lúc \(TimeCodes.format(ts))"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
             Button {
                 HapticTap.light()
-                onCaptureIntroStart()
-            } label: {
-                VStack(spacing: 2) {
-                    Text("Đầu Intro").font(.caption2.weight(.semibold))
-                    Text(TimeCodes.format(sec)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isExpanded.toggle()
                 }
-                .padding(.vertical, 4)
-            }
-            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-            Button {
-                HapticTap.medium()
-                onCaptureIntroEnd()
-            } label: {
-                VStack(spacing: 2) {
-                    Text("Hết Intro").font(.caption2.weight(.semibold))
-                    Text(TimeCodes.format(sec)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                if isExpanded {
+                    syncDraftsFromSaved()
                 }
-                .padding(.vertical, 4)
-            }
-            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-            Button {
-                HapticTap.light()
-                onCaptureOutroStart()
             } label: {
-                VStack(spacing: 2) {
-                    Text("Đầu Outro").font(.caption2.weight(.semibold))
-                    Text(len > sec ? "-\(TimeCodes.format(max(0, len - sec)))" : TimeCodes.format(sec))
-                        .font(.caption2.monospacedDigit())
+                HStack(spacing: 6) {
+                    Image(systemName: "keyboard")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentColor)
+                    Text("Nhập mốc bằng tay (MM:SS)")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.vertical, 4)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(chipFill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: 0.65)
+                )
             }
-            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    // Row 1 (375pt & landscape safe): [Đầu Intro | Hết Intro]
+                    HStack(spacing: 8) {
+                        fieldBox(title: "Đầu Intro", placeholder: "00:00", text: $introStartDraft, field: .introStart)
+                        fieldBox(title: "Hết Intro", placeholder: "01:30", text: $introEndDraft, field: .introEnd)
+                    }
+
+                    // Row 2: [Đầu Outro | Lưu mốc]
+                    HStack(alignment: .bottom, spacing: 8) {
+                        fieldBox(
+                            title: "Đầu Outro (VD 22:30 hoặc -01:30)",
+                            placeholder: episodeDuration > 100 ? TimeCodes.format(max(0, episodeDuration - 90)) : "-01:30",
+                            text: $outroDraft,
+                            field: .outro
+                        )
+                        Button {
+                            HapticTap.medium()
+                            commitManualEntry()
+                        } label: {
+                            Label("Lưu mốc", systemImage: "checkmark")
+                                .font(.caption.weight(.bold))
+                                .frame(minHeight: 38)
+                        }
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    if let hint = outroPreviewHint {
+                        Text(hint)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let err = validationError {
+                        Text(err)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.red)
+                    } else {
+                        Text("Hỗ trợ MM:SS, HH:MM:SS, 1p30s hoặc -MM:SS tính từ cuối tập.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .background(chipFill.opacity(0.65), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: 0.65)
+                )
+            }
         }
+        .onAppear {
+            syncDraftsFromSaved()
+        }
+        .onChange(of: savedMarkers) { _, _ in
+            // Only overwrite drafts when user isn't actively typing in a field
+            if focusedField == nil {
+                syncDraftsFromSaved()
+            }
+        }
+    }
+
+    private func fieldBox(title: String, placeholder: String, text: Binding<String>, field: Field) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            TextField(placeholder, text: text)
+                .font(.subheadline.monospacedDigit().weight(.medium))
+                .keyboardType(.numbersAndPunctuation)
+                .autocorrectionDisabled(true)
+                .textInputAutocapitalization(.never)
+                .submitLabel(.done)
+                .focused($focusedField, equals: field)
+                .onSubmit { commitManualEntry() }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: max(8, cornerRadius - 2), style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: max(8, cornerRadius - 2), style: .continuous)
+                        .strokeBorder(focusedField == field ? accentColor : borderColor, lineWidth: focusedField == field ? 1.2 : 0.65)
+                )
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func syncDraftsFromSaved() {
+        validationError = nil
+        if let s = savedMarkers?.introStart {
+            introStartDraft = TimeCodes.format(s)
+        } else if savedMarkers?.introEnd != nil {
+            introStartDraft = "00:00"
+        } else {
+            introStartDraft = ""
+        }
+        if let e = savedMarkers?.introEnd {
+            introEndDraft = TimeCodes.format(e)
+        } else {
+            introEndDraft = ""
+        }
+        if let offset = savedMarkers?.outroOffsetFromEnd, offset >= 5 {
+            if episodeDuration > offset + 5 {
+                outroDraft = TimeCodes.format(episodeDuration - offset)
+            } else {
+                outroDraft = "-\(TimeCodes.format(offset))"
+            }
+        } else if let fixed = savedMarkers?.outroStart, fixed > 0 {
+            outroDraft = TimeCodes.format(fixed)
+        } else {
+            outroDraft = ""
+        }
+    }
+
+    private func commitManualEntry() {
+        validationError = nil
+        let rawStart = introStartDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawEnd = introEndDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawOutro = outroDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if rawStart.isEmpty && rawEnd.isEmpty && rawOutro.isEmpty {
+            validationError = "Hãy nhập ít nhất mốc Intro hoặc mốc Outro (VD: 01:30)."
+            return
+        }
+
+        var parsedStart: Double? = nil
+        var parsedEnd: Double? = nil
+        if !rawStart.isEmpty {
+            guard let s = TimeCodes.parse(rawStart) else {
+                validationError = "Đầu Intro không hợp lệ. Nhập dạng MM:SS hoặc HH:MM:SS (VD: 00:15)."
+                return
+            }
+            parsedStart = s
+        }
+        if !rawEnd.isEmpty {
+            guard let e = TimeCodes.parse(rawEnd), e > 1 else {
+                validationError = "Hết Intro không hợp lệ. Nhập dạng MM:SS (VD: 01:30)."
+                return
+            }
+            parsedEnd = e
+        }
+        if let e = parsedEnd {
+            let s = parsedStart ?? 0
+            if e <= s + 1 {
+                validationError = "Hết Intro (\(TimeCodes.format(e))) phải lớn hơn Đầu Intro (\(TimeCodes.format(s))) ít nhất 2 giây."
+                return
+            }
+            if episodeDuration > 10 && e >= episodeDuration - 1 {
+                validationError = "Hết Intro phải nhỏ hơn tổng thời lượng tập (\(TimeCodes.format(episodeDuration)))."
+                return
+            }
+            if parsedStart == nil {
+                parsedStart = 0
+            }
+        }
+
+        var parsedOutroOffset: Double? = nil
+        var parsedOutroStart: Double? = nil
+        if !rawOutro.isEmpty {
+            guard let parsedOutro = TimeCodes.parseOutro(rawOutro) else {
+                validationError = "Đầu Outro không hợp lệ. Nhập mốc (VD: 22:30) hoặc từ cuối tập (VD: -01:30)."
+                return
+            }
+            switch parsedOutro {
+            case .fromEnd(let offset):
+                if offset < 5 {
+                    validationError = "Mốc Outro từ cuối tập cần tối thiểu 5 giây (VD: -00:30)."
+                    return
+                }
+                if episodeDuration > 10 && offset >= episodeDuration - 5 {
+                    validationError = "Mốc Outro (-\(TimeCodes.format(offset))) vượt quá thời lượng tập."
+                    return
+                }
+                parsedOutroOffset = offset
+            case .atTimestamp(let ts):
+                if episodeDuration > 10 {
+                    if ts >= episodeDuration - 5 {
+                        validationError = "Đầu Outro phải nhỏ hơn cuối tập ít nhất 5 giây (tổng \(TimeCodes.format(episodeDuration)))."
+                        return
+                    }
+                    // Convert positive episode timestamp to duration-adaptive offset so Ep 2/3/4 match cleanly!
+                    parsedOutroOffset = episodeDuration - ts
+                } else {
+                    parsedOutroStart = ts
+                }
+            }
+        }
+
+        focusedField = nil
+        onSave(parsedStart, parsedEnd, parsedOutroOffset, parsedOutroStart)
     }
 }
 
@@ -6180,7 +6842,8 @@ final class CinemaPlaybackHost {
             if let seekSec = pendingVLCSeekSeconds {
                 pendingVLCSeekSeconds = nil
                 if seekSec > 0.5 && vlcPlayer.isSeekable {
-                    vlcPlayer.time = VLCTime(int: Int32(seekSec * 1000))
+                    let ms = Int32(min(max(0, seekSec * 1000.0), Double(Int32.max)))
+                    vlcPlayer.time = VLCTime(int: ms)
                 }
             }
         case .paused:
@@ -6644,7 +7307,8 @@ final class CinemaPlaybackHost {
         if usingVLC {
             let st = vlcPlayer.state
             if (st == .playing || st == .paused) && vlcPlayer.isSeekable {
-                vlcPlayer.time = VLCTime(int: Int32(safe * 1000))
+                let ms = Int32(min(max(0, safe * 1000.0), Double(Int32.max)))
+                vlcPlayer.time = VLCTime(int: ms)
             } else {
                 pendingVLCSeekSeconds = safe
             }
@@ -6662,13 +7326,14 @@ final class CinemaPlaybackHost {
         player.seek(to: CMTime(seconds: safe, preferredTimescale: 600), toleranceBefore: resolvedTol, toleranceAfter: resolvedTol)
     }
 
-    func seekAsync(to seconds: Double) async {
+    func seekAsync(to seconds: Double, exact: Bool = false) async {
         let safe = seconds.isFinite ? max(0, seconds) : 0
         #if canImport(VLCKitSPM)
         if usingVLC {
             let st = vlcPlayer.state
             if (st == .playing || st == .paused) && vlcPlayer.isSeekable {
-                vlcPlayer.time = VLCTime(int: Int32(safe * 1000))
+                let ms = Int32(min(max(0, safe * 1000.0), Double(Int32.max)))
+                vlcPlayer.time = VLCTime(int: ms)
                 try? await Task.sleep(nanoseconds: 60_000_000)
             } else {
                 pendingVLCSeekSeconds = safe
@@ -6682,12 +7347,24 @@ final class CinemaPlaybackHost {
         if loadedURLIsDriveStream && !loadedURLIsLive {
             player.currentItem?.preferredForwardBufferDuration = 2.0
         }
-        let tol: CMTime = loadedURLIsDriveStream ? CMTime(seconds: 3.0, preferredTimescale: 600) : (loadedURLIsRemote ? CMTime(seconds: 2.5, preferredTimescale: 600) : .zero)
+        let tolBefore: CMTime
+        let tolAfter: CMTime
+        if exact {
+            // Exact landing for Intro skip markers: NEVER undershoot before `introEnd`!
+            tolBefore = .zero
+            tolAfter = loadedURLIsDriveStream ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
+        } else {
+            let tol: CMTime = loadedURLIsDriveStream
+                ? CMTime(seconds: 3.0, preferredTimescale: 600)
+                : (loadedURLIsRemote ? CMTime(seconds: 2.5, preferredTimescale: 600) : .zero)
+            tolBefore = tol
+            tolAfter = tol
+        }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             player.seek(
                 to: CMTime(seconds: safe, preferredTimescale: 600),
-                toleranceBefore: tol,
-                toleranceAfter: tol
+                toleranceBefore: tolBefore,
+                toleranceAfter: tolAfter
             ) { _ in
                 cont.resume()
             }

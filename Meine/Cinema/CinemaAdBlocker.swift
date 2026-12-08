@@ -1511,7 +1511,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         }
     }
 
-    fileprivate func currentListeningPort() -> UInt16 {
+    func currentListeningPort() -> UInt16 {
         stateLock.withLock { listeningPort }
     }
 
@@ -1679,13 +1679,13 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             return (start, nil)
         }
         if let endInc = Int64(parts[1]), endInc >= start {
-            return (start, endInc + 1)
+            return (start, endInc < Int64.max ? endInc + 1 : nil)
         }
         return nil
     }
 
     /// Returns `true` when the URL requires custom HTTP headers (`Authorization: Bearer`, `Cookie`, `Origin`, etc.)
-    /// or is a Google Drive / Cloud stream needing virus-confirm/MIME handling inside VLCKit 4.
+    /// or is a Google Drive / Cloud stream needing virus-confirm/MIME handling inside VLCKit 4 or AVPlayer.
     static func needsRelay(for url: URL, headers: [String: String]) -> Bool {
         guard !url.isFileURL,
               let scheme = url.scheme?.lowercased(),
@@ -1712,20 +1712,29 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         return false
     }
 
-    func relayedURL(for upstreamURL: URL, filenameHint: String? = nil, badgeHint: String? = nil) async -> URL {
+    func relayedURL(
+        for upstreamURL: URL,
+        filenameHint: String? = nil,
+        badgeHint: String? = nil,
+        isAudio: Bool = false
+    ) async -> URL {
         guard let scheme = upstreamURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               upstreamURL.host != "127.0.0.1" else { return upstreamURL }
         let port = await ensureStarted()
         guard port > 0 else { return upstreamURL }
         let encoded = Self.encodeBase64URL(upstreamURL.absoluteString)
+        let defaultExt = isAudio ? "m4a" : "mp4"
         let ext = CloudMediaTypeSniffer.infer(
             filenameHint: filenameHint,
             badgeHint: badgeHint,
             upstreamURL: upstreamURL
-        )?.fileExtension ?? (upstreamURL.pathExtension.isEmpty ? "mp4" : upstreamURL.pathExtension)
+        )?.fileExtension ?? (upstreamURL.pathExtension.isEmpty ? defaultExt : upstreamURL.pathExtension)
 
         var query = "u=\(encoded)"
+        if isAudio {
+            query += "&mp=a"
+        }
         if let filenameHint, !filenameHint.isEmpty {
             query += "&fn=\(Self.encodeBase64URL(filenameHint))"
         }
@@ -1935,6 +1944,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 .flatMap { Self.decodeBase64String($0) }
             let bgHint = comps.queryItems?.first(where: { $0.name == "bg" })?.value
                 .flatMap { Self.decodeBase64String($0) }
+            let mpFlag = comps.queryItems?.first(where: { $0.name == "mp" })?.value
+            let profile: CloudMediaChunkBuffer.StreamProfile = (mpFlag == "a") ? .audio : .video
 
             var clientRange: String?
             for line in lines.dropFirst() {
@@ -1958,6 +1969,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     rangeHeader: clientRange,
                     filenameHint: fnHint,
                     badgeHint: bgHint,
+                    profile: profile,
                     conn: conn
                 )
                 return
@@ -1985,28 +1997,30 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         }
     }
 
-    /// Pull-paced `CloudMediaChunkBuffer` responder (`Connection: close`, 128 KB slice cursor, 0 ms HEAD/RAM seeks,
-    /// 1 MB x 4-worker parallel Google Drive throughput, zero `pendingQueue` bloat, zero `dataTask.suspend()` ZeroWindow!).
+    /// Pull-paced `CloudMediaChunkBuffer` responder (`Connection: close`, OS kernel TCP backpressure, 128 KB slice cursor,
+    /// coalesced cold Drive probe, passive peer-disconnect watcher, 0 ms HEAD/NVMe seeks!).
     private func serveFromChunkBuffer(
         upstream: URL,
         method: String,
         rangeHeader: String?,
         filenameHint: String?,
         badgeHint: String?,
+        profile: CloudMediaChunkBuffer.StreamProfile,
         conn: NWConnection
     ) {
         let parsedRange = Self.parseByteRange(rangeHeader)
         let reqStart = max(Int64(0), parsedRange?.start ?? 0)
         let reqEndExclusive = parsedRange?.endExclusive
         let hasClientRange = (parsedRange != nil)
+        let isHead = (method == "HEAD")
 
-        // 0ms fast-path for `HEAD` when metadata is already in RAM!
-        if method == "HEAD",
+        // 0ms fast-path for `HEAD` when metadata is already in RAM/NVMe!
+        if isHead,
            let snap = CloudMediaChunkBuffer.shared.cachedSnapshot(for: upstream),
            let totalLen = snap.contentLength, totalLen > 0 {
             let mime = snap.detectedType?.mimeType
                 ?? CloudMediaTypeSniffer.infer(filenameHint: filenameHint, badgeHint: badgeHint, upstreamURL: upstream)?.mimeType
-                ?? "video/mp4"
+                ?? (profile == .audio ? "audio/mp4" : "video/mp4")
             let headerStr = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(totalLen)\r\nConnection: close\r\n\r\n"
             conn.send(content: Data(headerStr.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                 conn.cancel()
@@ -2031,9 +2045,80 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
         }
 
-        let resolvedTarget = resolveEffectiveTarget(for: upstream, allowHotCDN: false).url
-        let isHead = (method == "HEAD")
+        // Passive peer-disconnect watcher so abandoned AVPlayer/VLC seeks cancel upstream readers within <5ms!
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self, weak box] _, _, isComplete, error in
+            if isComplete || error != nil {
+                box?.closeAndCancel(owner: self)
+            }
+        }
 
+        // Coalesce cold Google Drive resolution BEFORE opening reader (prevents concurrent Range bursts before confirm!)
+        if CloudMediaChunkBuffer.shared.cachedSnapshot(for: upstream) == nil
+            && DrivePublicResolver.isGoogleDriveDownloadURL(upstream) {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                let resolved = await DrivePublicResolver.resolveDirectPlayableURL(
+                    for: upstream,
+                    filenameHint: filenameHint,
+                    badgeHint: badgeHint
+                )
+                let stillOpen: Bool = box.lock.withLock { !box.closed }
+                guard stillOpen else { return }
+                if let errMsg = resolved.errorMessage {
+                    let statusLine = errMsg.contains("401") || errMsg.contains("OAuth") ? "401 Unauthorized" : (errMsg.contains("429") || errMsg.contains("24 giờ") ? "429 Too Many Requests" : "403 Forbidden")
+                    box.lock.withLock { box.headersSent = true }
+                    let body = Data("HTTP/1.1 \(statusLine)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                    conn.send(content: body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                        box.closeAndCancel(owner: self)
+                    })
+                    return
+                }
+                self.attachPullReaderToChunkBuffer(
+                    upstream: upstream,
+                    resolvedTarget: resolved.url,
+                    reqStart: reqStart,
+                    reqEndExclusive: reqEndExclusive,
+                    hasClientRange: hasClientRange,
+                    isHead: isHead,
+                    filenameHint: filenameHint,
+                    badgeHint: badgeHint,
+                    profile: profile,
+                    conn: conn,
+                    box: box
+                )
+            }
+            return
+        }
+
+        let resolvedTarget = resolveEffectiveTarget(for: upstream, allowHotCDN: false).url
+        attachPullReaderToChunkBuffer(
+            upstream: upstream,
+            resolvedTarget: resolvedTarget,
+            reqStart: reqStart,
+            reqEndExclusive: reqEndExclusive,
+            hasClientRange: hasClientRange,
+            isHead: isHead,
+            filenameHint: filenameHint,
+            badgeHint: badgeHint,
+            profile: profile,
+            conn: conn,
+            box: box
+        )
+    }
+
+    private func attachPullReaderToChunkBuffer(
+        upstream: URL,
+        resolvedTarget: URL,
+        reqStart: Int64,
+        reqEndExclusive: Int64?,
+        hasClientRange: Bool,
+        isHead: Bool,
+        filenameHint: String?,
+        badgeHint: String?,
+        profile: CloudMediaChunkBuffer.StreamProfile,
+        conn: NWConnection,
+        box: PullChunkConnectionBox
+    ) {
         func buildHeaderBlob(totalLen: Int64?, detected: CloudMediaTypeSniffer.DetectedType) -> (data: Data, is416: Bool) {
             if isHead {
                 var h = "HTTP/1.1 200 OK\r\nContent-Type: \(detected.mimeType)\r\nAccept-Ranges: bytes\r\n"
@@ -2074,18 +2159,23 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             endOffset: isHead ? nil : reqEndExclusive,
             isContentInfoOnly: isHead,
             pullPaced: !isHead,
+            profile: profile,
             callbackQueueOverride: box.sendQueue,
             onMetadata: { [weak self] totalLen, detected in
+                let built = buildHeaderBlob(totalLen: totalLen, detected: detected)
+                let isTerminalHeader = isHead || built.is416
                 let shouldSend: Bool = box.lock.withLock {
                     guard !box.closed && !box.headersSent else { return false }
                     box.headersSent = true
+                    // Mark closed immediately before sending terminal HEAD/416 so `onComplete(nil)` NEVER double-sends `.finalMessage`!
+                    if isTerminalHeader { box.closed = true }
                     return true
                 }
                 guard shouldSend else { return }
-                let built = buildHeaderBlob(totalLen: totalLen, detected: detected)
-                if isHead || built.is416 {
+                if isTerminalHeader {
                     conn.send(content: built.data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                        box.closeAndCancel(owner: self)
+                        self?.unregisterPullBox(id: box.id)
+                        conn.cancel()
                     })
                     return
                 }
@@ -2119,7 +2209,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 var payload = slice
                 if stateCheck.needsFallbackHeaders {
                     let fallbackType = CloudMediaTypeSniffer.infer(filenameHint: filenameHint, badgeHint: badgeHint, upstreamURL: upstream)
-                        ?? CloudMediaTypeSniffer.DetectedType(mimeType: "video/mp4", uti: "public.mpeg-4", fileExtension: "mp4")
+                        ?? (profile == .audio
+                            ? CloudMediaTypeSniffer.DetectedType(mimeType: "audio/mp4", uti: "public.mpeg-4-audio", fileExtension: "m4a")
+                            : CloudMediaTypeSniffer.DetectedType(mimeType: "video/mp4", uti: "public.mpeg-4", fileExtension: "mp4"))
                     let built = buildHeaderBlob(totalLen: nil, detected: fallbackType)
                     payload = built.data + slice
                 }
@@ -2137,7 +2229,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 })
             },
             onComplete: { [weak self] err in
-                let snap: (closed: Bool, headersSent: Bool) = box.lock.withLock { (box.closed, box.headersSent) }
+                let snap: (closed: Bool, headersSent: Bool) = box.lock.withLock {
+                    let s = (box.closed, box.headersSent)
+                    if !box.closed { box.closed = true }
+                    return s
+                }
                 guard !snap.closed else { return }
                 if let err {
                     if !snap.headersSent {
@@ -2150,18 +2246,31 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         case 429: statusLine = "429 Too Many Requests"
                         default: statusLine = "502 Bad Gateway"
                         }
-                        box.lock.withLock { box.headersSent = true }
                         let body = Data("HTTP/1.1 \(statusLine)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
                         conn.send(content: body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                            box.closeAndCancel(owner: self)
+                            self?.unregisterPullBox(id: box.id)
+                            conn.cancel()
                         })
                     } else {
-                        box.closeAndCancel(owner: self)
+                        // Drain previously queued `onData` sends cleanly before closing socket!
+                        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                            self?.unregisterPullBox(id: box.id)
+                            conn.cancel()
+                        })
                     }
                 } else if !isHead {
-                    conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                        box.closeAndCancel(owner: self)
-                    })
+                    if !snap.headersSent {
+                        let body = Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                        conn.send(content: body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                            self?.unregisterPullBox(id: box.id)
+                            conn.cancel()
+                        })
+                    } else {
+                        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                            self?.unregisterPullBox(id: box.id)
+                            conn.cancel()
+                        })
+                    }
                 }
             }
         )

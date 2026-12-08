@@ -3495,25 +3495,25 @@ enum DrivePublicResolver {
         return rawCT.isEmpty ? nil : rawCT
     }
 
-    /// Probes the confirmed Drive download URL for `bytes=0-4095` (4 KB) in 1 fast RTT, capturing `hotCDNURL`,
-    /// total `Content-Length`, and magic-byte `DetectedType` without wasting 256 KB on a separate URLSession!
+    /// Probes the confirmed Drive download URL for `bytes=0-16383` (16 KB) via OOM-proof HTTP/3 BoundedPrefixFetcher,
+    /// capturing `hotCDNURL`, total `Content-Length`, magic-byte `DetectedType`, and MP4 top-level box headers (`moov` locator)!
     private static func probeConfirmedAndSeedBuffer(
         originalURL: URL,
         confirmedURL: URL,
         filenameHint: String?,
         badgeHint: String?
     ) async -> String? {
-        var req = URLRequest(url: confirmedURL)
-        req.httpMethod = "GET"
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.timeoutInterval = 10
-        req.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
-        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
+        guard let probed = await CloudMediaChunkBuffer.shared.probePrefix(
+            url: confirmedURL,
+            maxBinaryBytes: 16_384,
+            maxHTMLBytes: 131_072,
+            timeout: 10
+        ) else {
+            return nil
+        }
+        let http = probed.response
+        let data = probed.data
+        guard (200..<300).contains(http.statusCode),
               !(http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("text/html") else {
             return nil
         }
@@ -3533,7 +3533,7 @@ enum DrivePublicResolver {
             hotCDNURL: hotCDN,
             contentLength: totalLen,
             detectedType: sniffed,
-            headData: data.count <= 4_096 ? data : Data(data.prefix(4_096)),
+            headData: data.count <= 16_384 ? data : Data(data.prefix(16_384)),
             filenameHint: filenameHint,
             badgeHint: badgeHint
         )
@@ -3541,7 +3541,7 @@ enum DrivePublicResolver {
     }
 
     /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a persistent streamable URL (10-min actor cache),
-    /// keyed by BOTH URL and canonical `gdrive:<fileID>`, coalescing concurrent prewarm + play calls with a fast 4 KB probe!
+    /// keyed by BOTH URL and canonical `gdrive:<fileID>`, coalescing concurrent prewarm + play calls with a bounded 16 KB HTTP/3 probe!
     static func resolveDirectPlayableURL(
         for url: URL,
         filenameHint: String? = nil,
@@ -3585,23 +3585,21 @@ enum DrivePublicResolver {
         let probeURL = (url.path.contains("/file/d/"), fileID)
             .0 ? (fileID.flatMap { directDownload(fileID: $0, resourceKey: rk) } ?? url) : url
         let hintedCType = inferredMediaContentType(filenameHint: filenameHint, badgeHint: badgeHint)
+        let isOAuthGoogleAPI = (probeURL.host ?? "").lowercased() == "www.googleapis.com"
 
-        // Request ONLY 4 KB in 1 fast RTT: binary files return 4096 bytes (206) with Content-Range + magic bytes + hotCDNURL;
-        // >100MB virus-scan HTML confirm pages ignore Range and return the full HTML form (200).
-        var req = URLRequest(url: probeURL)
-        req.httpMethod = "GET"
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.timeoutInterval = 12
-        req.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
-        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        CloudHTTPAuthRegistry.shared.apply(to: &req)
-
-        guard let (rawData, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              let http = resp as? HTTPURLResponse else {
+        // Bounded 16 KB HTTP/3 probe: binary files return 206 with Content-Range + magic bytes + MP4 top-level boxes + hotCDNURL;
+        // >100MB virus-scan HTML confirm pages return capped <=131 KB HTML (never OOMs even if a server ignores Range!).
+        guard let probed = await CloudMediaChunkBuffer.shared.probePrefix(
+            url: probeURL,
+            maxBinaryBytes: 16_384,
+            maxHTMLBytes: 131_072,
+            timeout: 12
+        ) else {
             return (probeURL, hintedCType, nil)
         }
 
+        let rawData = probed.data
+        let http = probed.response
         let finalURL = http.url ?? probeURL
         let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
 
@@ -3624,7 +3622,7 @@ enum DrivePublicResolver {
                 hotCDNURL: hotCDN,
                 contentLength: totalLen,
                 detectedType: sniffed,
-                headData: rawData.count <= 4_096 ? rawData : Data(rawData.prefix(4_096)),
+                headData: rawData.count <= 16_384 ? rawData : Data(rawData.prefix(16_384)),
                 filenameHint: filenameHint,
                 badgeHint: badgeHint
             )
@@ -3633,14 +3631,18 @@ enum DrivePublicResolver {
             return (probeURL, detectedCType, nil)
         }
 
-        // Google Drive returned an HTML page or HTTP error (virus-scan confirm form, quota exceeded, private/403, or 404)
+        // Google Drive returned an HTML page or HTTP error (virus-scan confirm form, quota exceeded, private/403, OAuth 401, or 404)
         let data = rawData.count > 131_072 ? Data(rawData.prefix(131_072)) : rawData
         let html = String(data: data, encoding: .utf8) ?? ""
         let lowerHTML = html.lowercased()
         let finalHost = (finalURL.host ?? "").lowercased()
 
+        if http.statusCode == 401 && isOAuthGoogleAPI {
+            return (probeURL, nil, "OAuth Access Token Google Drive đã hết hạn (60 phút). Hãy cập nhật token trong nguồn để nghe/xem tiếp.")
+        }
+
         // CRITICAL: Parse virus-scan confirm form FIRST before checking `servicelogin` (public Google pages include a Sign-In header link!).
-        if let confirmed = parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fileID, resourceKey: rk) {
+        if !isOAuthGoogleAPI, let confirmed = parseConfirmDownloadURL(fromHTML: html, fallbackFileID: fileID, resourceKey: rk) {
             let probedCType = await probeConfirmedAndSeedBuffer(
                 originalURL: url,
                 confirmedURL: confirmed,
