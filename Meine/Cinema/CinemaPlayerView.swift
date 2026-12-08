@@ -6132,10 +6132,12 @@ final class CinemaPlaybackHost {
         case .opening:
             vlcHasSeenOpening = true
             if vlcErrorOccurred { vlcErrorOccurred = false }
-            if !vlcHasEverPlayed && !isOpeningStream { isOpeningStream = true }
-            if isBuffering { isBuffering = false }
-        case .buffering:
-            if !isBuffering { isBuffering = true }
+            if !vlcHasEverPlayed {
+                if !isOpeningStream { isOpeningStream = true }
+                if isBuffering { isBuffering = false }
+            } else {
+                if !isBuffering { isBuffering = true }
+            }
         case .playing:
             if isOpeningStream { isOpeningStream = false }
             if isBuffering { isBuffering = false }
