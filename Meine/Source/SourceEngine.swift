@@ -13554,15 +13554,14 @@ enum LiveMangaSourceEngine {
                 return try? await MeineNetwork.apiSession.data(for: req)
             }()
 
-            let resolvedChapterBytes: Data? = await {
-                if let (data, resp) = await chaptersData, let http = resp as? HTTPURLResponse {
-                    if (200..<300).contains(http.statusCode) { return data }
-                    if (http.statusCode == 403 || http.statusCode == 503), let originURL = URL(string: origin) {
-                        return await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: chURL, origin: originURL)
-                    }
+            var resolvedChapterBytes: Data? = nil
+            if let (data, resp) = await chaptersData, let http = resp as? HTTPURLResponse {
+                if (200..<300).contains(http.statusCode) {
+                    resolvedChapterBytes = data
+                } else if (http.statusCode == 403 || http.statusCode == 503), let originURL = URL(string: origin) {
+                    resolvedChapterBytes = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: chURL, origin: originURL)
                 }
-                return nil
-            }()
+            }
             guard let data = resolvedChapterBytes,
                   let json = JSONValue.decodeFast(from: data),
                   let rows = json["data"]?.array else {
