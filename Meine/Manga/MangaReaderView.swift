@@ -3031,9 +3031,9 @@ private struct MangaCachedPageView: View {
     var body: some View {
         let displayedImage = uiImage ?? (retryNonce == 0 ? cache.syncCachedImage(at: index, autoCrop: autoCrop) : nil)
         let effectiveAspect = cache.syncCachedAspectRatio(at: index) ?? aspectHint
+        let modelID = (translateEnabled && translateBackend == .aiGateway) ? aiConfig.model : ""
         let translateTaskID: String = {
             guard translateEnabled else { return "off" }
-            let modelID = (translateBackend == .aiGateway) ? aiConfig.model : ""
             return "\(chapterID)-\(index)-\(autoCrop)-\(translateBackend.rawValue)-\(targetLanguage.code)-\(ocrSpeed.rawValue)-\(translationSettings.sourceLanguage.rawValue)-\(modelID)-\(contextDigest)-\(translateRevision)-\(displayedImage != nil)"
         }()
 
