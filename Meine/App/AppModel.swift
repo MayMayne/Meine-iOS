@@ -188,11 +188,63 @@ final class AppModel {
     var mergedTemplate: MergedHomeTemplate = .shelf
     var mergedSourceIDs: Set<String> = []
     var activeUpstreamIDsBySource: [String: [String]] = [:]
+    var savedMihonRepos: [SavedMihonRepo] = [SavedMihonRepo.officialKeiyoushi]
+    var pendingMihonRepoURL: String? = nil
     @ObservationIgnored private var hydratedUpstreamKeys: Set<String> = []
     @ObservationIgnored private var failedBrowseUpstreamsBySource: [String: Set<String>] = [:]
     var activeRootTab: Int = 0
     var presentedDetailSourceID: SourceID? = nil
     let cinemaSession = CinemaSessionManager()
+
+    func saveMihonRepo(name: String, repoURL: String, shortName: String = "EXT") {
+        let normalized = MihonRepoParser.normalizedRepoURLString(from: repoURL)
+        guard !normalized.isEmpty else { return }
+        let lowerNorm = normalized.lowercased()
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = cleanName.isEmpty ? (URL(string: normalized)?.host ?? "Kho tiện ích") : cleanName
+        if let idx = savedMihonRepos.firstIndex(where: { $0.repoURL.lowercased() == lowerNorm }) {
+            if savedMihonRepos[idx].id != SavedMihonRepo.officialKeiyoushi.id && !cleanName.isEmpty {
+                savedMihonRepos[idx].name = resolvedName
+            }
+            if !shortName.isEmpty {
+                savedMihonRepos[idx].shortName = shortName
+            }
+        } else {
+            let repoID = "repo.\(StableHash.sha256Hex(of: lowerNorm).prefix(10))"
+            savedMihonRepos.append(SavedMihonRepo(
+                id: repoID,
+                name: resolvedName,
+                repoURL: normalized,
+                shortName: shortName.isEmpty ? "EXT" : shortName,
+                addedAt: Date()
+            ))
+        }
+        persistSoon()
+    }
+
+    func removeMihonRepo(id: String) {
+        savedMihonRepos.removeAll { $0.id == id }
+        persistSoon()
+    }
+
+    /// Picks the best existing manga source to merge newly added Keiyoushi sites into (preferring active manga source or default Keiyoushi bundle).
+    func defaultKeiyoushiMergeTargetID() -> SourceID? {
+        func isMangaBundle(_ src: SourceManifest) -> Bool {
+            src.id.rawValue == "meine.manga.verified-bundle"
+                || src.id.rawValue == "keiyoushi.meine.manga"
+                || src.upstreams.contains(where: {
+                    ($0.kind == .wpManga || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen)
+                        && ($0.config["isAnime"]?.bool != true && $0.config["defaultKind"]?.string != "cinema")
+                })
+        }
+        if let active = selectedHomeSource, isMangaBundle(active) {
+            return active.id
+        }
+        if let kei = sources.first(where: { $0.id.rawValue == "meine.manga.verified-bundle" || $0.id.rawValue == "keiyoushi.meine.manga" }) {
+            return kei.id
+        }
+        return sources.first(where: isMangaBundle)?.id
+    }
 
     /// Lightweight source switch persisted in UserDefaults (zero full-library JSON serialization on tab tap).
     func setActiveHomeSource(_ id: String?) {
@@ -1537,7 +1589,7 @@ final class AppModel {
         return cleaned
     }
 
-    func importManifest(_ manifest: SourceManifest) {
+    func importManifest(_ manifest: SourceManifest, showNSFWOverride: Bool? = nil) {
         var cleanManifest = Self.scrubInlineCredentials(from: manifest)
         cleanManifest.catalog = MediaFolderGrouper.repairLegacyCatalog(cleanManifest.catalog, sourceID: cleanManifest.id.rawValue)
         CloudHTTPAuthRegistry.shared.registerFromManifest(cleanManifest)
@@ -1546,10 +1598,12 @@ final class AppModel {
         let sourceKey = manifestID.rawValue
         sourceHydrationErrors.removeValue(forKey: sourceKey)
 
-        // CRITICAL: Mark dynamic empty sources as hydrating SYNCHRONOUSLY BEFORE activating them on HomeView
-        // so Frame 1 immediately renders the live loading banner instead of flashing "Nguồn chưa có dữ liệu"!
-        if cleanManifest.hasDynamicUpstream && cleanManifest.catalog.isEmpty {
-            hydratingSourceIDs.insert(sourceKey)
+        // Apply explicit NSFW override SYNCHRONOUSLY BEFORE resolving effective upstreams or browse tabs
+        // so installing 18+ sites (e.g. Dưa Leo Truyện, SayHentai, LXManga) never races or shows empty!
+        if let explicitNSFW = showNSFWOverride {
+            var rec = runtimeRecord(for: manifestID)
+            rec.showNSFWOverride = explicitNSFW
+            sourceRuntimeByID[sourceKey] = rec
         }
 
         invalidateSourceCaches(for: manifestID)
@@ -1569,7 +1623,7 @@ final class AppModel {
                         validUpIDs.contains { Self.itemMatchesUpstream(item, upstreamID: $0) }
                     }
             } else {
-                merged.catalog = preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[index].catalog)
+                merged.catalog = Self.preserveHarvestedMetadata(incoming: merged.catalog, existing: sources[index].catalog)
             }
             if var sel = activeUpstreamIDsBySource[sourceKey] {
                 sel.removeAll { !validUpIDs.contains($0) }
@@ -1588,6 +1642,19 @@ final class AppModel {
             sources.append(cleanManifest)
             rebuildSourceIndex()
         }
+
+        let includeNSFW = effectiveShowNSFW(for: manifestID)
+        let defaultUps = effectiveUpstreamIDs(for: cleanManifest)
+        let usesBrowseTabs = UpstreamRunner.supportsBrowseTabs(for: cleanManifest, includeNSFW: includeNSFW, upstreamIDs: defaultUps)
+
+        // CRITICAL: Only mark non-browse-tab dynamic empty sources as hydrating SYNCHRONOUSLY;
+        // browse-tab sources use `browseState.isLoading` directly so `hydratingSourceIDs` never sticks forever!
+        if cleanManifest.hasDynamicUpstream && cleanManifest.catalog.isEmpty && !usesBrowseTabs {
+            hydratingSourceIDs.insert(sourceKey)
+        } else {
+            hydratingSourceIDs.remove(sourceKey)
+        }
+
         // Automatically focus the newly imported source in its own isolated space
         setActiveHomeSource(sourceKey)
         isMergedHome = false
@@ -1596,7 +1663,6 @@ final class AppModel {
 
         // Hydrate ONLY dynamic remote upstreams whose catalog isn't already populated on import (eliminates double-fetch!).
         if cleanManifest.hasDynamicUpstream {
-            let defaultUps = effectiveUpstreamIDs(for: cleanManifest)
             if !cleanManifest.catalog.isEmpty {
                 lastCloudHydrationAt[sourceKey] = Date()
                 prefetchLeadingCovers(for: cleanManifest)
@@ -1604,8 +1670,6 @@ final class AppModel {
                 let scopedItems = defaultUps.isEmpty
                     ? cleanManifest.catalog
                     : cleanManifest.catalog.filter { item in defaultUps.contains { Self.itemMatchesUpstream(item, upstreamID: $0) } }
-                let includeNSFW = effectiveShowNSFW(for: manifestID)
-                let hasMore = UpstreamRunner.supportsBrowseTabs(for: cleanManifest, includeNSFW: includeNSFW, upstreamIDs: defaultUps)
                 if !scopedItems.isEmpty {
                     Task(priority: .utility) {
                         let works = CatalogWorkGrouper.group(items: scopedItems, sourceID: manifestID)
@@ -1616,13 +1680,15 @@ final class AppModel {
                             genreSlug: nil,
                             items: scopedItems,
                             works: works,
-                            hasNextPage: hasMore
+                            hasNextPage: usesBrowseTabs
                         )
                     }
                 }
                 if cleanManifest.catalog.contains(where: { $0.kind == .music }) {
                     harvestMetadataForSource(manifestID)
                 }
+            } else if usesBrowseTabs {
+                loadBrowseTab(sourceID: manifestID, upstreamIDs: defaultUps, reset: true)
             } else {
                 Task(priority: .userInitiated) {
                     await rehydrateSource(manifestID, force: true, upstreamIDs: defaultUps.isEmpty ? nil : defaultUps)
@@ -1634,6 +1700,125 @@ final class AppModel {
                 harvestMetadataForSource(manifestID)
             }
         }
+    }
+
+    /// Atomically appends/merges new websites or APIs into an existing multi-site source (e.g. default Keiyoushi bundle),
+    /// deduplicating by normalized host/baseURL, preserving existing sites, applying NSFW opt-in synchronously,
+    /// selecting the newly added site(s), and loading live content immediately.
+    @discardableResult
+    func appendUpstreams(
+        _ newUpstreams: [UpstreamDescriptor],
+        to sourceID: SourceID,
+        selectAdded: Bool = true,
+        showNSFWOverride: Bool? = nil
+    ) -> [String] {
+        guard !newUpstreams.isEmpty,
+              let sIdx = sources.firstIndex(where: { $0.id == sourceID }) else { return [] }
+
+        func normalizedSiteKey(_ up: UpstreamDescriptor) -> String {
+            if let raw = up.primaryEndpointURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")).lowercased(), !raw.isEmpty {
+                if let u = URL(string: raw), let host = u.host?.lowercased() {
+                    let cleanHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+                    let lang = (up.config["lang"]?.string ?? "").lowercased()
+                    return "\(up.kind.rawValue)|\(cleanHost)|\(lang)"
+                }
+                return "\(up.kind.rawValue)|\(raw)"
+            }
+            return up.id.lowercased()
+        }
+
+        let sourceKey = sourceID.rawValue
+        var existingUps = sources[sIdx].upstreams
+        var existingByKey: [String: Int] = [:]
+        var existingIDs = Set<String>()
+        for (idx, up) in existingUps.enumerated() {
+            existingByKey[normalizedSiteKey(up)] = idx
+            existingIDs.insert(up.id)
+        }
+
+        var addedOrMatchedIDs: [String] = []
+        var newlyAddedCount = 0
+        var hasNSFWAdded = false
+
+        for incoming in newUpstreams {
+            if incoming.isNSFW { hasNSFWAdded = true }
+            let key = normalizedSiteKey(incoming)
+            if let matchIdx = existingByKey[key] {
+                existingUps[matchIdx].enabled = true
+                if existingUps[matchIdx].name?.isEmpty != false, let n = incoming.name, !n.isEmpty {
+                    existingUps[matchIdx].name = n
+                }
+                let matchedID = existingUps[matchIdx].id
+                if !addedOrMatchedIDs.contains(matchedID) {
+                    addedOrMatchedIDs.append(matchedID)
+                }
+            } else {
+                var cleanUp = incoming
+                cleanUp.enabled = true
+                if existingIDs.contains(cleanUp.id) {
+                    let suffix = String(StableHash.sha256Hex(of: "\(cleanUp.id)|\(key)|\(existingUps.count)").prefix(6))
+                    cleanUp.id = "\(cleanUp.id)-\(suffix)"
+                }
+                existingIDs.insert(cleanUp.id)
+                existingByKey[key] = existingUps.count
+                existingUps.append(cleanUp)
+                addedOrMatchedIDs.append(cleanUp.id)
+                newlyAddedCount += 1
+            }
+        }
+
+        sources[sIdx].upstreams = existingUps
+        CloudHTTPAuthRegistry.shared.registerFromManifest(sources[sIdx])
+
+        // Synchronously opt-in NSFW on this source when explicitly requested or when adding 18+ sites
+        if let explicitNSFW = showNSFWOverride {
+            var rec = runtimeRecord(for: sourceID)
+            rec.showNSFWOverride = explicitNSFW
+            sourceRuntimeByID[sourceKey] = rec
+        } else if hasNSFWAdded {
+            var rec = runtimeRecord(for: sourceID)
+            rec.showNSFWOverride = true
+            sourceRuntimeByID[sourceKey] = rec
+        }
+
+        // Select up to 3 added sites (or the first site if user bulk-added > 3) so Home opens fast without a network storm
+        if selectAdded && !addedOrMatchedIDs.isEmpty {
+            let toSelect = addedOrMatchedIDs.count <= 3 ? addedOrMatchedIDs : [addedOrMatchedIDs[0]]
+            activeUpstreamIDsBySource[sourceKey] = toSelect
+        }
+
+        invalidateSourceCaches(for: sourceID)
+        clearBrowseStates(for: sourceID)
+        sourceHydrationErrors.removeValue(forKey: sourceKey)
+        setActiveHomeSource(sourceKey)
+        isMergedHome = false
+        persistSoon()
+
+        let targetName = sources[sIdx].name
+        if newlyAddedCount > 0 {
+            let label = newlyAddedCount == 1
+                ? (newUpstreams.first?.displayTitle ?? "1 trang")
+                : "\(newlyAddedCount) trang mới"
+            showHUD("Đã thêm \(label) vào \(targetName)")
+        } else if let first = newUpstreams.first {
+            showHUD("Đã bật lại \(first.displayTitle) trong \(targetName)")
+        }
+
+        let updatedSrc = sources[sIdx]
+        let includeNSFW = effectiveShowNSFW(for: sourceID)
+        let targetUps = effectiveUpstreamIDs(for: updatedSrc)
+        let usesBrowseTabs = UpstreamRunner.supportsBrowseTabs(for: updatedSrc, includeNSFW: includeNSFW, upstreamIDs: targetUps)
+        Task(priority: .userInitiated) { [weak self] in
+            await BrowsePageCache.shared.clear(sourceID: sourceKey)
+            await SourceGenreCache.shared.clear(sourceID: sourceKey)
+            guard let self else { return }
+            if usesBrowseTabs {
+                self.loadBrowseTab(sourceID: sourceID, upstreamIDs: targetUps, reset: true)
+            } else {
+                await self.rehydrateSource(sourceID, force: true, upstreamIDs: targetUps)
+            }
+        }
+        return addedOrMatchedIDs
     }
 
     func prefetchLeadingCovers(for source: SourceManifest, limit: Int = 12) {
@@ -1723,27 +1908,33 @@ final class AppModel {
             let includeNSFW = self.effectiveShowNSFW(for: sourceID)
             let outcome = await UpstreamRunner.hydrateWithDiagnostics(current, includeNSFW: includeNSFW, upstreamIDs: targetUpstreamIDs) { [weak self] partial in
                 guard let strongSelf = self else { return }
-                let preparedPartial: SourceManifest? = await MainActor.run {
+                let snapshot: (design: SourceDesignTheme?, passwordProtected: Bool, existingCat: [CatalogItem])? = await MainActor.run {
                     guard !Task.isCancelled,
                           strongSelf.activeHydrationRunIDs[key] == runID,
                           !partial.catalog.isEmpty,
                           let idx = strongSelf.sources.firstIndex(where: { $0.id == partial.id }) else { return nil }
+                    return (
+                        design: strongSelf.sources[idx].design ?? partial.design,
+                        passwordProtected: strongSelf.sources[idx].passwordProtected,
+                        existingCat: strongSelf.sources[idx].catalog
+                    )
+                }
+                guard let snap = snapshot else { return }
+                // Perform heavy catalog merge, metadata preservation, and work grouping OFF @MainActor
+                // so scrolling & video playback stay smooth during large Google Drive folder crawls!
+                let (prepared, bundle) = await Task.detached(priority: .userInitiated) {
                     var updated = partial
-                    updated.design = strongSelf.sources[idx].design ?? partial.design
-                    updated.passwordProtected = strongSelf.sources[idx].passwordProtected
-                    let existingCat = strongSelf.sources[idx].catalog
-                    let combined = Self.mergeCatalogPreservingOtherUpstreams(
+                    updated.design = snap.design
+                    updated.passwordProtected = snap.passwordProtected
+                    let combined = AppModel.mergeCatalogPreservingOtherUpstreams(
                         incoming: partial.catalog,
-                        existing: existingCat,
+                        existing: snap.existingCat,
                         replacedUpstreamIDs: targetUpstreamIDs
                     )
-                    updated.catalog = strongSelf.preserveHarvestedMetadata(incoming: combined, existing: existingCat)
-                    return updated
-                }
-                guard let prepared = preparedPartial else { return }
-                let allUpIDs = prepared.upstreams.map(\.id)
-                let bundle = await Task.detached(priority: .userInitiated) {
-                    AppModel.buildWorkGroupBundle(items: prepared.catalog, sourceID: sourceID, upstreamIDs: allUpIDs)
+                    updated.catalog = AppModel.preserveHarvestedMetadata(incoming: combined, existing: snap.existingCat)
+                    let allUpIDs = updated.upstreams.map(\.id)
+                    let grouped = AppModel.buildWorkGroupBundle(items: updated.catalog, sourceID: sourceID, upstreamIDs: allUpIDs)
+                    return (updated, grouped)
                 }.value
                 await MainActor.run {
                     guard !Task.isCancelled,
@@ -1780,7 +1971,7 @@ final class AppModel {
                     existing: existingCat,
                     replacedUpstreamIDs: succeededTargetIDs.isEmpty ? targetUpstreamIDs : succeededTargetIDs
                 )
-                updated.catalog = self.preserveHarvestedMetadata(incoming: combined, existing: existingCat)
+                updated.catalog = Self.preserveHarvestedMetadata(incoming: combined, existing: existingCat)
                 if updated.catalog == existingCat && updated.upstreams == self.sources[idx].upstreams {
                     self.lastCloudHydrationAt[key] = Date()
                     for uid in succeededTargetIDs {
@@ -1846,7 +2037,7 @@ final class AppModel {
         await task.value
     }
 
-    private func preserveHarvestedMetadata(incoming: [CatalogItem], existing: [CatalogItem]) -> [CatalogItem] {
+    private nonisolated static func preserveHarvestedMetadata(incoming: [CatalogItem], existing: [CatalogItem]) -> [CatalogItem] {
         guard !existing.isEmpty else { return incoming }
         let byID = Dictionary(existing.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         return incoming.map { item in
@@ -1860,6 +2051,10 @@ final class AppModel {
             if copy.artist == nil { copy.artist = old.artist }
             return copy
         }
+    }
+
+    private func preserveHarvestedMetadata(incoming: [CatalogItem], existing: [CatalogItem]) -> [CatalogItem] {
+        Self.preserveHarvestedMetadata(incoming: incoming, existing: existing)
     }
 
     /// Removes stale local `meine-artwork-cache` file URLs whose underlying files were evicted or container-relocated.
@@ -2639,13 +2834,23 @@ final class AppModel {
         return scanned.count
     }
 
-    /// Handles `meine://` OAuth deep links AND files/folders opened from iOS Files, Safari Downloads, AirDrop, or Share Sheet ("Mở bằng Meine").
+    /// Handles `meine://` OAuth deep links, `tachiyomi://` / `mihon://` repo links, AND files/folders opened from iOS Files, Safari Downloads, AirDrop, or Share Sheet ("Mở bằng Meine").
     func handleIncomingExternalURL(_ url: URL) {
         if !url.isFileURL {
-            if url.scheme?.lowercased() == "meine" {
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "meine" {
                 let handled = AIProviderOAuthSession.shared.handleDeepLinkCallback(url)
                 if handled {
                     showHUD("Đã nhận phản hồi đăng nhập OAuth")
+                }
+            } else if scheme == "tachiyomi" || scheme == "mihon" {
+                let normalized = MihonRepoParser.normalizedRepoURLString(from: url.absoluteString)
+                if !normalized.isEmpty {
+                    let displayHost = URL(string: normalized)?.host ?? "Kho tiện ích"
+                    saveMihonRepo(name: displayHost, repoURL: normalized, shortName: "EXT")
+                    pendingMihonRepoURL = normalized
+                    activeRootTab = 0
+                    showHUD("Đang mở kho tiện ích…")
                 }
             }
             return
@@ -3067,16 +3272,32 @@ final class AppModel {
     }
 
     func setSourceShowNSFW(_ sourceID: SourceID, show: Bool) {
+        let key = sourceID.rawValue
         var rec = runtimeRecord(for: sourceID)
         rec.showNSFWOverride = show
-        sourceRuntimeByID[sourceID.rawValue] = rec
+        sourceRuntimeByID[key] = rec
+        if let src = source(byID: sourceID), var sel = activeUpstreamIDsBySource[key] {
+            let validIDs = Set(src.activeUpstreams(includeNSFW: show).map(\.id))
+            sel.removeAll { !validIDs.contains($0) }
+            if sel.isEmpty {
+                activeUpstreamIDsBySource.removeValue(forKey: key)
+            } else {
+                activeUpstreamIDsBySource[key] = sel
+            }
+        }
         clearBrowseStates(for: sourceID)
         invalidateSourceCaches(for: sourceID)
         persistSoon()
-        Task {
-            await BrowsePageCache.shared.clear(sourceID: sourceID.rawValue)
-            await SourceGenreCache.shared.clear(sourceID: sourceID.rawValue)
-            _ = await updateSource(sourceID, showFeedback: false)
+        Task { [weak self] in
+            await BrowsePageCache.shared.clear(sourceID: key)
+            await SourceGenreCache.shared.clear(sourceID: key)
+            guard let self, let src = self.source(byID: sourceID) else { return }
+            let nextUps = self.effectiveUpstreamIDs(for: src)
+            if UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: show, upstreamIDs: nextUps) {
+                self.loadBrowseTab(sourceID: sourceID, upstreamIDs: nextUps, reset: true)
+            } else {
+                _ = await self.updateSource(sourceID, showFeedback: false)
+            }
         }
     }
 
@@ -5249,6 +5470,11 @@ final class AppModel {
                 offlineTTSVoiceID = novelSystemVoiceID
             }
             if let upMap = blob.activeUpstreamIDsBySource { activeUpstreamIDsBySource = upMap }
+            if let repos = blob.savedMihonRepos {
+                savedMihonRepos = repos.isEmpty ? [SavedMihonRepo.officialKeiyoushi] : repos
+            } else {
+                savedMihonRepos = [SavedMihonRepo.officialKeiyoushi]
+            }
             // Prune any persisted upstream selections that no longer exist or are temporarily disabled on the source
             for src in sources {
                 let sid = src.id.rawValue
@@ -5687,7 +5913,8 @@ final class AppModel {
             torrServerConfig: torrServerConfig,
             favoriteLiveChannelIDs: Array(favoriteLiveChannelIDs),
             offlineTTSVoiceID: offlineTTSVoiceID,
-            activeUpstreamIDsBySource: activeUpstreamIDsBySource
+            activeUpstreamIDsBySource: activeUpstreamIDsBySource,
+            savedMihonRepos: savedMihonRepos
         )
 
         let dir = supportDir()
@@ -6055,6 +6282,23 @@ struct LibraryBlob: Codable, Sendable {
     var favoriteLiveChannelIDs: [String]?
     var offlineTTSVoiceID: String?
     var activeUpstreamIDsBySource: [String: [String]]?
+    var savedMihonRepos: [SavedMihonRepo]?
+}
+
+struct SavedMihonRepo: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var repoURL: String
+    var shortName: String
+    var addedAt: Date
+
+    static let officialKeiyoushi = SavedMihonRepo(
+        id: "keiyoushi.official",
+        name: "Keiyoushi (Chính thức · 1.700+ nguồn)",
+        repoURL: "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.json",
+        shortName: "KEI",
+        addedAt: Date(timeIntervalSince1970: 0)
+    )
 }
 
 @MainActor

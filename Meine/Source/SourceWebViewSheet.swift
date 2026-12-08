@@ -244,29 +244,58 @@ enum HeadlessHTMLResult: Sendable {
 final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
     static let shared = HeadlessWebViewFetcher()
 
+    private struct LockWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
     private var webView: WKWebView?
     private var isBusy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [LockWaiter] = []
     private var navContinuation: CheckedContinuation<Bool, Never>?
 
     private override init() {
         super.init()
     }
 
-    private func acquireLock() async {
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: idx)
+            waiter.continuation.resume(returning: false)
+        }
+    }
+
+    private func acquireLock() async -> Bool {
+        if Task.isCancelled { return false }
         if !isBusy {
             isBusy = true
-            return
+            return true
         }
-        await withCheckedContinuation { cont in
-            waiters.append(cont)
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(returning: false)
+                    return
+                }
+                if !isBusy {
+                    isBusy = true
+                    cont.resume(returning: true)
+                    return
+                }
+                waiters.append(LockWaiter(id: waiterID, continuation: cont))
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.cancelWaiter(id: waiterID)
+            }
         }
     }
 
     private func releaseLock() {
         if !waiters.isEmpty {
             let next = waiters.removeFirst()
-            next.resume()
+            next.continuation.resume(returning: true)
         } else {
             isBusy = false
         }
@@ -392,14 +421,23 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
     nonisolated static func looksLikeInteractiveChallenge(html: String, title: String) -> Bool {
         let lowerTitle = title.lowercased()
         let lowerHTML = html.prefix(16_000).lowercased()
-        if lowerTitle.contains("just a moment") || lowerTitle.contains("attention required") || lowerTitle.contains("verify you are human") {
+        if lowerTitle.contains("just a moment")
+            || lowerTitle.contains("one moment, please")
+            || lowerTitle.contains("attention required")
+            || lowerTitle.contains("verify you are human")
+            || lowerTitle.contains("checking your browser")
+            || lowerTitle.contains("ddos-guard")
+            || lowerTitle.contains("please wait") {
             return true
         }
         if lowerHTML.contains("cf-turnstile")
             || lowerHTML.contains("challenges.cloudflare.com")
             || lowerHTML.contains("challenge-platform")
             || lowerHTML.contains("g-recaptcha")
-            || lowerHTML.contains("h-captcha") {
+            || lowerHTML.contains("h-captcha")
+            || lowerHTML.contains("ddos-guard")
+            || lowerHTML.contains("one moment, please")
+            || lowerHTML.contains("checking your browser") {
             return true
         }
         return false
@@ -408,34 +446,80 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
     /// Loads `url` in an offscreen `WKWebView`, waits for DOM/JS rendering (and passive non-interactive redirects),
     /// syncs cookies to `WebViewCookieBridge`, and returns the rendered HTML or `.needsInteractiveChallenge` if human verification is required.
     func fetchRenderedHTML(url: URL, referer: String? = nil, timeout: Double = 10.0) async -> HeadlessHTMLResult {
-        await acquireLock()
+        guard await acquireLock() else {
+            return .failed("Đã huỷ yêu cầu tải trang.")
+        }
         defer { releaseLock() }
 
+        let overallDeadline = Date().addingTimeInterval(max(4.0, timeout))
         let wv = ensureWebView(withCanvasHook: false)
+        defer { wv.stopLoading() }
         await WebViewCookieBridge.seedWebView(for: url)
+        if Task.isCancelled { return .failed("Đã huỷ yêu cầu tải trang.") }
 
         var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
+        let navBudget = max(2.0, min(overallDeadline.timeIntervalSinceNow - 1.5, min(timeout * 0.65, 7.0)))
+        req.timeoutInterval = navBudget
         if let referer, !referer.isEmpty {
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
-        _ = await loadAndAwaitFinish(wv, request: req, timeoutSeconds: min(timeout, 9.0))
+        _ = await loadAndAwaitFinish(wv, request: req, timeoutSeconds: navBudget)
 
-        // Poll briefly for SPA hydration / passive JS redirect (never clicks or interacts with CAPTCHAs)
-        let deadline = Date().addingTimeInterval(min(5.5, max(2.0, timeout - 3.5)))
+        // Single wall-clock deadline across navigation + SPA hydration / passive JS redirect
+        // (never clicks or interacts with CAPTCHAs)
         var lastHTML = ""
         var lastTitle = ""
         var finalURL = wv.url ?? url
+        let pollStart = Date()
+        var previousHTMLCount = -1
+        var stablePolls = 0
 
-        while Date() < deadline {
-            lastTitle = (try? await wv.evaluateJavaScript("document.title || ''") as? String) ?? ""
-            lastHTML = (try? await wv.evaluateJavaScript("document.documentElement ? document.documentElement.outerHTML : ''") as? String) ?? ""
-            finalURL = wv.url ?? url
-            let challenge = Self.looksLikeInteractiveChallenge(html: lastHTML, title: lastTitle)
-            if !challenge && lastHTML.count > 600 {
-                break
+        let probeJS = """
+        (function(){
+          var body = document.body;
+          var textLen = body && body.innerText ? body.innerText.trim().length : 0;
+          var linkCount = body ? body.querySelectorAll('a[href]').length : 0;
+          return [
+            document.readyState || '',
+            document.title || '',
+            textLen,
+            linkCount,
+            document.documentElement ? document.documentElement.outerHTML : ''
+          ];
+        })();
+        """
+
+        while Date() < overallDeadline {
+            if Task.isCancelled {
+                return .failed("Đã huỷ yêu cầu tải trang.")
             }
-            try? await Task.sleep(nanoseconds: 550_000_000)
+            if let arr = try? await wv.evaluateJavaScript(probeJS) as? [Any], arr.count >= 5 {
+                let readyState = (arr[0] as? String) ?? ""
+                lastTitle = (arr[1] as? String) ?? ""
+                let textLen = (arr[2] as? NSNumber)?.intValue ?? 0
+                let linkCount = (arr[3] as? NSNumber)?.intValue ?? 0
+                lastHTML = (arr[4] as? String) ?? ""
+                finalURL = wv.url ?? url
+
+                let challenge = Self.looksLikeInteractiveChallenge(html: lastHTML, title: lastTitle)
+                if !challenge && readyState == "complete" {
+                    if textLen > 80 && linkCount >= 1 && lastHTML.count > 600 {
+                        break
+                    }
+                    if lastHTML.count > 600 && abs(lastHTML.count - previousHTMLCount) < 32 {
+                        stablePolls += 1
+                    } else {
+                        stablePolls = 0
+                    }
+                    previousHTMLCount = lastHTML.count
+                    if stablePolls >= 2 && Date().timeIntervalSince(pollStart) >= 1.5 {
+                        break
+                    }
+                }
+            }
+            let remaining = overallDeadline.timeIntervalSinceNow
+            if remaining <= 0.1 { break }
+            try? await Task.sleep(nanoseconds: UInt64(min(0.45, remaining) * 1_000_000_000))
         }
 
         if let host = finalURL.host {
@@ -454,11 +538,13 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
     /// Fetches a JSON endpoint through WebKit (`fetch(url, { credentials: 'include' })`) from its same-origin context
     /// so Cloudflare TLS-fingerprinted APIs (e.g. `hetcuutruyen.net/api/v2`) succeed seamlessly when cookies are present!
     func fetchJSONViaWebView(url: URL, origin: URL, timeout: Double = 10.0) async -> Data? {
-        await acquireLock()
+        guard await acquireLock() else { return nil }
         defer { releaseLock() }
 
         let wv = ensureWebView(withCanvasHook: false)
+        defer { wv.stopLoading() }
         await WebViewCookieBridge.seedWebView(for: origin)
+        if Task.isCancelled { return nil }
 
         if wv.url?.host?.lowercased() != origin.host?.lowercased() {
             var originReq = URLRequest(url: origin)
@@ -466,6 +552,7 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             _ = await loadAndAwaitFinish(wv, request: originReq, timeoutSeconds: min(timeout, 7.0))
             let deadline = Date().addingTimeInterval(4.0)
             while Date() < deadline {
+                if Task.isCancelled { return nil }
                 let title = (try? await wv.evaluateJavaScript("document.title || ''") as? String) ?? ""
                 let html = (try? await wv.evaluateJavaScript("document.documentElement ? document.documentElement.outerHTML.slice(0, 8000) : ''") as? String) ?? ""
                 if !Self.looksLikeInteractiveChallenge(html: html, title: title) && !html.isEmpty {
@@ -500,7 +587,7 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
     /// `Map` bindings (matching Keiyoushi's `dualeo_hook.js` + `dualeo_pages.js`), walks reader slots in DOM order,
     /// and returns all real decoded manga page URLs!
     func extractChapterImagesViaWebView(url: URL, referer: String? = nil, timeout: Double = 18.0) async -> [String] {
-        await acquireLock()
+        guard await acquireLock() else { return [] }
         defer { releaseLock() }
 
         let wv = ensureWebView(withCanvasHook: true)
@@ -509,6 +596,7 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             wv.navigationDelegate = nil
         }
         await WebViewCookieBridge.seedWebView(for: url)
+        if Task.isCancelled { return [] }
 
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
@@ -525,13 +613,28 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             if (!u || typeof u !== 'string') return true;
             const low = u.trim().toLowerCase();
             if (!low.startsWith('http://') && !low.startsWith('https://')) return true;
-            return low.includes('upbia') || low.includes('banner') || low.includes('logo')
-              || low.includes('avatar') || low.includes('icon') || low.includes('ads')
-              || low.includes('donate') || low.includes('discord') || low.includes('blank.gif')
-              || low.endsWith('.gif') || low.endsWith('.svg');
+            let path = low;
+            let file = '';
+            try {
+              const parsed = new URL(low);
+              path = parsed.pathname.toLowerCase();
+              const parts = path.split('/').filter(Boolean);
+              file = parts.length ? parts[parts.length - 1] : '';
+            } catch(e) {}
+            if (path.endsWith('.gif') || path.endsWith('.svg') || path.endsWith('.ico')) return true;
+            if (/(^|\\/)(ads?|adverts?|banners?|avatars?|logos?|icons?|sponsors?|badges?)\\//.test(path)) return true;
+            if (/^(logo|avatar|icon|banner|ad|ads|blank|loading|spinner|placeholder|donate|discord)[._-]/.test(file)) return true;
+            return low.includes('upbia') || low.includes('donate') || low.includes('discord')
+              || low.includes('blank.gif') || low.includes('googlesyndication') || low.includes('doubleclick')
+              || low.includes('gravatar.com');
           };
           const imageSrc = (el) => {
-            const raw = el.currentSrc || el.src || el.getAttribute('data-original') || el.getAttribute('data-src') || '';
+            let raw = el.currentSrc || el.src || el.getAttribute('data-original') || el.getAttribute('data-src') || el.getAttribute('data-lazy-src') || '';
+            if (!raw && el.style && el.style.backgroundImage) {
+              const m = el.style.backgroundImage.match(/url\\(["']?([^"')]+)["']?\\)/i);
+              if (m && m[1]) raw = m[1];
+            }
+            if (raw && raw.startsWith('//')) raw = 'https:' + raw;
             return isGarbage(raw) ? null : raw.trim();
           };
           const slotUrl = (el) => {
@@ -546,6 +649,11 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
               const direct = imageSrc(el);
               if (direct) return direct;
             }
+            const lazyDirect = el.getAttribute && (el.getAttribute('data-src') || el.getAttribute('data-original'));
+            if (lazyDirect) {
+              const norm = lazyDirect.startsWith('//') ? ('https:' + lazyDirect) : lazyDirect.trim();
+              if (!isGarbage(norm)) return norm;
+            }
             if (!el.querySelector) return null;
             const inner = el.querySelector('img, canvas');
             if (!inner) return null;
@@ -556,14 +664,14 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             return typeof inner.naturalWidth === 'number' ? imageSrc(inner) : null;
           };
           const findContainer = () => {
-            const known = document.querySelector('.content_view_chap, .reading-detail, .reading-content, #readerarea, .chapter-content, .chapter_content');
-            if (known && known.querySelectorAll('img, canvas').length >= 2) return known;
+            const known = document.querySelector('#image-container, #vungdoc, .vung_doc, .content_view_chap, .reading-detail, .reading-content, #readerarea, .chapter-content, .chapter_content, .chapter-images, .list-image-detail');
+            if (known && known.querySelectorAll('img, canvas, .lazy[data-src]').length >= 2) return known;
             let best = null;
             let bestCount = 3;
-            document.querySelectorAll('img, canvas').forEach((el) => {
+            document.querySelectorAll('img, canvas, .lazy[data-src]').forEach((el) => {
               const parent = el.parentElement;
               if (!parent || parent === document.body || parent === document.documentElement) return;
-              const count = parent.querySelectorAll('img, canvas').length;
+              const count = parent.querySelectorAll('img, canvas, .lazy[data-src]').length;
               if (count > bestCount) { best = parent; bestCount = count; }
             });
             return best;
@@ -571,7 +679,7 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
           const run = async () => {
             const startedAt = Date.now();
             let container = findContainer();
-            while ((!container || container.querySelectorAll('img, canvas').length < 2) && Date.now() - startedAt < 5000) {
+            while ((!container || container.querySelectorAll('img, canvas, .lazy[data-src]').length < 2) && Date.now() - startedAt < 5000) {
               await sleep(250);
               container = findContainer();
             }
@@ -582,7 +690,7 @@ final class HeadlessWebViewFetcher: NSObject, WKNavigationDelegate {
             };
             if (container) {
               const slots = [];
-              container.querySelectorAll('img, canvas').forEach((el) => {
+              container.querySelectorAll('img, canvas, .lazy[data-src]').forEach((el) => {
                 if (!el.querySelector('img, canvas')) slots.push(el);
               });
               const after = slots.map((el) => el.nextElementSibling);

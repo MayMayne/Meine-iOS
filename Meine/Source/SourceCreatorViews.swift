@@ -751,8 +751,10 @@ struct SourceImportSheet: View {
                 case .shareGuide(let fileURL):
                     ShareSheet(items: [fileURL])
                 case .keiyoushiBrowser(let repo):
-                    KeiyoushiRepoBrowserSheet(repo: repo) { manifest, shouldCloseAll in
-                        app.importManifest(manifest)
+                    KeiyoushiRepoBrowserSheet(
+                        repo: repo,
+                        targetMergeSourceID: app.defaultKeiyoushiMergeTargetID()
+                    ) { shouldCloseAll in
                         if shouldCloseAll {
                             activePicker = nil
                             dismiss()
@@ -2328,21 +2330,88 @@ struct SourceImportSheet: View {
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
-                // 2) Mihon / Komikku / Anikku / Aidoku Repo Browser
+                // 2) Keiyoushi / Mihon / Komikku / Anikku / Aidoku Repo Browser (Persistent Saved Repos + 1-Tap Keiyoushi)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "books.vertical.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
-                        Text("Kho nguồn (Mihon / Anikku / Aidoku)")
+                        Text("Kho Keiyoushi / Mihon / Aidoku")
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text("Dán URL index.pb hoặc index.min.json.")
+                    Text("Mở kho 1.700+ trang truyện tranh (100+ trang Tiếng Việt) hoặc dán URL index.json / index.pb / tachiyomi://.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    TextField("https://.../index.pb hoặc index.min.json", text: $mihonRepoURL)
+                    Button {
+                        Task { await openMihonRepo(overrideURL: SavedMihonRepo.officialKeiyoushi.repoURL) }
+                    } label: {
+                        Label(busy ? "Đang tải kho Keiyoushi…" : "Mở kho Keiyoushi (1.700+ nguồn · 100+ trang VI)", systemImage: "sparkles")
+                    }
+                    .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                    .disabled(busy)
+
+                    if !app.savedMihonRepos.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Kho đã lưu")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                            ForEach(app.savedMihonRepos) { saved in
+                                HStack(spacing: 8) {
+                                    Button {
+                                        Task { await openMihonRepo(overrideURL: saved.repoURL) }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Text(saved.shortName)
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 3)
+                                                .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(saved.name)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text(URL(string: saved.repoURL)?.host ?? saved.repoURL)
+                                                    .font(.caption2.monospaced())
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(busy)
+
+                                    if saved.id != SavedMihonRepo.officialKeiyoushi.id {
+                                        Button {
+                                            HapticTap.light()
+                                            app.removeMihonRepo(id: saved.id)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 30, height: 30)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("Xoá kho \(saved.name)")
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
+                                .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.6))
+                            }
+                        }
+                    }
+
+                    TextField("https://.../index.json, index.pb hoặc tachiyomi://…", text: $mihonRepoURL)
                         .padding(11)
                         .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                         .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
@@ -2352,7 +2421,7 @@ struct SourceImportSheet: View {
                     Button {
                         Task { await openMihonRepo() }
                     } label: {
-                        Label(busy ? "Đang mở kho…" : "Duyệt kho tiện ích", systemImage: "arrow.down.doc.fill")
+                        Label(busy ? "Đang mở kho…" : "Thêm & Duyệt kho từ link", systemImage: "arrow.down.doc.fill")
                     }
                     .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                     .disabled(busy || mihonRepoURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -2954,6 +3023,11 @@ struct SourceImportSheet: View {
     private func openVBookRepo() async {
         inlineError = nil
         let raw = vbookRepoURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        if MihonRepoParser.isMihonRepoURL(raw) {
+            await openMihonRepo(overrideURL: raw)
+            return
+        }
         guard let url = CloudDriveDetector.normalizedHTTPURL(from: raw) else {
             inlineError = "URL kho vBook không hợp lệ."
             return
@@ -2978,10 +3052,14 @@ struct SourceImportSheet: View {
                 inlineError = "Không tải được kho vBook (HTTP \(code))."
                 return
             }
+            // Check VBookRepoParser FIRST so vBook's `data` array never collides with legacy Mihon arrays
             if let repo = VBookRepoParser.parseRepoIndex(data: data, repoURL: url.absoluteString) {
                 activePicker = .vbookBrowser(repo)
+            } else if let mihonRepo = MihonRepoParser.parse(data: data, repoURL: url.absoluteString), !mihonRepo.extensions.isEmpty {
+                app.saveMihonRepo(name: mihonRepo.name, repoURL: url.absoluteString, shortName: mihonRepo.shortName)
+                activePicker = .keiyoushiBrowser(mihonRepo)
             } else {
-                inlineError = "Tệp JSON không phải định dạng kho plugin vBook (`plugin.json` / `video_plugin.json` / `audio.json`)."
+                inlineError = "Tệp JSON không phải định dạng kho plugin vBook (`plugin.json` / `video_plugin.json` / `audio.json`) hoặc Mihon/Keiyoushi."
             }
         } catch {
             inlineError = "Lỗi tải kho vBook: \(error.localizedDescription)"
@@ -3007,14 +3085,15 @@ struct SourceImportSheet: View {
         }
     }
 
-    private func openMihonRepo() async {
+    private func openMihonRepo(overrideURL: String? = nil) async {
         inlineError = nil
-        let raw = mihonRepoURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = (overrideURL ?? mihonRepoURL).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
         busy = true
         defer { busy = false }
         do {
             let repo = try await MihonRepoParser.fetchAndParse(from: raw)
+            app.saveMihonRepo(name: repo.name, repoURL: raw, shortName: repo.shortName)
             activePicker = .keiyoushiBrowser(repo)
         } catch {
             inlineError = "Không đọc được kho tiện ích: \(error.localizedDescription)"
@@ -3273,6 +3352,7 @@ struct SourceImportSheet: View {
             defer { busy = false }
             do {
                 let repo = try await MihonRepoParser.fetchAndParse(from: raw)
+                app.saveMihonRepo(name: repo.name, repoURL: raw, shortName: repo.shortName)
                 activePicker = .keiyoushiBrowser(repo)
             } catch {
                 inlineError = "Không đọc được kho tiện ích: \(error.localizedDescription)"
@@ -3459,6 +3539,7 @@ struct SourceImportSheet: View {
                 activePicker = .vbookBrowser(vRepo)
                 return
             case .mihonRepo(let repo):
+                app.saveMihonRepo(name: repo.name, repoURL: url.absoluteString, shortName: repo.shortName)
                 activePicker = .keiyoushiBrowser(repo)
                 return
             case .manifest(let manifest):
@@ -3575,6 +3656,10 @@ struct SourceImportSheet: View {
         inlineError = nil
         let raw = cloudURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
+        if CloudDriveDetector.detect(raw) == nil && MihonRepoParser.isMihonRepoURL(raw) {
+            await openMihonRepo(overrideURL: raw)
+            return
+        }
         if let unsupported = CloudDriveDetector.unsupportedHostReason(for: raw) {
             inlineError = unsupported
             return
@@ -3671,13 +3756,36 @@ struct SourceImportSheet: View {
         busy = true
         Task {
             defer { busy = false }
-            do {
-                let manifest = try await Task.detached(priority: .userInitiated) {
-                    try SourceImporter.decode(payload)
-                }.value
+            enum PastedJSONOutcome: Sendable {
+                case vbookRepo(VBookRepoIndex)
+                case mihonRepo(MihonRepoIndex)
+                case manifest(SourceManifest)
+                case error(String)
+            }
+            let outcome: PastedJSONOutcome = await Task.detached(priority: .userInitiated) {
+                let data = Data(payload.utf8)
+                if let vRepo = VBookRepoParser.parseRepoIndex(data: data, repoURL: "pasted://vbook.json") {
+                    return .vbookRepo(vRepo)
+                }
+                if let mRepo = MihonRepoParser.parse(data: data, repoURL: "pasted://keiyoushi.json"), !mRepo.extensions.isEmpty {
+                    return .mihonRepo(mRepo)
+                }
+                do {
+                    let manifest = try SourceImporter.decode(payload)
+                    return .manifest(manifest)
+                } catch {
+                    return .error(error.localizedDescription)
+                }
+            }.value
+            switch outcome {
+            case .vbookRepo(let vRepo):
+                activePicker = .vbookBrowser(vRepo)
+            case .mihonRepo(let mRepo):
+                activePicker = .keiyoushiBrowser(mRepo)
+            case .manifest(let manifest):
                 presentOrImport(manifest)
-            } catch {
-                inlineError = error.localizedDescription
+            case .error(let msg):
+                inlineError = msg
             }
         }
     }
@@ -3807,10 +3915,14 @@ struct SourceImportSheet: View {
 
 struct KeiyoushiRepoBrowserSheet: View {
     let repo: MihonRepoIndex
-    var onImportManifest: (SourceManifest, Bool) -> Void
+    var targetMergeSourceID: SourceID? = nil
+    var onFinished: (Bool) -> Void = { _ in }
 
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+
+    private static let showNSFWDefaultsKey = "meine.keiyoushiBrowser.showNSFW"
+    private static let multiLangSentinel = "__multi__"
 
     @State private var searchText = ""
     @State private var selectedLang = "all"
@@ -3818,6 +3930,7 @@ struct KeiyoushiRepoBrowserSheet: View {
     @State private var compatibleOnly = false
     @State private var importedKeys: Set<String> = []
     @State private var selectedKeys: Set<String> = []
+    @State private var mergeIntoActiveManga = true
     @State private var combineIntoSingleSource = true
 
     private struct FlattenedEntry: Identifiable {
@@ -3828,24 +3941,57 @@ struct KeiyoushiRepoBrowserSheet: View {
         let tier: MihonRepoParser.CompatibilityTier
     }
 
+    private var resolvedMergeTarget: SourceManifest? {
+        guard let tid = targetMergeSourceID ?? app.defaultKeiyoushiMergeTargetID() else { return nil }
+        return app.source(byID: tid)
+    }
+
     private var availableLanguages: [String] {
-        var seen: Set<String> = ["all"]
-        var out = ["all"]
-        for lang in repo.allLanguages {
-            let norm = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if norm.isEmpty || seen.contains(norm) { continue }
-            seen.insert(norm)
-            out.append(norm)
+        var hasMulti = false
+        var seen: Set<String> = ["all", Self.multiLangSentinel]
+        var others: [String] = []
+        for ext in repo.extensions {
+            for src in ext.sources {
+                let norm = src.lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if norm.isEmpty || norm == "all" || norm == "multi" {
+                    hasMulti = true
+                    continue
+                }
+                if seen.insert(norm).inserted {
+                    others.append(norm)
+                }
+            }
+        }
+        var out: [String] = ["all"]
+        if others.contains("vi") { out.append("vi") }
+        if others.contains("en") { out.append("en") }
+        if hasMulti { out.append(Self.multiLangSentinel) }
+        for lang in others where lang != "vi" && lang != "en" {
+            out.append(lang)
             if out.count >= 24 { break }
         }
         return out
     }
 
-    private var hiddenNSFWCount: Int {
-        guard !includeNSFW else { return 0 }
-        return repo.extensions.reduce(0) { acc, ext in
-            acc + (ext.isNSFW ? max(1, ext.sources.count) : 0)
+    private func languageDisplayLabel(_ code: String) -> String {
+        switch code {
+        case "all": return "Tất cả"
+        case Self.multiLangSentinel: return "Đa ngôn ngữ"
+        case "vi": return "VI · Tiếng Việt"
+        case "en": return "EN · English"
+        default: return code.uppercased()
         }
+    }
+
+    private func languageMatches(_ srcLang: String, selected: String) -> Bool {
+        if selected == "all" { return true }
+        let s = srcLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if selected == Self.multiLangSentinel {
+            return s.isEmpty || s == "all" || s == "multi"
+        }
+        let sel = selected.lowercased()
+        if s == sel { return true }
+        return s.hasPrefix(sel + "-") || s.hasPrefix(sel + "_")
     }
 
     private var hiddenMatchingNSFWEntries: [FlattenedEntry] {
@@ -3875,12 +4021,15 @@ struct KeiyoushiRepoBrowserSheet: View {
         return out
     }
 
-    private func languageMatches(_ srcLang: String, selected: String) -> Bool {
-        if selected == "all" { return true }
-        let s = srcLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let sel = selected.lowercased()
-        if s == sel || s == "all" || s == "multi" || s.isEmpty { return true }
-        return s.hasPrefix(sel + "-") || s.hasPrefix(sel + "_")
+    private var hiddenNSFWCountInSelectedLang: Int {
+        guard !includeNSFW else { return 0 }
+        var total = 0
+        for ext in repo.extensions where ext.isNSFW {
+            for src in ext.sources where languageMatches(src.lang, selected: selectedLang) {
+                total += 1
+            }
+        }
+        return total
     }
 
     private var filteredEntries: [FlattenedEntry] {
@@ -3912,9 +4061,15 @@ struct KeiyoushiRepoBrowserSheet: View {
                 ))
             }
         }
+        let isVI = (selectedLang == "vi")
         return out.sorted { lhs, rhs in
-            let lRank = lhs.tier == .nativeAPI ? 0 : (lhs.tier == .templateCMS ? 1 : 2)
-            let rRank = rhs.tier == .nativeAPI ? 0 : (rhs.tier == .templateCMS ? 1 : 2)
+            // For Vietnamese, float live verified Web CMS sites above ISP-blocked APIs (MangaDex, Cứu Truyện, OTruyen)
+            let lRank: Int = isVI
+                ? (lhs.tier == .templateCMS ? 0 : (lhs.tier == .webViewOnly ? 1 : 2))
+                : (lhs.tier == .nativeAPI ? 0 : (lhs.tier == .templateCMS ? 1 : 2))
+            let rRank: Int = isVI
+                ? (rhs.tier == .templateCMS ? 0 : (rhs.tier == .webViewOnly ? 1 : 2))
+                : (rhs.tier == .nativeAPI ? 0 : (rhs.tier == .templateCMS ? 1 : 2))
             if lRank != rRank { return lRank < rRank }
             return lhs.src.name.localizedCaseInsensitiveCompare(rhs.src.name) == .orderedAscending
         }
@@ -3924,7 +4079,31 @@ struct KeiyoushiRepoBrowserSheet: View {
         switch tier {
         case .nativeAPI: return .green
         case .templateCMS: return .blue
-        case .webViewOnly: return .orange
+        case .webViewOnly: return .teal
+        }
+    }
+
+    private func makeUpstreamDescriptor(for row: FlattenedEntry) -> UpstreamDescriptor? {
+        let single = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
+        guard var up = single.upstreams.first else { return nil }
+        let uniq = String(StableHash.sha256Hex(of: "\(row.id)|\(row.src.baseURL)").prefix(10))
+        up.id = "mihon-\(uniq)"
+        up.name = row.src.name
+        up.category = row.ext.isNSFW ? "18+ (NSFW)" : (row.src.isAnime ? "Anime" : row.tier.badgeLabel)
+        up.isNSFW = row.ext.isNSFW
+        up.enabled = true
+        return up
+    }
+
+    private func installSingleRow(_ row: FlattenedEntry) {
+        HapticTap.medium()
+        importedKeys.insert(row.id)
+        if mergeIntoActiveManga, !row.src.isAnime, let target = resolvedMergeTarget,
+           let up = makeUpstreamDescriptor(for: row) {
+            app.appendUpstreams([up], to: target.id, selectAdded: true, showNSFWOverride: row.ext.isNSFW ? true : nil)
+        } else {
+            let manifest = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
+            app.importManifest(manifest, showNSFWOverride: row.ext.isNSFW ? true : nil)
         }
     }
 
@@ -3934,21 +4113,20 @@ struct KeiyoushiRepoBrowserSheet: View {
         HapticTap.success()
         for row in picked { importedKeys.insert(row.id) }
         let includesExplicitNSFW = picked.contains { $0.ext.isNSFW }
+        let allManga = picked.allSatisfy { !$0.src.isAnime }
+
+        if mergeIntoActiveManga, allManga, let target = resolvedMergeTarget {
+            let upstreams = picked.compactMap { makeUpstreamDescriptor(for: $0) }
+            if !upstreams.isEmpty {
+                app.appendUpstreams(upstreams, to: target.id, selectAdded: true, showNSFWOverride: includesExplicitNSFW ? true : nil)
+                onFinished(true)
+                dismiss()
+                return
+            }
+        }
 
         if combineIntoSingleSource && picked.count > 1 {
-            var upstreams: [UpstreamDescriptor] = []
-            for row in picked {
-                let single = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
-                if var up = single.upstreams.first {
-                    let uniq = String(StableHash.sha256Hex(of: "\(row.id)|\(row.src.baseURL)").prefix(10))
-                    up.id = "mihon-\(uniq)"
-                    up.name = row.src.name
-                    up.category = row.ext.isNSFW ? "18+ (NSFW)" : (row.src.isAnime ? "Anime" : row.tier.badgeLabel)
-                    up.isNSFW = row.ext.isNSFW
-                    up.enabled = true
-                    upstreams.append(up)
-                }
-            }
+            let upstreams = picked.compactMap { makeUpstreamDescriptor(for: $0) }
             let slug = String(StableHash.sha256Hex(of: "\(repo.repoURL)-\(picked.map(\.id).joined())").prefix(10))
             let combined = SourceManifest(
                 id: SourceID(rawValue: "mihon.bundle.\(slug)"),
@@ -3965,26 +4143,23 @@ struct KeiyoushiRepoBrowserSheet: View {
                 ),
                 upstreams: upstreams
             )
-            onImportManifest(combined, true)
-            if includesExplicitNSFW {
-                app.setSourceShowNSFW(combined.id, show: true)
-            }
+            app.importManifest(combined, showNSFWOverride: includesExplicitNSFW ? true : nil)
         } else {
-            for (idx, row) in picked.enumerated() {
+            for row in picked {
                 let m = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
-                onImportManifest(m, idx == picked.count - 1)
-                if row.ext.isNSFW {
-                    app.setSourceShowNSFW(m.id, show: true)
-                }
+                app.importManifest(m, showNSFWOverride: row.ext.isNSFW ? true : nil)
             }
         }
+        onFinished(true)
         dismiss()
     }
 
     var body: some View {
         let rows = filteredEntries
         let hiddenNSFWMatches = hiddenMatchingNSFWEntries
+        let hiddenLangNSFW = hiddenNSFWCountInSelectedLang
         let allVisibleSelected = !rows.isEmpty && rows.allSatisfy { selectedKeys.contains($0.id) }
+        let mergeTarget = resolvedMergeTarget
         NavigationStack {
             List {
                 // Filter bar
@@ -3997,7 +4172,7 @@ struct KeiyoushiRepoBrowserSheet: View {
                                     HapticTap.selection()
                                     selectedLang = lang
                                 } label: {
-                                    Text(lang == "all" ? "Tất cả" : lang.uppercased())
+                                    Text(languageDisplayLabel(lang))
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
                                         .padding(.horizontal, 12)
@@ -4013,19 +4188,63 @@ struct KeiyoushiRepoBrowserSheet: View {
                         .padding(.vertical, 2)
                     }
 
-                    Toggle("Chỉ nguồn CMS / API hỗ trợ sẵn", isOn: $compatibleOnly)
+                    // Prominent top-of-list banner when 18+ sites (e.g. Dưa Leo Truyện, SayHentai, LXManga) are hidden in current language
+                    if !includeNSFW && !hiddenNSFWMatches.isEmpty {
+                        HStack(spacing: 10) {
+                            Image(systemName: "eye.slash.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Đang ẩn \(hiddenNSFWMatches.count) trang gắn nhãn 18+")
+                                    .font(.subheadline.weight(.semibold))
+                                let examples = hiddenNSFWMatches.prefix(3).map(\.src.name).joined(separator: ", ")
+                                Text("Gồm: \(examples)…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button("Hiện tất cả") {
+                                HapticTap.selection()
+                                withAnimation(.spring(duration: 0.25)) {
+                                    includeNSFW = true
+                                }
+                                UserDefaults.standard.set(true, forKey: Self.showNSFWDefaultsKey)
+                            }
+                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    Toggle(
+                        hiddenLangNSFW > 0 ? "Hiện nguồn 18+ (đang ẩn +\(hiddenLangNSFW))" : "Hiện nguồn 18+ (NSFW)",
+                        isOn: Binding(
+                            get: { includeNSFW },
+                            set: { next in
+                                includeNSFW = next
+                                UserDefaults.standard.set(next, forKey: Self.showNSFWDefaultsKey)
+                            }
+                        )
+                    )
+                    .font(.subheadline)
+                    .tint(app.theme.filledAccentColor)
+
+                    Toggle("Chỉ nguồn đã xác minh CMS / API", isOn: $compatibleOnly)
                         .font(.subheadline)
                         .tint(app.theme.filledAccentColor)
 
-                    Toggle(hiddenNSFWCount > 0 ? "Hiện nguồn 18+ (đang ẩn +\(hiddenNSFWCount))" : "Hiện nguồn 18+ (NSFW)", isOn: $includeNSFW)
-                        .font(.subheadline)
-                        .tint(app.theme.filledAccentColor)
+                    if let mergeTarget {
+                        Toggle("Thêm thẳng vào «\(mergeTarget.name)»", isOn: $mergeIntoActiveManga)
+                            .font(.subheadline)
+                            .tint(app.theme.filledAccentColor)
+                    }
 
-                    if !rows.isEmpty {
+                    if !rows.isEmpty && !(mergeIntoActiveManga && mergeTarget != nil) {
                         Toggle("Gộp các trang đã chọn vào 1 nguồn", isOn: $combineIntoSingleSource)
                             .font(.subheadline)
                             .tint(app.theme.filledAccentColor)
+                    }
 
+                    if !rows.isEmpty {
                         HStack(spacing: 10) {
                             Button {
                                 HapticTap.selection()
@@ -4046,7 +4265,7 @@ struct KeiyoushiRepoBrowserSheet: View {
                                 Button {
                                     batchInstallSelected(from: rows)
                                 } label: {
-                                    Text("Cài đã chọn (\(visibleSelectedCount))")
+                                    Text(mergeIntoActiveManga && mergeTarget != nil ? "Thêm (\(visibleSelectedCount))" : "Cài đã chọn (\(visibleSelectedCount))")
                                 }
                                 .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
                             }
@@ -4056,39 +4275,26 @@ struct KeiyoushiRepoBrowserSheet: View {
                     Text("\(repo.extensions.count) tiện ích · \(rows.count) trang hiển thị")
                 }
 
-                // Inline hint when hidden 18+ sites (like Dưa Leo Truyện) match the active search or language filter
-                if !includeNSFW && !hiddenNSFWMatches.isEmpty {
-                    Section {
-                        HStack(spacing: 10) {
-                            Image(systemName: "eye.slash.fill")
-                                .foregroundStyle(.orange)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Đang ẩn \(hiddenNSFWMatches.count) trang gắn nhãn 18+")
-                                    .font(.subheadline.weight(.semibold))
-                                let examples = hiddenNSFWMatches.prefix(3).map(\.src.name).joined(separator: ", ")
-                                Text("Gồm: \(examples)…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Button("Hiện") {
-                                HapticTap.selection()
-                                withAnimation(.spring(duration: 0.25)) {
-                                    includeNSFW = true
-                                }
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                        }
-                    }
-                }
-
                 // Extension list
-                Section("Danh sách nguồn (\(rows.count))") {
+                Section("Danh sách trang web (\(rows.count))") {
                     if rows.isEmpty {
-                        Text("Không có nguồn phù hợp bộ lọc.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Không có nguồn phù hợp bộ lọc hiện tại.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            if !searchText.isEmpty && selectedLang != "all" {
+                                Button {
+                                    HapticTap.selection()
+                                    selectedLang = "all"
+                                } label: {
+                                    Label("Tìm «\(searchText)» trên tất cả ngôn ngữ", systemImage: "globe")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
                     } else {
                         ForEach(rows) { row in
                             let alreadyAdded = importedKeys.contains(row.id)
@@ -4153,13 +4359,7 @@ struct KeiyoushiRepoBrowserSheet: View {
                                 }
                                 Spacer(minLength: 6)
                                 Button {
-                                    HapticTap.medium()
-                                    importedKeys.insert(row.id)
-                                    let manifest = MihonRepoParser.buildMeineManifest(for: row.src, ext: row.ext)
-                                    onImportManifest(manifest, false)
-                                    if row.ext.isNSFW {
-                                        app.setSourceShowNSFW(manifest.id, show: true)
-                                    }
+                                    installSingleRow(row)
                                 } label: {
                                     Label(alreadyAdded ? "Đã thêm" : "Thêm", systemImage: alreadyAdded ? "checkmark" : "plus")
                                 }
@@ -4175,17 +4375,21 @@ struct KeiyoushiRepoBrowserSheet: View {
             .searchable(
                 text: $searchText,
                 placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Tìm theo tên (VD: Dưa Leo, NetTruyen) hoặc tên miền…"
+                prompt: "Tìm theo tên (VD: Dưa Leo, NetTruyen, ViHentai) hoặc tên miền…"
             )
             .navigationTitle(repo.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Xong") { dismiss() }
+                    Button("Xong") {
+                        onFinished(false)
+                        dismiss()
+                    }
                 }
             }
             .onAppear {
-                includeNSFW = app.showNSFWContent
+                includeNSFW = app.showNSFWContent || UserDefaults.standard.bool(forKey: Self.showNSFWDefaultsKey)
+                mergeIntoActiveManga = (resolvedMergeTarget != nil)
                 if selectedLang == "all", availableLanguages.contains("vi") {
                     selectedLang = "vi"
                 }

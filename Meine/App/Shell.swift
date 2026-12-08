@@ -735,6 +735,7 @@ private enum HomeSheet: Identifiable {
     case sitePicker(SourceID)
     case genrePicker(SourceID)
     case webView(URL, String, SourceID)
+    case keiyoushiBrowser(MihonRepoIndex, SourceID?)
     case liveTVHub
 
     var id: String {
@@ -749,6 +750,7 @@ private enum HomeSheet: Identifiable {
         case .sitePicker(let sid): return "sitePicker-\(sid.rawValue)"
         case .genrePicker(let sid): return "genrePicker-\(sid.rawValue)"
         case .webView(let url, _, let sid): return "web-\(sid.rawValue)-\(url.absoluteString)"
+        case .keiyoushiBrowser(let repo, let target): return "kei-\(repo.repoURL)-\(target?.rawValue ?? "new")"
         case .liveTVHub: return "liveTVHub"
         }
     }
@@ -768,6 +770,7 @@ struct HomeView: View {
     @State private var searchScopeMode: HomeSearchScopeMode = .currentSite
     @State private var selectedUpstreamIDs: Set<String> = []
     @State private var activeSheet: HomeSheet?
+    @State private var loadingKeiyoushiRepo = false
     @State private var selectedCategory = "Tất cả"
     @State private var activeFilterTags: Set<String> = []
     @State private var genreMatchAll = true
@@ -788,6 +791,26 @@ struct HomeView: View {
         if width >= 740 { return max(base, 4) }
         if width >= 500 { return max(base, 3) }
         return max(2, base)
+    }
+
+    private func openKeiyoushiRepoBrowser(
+        for targetSourceID: SourceID? = nil,
+        repoURL: String = SavedMihonRepo.officialKeiyoushi.repoURL
+    ) {
+        guard !loadingKeiyoushiRepo else { return }
+        loadingKeiyoushiRepo = true
+        app.showHUD("Đang tải kho Keiyoushi…")
+        let resolvedTarget = targetSourceID ?? app.defaultKeiyoushiMergeTargetID()
+        Task { @MainActor in
+            defer { loadingKeiyoushiRepo = false }
+            do {
+                let repo = try await MihonRepoParser.fetchAndParse(from: repoURL)
+                app.saveMihonRepo(name: repo.name, repoURL: repoURL, shortName: repo.shortName)
+                activeSheet = .keiyoushiBrowser(repo, resolvedTarget)
+            } catch {
+                app.showHUD("Không tải được kho Keiyoushi: \(error.localizedDescription)")
+            }
+        }
     }
 
     @ViewBuilder
@@ -833,7 +856,7 @@ struct HomeView: View {
                     activeSheet = nil
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(220))
-                        activeSheet = .addSource
+                        openKeiyoushiRepoBrowser(for: sid)
                     }
                 }
             ) { committedIDs in
@@ -883,6 +906,15 @@ struct HomeView: View {
                     }
                 }
             }
+        case .keiyoushiBrowser(let repo, let targetSourceID):
+            KeiyoushiRepoBrowserSheet(
+                repo: repo,
+                targetMergeSourceID: targetSourceID ?? app.defaultKeiyoushiMergeTargetID()
+            ) { shouldCloseAll in
+                if shouldCloseAll {
+                    activeSheet = nil
+                }
+            }
         case .liveTVHub:
             LiveTVHubView { sid, channel in
                 activeSheet = nil
@@ -897,6 +929,12 @@ struct HomeView: View {
     var body: some View {
         let resolvedScheme = app.effectiveColorScheme
         let activeSource = app.selectedHomeSource
+        let homeReloadKey: String = {
+            guard let src = activeSource else { return "none" }
+            let incNSFW = app.effectiveShowNSFW(for: src.id)
+            let activeUpIDs = src.activeUpstreams(includeNSFW: incNSFW).map(\.id).joined(separator: ",")
+            return "\(src.id.rawValue)|\(incNSFW ? 1 : 0)|\(activeUpIDs)"
+        }()
         let effectiveHomeUpstreamIDs: Set<String> = {
             guard !app.isMergedHome, let src = activeSource else { return [] }
             let activeUps = src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
@@ -1020,7 +1058,7 @@ struct HomeView: View {
                 homeSheetContent(for: sheet)
             }
             .task { await app.refreshSourceETags() }
-            .task(id: app.selectedHomeSource?.id) {
+            .task(id: homeReloadKey) {
                 activeFilterTags.removeAll()
                 genreMatchAll = true
                 visibleSiteLimit = 8
@@ -1054,6 +1092,11 @@ struct HomeView: View {
                 } else {
                     selectedUpstreamIDs.removeAll()
                 }
+            }
+            .onChange(of: app.pendingMihonRepoURL) { _, pendingURL in
+                guard let pendingURL, !pendingURL.isEmpty else { return }
+                app.pendingMihonRepoURL = nil
+                openKeiyoushiRepoBrowser(for: app.defaultKeiyoushiMergeTargetID(), repoURL: pendingURL)
             }
             .onChange(of: app.activeUpstreamIDsBySource[app.selectedHomeSource?.id.rawValue ?? ""]) { _, newIDs in
                 guard let active = app.selectedHomeSource, let newIDs, !newIDs.isEmpty else { return }
@@ -1378,7 +1421,13 @@ struct HomeView: View {
         let firstSelectedUpstreamID = singleSelectedUpstreamID ?? activeUps.first(where: { activeUpstreamIDs.contains($0.id) })?.id
         let siteWebURL = UpstreamRunner.webURL(forSource: source, upstreamID: firstSelectedUpstreamID)
         let localGenres = isMusicFocused ? [] : app.availableGenres(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
-        let showUnifiedBar = activeUps.count > 1 || supportsBrowse || localGenres.count >= 2 || !activeFilterTags.isEmpty || !activeUpstreamIDs.isEmpty
+        let isMangaSourceBar: Bool = source.id.rawValue == "meine.manga.verified-bundle"
+            || source.id.rawValue == "keiyoushi.meine.manga"
+            || source.upstreams.contains(where: {
+                ($0.kind == .wpManga || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen)
+                    && ($0.config["isAnime"]?.bool != true && $0.config["defaultKind"]?.string != "cinema")
+            })
+        let showUnifiedBar = activeUps.count > 1 || supportsBrowse || isMangaSourceBar || localGenres.count >= 2 || !activeFilterTags.isEmpty || !activeUpstreamIDs.isEmpty
 
         LazyVStack(alignment: .leading, spacing: 18) {
             if showUnifiedBar {
@@ -1515,13 +1564,21 @@ struct HomeView: View {
 
                         Button {
                             HapticTap.light()
-                            activeSheet = .addSource
+                            openKeiyoushiRepoBrowser(for: source.id)
                         } label: {
-                            Label("Thêm / Duyệt kho trang web (Keiyoushi 100+ trang VI)", systemImage: "plus.circle")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(accent)
+                            HStack(spacing: 6) {
+                                if loadingKeiyoushiRepo {
+                                    ProgressView().controlSize(.mini).tint(accent)
+                                } else {
+                                    Image(systemName: "plus.circle.fill")
+                                }
+                                Text("Mở kho Keiyoushi (100+ trang VI)")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
                         }
                         .buttonStyle(.plain)
+                        .disabled(loadingKeiyoushiRepo)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(16)
@@ -1815,8 +1872,93 @@ struct HomeView: View {
             }
             return []
         }()
+        let isMangaSource: Bool = source.id.rawValue == "meine.manga.verified-bundle"
+            || source.id.rawValue == "keiyoushi.meine.manga"
+            || source.upstreams.contains(where: {
+                ($0.kind == .wpManga || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen)
+                    && ($0.config["isAnime"]?.bool != true && $0.config["defaultKind"]?.string != "cinema")
+            })
+        let quickSites: [UpstreamDescriptor] = {
+            let selectedFirst = upstreams.filter { activeUpstreamIDs.contains($0.id) }
+            let unselected = upstreams.filter { !activeUpstreamIDs.contains($0.id) }
+            return Array((selectedFirst + unselected).prefix(8))
+        }()
 
         VStack(alignment: .leading, spacing: 8) {
+            if isMangaSource {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        if upstreams.count > 1 {
+                            ForEach(quickSites, id: \.id) { up in
+                                let picked = activeUpstreamIDs.contains(up.id)
+                                Button {
+                                    HapticTap.selection()
+                                    applySiteSelection(for: source, upstreamIDs: Set([up.id]))
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: up.kind == .wpManga ? "globe" : "bolt.horizontal.circle.fill")
+                                            .font(.caption2.weight(.semibold))
+                                        Text(up.displayTitle)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(picked ? selectedInk : .primary)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 38)
+                                    .background(picked ? accent : app.theme.chipUnselectedFill, in: pillShape)
+                                    .overlay(pillShape.strokeBorder(picked ? accent.opacity(0.65) : app.theme.chipBorderColor, lineWidth: 0.7))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if upstreams.count > 2 {
+                                Button {
+                                    HapticTap.selection()
+                                    activeSheet = .sitePicker(source.id)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text("Tất cả (\(upstreams.count))")
+                                            .font(.caption.weight(.semibold))
+                                        Image(systemName: "chevron.down")
+                                            .font(.caption2.weight(.bold))
+                                    }
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 11)
+                                    .frame(minHeight: 38)
+                                    .background(app.theme.chipUnselectedFill, in: pillShape)
+                                    .overlay(pillShape.strokeBorder(app.theme.chipBorderColor, lineWidth: 0.7))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Button {
+                            HapticTap.light()
+                            openKeiyoushiRepoBrowser(for: source.id)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if loadingKeiyoushiRepo {
+                                    ProgressView().controlSize(.mini).tint(accent)
+                                } else {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.caption.weight(.bold))
+                                }
+                                Text("Kho Keiyoushi")
+                                    .font(.caption.weight(.bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 38)
+                            .background(accent.opacity(0.13), in: pillShape)
+                            .overlay(pillShape.strokeBorder(accent.opacity(0.42), lineWidth: 0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(loadingKeiyoushiRepo)
+                        .accessibilityLabel("Mở kho Keiyoushi để thêm trang truyện")
+                    }
+                }
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     if upstreams.count > 1 {

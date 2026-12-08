@@ -167,6 +167,7 @@ final class CinemaSessionManager {
         pendingSeekDeadline = nil
         pipController?.stopPictureInPicture()
         host.stopAll()
+        PlaybackBandwidthGate.setActive(false)
         isPiPActive = false
         isMiniPlayerActive = false
         isFullscreenPresented = false

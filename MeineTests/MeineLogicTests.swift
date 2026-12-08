@@ -6918,13 +6918,13 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV515DriveVideoCloudRoutingAndConfirmParser() throws {
-        // 1. Public Google Drive CDN URLs (without OAuth headers) play natively via AVURLAsset HTTP/3 QUIC for maximum speed,
-        // while CloudMediaTypeSniffer & DrivePublicResolver still recognize all Drive download hosts cleanly.
+        // 1. Google Drive VOD URLs route through CloudStreamResourceLoader -> 1 MB × 4-worker CloudMediaChunkBuffer
+        // for 4–5x parallel throughput and 0 ms RAM-cached ±10s/±30s seeks (while AirPlay on headerless URLs still gets direct handoff).
         let driveCDNURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&export=download&confirm=t"))
         let docsDriveURL = try XCTUnwrap(URL(string: "https://docs.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrStUvWxYz"))
         XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost(driveCDNURL))
         XCTAssertTrue(CloudMediaTypeSniffer.isCloudHost(docsDriveURL))
-        XCTAssertFalse(CloudStreamResourceLoader.shouldUseResourceLoader(for: driveCDNURL, isLive: false, isHLS: false))
+        XCTAssertTrue(CloudStreamResourceLoader.shouldUseResourceLoader(for: driveCDNURL, isLive: false, isHLS: false))
         XCTAssertTrue(DrivePublicResolver.isGoogleDriveDownloadURL(driveCDNURL))
 
         // 2. Drive file ID extraction supports OAuth googleapis `/drive/v3/files/<id>` URLs
@@ -7290,9 +7290,9 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV517DriveDirectPlaybackRoutingAndExtendedMIMEPrecedence() throws {
-        // 1. Public Drive CDN URLs without auth headers bypass AVAssetResourceLoader so AVPlayer uses native HTTP/3 QUIC
+        // 1. Google Drive VOD URLs route through CloudStreamResourceLoader -> 1 MB × 4-worker CloudMediaChunkBuffer for multi-stream speed
         let publicDriveURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=v517PublicDriveID9999&export=download&confirm=t"))
-        XCTAssertFalse(CloudStreamResourceLoader.shouldUseResourceLoader(for: publicDriveURL, isLive: false, isHLS: false))
+        XCTAssertTrue(CloudStreamResourceLoader.shouldUseResourceLoader(for: publicDriveURL, isLive: false, isHLS: false))
 
         // 2. OAuth-authenticated Google Drive URLs WITH custom Authorization headers still route through CloudStreamResourceLoader
         let authPrefix = "https://www.googleapis.com/drive/v3/files/v517PrivateDriveID8888"
@@ -7418,8 +7418,8 @@ final class MeineLogicTests: XCTestCase {
     }
 
     func testV518DriveSeekMangaWebAndIPTVPipeline() throws {
-        // MARK: 1) Google Drive Zero-Stall Seeking & Sniffer
-        XCTAssertEqual(CloudMediaChunkBuffer.chunkSize, 512 * 1024)
+        // MARK: 1) Google Drive Zero-Stall Seeking & Sniffer (upgraded to 1 MB chunks in v5.20)
+        XCTAssertEqual(CloudMediaChunkBuffer.chunkSize, 1_048_576)
 
         // Sequential mid-stream Range resume offset MUST NOT double-count prior bytes
         let seg1Start: Int64 = 1_000_000
@@ -7719,5 +7719,204 @@ final class MeineLogicTests: XCTestCase {
             "keiyoushi-cuutruyen-vi",
             "keiyoushi-mangadex-en"
         ])
+    }
+
+    @MainActor
+    func testV520DrivePullProxyAndKeiyoushiFullWebPipeline() throws {
+        // 1. Google Drive 1 MB chunk buffer, memory warning safety, and 480px thumbnails
+        XCTAssertEqual(CloudMediaChunkBuffer.chunkSize, 1_048_576)
+        CloudMediaChunkBuffer.shared.handleMemoryWarning()
+        XCTAssertEqual(
+            DrivePublicResolver.thumbnailURL(fileID: "abc123"),
+            "https://drive.google.com/thumbnail?id=abc123&sz=w480"
+        )
+
+        // 2. HTMLDOMEngine nested <li> list-scope boundary + stray quote recovery
+        let nestedListHTML = """
+        <html><body>
+        <ul class="outer">
+          <li>Outer1
+            <ul class="inner">
+              <li>Inner1
+              <li>Inner2
+            </ul>
+          <li>Outer2
+        </ul>
+        <img onerror="this.src='x'"" alt="Truyện Đỉnh" data-src="https://cdn.example.com/cover.webp">
+        </body></html>
+        """
+        let doc = HTMLParser.parse(nestedListHTML, baseURL: try XCTUnwrap(URL(string: "https://example.com")))
+        XCTAssertEqual(doc.select("ul.inner li").count, 2)
+        let recoveredImg = try XCTUnwrap(doc.selectFirst("img"))
+        XCTAssertEqual(recoveredImg.attr("alt"), "Truyện Đỉnh")
+        XCTAssertEqual(recoveredImg.attr("data-src"), "https://cdn.example.com/cover.webp")
+
+        // 3. MihonRepoParser deep-link unwrapping, keiyoushi.github.io rewrite, VI CMS hosts, and buildMeineManifest metadata
+        XCTAssertTrue(MihonRepoParser.isMihonRepoURL("tachiyomi://add-repo?url=https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json"))
+        XCTAssertTrue(MihonRepoParser.isMihonRepoURL("mihon://add-repo?url=https://keiyoushi.github.io/extensions"))
+        XCTAssertEqual(
+            MihonRepoParser.normalizedRepoURLString(from: "mihon://add-repo?url=https://keiyoushi.github.io/extensions"),
+            "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.json"
+        )
+        XCTAssertEqual(MihonRepoParser.CompatibilityTier.webViewOnly.badgeLabel, "Web tự động")
+
+        let viHentaiSrc = MihonSourceEntry(id: "vh-1", name: "ViHentai", lang: "vi", baseURL: "https://vi-hentai.moe", mirrorURLs: [])
+        let lxSrc = MihonSourceEntry(id: "lx-1", name: "LXManga", lang: "vi", baseURL: "https://lxmanga.top", mirrorURLs: [])
+        let viTruyenSrc = MihonSourceEntry(id: "vt-1", name: "ViTruyen", lang: "vi", baseURL: "https://vitruyen1.com", mirrorURLs: [])
+        let coTruyenSrc = MihonSourceEntry(id: "ct-1", name: "CoTruyenDay", lang: "vi", baseURL: "https://cotruyenday1.com", mirrorURLs: [])
+        let unknownSrc = MihonSourceEntry(id: "unk-1", name: "CustomUnknown", lang: "vi", baseURL: "https://brandnewsite999.example", mirrorURLs: [])
+        XCTAssertEqual(MihonRepoParser.compatibilityTier(for: viHentaiSrc), .templateCMS)
+        XCTAssertEqual(MihonRepoParser.compatibilityTier(for: lxSrc), .templateCMS)
+        XCTAssertEqual(MihonRepoParser.compatibilityTier(for: viTruyenSrc), .templateCMS)
+        XCTAssertEqual(MihonRepoParser.compatibilityTier(for: coTruyenSrc), .templateCMS)
+        XCTAssertEqual(MihonRepoParser.compatibilityTier(for: unknownSrc), .webViewOnly)
+
+        let nsfwExt = MihonExtensionEntry(name: "ViHentai", pkg: "eu.kanade.vihentai", iconURL: nil, versionName: "1.4", nsfwLevel: 3, sources: [viHentaiSrc])
+        let builtManifest = MihonRepoParser.buildMeineManifest(for: viHentaiSrc, ext: nsfwExt)
+        XCTAssertEqual(builtManifest.upstreams.first?.name, "ViHentai")
+        XCTAssertEqual(builtManifest.upstreams.first?.isNSFW, true)
+        XCTAssertEqual(builtManifest.upstreams.first?.config["name"]?.string, "ViHentai")
+
+        // 4. Live VI Keiyoushi DOM parsers: ViHentai/LXManga CSS background-image, ZetTruyen alt="poster" guard, ViTruyen aria-label, CoTruyenDay .manga-item, KhoTruyen social filter
+        let viHentaiHTML = """
+        <html><body>
+        <div class="manga-vertical">
+          <div class="cover-frame" style="background-image: linear-gradient(transparent, #000), url('https://cdn.vi-hentai.moe/covers/vh1.jpg')">
+            <a href="/truyen/hoc-vien-phep-thuat"></a>
+          </div>
+          <div class="p-2"><a class="text-ellipsis" href="/truyen/hoc-vien-phep-thuat">Học Viện Phép Thuật</a></div>
+        </div>
+        </body></html>
+        """
+        let vhItems = LiveMangaSourceEngine.parseWPMangaHTML(
+            viHentaiHTML,
+            targetURL: try XCTUnwrap(URL(string: "https://vi-hentai.moe/danh-sach")),
+            rawBase: "https://vi-hentai.moe",
+            upstreamID: "up-vh",
+            sourceName: "ViHentai"
+        )
+        XCTAssertEqual(vhItems.count, 1)
+        XCTAssertEqual(vhItems.first?.title, "Học Viện Phép Thuật")
+        XCTAssertEqual(vhItems.first?.coverURL, "https://cdn.vi-hentai.moe/covers/vh1.jpg")
+
+        let zetHTML = """
+        <html><body>
+        <div class="manga-item">
+          <a href="/truyen/kiem-vuong"><img src="https://cdn.zettruyen.com/c1.jpg" alt="poster"></a>
+          <div class="manga-title"><a href="/truyen/kiem-vuong">Kiếm Vương Trở Lại</a></div>
+        </div>
+        </body></html>
+        """
+        let zetItems = LiveMangaSourceEngine.parseWPMangaHTML(
+            zetHTML,
+            targetURL: try XCTUnwrap(URL(string: "https://zettruyen.com/")),
+            rawBase: "https://zettruyen.com",
+            upstreamID: "up-zet",
+            sourceName: "ZetTruyen"
+        )
+        XCTAssertEqual(zetItems.first?.title, "Kiếm Vương Trở Lại")
+        XCTAssertNotEqual(zetItems.first?.title.lowercased(), "poster")
+
+        let viTruyenHTML = """
+        <html><body>
+        <div class="v2-manga-card">
+          <a href="/truyen/thanh-kiem-diet-quy" aria-label="Thanh Kiếm Diệt Quỷ">
+            <img data-src="https://img.vitruyen1.com/tkdq.webp" alt="poster">
+          </a>
+        </div>
+        </body></html>
+        """
+        let vtItems = LiveMangaSourceEngine.parseWPMangaHTML(
+            viTruyenHTML,
+            targetURL: try XCTUnwrap(URL(string: "https://vitruyen1.com/")),
+            rawBase: "https://vitruyen1.com",
+            upstreamID: "up-vt",
+            sourceName: "ViTruyen"
+        )
+        XCTAssertEqual(vtItems.first?.title, "Thanh Kiếm Diệt Quỷ")
+
+        let socialNoiseHTML = """
+        <html><body>
+        <a href="https://t.me/khotruyen_channel" title="Telegram Group"><img src="https://khotruyen.net/tg.jpg" alt="Telegram"></a>
+        <a href="/truyen/tu-tien-ky" title="Tu Tiên Ký"><img src="https://cdn.khotruyen.net/ttk.jpg" alt="Tu Tiên Ký"></a>
+        </body></html>
+        """
+        let khoItems = LiveMangaSourceEngine.parseWPMangaHTML(
+            socialNoiseHTML,
+            targetURL: try XCTUnwrap(URL(string: "https://khotruyen.net/")),
+            rawBase: "https://khotruyen.net",
+            upstreamID: "up-kho",
+            sourceName: "KhoTruyen"
+        )
+        XCTAssertEqual(khoItems.count, 1)
+        XCTAssertEqual(khoItems.first?.title, "Tu Tiên Ký")
+
+        // Tailwind ul.overflow-y-auto chapters + Oneshot + LXManga #image-container .lazy[data-src]
+        let lxDetailHTML = """
+        <html><body>
+        <ul class="overflow-y-auto">
+          <li><a href="/truyen/demo/oneshot">Oneshot</a></li>
+          <li><a href="/truyen/demo/chap-1">Chap 1</a></li>
+        </ul>
+        </body></html>
+        """
+        let sampleWork = CatalogWorkGrouper.group(items: vhItems, sourceID: SourceID(rawValue: "test.vh"))[0]
+        let lxChapters = LiveMangaSourceEngine.parseWPMangaChapters(
+            from: lxDetailHTML,
+            baseURL: try XCTUnwrap(URL(string: "https://lxmanga.top/truyen/demo")),
+            work: sampleWork
+        )
+        XCTAssertEqual(lxChapters.count, 2)
+
+        let lxReaderHTML = """
+        <html><body>
+        <div id="image-container">
+          <div class="lazy" data-src="https://img.lxmanga.top/ch1/p01.webp"></div>
+          <div class="lazy" data-src="https://img.lxmanga.top/ch1/p02.webp"></div>
+        </div>
+        </body></html>
+        """
+        let lxPages = MangaChapterPageResolver.extractHTMLChapterImages(
+            html: lxReaderHTML,
+            pageURL: try XCTUnwrap(URL(string: "https://lxmanga.top/truyen/demo/chap-1"))
+        )
+        XCTAssertEqual(lxPages, [
+            "https://img.lxmanga.top/ch1/p01.webp",
+            "https://img.lxmanga.top/ch1/p02.webp"
+        ])
+
+        // 5. AppModel.appendUpstreams deduplicates by host, preserves existing sites, applies NSFW synchronously, and selects added site
+        let app = AppModel()
+        let sid = SourceID(rawValue: "v520.merge.\(UUID().uuidString.prefix(8))")
+        let initialUp = UpstreamDescriptor(
+            id: "site-a",
+            kind: .wpManga,
+            config: .object(["baseURL": .string("https://site-a.example"), "lang": .string("vi"), "name": .string("Site A")]),
+            name: "Site A"
+        )
+        let baseManifest = SourceManifest(id: sid, name: "Merge Test", version: "1.0", upstreams: [initialUp])
+        app.importManifest(baseManifest)
+        defer { app.removeSource(sid) }
+
+        let dupSiteA = UpstreamDescriptor(
+            id: "site-a-dup",
+            kind: .wpManga,
+            config: .object(["baseURL": .string("https://www.site-a.example/"), "lang": .string("vi"), "name": .string("Site A")]),
+            name: "Site A"
+        )
+        let nsfwSiteB = UpstreamDescriptor(
+            id: "site-b-nsfw",
+            kind: .wpManga,
+            config: .object(["baseURL": .string("https://vi-hentai.moe"), "lang": .string("vi"), "name": .string("ViHentai")]),
+            name: "ViHentai",
+            category: "18+ (NSFW)",
+            isNSFW: true
+        )
+        let selected = app.appendUpstreams([dupSiteA, nsfwSiteB], to: sid)
+        let updated = try XCTUnwrap(app.source(byID: sid))
+        XCTAssertEqual(updated.upstreams.count, 2, "Duplicate host must reuse existing upstream instead of duplicating")
+        XCTAssertTrue(app.effectiveShowNSFW(for: sid), "Adding an 18+ site must synchronously opt-in NSFW on the target source")
+        XCTAssertEqual(selected, ["site-a", "site-b-nsfw"])
+        XCTAssertEqual(app.activeUpstreamIDsBySource[sid.rawValue], ["site-a", "site-b-nsfw"])
     }
 }

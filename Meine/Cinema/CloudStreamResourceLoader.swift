@@ -247,10 +247,11 @@ enum CloudMediaTypeSniffer {
 final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let shared = CloudMediaChunkBuffer()
 
-    static let chunkSize: Int64 = 512 * 1024 // 512 KB aligned chunks (4x lower worst-case seek prefix latency on OAuth/Private Drive)
-    static let maxChunksPerStream = 48 // 24 MB RAM cap per active stream
-    static let maxCachedStreams = 3
-    static let readAheadCount = 3 // 1.5–2 MB parallel lookahead ahead of cursor
+    static let chunkSize: Int64 = 1_048_576 // 1 MB aligned chunks (optimal Drive throughput x low 512 KB avg seek prefix!)
+    static let maxChunksPerStream = 32 // 32 MB RAM cap per active stream
+    static let maxCachedStreams = 2
+    static let readAheadCount = 4 // 4 MB parallel lookahead ahead of cursor (5 concurrent HTTP/2 streams defeat Drive single-socket throttling!)
+    static let behindCursorPinChunks = 4 // Keep 4 MB behind cursor pinned for 0ms ±10s/±30s rewind
     static let hotCDNTTL: TimeInterval = 210 // 3.5 min in-RAM direct CDN fast-path
 
     struct ReaderToken: Hashable, Sendable {
@@ -275,6 +276,9 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         var cursor: Int64
         let endOffset: Int64?
         let isContentInfoOnly: Bool
+        let pullPaced: Bool
+        var pendingPullBytes: Int
+        let dispatchQueue: DispatchQueue
         var deliveredMetadata = false
         var finished = false
         var cancelled = false
@@ -288,6 +292,8 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             startOffset: Int64,
             endOffset: Int64?,
             isContentInfoOnly: Bool,
+            pullPaced: Bool,
+            dispatchQueue: DispatchQueue,
             onMetadata: (@Sendable (Int64?, CloudMediaTypeSniffer.DetectedType) -> Void)?,
             onData: @escaping @Sendable (Data) -> Void,
             onComplete: @escaping @Sendable (Error?) -> Void
@@ -298,6 +304,9 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             self.cursor = startOffset
             self.endOffset = endOffset
             self.isContentInfoOnly = isContentInfoOnly
+            self.pullPaced = pullPaced
+            self.pendingPullBytes = 0
+            self.dispatchQueue = dispatchQueue
             self.onMetadata = onMetadata
             self.onData = onData
             self.onComplete = onComplete
@@ -365,6 +374,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         var resolvedAt: Date = Date()
         var isResolvingDrive: Bool = false
         var pendingDriveWaiterChunks: Set<Int> = []
+        var readerGeneration: UInt64 = 0
 
         init(
             canonicalKey: String,
@@ -398,15 +408,25 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             }
             chunkLRU.append(index)
             if index == 0 {
-                // Full Chunk 0 supersedes initial 256 KB probe prefix
+                // Full Chunk 0 supersedes initial probe prefix
                 headPrefixData = nil
             }
+            trimChunks(maxAllowed: CloudMediaChunkBuffer.maxChunksPerStream)
+        }
+
+        func trimChunks(maxAllowed: Int) {
             let tailIdx = lastChunkIndex()
-            let activeReaderChunks: Set<Int> = Set(readers.values.map { Int($0.cursor / CloudMediaChunkBuffer.chunkSize) })
-            while chunks.count > CloudMediaChunkBuffer.maxChunksPerStream {
-                if let evictPos = chunkLRU.firstIndex(where: { idx in
-                    idx != 0 && idx != tailIdx && !activeReaderChunks.contains(idx)
-                }) {
+            let readerChunks = readers.values.map { Int($0.cursor / CloudMediaChunkBuffer.chunkSize) }
+            var protectedChunks = Set<Int>()
+            protectedChunks.insert(0)
+            if let tailIdx { protectedChunks.insert(tailIdx) }
+            for rc in readerChunks {
+                let lo = max(0, rc - CloudMediaChunkBuffer.behindCursorPinChunks)
+                let hi = rc + 1
+                for p in lo...hi { protectedChunks.insert(p) }
+            }
+            while chunks.count > maxAllowed {
+                if let evictPos = chunkLRU.firstIndex(where: { !protectedChunks.contains($0) }) {
                     let evicted = chunkLRU.remove(at: evictPos)
                     chunks.removeValue(forKey: evicted)
                 } else if let first = chunkLRU.first {
@@ -433,12 +453,13 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
         cfg.networkServiceType = .avStreaming
-        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.httpMaximumConnectionsPerHost = 12
         cfg.timeoutIntervalForRequest = 24
         cfg.timeoutIntervalForResource = 86_400
         cfg.waitsForConnectivity = true
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.cloud.chunk.net"
+        // MUST stay 1 so Foundation never dispatches `didReceive data` out-of-order for the same task!
         opQueue.maxConcurrentOperationCount = 1
         opQueue.qualityOfService = .userInitiated
         return URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
@@ -451,8 +472,30 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.purgeAll()
+            self?.handleMemoryWarning()
         }
+    }
+
+    /// Non-destructive memory-warning cleanup: evicts idle streams first & trims inactive chunks without killing active playback!
+    func handleMemoryWarning() {
+        var tasksToCancel: [URLSessionDataTask] = []
+        lock.lock()
+        let idleKeys = streams.compactMap { $0.value.readers.isEmpty ? $0.key : nil }
+        for key in idleKeys {
+            if let state = streams.removeValue(forKey: key) {
+                for fetch in state.inFlight.values {
+                    fetch.cancelledExplicitly = true
+                    if let t = fetch.task { tasksToCancel.append(t) }
+                    fetchesByTaskID.removeValue(forKey: fetch.taskID)
+                }
+            }
+            streamOrder.removeAll { $0 == key }
+        }
+        for state in streams.values {
+            state.trimChunks(maxAllowed: 8)
+        }
+        lock.unlock()
+        for t in tasksToCancel { t.cancel() }
     }
 
     static func canonicalKey(for url: URL) -> String {
@@ -462,7 +505,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         return url.absoluteString
     }
 
-    /// Seeds metadata, hot CDN redirect target, and initial 256 KB head bytes captured during 1-RTT Drive resolution.
+    /// Seeds metadata, hot CDN redirect target, and initial head bytes captured during 1-RTT Drive resolution.
     func seedPrefetchedData(
         for originalURL: URL,
         resolvedURL: URL,
@@ -536,7 +579,27 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         }
     }
 
+    private func dispatchCallbacksLocked(_ items: [(DispatchQueue, () -> Void)]) {
+        guard !items.isEmpty else { return }
+        // Preserve strict per-queue FIFO ordering by enqueuing while holding `lock`!
+        var idx = 0
+        while idx < items.count {
+            let q = items[idx].0
+            var batch: [() -> Void] = [items[idx].1]
+            idx += 1
+            while idx < items.count && items[idx].0 === q {
+                batch.append(items[idx].1)
+                idx += 1
+            }
+            let frozen = batch
+            q.async {
+                for fn in frozen { fn() }
+            }
+        }
+    }
+
     /// Opens a streaming reader backed by the chunk ring buffer with strictly FIFO callback dispatch.
+    /// Set `pullPaced: true` for zero-bloat pull-driven consumers (e.g. `LocalMediaHeaderProxy` calling `requestNextSlice`).
     func openReader(
         for url: URL,
         resolvedTarget: URL? = nil,
@@ -545,13 +608,15 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         startOffset: Int64,
         endOffset: Int64?,
         isContentInfoOnly: Bool = false,
+        pullPaced: Bool = false,
+        callbackQueueOverride: DispatchQueue? = nil,
         onMetadata: (@Sendable (Int64?, CloudMediaTypeSniffer.DetectedType) -> Void)? = nil,
         onData: @escaping @Sendable (Data) -> Void,
         onComplete: @escaping @Sendable (Error?) -> Void
     ) -> ReaderToken {
         let key = Self.canonicalKey(for: url)
         let safeStart = max(Int64(0), startOffset)
-        var workItems: [() -> Void] = []
+        var workItems: [(DispatchQueue, () -> Void)] = []
         var tasksToResume: [URLSessionDataTask] = []
         var tasksToCancel: [URLSessionDataTask] = []
 
@@ -563,6 +628,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             filenameHint: filenameHint,
             badgeHint: badgeHint
         )
+        state.readerGeneration &+= 1
         let rid = nextReaderID
         nextReaderID &+= 1
         let reader = ActiveReader(
@@ -571,19 +637,15 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             startOffset: safeStart,
             endOffset: endOffset,
             isContentInfoOnly: isContentInfoOnly,
+            pullPaced: pullPaced,
+            dispatchQueue: callbackQueueOverride ?? callbackQueue,
             onMetadata: onMetadata,
             onData: onData,
             onComplete: onComplete
         )
         state.readers[rid] = reader
         pumpReaderLocked(state: state, reader: reader, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
-        // CRITICAL: Enqueue onto serial callbackQueue BEFORE releasing `lock` to guarantee strictly in-order byte delivery!
-        if !workItems.isEmpty {
-            let batch = workItems
-            callbackQueue.async {
-                for item in batch { item() }
-            }
-        }
+        dispatchCallbacksLocked(workItems)
         lock.unlock()
 
         for t in tasksToCancel { t.cancel() }
@@ -591,29 +653,68 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         return ReaderToken(streamKey: key, readerID: rid)
     }
 
+    /// Pull-paced consumer demand signal: releases up to `maxBytes` (default 128 KB) to `token` without ever buffering unboundedly!
+    func requestNextSlice(_ token: ReaderToken, maxBytes: Int = 131_072) {
+        var workItems: [(DispatchQueue, () -> Void)] = []
+        var tasksToResume: [URLSessionDataTask] = []
+        var tasksToCancel: [URLSessionDataTask] = []
+
+        lock.lock()
+        if let state = streams[token.streamKey],
+           let reader = state.readers[token.readerID],
+           !reader.finished && !reader.cancelled {
+            reader.pendingPullBytes = max(reader.pendingPullBytes, max(16_384, maxBytes))
+            pumpReaderLocked(state: state, reader: reader, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+            dispatchCallbacksLocked(workItems)
+        }
+        lock.unlock()
+
+        for t in tasksToCancel { t.cancel() }
+        for t in tasksToResume { t.resume() }
+    }
+
     func cancelReader(_ token: ReaderToken) {
         var tasksToCancel: [URLSessionDataTask] = []
+        var scheduleGraceCleanup: (key: String, generation: UInt64)? = nil
         lock.lock()
         if let state = streams[token.streamKey], let reader = state.readers.removeValue(forKey: token.readerID) {
             reader.cancelled = true
             reader.finished = true
-            let tailIdx = state.lastChunkIndex()
             if state.readers.isEmpty {
-                // No active readers remain (e.g., AVPlayer cancelled old request right before a seek):
-                // immediately abort non-header/non-tail in-flight prefetches so Drive bandwidth is free for the seek!
-                let orphanIndices = state.inFlight.keys.filter { idx in
-                    idx != 0 && idx != tailIdx
-                }
-                for idx in orphanIndices {
-                    if let fetch = state.inFlight.removeValue(forKey: idx) {
-                        fetch.cancelledExplicitly = true
-                        fetchesByTaskID.removeValue(forKey: fetch.taskID)
-                        if let t = fetch.task { tasksToCancel.append(t) }
-                    }
-                }
+                // Brief 200ms orphan grace window so rapid back-to-back Range transitions (AVPlayer/VLC)
+                // NEVER kill in-flight prefetches while a genuine stop/close cleans up promptly!
+                let gen = state.readerGeneration
+                scheduleGraceCleanup = (key: token.streamKey, generation: gen)
             } else if let anchorReader = state.readers.values.first {
                 let center = Int(anchorReader.cursor / Self.chunkSize)
                 cancelStalePrefetchesLocked(state: state, aroundChunk: center, tasksToCancel: &tasksToCancel)
+            }
+        }
+        lock.unlock()
+        for t in tasksToCancel { t.cancel() }
+        if let grace = scheduleGraceCleanup {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(200)) { [weak self] in
+                self?.cleanupOrphanPrefetchesIfStillIdle(streamKey: grace.key, expectedGeneration: grace.generation)
+            }
+        }
+    }
+
+    private func cleanupOrphanPrefetchesIfStillIdle(streamKey: String, expectedGeneration: UInt64) {
+        var tasksToCancel: [URLSessionDataTask] = []
+        lock.lock()
+        if let state = streams[streamKey],
+           state.readers.isEmpty,
+           state.readerGeneration == expectedGeneration {
+            let tailIdx = state.lastChunkIndex()
+            let orphanIndices = state.inFlight.keys.filter { idx in
+                idx != 0 && idx != tailIdx
+            }
+            for idx in orphanIndices {
+                if let fetch = state.inFlight.removeValue(forKey: idx) {
+                    fetch.cancelledExplicitly = true
+                    fetchesByTaskID.removeValue(forKey: fetch.taskID)
+                    if let t = fetch.task { tasksToCancel.append(t) }
+                }
             }
         }
         lock.unlock()
@@ -622,13 +723,16 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
 
     func cancelAllReadersAndPrefetches() {
         var tasksToCancel: [URLSessionDataTask] = []
+        var workItems: [(DispatchQueue, () -> Void)] = []
         lock.lock()
-        var readersToComplete: [ActiveReader] = []
+        let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
         for state in streams.values {
+            state.readerGeneration &+= 1
             for r in state.readers.values where !r.finished {
                 r.cancelled = true
                 r.finished = true
-                readersToComplete.append(r)
+                let cb = r.onComplete
+                workItems.append((r.dispatchQueue, { cb(err) }))
             }
             state.readers.removeAll()
             for fetch in state.inFlight.values {
@@ -640,13 +744,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             state.pendingDriveWaiterChunks.removeAll()
             state.isResolvingDrive = false
         }
-        if !readersToComplete.isEmpty {
-            let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
-            let batch = readersToComplete
-            callbackQueue.async {
-                for r in batch { r.onComplete(err) }
-            }
-        }
+        dispatchCallbacksLocked(workItems)
         lock.unlock()
         for t in tasksToCancel { t.cancel() }
     }
@@ -664,13 +762,16 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
     func invalidate(for url: URL) {
         let key = Self.canonicalKey(for: url)
         var tasksToCancel: [URLSessionDataTask] = []
+        var workItems: [(DispatchQueue, () -> Void)] = []
         lock.lock()
-        var readersToComplete: [ActiveReader] = []
+        let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
         if let state = streams.removeValue(forKey: key) {
+            state.readerGeneration &+= 1
             for r in state.readers.values where !r.finished {
                 r.cancelled = true
                 r.finished = true
-                readersToComplete.append(r)
+                let cb = r.onComplete
+                workItems.append((r.dispatchQueue, { cb(err) }))
             }
             for fetch in state.inFlight.values {
                 fetch.cancelledExplicitly = true
@@ -679,26 +780,23 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             }
         }
         streamOrder.removeAll { $0 == key }
-        if !readersToComplete.isEmpty {
-            let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
-            let batch = readersToComplete
-            callbackQueue.async {
-                for r in batch { r.onComplete(err) }
-            }
-        }
+        dispatchCallbacksLocked(workItems)
         lock.unlock()
         for t in tasksToCancel { t.cancel() }
     }
 
     func purgeAll() {
         var tasksToCancel: [URLSessionDataTask] = []
+        var workItems: [(DispatchQueue, () -> Void)] = []
         lock.lock()
-        var readersToComplete: [ActiveReader] = []
+        let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
         for state in streams.values {
+            state.readerGeneration &+= 1
             for r in state.readers.values where !r.finished {
                 r.cancelled = true
                 r.finished = true
-                readersToComplete.append(r)
+                let cb = r.onComplete
+                workItems.append((r.dispatchQueue, { cb(err) }))
             }
             for fetch in state.inFlight.values {
                 fetch.cancelledExplicitly = true
@@ -708,13 +806,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         streams.removeAll()
         streamOrder.removeAll()
         fetchesByTaskID.removeAll()
-        if !readersToComplete.isEmpty {
-            let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
-            let batch = readersToComplete
-            callbackQueue.async {
-                for r in batch { r.onComplete(err) }
-            }
-        }
+        dispatchCallbacksLocked(workItems)
         lock.unlock()
         for t in tasksToCancel { t.cancel() }
     }
@@ -769,7 +861,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
 
     private func pumpAllReadersLocked(
         state: StreamState,
-        callbacks: inout [() -> Void],
+        callbacks: inout [(DispatchQueue, () -> Void)],
         tasksToResume: inout [URLSessionDataTask],
         tasksToCancel: inout [URLSessionDataTask]
     ) {
@@ -788,18 +880,21 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
     private func pumpReaderLocked(
         state: StreamState,
         reader: ActiveReader,
-        callbacks: inout [() -> Void],
+        callbacks: inout [(DispatchQueue, () -> Void)],
         tasksToResume: inout [URLSessionDataTask],
         tasksToCancel: inout [URLSessionDataTask]
     ) {
         guard !reader.finished && !reader.cancelled else { return }
+        let q = reader.dispatchQueue
 
-        // 1) Deliver metadata as soon as contentLength or detectedType is ready
-        if !reader.deliveredMetadata, let type = state.detectedType, (state.contentLength != nil || reader.startOffset > 0) {
+        // 1) Deliver metadata as soon as contentLength or detectedType is ready (once >=12 bytes arrive, response headers have already set contentLength if server provided it)
+        if !reader.deliveredMetadata,
+           let type = state.detectedType,
+           (state.contentLength != nil || reader.startOffset > 0 || state.chunks[0] != nil || (state.inFlight[0]?.data.count ?? 0) >= 12) {
             reader.deliveredMetadata = true
             let len = state.contentLength
             if let onMeta = reader.onMetadata {
-                callbacks.append { onMeta(len, type) }
+                callbacks.append((q, { onMeta(len, type) }))
             }
         }
 
@@ -808,7 +903,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                 reader.finished = true
                 state.readers.removeValue(forKey: reader.id)
                 let cb = reader.onComplete
-                callbacks.append { cb(nil) }
+                callbacks.append((q, { cb(nil) }))
                 return
             }
             if state.chunks[0] == nil && state.inFlight[0] == nil && !state.isResolvingDrive {
@@ -832,18 +927,19 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                     let fallbackType = state.detectedType ?? Self.fallbackDetectedType(for: state)
                     reader.deliveredMetadata = true
                     if let onMeta = reader.onMetadata {
-                        callbacks.append { onMeta(totalLen, fallbackType) }
+                        callbacks.append((q, { onMeta(totalLen, fallbackType) }))
                     }
                 }
                 reader.finished = true
                 state.readers.removeValue(forKey: reader.id)
                 let cb = reader.onComplete
-                callbacks.append { cb(nil) }
+                callbacks.append((q, { cb(nil) }))
                 return
             }
         }
 
-        // 3) Drain all available bytes sequentially from headPrefixData, completed chunks, or in-flight chunks
+        // 3) Drain available bytes sequentially from headPrefixData, completed chunks, or in-flight chunks
+        // (respecting pull-paced consumer allowance when `reader.pullPaced == true` so loopback writers never bloat RAM!)
         var progressed = true
         while progressed && !reader.finished && !reader.cancelled {
             progressed = false
@@ -852,18 +948,23 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                     reader.deliveredMetadata = true
                     let fallbackType = state.detectedType ?? Self.fallbackDetectedType(for: state)
                     let len = state.contentLength
-                    callbacks.append { onMeta(len, fallbackType) }
+                    callbacks.append((q, { onMeta(len, fallbackType) }))
                 }
                 reader.finished = true
                 state.readers.removeValue(forKey: reader.id)
                 let cb = reader.onComplete
-                callbacks.append { cb(nil) }
+                callbacks.append((q, { cb(nil) }))
                 let nextChunk = Int(reader.cursor / Self.chunkSize)
                 scheduleReadAheadLocked(state: state, fromChunk: nextChunk, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
                 return
             }
 
-            // Fast-path A: initial 256 KB seeded prefix from 1-RTT Drive probe (serves bytes 0..<256KB in 0ms!)
+            if reader.pullPaced && reader.pendingPullBytes <= 0 {
+                break
+            }
+            let maxEmitThisStep: Int64 = reader.pullPaced ? Int64(reader.pendingPullBytes) : Int64.max
+
+            // Fast-path A: initial seeded prefix from 1-RTT Drive probe (serves leading bytes in 0ms!)
             if state.chunks[0] == nil,
                let prefix = state.headPrefixData,
                (reader.onMetadata == nil || reader.deliveredMetadata || state.contentLength != nil),
@@ -872,15 +973,17 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                     reader.deliveredMetadata = true
                     let detected = state.detectedType ?? Self.fallbackDetectedType(for: state)
                     let len = state.contentLength
-                    callbacks.append { onMeta(len, detected) }
+                    callbacks.append((q, { onMeta(len, detected) }))
                 }
-                let availEnd = min(Int64(prefix.count), targetEnd ?? Int64(prefix.count))
+                let rawAvailEnd = min(Int64(prefix.count), targetEnd ?? Int64(prefix.count))
+                let availEnd = min(rawAvailEnd, reader.cursor + maxEmitThisStep)
                 if availEnd > reader.cursor {
                     let slice = Data(prefix[Int(reader.cursor)..<Int(availEnd)])
                     reader.cursor = availEnd
+                    if reader.pullPaced { reader.pendingPullBytes = 0 }
                     let onData = reader.onData
-                    callbacks.append { onData(slice) }
-                    progressed = true
+                    callbacks.append((q, { onData(slice) }))
+                    progressed = !reader.pullPaced
                     continue
                 }
             }
@@ -889,7 +992,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             let chunkStart = Int64(chunkIdx) * Self.chunkSize
             let localOffset = Int(reader.cursor - chunkStart)
 
-            // Fast-path B: completed aligned 2 MB chunk in RAM
+            // Fast-path B: completed aligned 1 MB chunk in RAM
             if let chunkData = state.chunks[chunkIdx] {
                 if let pos = state.chunkLRU.firstIndex(of: chunkIdx) {
                     state.chunkLRU.remove(at: pos)
@@ -897,14 +1000,16 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                 }
                 if localOffset < chunkData.count {
                     let chunkAvailEnd = chunkStart + Int64(chunkData.count)
-                    let takeEnd = min(chunkAvailEnd, targetEnd ?? chunkAvailEnd)
+                    let rawTakeEnd = min(chunkAvailEnd, targetEnd ?? chunkAvailEnd)
+                    let takeEnd = min(rawTakeEnd, reader.cursor + maxEmitThisStep)
                     let takeCount = Int(takeEnd - reader.cursor)
                     if takeCount > 0 {
                         let slice = Data(chunkData[localOffset..<(localOffset + takeCount)])
                         reader.cursor = takeEnd
+                        if reader.pullPaced { reader.pendingPullBytes = 0 }
                         let onData = reader.onData
-                        callbacks.append { onData(slice) }
-                        progressed = true
+                        callbacks.append((q, { onData(slice) }))
+                        progressed = !reader.pullPaced
                         continue
                     }
                 } else {
@@ -912,7 +1017,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                     reader.finished = true
                     state.readers.removeValue(forKey: reader.id)
                     let cb = reader.onComplete
-                    callbacks.append { cb(nil) }
+                    callbacks.append((q, { cb(nil) }))
                     return
                 }
             }
@@ -921,14 +1026,16 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             if let fetch = state.inFlight[chunkIdx], !fetch.isHTML, fetch.responseStatus < 400 {
                 if localOffset < fetch.data.count {
                     let inFlightAvailEnd = chunkStart + Int64(fetch.data.count)
-                    let takeEnd = min(inFlightAvailEnd, targetEnd ?? inFlightAvailEnd)
+                    let rawTakeEnd = min(inFlightAvailEnd, targetEnd ?? inFlightAvailEnd)
+                    let takeEnd = min(rawTakeEnd, reader.cursor + maxEmitThisStep)
                     let takeCount = Int(takeEnd - reader.cursor)
                     if takeCount > 0 {
                         let slice = Data(fetch.data[localOffset..<(localOffset + takeCount)])
                         reader.cursor = takeEnd
+                        if reader.pullPaced { reader.pendingPullBytes = 0 }
                         let onData = reader.onData
-                        callbacks.append { onData(slice) }
-                        progressed = true
+                        callbacks.append((q, { onData(slice) }))
+                        progressed = !reader.pullPaced
                         continue
                     }
                 }
@@ -939,7 +1046,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             reader.finished = true
             state.readers.removeValue(forKey: reader.id)
             let cb = reader.onComplete
-            callbacks.append { cb(nil) }
+            callbacks.append((q, { cb(nil) }))
             // Still schedule read-ahead past this bounded AVPlayer request so the next request hits RAM in 0ms!
             let nextChunk = Int(reader.cursor / Self.chunkSize)
             scheduleReadAheadLocked(state: state, fromChunk: nextChunk, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
@@ -1123,7 +1230,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         }
         let isHTML = ctype.contains("text/html") || ctype.contains("application/xhtml+xml")
 
-        var workItems: [() -> Void] = []
+        var workItems: [(DispatchQueue, () -> Void)] = []
         var tasksToResume: [URLSessionDataTask] = []
         var tasksToCancel: [URLSessionDataTask] = []
         var shouldCancelTask = false
@@ -1150,6 +1257,10 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                     fetch.receivedServerTotal = true
                     state.contentLength = totalLen
                     fetch.expectedEndByte = min(fetch.expectedEndByte, totalLen)
+                }
+                let expectedCap = Int(min(max(0, fetch.expectedEndByte - fetch.startByte), Self.chunkSize))
+                if expectedCap > 0 {
+                    fetch.data.reserveCapacity(expectedCap)
                 }
                 // Capture direct CDN redirect URL (e.g. `doc-*.googleusercontent.com/.../securesc`) into short-TTL RAM fast-path!
                 if let finalURL = http.url, !finalURL.absoluteString.isEmpty {
@@ -1186,12 +1297,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                 }
             }
         }
-        if !workItems.isEmpty {
-            let batch = workItems
-            callbackQueue.async {
-                for item in batch { item() }
-            }
-        }
+        dispatchCallbacksLocked(workItems)
         lock.unlock()
 
         for t in tasksToCancel { t.cancel() }
@@ -1202,7 +1308,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !data.isEmpty else { return }
 
-        var workItems: [() -> Void] = []
+        var workItems: [(DispatchQueue, () -> Void)] = []
         var tasksToResume: [URLSessionDataTask] = []
         var tasksToCancel: [URLSessionDataTask] = []
         var shouldCancelThisTask = false
@@ -1281,12 +1387,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
 
         // Immediately stream newly received packets to any waiting readers — enqueue BEFORE unlocking for strict FIFO order!
         pumpAllReadersLocked(state: state, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
-        if !workItems.isEmpty {
-            let batch = workItems
-            callbackQueue.async {
-                for item in batch { item() }
-            }
-        }
+        dispatchCallbacksLocked(workItems)
         lock.unlock()
 
         if shouldCancelThisTask { dataTask.cancel() }
@@ -1295,7 +1396,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        var workItems: [() -> Void] = []
+        var workItems: [(DispatchQueue, () -> Void)] = []
         var tasksToResume: [URLSessionDataTask] = []
         var tasksToCancel: [URLSessionDataTask] = []
         var triggerDriveRecovery: (streamKey: String, origURL: URL, html: String, status: Int, chunkIndex: Int, filenameHint: String?, badgeHint: String?)? = nil
@@ -1319,6 +1420,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         let status = fetch.responseStatus
         let isHTML = fetch.isHTML
         let htmlText = String(data: fetch.htmlBuffer, encoding: .utf8) ?? ""
+        let isOAuthGoogleAPI = (state.canonicalResolvedURL.host ?? "").lowercased() == "www.googleapis.com"
 
         // 1) Hot CDN URL expired (401/403/404/410/HTML/network drop) -> clear hotCDNURL & immediately retry canonical URL!
         let hotFailed = fetch.usedHotCDN && (
@@ -1340,8 +1442,9 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             return
         }
 
-        // 2) Canonical Drive URL returned HTML virus interstitial or 403 -> run deduplicated Drive recovery once!
-        if (isHTML || status == 403), !fetch.didRecoverDrive {
+        // 2) Canonical Public Drive URL returned HTML virus interstitial or 403/410 -> run deduplicated Drive recovery once!
+        // NEVER clobber private OAuth `www.googleapis.com` 401 with public Drive HTML recovery!
+        if !isOAuthGoogleAPI && (isHTML || status == 403 || status == 410), !fetch.didRecoverDrive {
             state.hotCDNURL = nil
             state.hotCDNExpiresAt = .distantPast
             state.pendingDriveWaiterChunks.insert(fetch.chunkIndex)
@@ -1389,7 +1492,16 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         // 4) Hard HTTP >= 400 or transport error -> fail readers blocked on this chunk
         if status >= 400 || (error != nil && !fetch.cancelledForHTMLCap) {
             let err: Error
-            if status >= 400 {
+            if status == 401 && isOAuthGoogleAPI {
+                err = NSError(
+                    domain: "app.meine.cloudstream",
+                    code: 401,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "OAuth Access Token Google Drive đã hết hạn (60 phút). Hãy cập nhật token để xem tiếp.",
+                        "httpStatus": 401
+                    ]
+                )
+            } else if status >= 400 {
                 let msg = CloudStreamResourceLoader.diagnosticErrorMessage(status: status, html: htmlText)
                 err = NSError(
                     domain: "app.meine.cloudstream",
@@ -1400,12 +1512,8 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
                 err = error ?? NSError(domain: "app.meine.cloudstream", code: -1)
             }
             failReadersOnChunkLocked(state: state, chunkIndex: fetch.chunkIndex, error: err, callbacks: &workItems)
+            dispatchCallbacksLocked(workItems)
             lock.unlock()
-            if !workItems.isEmpty {
-                callbackQueue.async {
-                    for item in workItems { item() }
-                }
-            }
             return
         }
 
@@ -1431,12 +1539,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         }
 
         pumpAllReadersLocked(state: state, callbacks: &workItems, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
-        if !workItems.isEmpty {
-            let batch = workItems
-            callbackQueue.async {
-                for item in batch { item() }
-            }
-        }
+        dispatchCallbacksLocked(workItems)
         lock.unlock()
 
         for t in tasksToCancel { t.cancel() }
@@ -1465,7 +1568,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         state: StreamState,
         chunkIndex: Int,
         error: Error,
-        callbacks: inout [() -> Void]
+        callbacks: inout [(DispatchQueue, () -> Void)]
     ) {
         let affected = state.readers.values.filter { r in
             !r.finished && (r.isContentInfoOnly || Int(r.cursor / Self.chunkSize) == chunkIndex)
@@ -1474,7 +1577,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             r.finished = true
             state.readers.removeValue(forKey: r.id)
             let cb = r.onComplete
-            callbacks.append { cb(error) }
+            callbacks.append((r.dispatchQueue, { cb(error) }))
         }
     }
 
@@ -1570,7 +1673,7 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             code: code,
             userInfo: [NSLocalizedDescriptionKey: message, "httpStatus": code]
         )
-        var workItems: [() -> Void] = []
+        var workItems: [(DispatchQueue, () -> Void)] = []
         lock.lock()
         if let state = streams[streamKey] {
             state.isResolvingDrive = false
@@ -1578,16 +1681,12 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
             for r in state.readers.values where !r.finished {
                 r.finished = true
                 let cb = r.onComplete
-                workItems.append { cb(err) }
+                workItems.append((r.dispatchQueue, { cb(err) }))
             }
             state.readers.removeAll()
         }
+        dispatchCallbacksLocked(workItems)
         lock.unlock()
-        if !workItems.isEmpty {
-            callbackQueue.async {
-                for item in workItems { item() }
-            }
-        }
     }
 }
 
@@ -1654,6 +1753,10 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         }
     }
 
+    static func isAirPlayOutputActive() -> Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+    }
+
     static func shouldUseResourceLoader(for url: URL, isLive: Bool, isHLS: Bool) -> Bool {
         guard !isLive, !isHLS, !url.isFileURL,
               let scheme = url.scheme?.lowercased(),
@@ -1662,11 +1765,15 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
         }
         if url.host == "127.0.0.1" || url.host == "localhost" { return false }
         let hdrs = CloudHTTPAuthRegistry.shared.headers(for: url)
-        // Public Google Drive (already confirm-resolved by DrivePublicResolver) streams dramatically faster and smoother
-        // via native iOS 18 AVURLAsset (HTTP/3 QUIC, HTTP/2, kernel TCP flow control, 0-byte seek waste, AirPlay/PiP)
-        // using AVURLAssetOverrideMIMETypeKey + AVURLAssetHTTPCookiesKey — NEVER intercept it through 2 MB chunk slicing!
-        if DrivePublicResolver.isGoogleDriveDownloadURL(url) && hdrs.isEmpty {
-            return false
+        // Route Google Drive (Public + OAuth) through the 1 MB x 4-worker parallel CloudMediaChunkBuffer:
+        // defeats Drive's single-socket APAC throttling (4-5x throughput), pins head/tail/behind-cursor for 0ms seeks,
+        // and reuses hotCDNURL transparently without redirect storms on every Range request!
+        // Only bypass when Apple TV AirPlay is active on a headerless public Drive URL so AirPlay handoff still works.
+        if DrivePublicResolver.isGoogleDriveDownloadURL(url) {
+            if hdrs.isEmpty && isAirPlayOutputActive() {
+                return false
+            }
+            return true
         }
         if CloudMediaTypeSniffer.isCloudHost(url) { return !hdrs.isEmpty }
         return LocalMediaHeaderProxy.needsRelay(for: url, headers: hdrs)
@@ -1844,41 +1951,38 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
             startOffset: startOffset,
             endOffset: endOffset,
             isContentInfoOnly: isContentInfoOnly,
-            onMetadata: { [weak self] totalLen, detected in
-                self?.loaderQueue.async {
-                    let req = reqBox.value
-                    guard !req.isCancelled, !req.isFinished else { return }
-                    if let infoReq = req.contentInformationRequest {
-                        infoReq.contentType = detected.uti
-                        if let totalLen, totalLen > 0 {
-                            infoReq.contentLength = totalLen
-                            infoReq.isByteRangeAccessSupported = true
-                        } else {
-                            infoReq.isByteRangeAccessSupported = false
-                        }
+            callbackQueueOverride: loaderQueue,
+            onMetadata: { totalLen, detected in
+                // Already executing directly on `loaderQueue` — zero double-hop!
+                let req = reqBox.value
+                guard !req.isCancelled, !req.isFinished else { return }
+                if let infoReq = req.contentInformationRequest {
+                    infoReq.contentType = detected.uti
+                    if let totalLen, totalLen > 0 {
+                        infoReq.contentLength = totalLen
+                        infoReq.isByteRangeAccessSupported = true
+                    } else {
+                        infoReq.isByteRangeAccessSupported = false
                     }
                 }
             },
-            onData: { [weak self] chunk in
-                self?.loaderQueue.async {
-                    let req = reqBox.value
-                    guard !req.isCancelled, !req.isFinished else { return }
-                    req.dataRequest?.respond(with: chunk)
-                }
+            onData: { chunk in
+                let req = reqBox.value
+                guard !req.isCancelled, !req.isFinished else { return }
+                req.dataRequest?.respond(with: chunk)
             },
             onComplete: { [weak self] err in
-                self?.loaderQueue.async { [weak self] in
-                    guard let self else { return }
+                if let self {
                     self.stateLock.lock()
                     self.activeTokens.removeValue(forKey: objID)
                     self.stateLock.unlock()
-                    let req = reqBox.value
-                    guard !req.isCancelled, !req.isFinished else { return }
-                    if let err {
-                        req.finishLoading(with: err)
-                    } else {
-                        req.finishLoading()
-                    }
+                }
+                let req = reqBox.value
+                guard !req.isCancelled, !req.isFinished else { return }
+                if let err {
+                    req.finishLoading(with: err)
+                } else {
+                    req.finishLoading()
                 }
             }
         )

@@ -283,8 +283,22 @@ enum HTMLParser {
                 if i < n { i += 1 }
 
                 if !closeTag.isEmpty, let matchIdx = stack.lastIndex(where: { $0.tagName == closeTag }), matchIdx > 0 {
+                    // Never let a stray non-document close tag unwind past <body> or <html>
+                    let docBoundary = (closeTag == "body" || closeTag == "html")
+                        ? 0
+                        : (stack.lastIndex(where: { $0.tagName == "body" || $0.tagName == "html" }) ?? 0)
+                    let isStructuralClose: Bool = {
+                        switch closeTag {
+                        case "div", "section", "article", "main", "header", "footer", "nav", "aside",
+                             "ul", "ol", "dl", "form", "figure", "table", "tbody", "thead", "tr", "li",
+                             "body", "html":
+                            return true
+                        default:
+                            return false
+                        }
+                    }()
                     // Only unwind reasonably (avoid broken closing tags destroying the whole doc)
-                    if stack.count - matchIdx <= 12 || closeTag == "div" || closeTag == "section" || closeTag == "article" || closeTag == "body" || closeTag == "html" || closeTag == "ul" || closeTag == "table" {
+                    if matchIdx > docBoundary && (stack.count - matchIdx <= 12 || isStructuralClose) {
                         stack.removeSubrange(matchIdx..<stack.count)
                     }
                 }
@@ -315,6 +329,11 @@ enum HTMLParser {
                             break
                         }
                         i += 1
+                        continue
+                    }
+                    // Recover from stray duplicate quotes before an attribute name (e.g. onerror="..."" alt="...")
+                    if charAt(i) == "\"" || charAt(i) == "'" {
+                        while i < n && (charAt(i) == "\"" || charAt(i) == "'") { i += 1 }
                         continue
                     }
 
@@ -348,7 +367,23 @@ enum HTMLParser {
                 }
 
                 // Auto-close unclosed same-level tags like <li>...<li> or <p>...<p>
-                if autoCloseSameTags.contains(tag), let top = stack.last, top.tagName == tag, stack.count > 1 {
+                if tag == "li", stack.count > 1 {
+                    var liIdx: Int?
+                    for idx in stride(from: stack.count - 1, through: 1, by: -1) {
+                        let openTag = stack[idx].tagName
+                        if openTag == "li" {
+                            liIdx = idx
+                            break
+                        }
+                        if openTag == "ul" || openTag == "ol" || openTag == "menu" || openTag == "dir"
+                            || openTag == "table" || openTag == "body" || openTag == "html" {
+                            break
+                        }
+                    }
+                    if let liIdx {
+                        stack.removeSubrange(liIdx..<stack.count)
+                    }
+                } else if autoCloseSameTags.contains(tag), let top = stack.last, top.tagName == tag, stack.count > 1 {
                     stack.removeLast()
                 }
 

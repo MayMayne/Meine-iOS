@@ -81,6 +81,8 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>meine</string>
+				<string>tachiyomi</string>
+				<string>mihon</string>
 			</array>
 		</dict>
 	</array>

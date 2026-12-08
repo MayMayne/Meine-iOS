@@ -4308,6 +4308,7 @@ struct CinemaPlayerView: View {
                 )
                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
                 if let err = driveRes.errorMessage {
+                    PlaybackBandwidthGate.setActive(false)
                     playbackErrorMessage = err
                     app.showHUD(err)
                     return
@@ -4394,7 +4395,9 @@ struct CinemaPlayerView: View {
                 guard !Task.isCancelled, bootGeneration == gen else { return }
                 await host.attachVideoColorCompositionIfNeeded()
                 guard !Task.isCancelled, bootGeneration == gen else { return }
-                await readNaturalSize()
+                if !isDriveSource {
+                    await readNaturalSize()
+                }
             } else if !host.usingVLC && targetIsLive {
                 await readNaturalSize()
             }
@@ -4776,6 +4779,46 @@ struct CinemaPlayerView: View {
                     // Step 1: Evict stale Drive/hotCDN caches and retry ONCE on the SAME optimal engine (no player flipping!)
                     // Step 2: Single clean fallback ONLY if the alternate engine can genuinely decode this container!
                     if avFailed && (isTerminalHTTP || isQuotaMsg) {
+                        if avHTTPStatus == 401,
+                           let rawMirror = activeItem.mirrors.dropFirst(activeMirrorIndex).first,
+                           let mirrorURL = MediaLocator.url(for: rawMirror) {
+                            activeMirrorIndex += 1
+                            let resumeSec = clock.seconds
+                            var resolvedMirror = mirrorURL
+                            var mirrorCType = cachedResolvedContentType
+                            if DrivePublicResolver.isGoogleDriveDownloadURL(mirrorURL) {
+                                let dRes = await DrivePublicResolver.resolveDirectPlayableURL(
+                                    for: mirrorURL,
+                                    filenameHint: activeItem.title,
+                                    badgeHint: activeItem.badge
+                                )
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                                if dRes.errorMessage == nil {
+                                    resolvedMirror = dRes.url
+                                    mirrorCType = dRes.contentType ?? mirrorCType
+                                }
+                            }
+                            let useVLC = CinemaFormatSupport.requiresExtendedDecoder(resolvedMirror, badge: activeItem.badge, contentType: mirrorCType)
+                            let readyMirror: URL
+                            if useVLC {
+                                let prep = await prepareVLCURL(from: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                                readyMirror = prep.url
+                            } else if !HLSAdCleaner.isHLSURL(resolvedMirror) && CloudStreamResourceLoader.shouldUseResourceLoader(for: resolvedMirror, isLive: false, isHLS: false) {
+                                readyMirror = CloudStreamResourceLoader.resourceLoaderURL(for: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            } else {
+                                readyMirror = resolvedMirror
+                            }
+                            cachedResolvedPlayURLItemID = activeItem.id
+                            cachedResolvedPlayURL = resolvedMirror
+                            host.load(url: readyMirror, preferVLC: useVLC, isLive: false, badge: activeItem.badge, contentType: mirrorCType, isDriveStream: isCloudDriveURL)
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            if resumeSec > 1 { host.seek(to: resumeSec) }
+                            host.play()
+                            app.showHUD("Token hết hạn — đang chuyển sang đường truyền công khai…")
+                            continue
+                        }
+                        PlaybackBandwidthGate.setActive(false)
                         playbackErrorMessage = avMsg ?? "Không thể truy cập video đám mây (HTTP \(avHTTPStatus ?? 403))."
                         host.stopAll()
                         continue
@@ -6070,14 +6113,14 @@ final class CinemaPlaybackHost {
             }
         } else {
             stablePlayingSince = nil
-            // Post-seek quick-resume on Drive/Remote: kick playback as soon as >= 0.9s of forward buffer
+            // Post-seek quick-resume on Drive/Remote: kick playback as soon as >= 1.3s of forward buffer
             // (or isPlaybackLikelyToKeepUp) is decoded instead of freezing 5-10s in `.toMinimizeStalls`!
             if waiting && !loadedURLIsLive && loadedURLIsRemote,
                let seekAt = lastSeekInitiatedAt,
                now.timeIntervalSince(seekAt) <= 8.0,
                player.reasonForWaitingToPlay == .toMinimizeStalls {
                 let forwardBuffered = bufferedEndSeconds() - currentSeconds()
-                if item.isPlaybackLikelyToKeepUp || forwardBuffered >= 0.9 {
+                if item.isPlaybackLikelyToKeepUp || forwardBuffered >= 1.3 {
                     lastSeekInitiatedAt = nil
                     player.playImmediately(atRate: max(0.5, desiredRate))
                 }
