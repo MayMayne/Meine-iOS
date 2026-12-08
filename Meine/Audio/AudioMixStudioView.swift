@@ -1210,7 +1210,7 @@ struct AudioMixStudioSheet: View {
             return cached
         }
         let matchedSourceID = app.sources.first(where: { src in
-            src.items.contains(where: { $0.id == item.id })
+            src.catalog.contains(where: { $0.id == item.id })
         })?.id.rawValue ?? app.activeAudioSourceID?.rawValue
         return await AudioStreamCache.shared.cacheInBackground(item: item, sourceIDKey: matchedSourceID)
     }

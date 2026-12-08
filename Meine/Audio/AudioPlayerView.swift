@@ -9108,7 +9108,7 @@ final class AudioPlaybackEngine {
         guard usingVLC, let vp = vlcPlayer else { return }
         let st = vp.state
         switch st {
-        case .opening, .buffering:
+        case .opening, .esAdded:
             vlcHasSeenOpening = true
         case .playing:
             vlcHasEverPlayed = true
@@ -9120,13 +9120,19 @@ final class AudioPlaybackEngine {
             PlaybackBandwidthGate.setActive(false)
             log("VLC_ERR", "VLCKit entered error state")
             onHUDMessage?("Không thể giải mã bài hát này từ nguồn đám mây.")
-        case .ended:
+        case .stopping, .stopped:
             if playing {
-                isBuffering = false
-                playing = false
-                PlaybackBandwidthGate.setActive(false)
-                shouldAdvance = true
-                onTrackDidFinish?()
+                let elapsed = vlcLoadStartedAt.map { Date().timeIntervalSince($0) } ?? 99
+                let allowStop = vlcHasEverPlayed || (vlcHasSeenOpening && elapsed > 2.5) || elapsed > 6.0
+                if allowStop {
+                    isBuffering = false
+                    playing = false
+                    PlaybackBandwidthGate.setActive(false)
+                    if seconds > 1 {
+                        shouldAdvance = true
+                        onTrackDidFinish?()
+                    }
+                }
             }
         default:
             break
@@ -9425,7 +9431,7 @@ final class AudioPlaybackEngine {
         #if canImport(VLCKitSPM)
         if usingVLC, let vp = vlcPlayer {
             let st = vp.state
-            if st == .opening || st == .buffering {
+            if st == .opening || st == .esAdded {
                 vlcHasSeenOpening = true
             }
             if st == .error {
@@ -9468,14 +9474,14 @@ final class AudioPlaybackEngine {
                 let sec = ms / 1000.0
                 setPlaybackTime(raw: sec, effective: sec)
             }
-            if (st == .stopped || st == .stopping || st == .ended) && playing {
+            if (st == .stopped || st == .stopping) && playing {
                 let elapsed = vlcLoadStartedAt.map { date.timeIntervalSince($0) } ?? 99
-                let allowStop = (st == .ended) || vlcHasEverPlayed || (vlcHasSeenOpening && elapsed > 2.5) || elapsed > 6.0
+                let allowStop = vlcHasEverPlayed || (vlcHasSeenOpening && elapsed > 2.5) || elapsed > 6.0
                 if allowStop {
                     isBuffering = false
                     playing = false
                     PlaybackBandwidthGate.setActive(false)
-                    if st == .ended || seconds > 1 {
+                    if seconds > 1 {
                         shouldAdvance = true
                         onTrackDidFinish?()
                     }
