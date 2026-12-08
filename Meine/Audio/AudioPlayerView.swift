@@ -9108,7 +9108,7 @@ final class AudioPlaybackEngine {
         guard usingVLC, let vp = vlcPlayer else { return }
         let st = vp.state
         switch st {
-        case .opening, .esAdded:
+        case .opening:
             vlcHasSeenOpening = true
         case .playing:
             vlcHasEverPlayed = true
@@ -9431,7 +9431,7 @@ final class AudioPlaybackEngine {
         #if canImport(VLCKitSPM)
         if usingVLC, let vp = vlcPlayer {
             let st = vp.state
-            if st == .opening || st == .esAdded {
+            if st == .opening {
                 vlcHasSeenOpening = true
             }
             if st == .error {
