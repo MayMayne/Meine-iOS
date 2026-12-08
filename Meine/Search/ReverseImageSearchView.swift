@@ -87,7 +87,7 @@ struct ReverseImageSearchView: View {
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .meineGlassCard(cornerRadius: 14, tint: .orange)
+                        .meineSurface(.card, cornerRadius: 14, border: Color.orange.opacity(0.42))
                     }
                     engineSelectorSection
                     searchActionBar
@@ -262,7 +262,7 @@ struct ReverseImageSearchView: View {
                 }
             }
         }
-        .meineGlassCard(cornerRadius: 22)
+        .meineSurface(.card, cornerRadius: 22, border: app.theme.hairlineBorderColor)
     }
 
     private var sourcePickerRow: some View {
@@ -581,7 +581,7 @@ struct ReverseImageSearchView: View {
             }
         }
         .padding(14)
-        .meineGlassCard(cornerRadius: 18)
+        .meineSurface(.scrollCard, cornerRadius: 18, border: app.theme.hairlineBorderColor)
     }
 
     private func hitRow(_ hit: ReverseSearchHit) -> some View {

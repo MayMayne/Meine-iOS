@@ -2,6 +2,7 @@ import AVFoundation
 import CoreImage
 import ImageIO
 import MediaPlayer
+import Observation
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -6504,10 +6505,12 @@ struct AudioPlayerView: View {
             }
 
             // Phase 0.5 (off MainActor): Load & decode offline downloaded lyric file without stalling UI frames
-            if let offlineURL = offlineLyricURL {
+            if let offlineRef = offlineLyricURL {
+                let offlineURL = offlineRef.url
+                let offlineExt = offlineRef.ext.isEmpty ? offlineURL.pathExtension.lowercased() : offlineRef.ext.lowercased()
                 let offlineOpt: LyricTrackOption? = await Task.detached(priority: .userInitiated) {
                     guard let data = try? Data(contentsOf: offlineURL), !data.isEmpty else { return nil }
-                    let ext = offlineURL.pathExtension.lowercased()
+                    let ext = offlineExt
                     let fmtHint = LyricFormat(rawValue: ext) ?? LyricParser.formatFromFilename("x.\(ext)")
                     let parsed = LyricParser.parseData(data, filenameHint: "offline.\(ext)", formatHint: fmtHint)
                     guard !parsed.lines.isEmpty else { return nil }

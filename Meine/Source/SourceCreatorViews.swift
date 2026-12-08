@@ -5077,6 +5077,7 @@ struct HentaiParkRepoBrowserSheet: View {
                 id: bundleID,
                 name: "Hentai-Park",
                 version: "1.0",
+                passwordProtected: lockWithVaultPassword,
                 design: SourceDesignTheme(
                     eyebrow: "HENTAI-PARK",
                     tagline: "\(entries.count) nguồn giải trí từ kho Hentai-Park",
@@ -5086,7 +5087,6 @@ struct HentaiParkRepoBrowserSheet: View {
                     cardStyle: "glass",
                     defaultLayout: "grid2"
                 ),
-                passwordProtected: lockWithVaultPassword,
                 upstreams: upstreams,
                 catalog: []
             )
