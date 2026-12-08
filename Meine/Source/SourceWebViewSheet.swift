@@ -157,17 +157,20 @@ enum WebViewCookieBridge {
         }
     }
 
-    /// Strips any stale MangaDex / Google cookies previously leaked into `HTTPCookieStorage.shared`
-    /// so `api.mangadex.org` and Google Drive never suffer bot-challenge or 403 cookie poisoning!
+    /// Strips any stale MangaDex cookies from `HTTPCookieStorage.shared` and removes frozen static `Cookie` headers
+    /// from `CloudHTTPAuthRegistry` for MangaDex & Google Drive — WITHOUT deleting live Google Drive session/confirm cookies!
     nonisolated static func purgeForbiddenSharedCookies() {
         let shared = HTTPCookieStorage.shared
         for cookie in shared.cookies ?? [] {
             let d = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-            if !d.isEmpty && shouldSkipStaticRegistry(forHost: d) {
+            if d == "mangadex.org" || d.hasSuffix(".mangadex.org") || d.hasSuffix(".mangadex.network") {
                 shared.deleteCookie(cookie)
             }
         }
-        for host in ["api.mangadex.org", "mangadex.org", "uploads.mangadex.org"] {
+        for host in [
+            "api.mangadex.org", "mangadex.org", "uploads.mangadex.org",
+            "drive.google.com", "drive.usercontent.google.com"
+        ] {
             CloudHTTPAuthRegistry.shared.clearCookieHeader(forHost: host)
         }
     }

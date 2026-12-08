@@ -651,6 +651,16 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         for t in tasksToCancel { t.cancel() }
     }
 
+    func evictHotCDN(for url: URL) {
+        let key = Self.canonicalKey(for: url)
+        lock.lock()
+        if let state = streams[key] {
+            state.hotCDNURL = nil
+            state.hotCDNExpiresAt = .distantPast
+        }
+        lock.unlock()
+    }
+
     func invalidate(for url: URL) {
         let key = Self.canonicalKey(for: url)
         var tasksToCancel: [URLSessionDataTask] = []

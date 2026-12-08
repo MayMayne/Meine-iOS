@@ -1031,7 +1031,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
 
             let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            let isHTMLOrAuthError = (ctype.contains("text/html") && (200..<300).contains(http.statusCode)) || http.statusCode == 403
+            let isHTMLOrAuthError = (ctype.contains("text/html") && (200..<300).contains(http.statusCode))
+                || http.statusCode == 401
+                || http.statusCode == 403
+                || http.statusCode == 410
             let isDriveUpstream = DrivePublicResolver.isGoogleDriveDownloadURL(relay.upstream)
                 || (relay.upstream.host?.lowercased().contains("googleusercontent.com") ?? false)
 
@@ -1142,10 +1145,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let headerBlob = buildHTTPHeaderBlob(from: http, relay: relay, sniffBytes: nil)
             if relay.method == "HEAD" {
                 _ = remove(relay.taskID)
-                relay.sessionBox.sendQueue.async { [weak relay] in
-                    guard let relay else { return }
-                    relay.conn.send(content: headerBlob, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak relay] _ in
-                        guard let relay else { return }
+                // CRITICAL: Capture `relay` strongly so `HEAD` response is ALWAYS sent after `remove(taskID)`!
+                relay.sessionBox.sendQueue.async {
+                    relay.conn.send(content: headerBlob, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                         relay.lock.lock()
                         let t = relay.task
                         relay.lock.unlock()
@@ -1154,10 +1156,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     })
                 }
             } else {
-                relay.sessionBox.sendQueue.async { [weak self, weak relay] in
-                    guard let self, let relay else { return }
-                    relay.conn.send(content: headerBlob, completion: .contentProcessed { [weak self, weak relay] err in
-                        guard let self, let relay else { return }
+                // Capture `relay` strongly until header write completes so short Range probes never lose headers!
+                relay.sessionBox.sendQueue.async { [weak self] in
+                    guard let self else { return }
+                    relay.conn.send(content: headerBlob, completion: .contentProcessed { [weak self] err in
+                        guard let self else { return }
                         if err != nil {
                             self.cancel(taskID: relay.taskID)
                             relay.conn.cancel()
@@ -1276,10 +1279,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
 
             let byteCount = data.count
-            relay.sessionBox.sendQueue.async { [weak self, weak relay] in
-                guard let self, let relay else { return }
-                relay.conn.send(content: chunkPayload, completion: .contentProcessed { [weak self, weak relay] err in
-                    guard let self, let relay else { return }
+            relay.sessionBox.sendQueue.async { [weak self] in
+                guard let self else { return }
+                relay.conn.send(content: chunkPayload, completion: .contentProcessed { [weak self] err in
+                    guard let self else { return }
                     if err != nil {
                         self.cancel(taskID: relay.taskID)
                         relay.conn.cancel()
@@ -1478,6 +1481,18 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         stateLock.lock()
         hotCDNCache.removeValue(forKey: canonicalKey)
         stateLock.unlock()
+        CloudMediaChunkBuffer.shared.evictHotCDN(for: upstream)
+    }
+
+    /// Evicts both resolved Drive confirm URLs and ephemeral hot CDN edges for `upstream` across proxy + chunk buffer.
+    func evictDriveCaches(for upstream: URL) {
+        let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: upstream)
+        stateLock.lock()
+        hotCDNCache.removeValue(forKey: canonicalKey)
+        resolvedDriveCache.removeValue(forKey: canonicalKey)
+        resolvedDriveCache.removeValue(forKey: upstream.absoluteString)
+        stateLock.unlock()
+        CloudMediaChunkBuffer.shared.evictHotCDN(for: upstream)
     }
 
     /// Computes exact byte offset for transparent mid-stream Range resume without double-counting prior segments.
@@ -2080,7 +2095,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     private func watchClientDisconnect(conn: NWConnection, sessionBox: RelaySessionBox) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, isComplete, error in
             guard let self else { return }
-            if isComplete || error != nil {
+            if error != nil {
                 let currentID: Int = sessionBox.lock.withLock {
                     sessionBox.closed = true
                     return sessionBox.currentTaskID
@@ -2089,6 +2104,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     self.relayDelegate.cancel(taskID: currentID)
                 }
                 conn.cancel()
+            } else if isComplete {
+                // Clean TCP half-close (client finished sending HTTP request via SHUT_WR while still reading response body):
+                // stop polling `receive`, and rely on `conn.send` write errors / `stateUpdateHandler` for real disconnects!
+                return
             } else {
                 let closed: Bool = sessionBox.lock.withLock { sessionBox.closed }
                 if !closed {

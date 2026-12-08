@@ -12530,7 +12530,7 @@ enum LiveMangaSourceEngine {
         let host = (url.host ?? "").lowercased()
         guard !host.isEmpty else { return nil }
         if host.contains("imgdualeo") || host.contains("dualeotruyen") || host.contains("dualeo") {
-            return "https://dualeotruyentj.com/"
+            return "https://dualeotruyenxm.com/"
         }
         if host.contains("cuutruyen") || host.contains("hetcuutruyen") {
             return "https://cuutruyen.net/"
@@ -12538,7 +12538,10 @@ enum LiveMangaSourceEngine {
         if host.contains("truyenvua") || host.contains("hinhhinh") || host.contains("truyenqq") || host.contains("qcdn") || host.contains("tintruyen") {
             return "https://truyenqqko.com/"
         }
-        if host.contains("nettruyen") || host.contains("nhattruyen") || host.contains("kcgsbok") || host.contains("cdnntx") || host.contains("ntcdntemp") {
+        if host.contains("beercloudy") || host.contains("nhattruyen") {
+            return "https://nhattruyenqq.com/"
+        }
+        if host.contains("nettruyen") || host.contains("kcgsbok") || host.contains("cdnntx") || host.contains("ntcdntemp") {
             return "https://nettruyenviet10.com/"
         }
         return nil
@@ -14246,25 +14249,24 @@ enum LiveMangaSourceEngine {
                     ].compactMap { $0 }
                 }
                 if lowerBase.contains("truyenqq") || lowerBase.contains("truyengg") {
-                    // TruyệnQQ root `/` is a landing page; jump straight to `/top-thang` & `/truyen-moi-cap-nhat`!
+                    // TruyệnQQ root `/` is a landing page; jump straight to `/top-thang` & `/truyen-moi-cap-nhat` without `.html` 301 redirect!
                     let path = sort == .popular ? "top-thang" : "truyen-moi-cap-nhat"
                     return [
-                        safePage == 1 ? URL(string: "\(rawBase)/\(path).html") : URL(string: "\(rawBase)/\(path)/trang-\(safePage).html"),
-                        safePage == 1 ? URL(string: "\(rawBase)/\(path)") : URL(string: "\(rawBase)/\(path)?page=\(safePage)")
+                        safePage == 1 ? URL(string: "\(rawBase)/\(path)") : URL(string: "\(rawBase)/\(path)/trang-\(safePage)"),
+                        safePage == 1 ? URL(string: "\(rawBase)/\(path).html") : URL(string: "\(rawBase)/\(path)/trang-\(safePage).html")
                     ].compactMap { $0 }
                 }
                 if lowerBase.contains("nettruyen") || lowerBase.contains("nhattruyen") {
                     if sort == .popular {
                         return [
-                            URL(string: "\(rawBase)/tim-truyen?status=-1&sort=10&page=\(safePage)"),
                             URL(string: "\(rawBase)/tim-truyen?sort=10&page=\(safePage)"),
                             safePage == 1 ? originURL : URL(string: "\(rawBase)/?page=\(safePage)")
                         ].compactMap { $0 }
                     } else {
                         return [
-                            URL(string: "\(rawBase)/truyen-tranh-moi?page=\(safePage)"),
+                            URL(string: "\(rawBase)/tim-truyen?sort=0&page=\(safePage)"),
                             safePage == 1 ? originURL : URL(string: "\(rawBase)/?page=\(safePage)"),
-                            URL(string: "\(rawBase)/tim-truyen?status=-1&sort=0&page=\(safePage)")
+                            URL(string: "\(rawBase)/truyen-tranh-moi?page=\(safePage)")
                         ].compactMap { $0 }
                     }
                 }
@@ -14720,8 +14722,8 @@ enum LiveMangaSourceEngine {
 
         var chapters = parseWPMangaChapters(from: html, baseURL: effectiveURL, work: work, isAnime: isAnime, allowWholePageFallback: false)
 
-        // WPComics (NetTruyen / NhatTruyen) AJAX full chapter-list APIs when SSR is truncated (<= 30 chapters)
-        if !isAnime && chapters.count <= 30, let ajaxOrigin = effectiveOriginBase {
+        // WPComics (NetTruyen / NhatTruyen) AJAX full chapter-list APIs when SSR is truncated (<= 80 chapters — NetTruyen/NhatTruyen SSR often shows ~43 chapters!)
+        if !isAnime && chapters.count <= 80, let ajaxOrigin = effectiveOriginBase {
             let ns = html as NSString
             let comicIDPatterns = [
                 #"gOpts\.comicId\s*=\s*["']?(\d+)"#,
@@ -14754,7 +14756,7 @@ enum LiveMangaSourceEngine {
             }
 
             let effectiveHost = effectiveURL.host?.lowercased() ?? ""
-            if chapters.count <= 30,
+            if chapters.count <= 80,
                (effectiveHost.contains("nettruyen") || effectiveHost.contains("nhattruyen") || html.contains("ComicService.asmx")) {
                 let rawSlug = effectiveURL.lastPathComponent
                     .replacingOccurrences(of: ".html", with: "")
@@ -15694,6 +15696,54 @@ enum MangaChapterPageResolver {
         }
 
         // Strategy C: DOM-scoped reader containers FIRST (eliminates ads, site logos, and related-manga covers!)
+        // Also extract inline CSS `display:none` decoy classes (e.g. Dưa Leo Truyện randomized `.er1n30{display:none!important}`)
+        // so honeypot `<img>` elements inside `.content_view_chap` are cleanly dropped!
+        var hiddenCSSClasses = Set<String>()
+        if let cssRx = try? NSRegularExpression(
+            pattern: #"\.([a-zA-Z0-9_-]+)\s*\{[^}]*display\s*:\s*none"#,
+            options: [.caseInsensitive]
+        ) {
+            let nsHTML = html as NSString
+            let matches = cssRx.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+            for m in matches where m.numberOfRanges >= 2 {
+                let cls = nsHTML.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !cls.isEmpty { hiddenCSSClasses.insert(cls) }
+            }
+        }
+        func isHiddenDecoyNode(_ img: HTMLNode) -> Bool {
+            var cur: HTMLNode? = img
+            var hops = 0
+            while let node = cur, hops < 3 {
+                let inlineStyle = node.attr("style").lowercased().replacingOccurrences(of: " ", with: "")
+                if inlineStyle.contains("display:none") || inlineStyle.contains("visibility:hidden") {
+                    return true
+                }
+                if !hiddenCSSClasses.isEmpty {
+                    let clsTokens = node.attr("class").lowercased().split(whereSeparator: { $0.isWhitespace })
+                    if clsTokens.contains(where: { hiddenCSSClasses.contains(String($0)) }) {
+                        return true
+                    }
+                }
+                cur = node.parent
+                hops += 1
+            }
+            return false
+        }
+        func isBannerOrPlaceholderImage(_ lowerURL: String) -> Bool {
+            let strippedPath = lowerURL.components(separatedBy: "?").first ?? lowerURL
+            if strippedPath.hasSuffix(".svg") || strippedPath.hasSuffix(".gif") { return true }
+            return lowerURL.contains("/upbia/")
+                || lowerURL.contains("upbia")
+                || lowerURL.contains("prod_loading")
+                || lowerURL.contains("no-image")
+                || lowerURL.contains("dualeotruyen.png")
+                || lowerURL.contains("nettruyenviet.webp")
+                || lowerURL.contains("googleg_standard_color")
+                || lowerURL.contains("donate")
+                || lowerURL.contains("credit")
+                || lowerURL.contains("discord")
+        }
+
         let doc = HTMLParser.parse(html, baseURL: pageURL)
         let readerSelectors = [
             "#readerarea img",
@@ -15725,10 +15775,11 @@ enum MangaChapterPageResolver {
             var scopedPages: [String] = []
             var seen = Set<String>()
             for img in nodes {
+                if isHiddenDecoyNode(img) { continue }
                 guard let resolved = LiveMangaSourceEngine.extractBestImageURL(from: img, relativeTo: pageURL),
                       let abs = URL(string: resolved) else { continue }
                 let lower = resolved.lowercased()
-                if lower.contains("donate") || lower.contains("credit") || lower.contains("discord") { continue }
+                if isBannerOrPlaceholderImage(lower) { continue }
                 registerHostOnce(abs)
                 if seen.insert(abs.absoluteString).inserted {
                     scopedPages.append(abs.absoluteString)
@@ -15741,12 +15792,13 @@ enum MangaChapterPageResolver {
         var pages: [String] = []
         var seen = Set<String>()
         for img in doc.select("img") {
+            if isHiddenDecoyNode(img) { continue }
             guard let resolved = LiveMangaSourceEngine.extractBestImageURL(from: img, relativeTo: pageURL),
                   let abs = URL(string: resolved) else { continue }
             let lower = resolved.lowercased()
             if CSSWebScraperEngine.isProbableAdAssetURL(lower)
-                || lower.contains("favicon")
-                || lower.hasSuffix(".svg") || lower.hasSuffix(".gif") {
+                || isBannerOrPlaceholderImage(lower)
+                || lower.contains("favicon") {
                 continue
             }
             registerHostOnce(abs)
@@ -17222,46 +17274,16 @@ enum MeineStarterSources {
         )
     }
 
-    /// 2) Keiyoushi Truyện Tranh mặc định v5.18 — kết hợp API lẫn kho Web Việt hoạt động trực tiếp (MangaDex VI/EN · Cứu Truyện · Dưa Leo Truyện · Nhật Truyện · NetTruyen · TruyệnQQ).
+    /// 2) Keiyoushi Truyện Tranh mặc định v5.19 — ưu tiên 4 kho Web Việt trực tiếp hoạt động 100% (Dưa Leo Truyện · Nhật Truyện · NetTruyen · TruyệnQQ), tạm tắt các API bị chặn/lỗi (MangaDex VI/EN · Cứu Truyện) nhưng vẫn giữ để người dùng bật lại khi cần.
     static func keiyoushiDefaultManga() -> SourceManifest {
         let upstreams: [UpstreamDescriptor] = [
-            UpstreamDescriptor(
-                id: "keiyoushi-mangadex-vi",
-                kind: .mangadex,
-                config: .object([
-                    "baseURL": .string("https://api.mangadex.org"),
-                    "lang": .string("vi"),
-                    "name": .string("MangaDex (API VI)"),
-                    "sourceName": .string("MangaDex (API VI)"),
-                    "category": .string("Truyện tranh")
-                ]),
-                name: "MangaDex (API VI)",
-                category: "Truyện tranh"
-            ),
-            UpstreamDescriptor(
-                id: "keiyoushi-cuutruyen-vi",
-                kind: .cuutruyen,
-                config: .object([
-                    "baseURL": .string("https://cuutruyen.net/api/v2"),
-                    "mirrors": .array([
-                        .string("https://hetcuutruyen.net/api/v2")
-                    ]),
-                    "lang": .string("vi"),
-                    "name": .string("Cứu Truyện (API VI)"),
-                    "sourceName": .string("Cứu Truyện (API VI)"),
-                    "category": .string("Truyện tranh")
-                ]),
-                name: "Cứu Truyện (API VI)",
-                category: "Truyện tranh"
-            ),
             UpstreamDescriptor(
                 id: "keiyoushi-dualeotruyen-web",
                 kind: .wpManga,
                 config: .object([
-                    "baseURL": .string("https://dualeotruyentj.com"),
+                    "baseURL": .string("https://dualeotruyenxm.com"),
                     "mirrors": .array([
-                        .string("https://dualeotruyenxm.com"),
-                        .string("https://dualeotruyenko.com")
+                        .string("https://dualeotruyentj.com")
                     ]),
                     "lang": .string("vi"),
                     "name": .string("Dưa Leo Truyện (Web VI)"),
@@ -17269,23 +17291,22 @@ enum MeineStarterSources {
                     "category": .string("Truyện tranh")
                 ]),
                 name: "Dưa Leo Truyện (Web VI)",
-                category: "Truyện tranh"
+                category: "Truyện tranh",
+                enabled: true
             ),
             UpstreamDescriptor(
                 id: "keiyoushi-nhattruyen-web",
                 kind: .wpManga,
                 config: .object([
                     "baseURL": .string("https://nhattruyenqq.com"),
-                    "mirrors": .array([
-                        .string("https://nhattruyenx.com")
-                    ]),
                     "lang": .string("vi"),
                     "name": .string("Nhật Truyện (Web VI)"),
                     "sourceName": .string("Nhật Truyện (Web VI)"),
                     "category": .string("Truyện tranh")
                 ]),
                 name: "Nhật Truyện (Web VI)",
-                category: "Truyện tranh"
+                category: "Truyện tranh",
+                enabled: true
             ),
             UpstreamDescriptor(
                 id: "keiyoushi-nettruyen-web",
@@ -17302,7 +17323,8 @@ enum MeineStarterSources {
                     "category": .string("Truyện tranh")
                 ]),
                 name: "NetTruyen (Web VI)",
-                category: "Truyện tranh"
+                category: "Truyện tranh",
+                enabled: true
             ),
             UpstreamDescriptor(
                 id: "keiyoushi-truyenqq-web",
@@ -17318,7 +17340,39 @@ enum MeineStarterSources {
                     "category": .string("Truyện tranh")
                 ]),
                 name: "TruyệnQQ (Web VI)",
-                category: "Truyện tranh"
+                category: "Truyện tranh",
+                enabled: true
+            ),
+            UpstreamDescriptor(
+                id: "keiyoushi-mangadex-vi",
+                kind: .mangadex,
+                config: .object([
+                    "baseURL": .string("https://api.mangadex.org"),
+                    "lang": .string("vi"),
+                    "name": .string("MangaDex (API VI · Tạm tắt)"),
+                    "sourceName": .string("MangaDex (API VI · Tạm tắt)"),
+                    "category": .string("Truyện tranh")
+                ]),
+                name: "MangaDex (API VI · Tạm tắt)",
+                category: "Truyện tranh",
+                enabled: false
+            ),
+            UpstreamDescriptor(
+                id: "keiyoushi-cuutruyen-vi",
+                kind: .cuutruyen,
+                config: .object([
+                    "baseURL": .string("https://cuutruyen.net/api/v2"),
+                    "mirrors": .array([
+                        .string("https://hetcuutruyen.net/api/v2")
+                    ]),
+                    "lang": .string("vi"),
+                    "name": .string("Cứu Truyện (API VI · Tạm tắt)"),
+                    "sourceName": .string("Cứu Truyện (API VI · Tạm tắt)"),
+                    "category": .string("Truyện tranh")
+                ]),
+                name: "Cứu Truyện (API VI · Tạm tắt)",
+                category: "Truyện tranh",
+                enabled: false
             ),
             UpstreamDescriptor(
                 id: "keiyoushi-mangadex-en",
@@ -17326,24 +17380,25 @@ enum MeineStarterSources {
                 config: .object([
                     "baseURL": .string("https://api.mangadex.org"),
                     "lang": .string("en"),
-                    "name": .string("MangaDex (API EN)"),
-                    "sourceName": .string("MangaDex (API EN)"),
+                    "name": .string("MangaDex (API EN · Tạm tắt)"),
+                    "sourceName": .string("MangaDex (API EN · Tạm tắt)"),
                     "category": .string("Truyện tranh")
                 ]),
-                name: "MangaDex (API EN)",
-                category: "Truyện tranh"
+                name: "MangaDex (API EN · Tạm tắt)",
+                category: "Truyện tranh",
+                enabled: false
             )
         ]
 
         return SourceManifest(
             id: SourceID(rawValue: "meine.manga.verified-bundle"),
             name: "Keiyoushi (Truyện Tranh)",
-            version: "5.18",
+            version: "5.19",
             updateURL: nil,
             passwordProtected: false,
             design: SourceDesignTheme(
-                eyebrow: "KEIYOUSHI MANGA · API & WEB",
-                tagline: "MangaDex · Cứu Truyện · Dưa Leo Truyện · Nhật Truyện · NetTruyen · TruyệnQQ",
+                eyebrow: "KEIYOUSHI MANGA · WEB TRỰC TIẾP",
+                tagline: "Dưa Leo Truyện · Nhật Truyện · NetTruyen · TruyệnQQ (Web trực tiếp)",
                 iconSymbol: "books.vertical.fill",
                 accentHex: "#FF6740",
                 fontStyle: "editorialSerif",

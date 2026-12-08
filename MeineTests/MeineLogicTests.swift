@@ -6958,13 +6958,20 @@ final class MeineLogicTests: XCTestCase {
         let coTruyen = MihonSourceEntry(id: "s1", name: "Cổ Truyện", lang: "vi", baseURL: "https://cotruyenday1.com", mirrorURLs: [])
         XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: coTruyen), .wpManga)
 
-        // 3. Default Keiyoushi pack v5.18 ships 7 live API + Web VI sources including Dưa Leo Truyện & TruyệnQQ
+        // 3. Default Keiyoushi pack v5.19 ships 4 active Web VI sites first (Dưa Leo Truyện, Nhật Truyện, NetTruyen, TruyệnQQ) + 3 temporarily disabled APIs
         let kei = MeineStarterSources.keiyoushiDefaultManga()
-        XCTAssertEqual(kei.version, "5.18")
-        XCTAssertEqual(kei.upstreams.first?.id, "keiyoushi-mangadex-vi")
-        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-nettruyen-web" })
-        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-dualeotruyen-web" })
-        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-truyenqq-web" })
+        XCTAssertEqual(kei.version, "5.19")
+        XCTAssertEqual(kei.upstreams.count, 7)
+        XCTAssertEqual(kei.upstreams.first?.id, "keiyoushi-dualeotruyen-web")
+        XCTAssertEqual(kei.activeUpstreams(includeNSFW: false).count, 4)
+        XCTAssertTrue(kei.activeUpstreams(includeNSFW: false).allSatisfy { $0.kind == .wpManga })
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-nettruyen-web" && $0.enabled })
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-dualeotruyen-web" && $0.enabled })
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-nhattruyen-web" && $0.enabled })
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-truyenqq-web" && $0.enabled })
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-mangadex-vi" && !$0.enabled })
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-cuutruyen-vi" && !$0.enabled })
+        XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-mangadex-en" && !$0.enabled })
         XCTAssertFalse(kei.upstreams.contains { $0.id == "keiyoushi-truyengg-web" })
         XCTAssertFalse(kei.upstreams.contains { $0.id == "keiyoushi-otruyen-vi" })
 
@@ -7482,7 +7489,11 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LiveMangaSourceEngine.normalizedMangaDexLang("pt-BR"), "pt-br")
         XCTAssertEqual(
             LiveMangaSourceEngine.inferredCDNReferer(for: try XCTUnwrap(URL(string: "https://imgdualeo1.com/a/1.jpg"))),
-            "https://dualeotruyentj.com/"
+            "https://dualeotruyenxm.com/"
+        )
+        XCTAssertEqual(
+            LiveMangaSourceEngine.inferredCDNReferer(for: try XCTUnwrap(URL(string: "https://v3.beercloudy.com/img/1.jpg"))),
+            "https://nhattruyenqq.com/"
         )
         XCTAssertEqual(
             LiveMangaSourceEngine.inferredCDNReferer(for: try XCTUnwrap(URL(string: "https://storage-bravo.cuutruyen.net/img.jpg"))),
@@ -7538,7 +7549,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: "<html><body><h1>Manga</h1></body></html>", title: "Dưa Leo Truyện"))
         XCTAssertTrue(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "api.mangadex.org"))
         XCTAssertTrue(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "drive.usercontent.google.com"))
-        XCTAssertFalse(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "dualeotruyentj.com"))
+        XCTAssertFalse(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "dualeotruyenxm.com"))
 
         // MARK: 3) IPTV Streaming Pipeline Optimization
         for schemeURL in ["rtmp://live.example.com/app/stream", "rtsp://cam.example.com:554/h264", "udp://239.0.0.1:1234", "srt://ingest.example.com:9000"] {
@@ -7635,5 +7646,78 @@ final class MeineLogicTests: XCTestCase {
         ]
         let inflated = IPTVExtendedParser.gunzipIfNeeded(Data(gzBytes))
         XCTAssertEqual(String(data: inflated, encoding: .utf8), #"<tv><channel id="vtv1"/></tv>"#)
+    }
+
+    func testV519DriveReliabilityAndKeiyoushiWebFirst() throws {
+        // 1. purgeForbiddenSharedCookies MUST preserve live Google Drive cookies while purging MangaDex cookies
+        let storage = HTTPCookieStorage.shared
+        let driveCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: ".drive.usercontent.google.com",
+            .path: "/",
+            .name: "NID_TEST_V519",
+            .value: "keep_me"
+        ]))
+        let mdCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: ".mangadex.org",
+            .path: "/",
+            .name: "MD_TEST_V519",
+            .value: "purge_me"
+        ]))
+        storage.setCookie(driveCookie)
+        storage.setCookie(mdCookie)
+        WebViewCookieBridge.purgeForbiddenSharedCookies()
+
+        let remainingNames = Set((storage.cookies ?? []).map(\.name))
+        XCTAssertTrue(remainingNames.contains("NID_TEST_V519"), "Google Drive session/confirm cookies must NEVER be purged")
+        XCTAssertFalse(remainingNames.contains("MD_TEST_V519"), "MangaDex cookies must be purged to avoid Cloudflare/CORS taint")
+        storage.deleteCookie(driveCookie)
+
+        // 2. Dual hotCDN eviction across LocalMediaHeaderProxy + CloudMediaChunkBuffer runs safely without crash
+        let driveURL = try XCTUnwrap(URL(string: "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&export=download&confirm=t"))
+        CloudMediaChunkBuffer.shared.evictHotCDN(for: driveURL)
+        LocalMediaHeaderProxy.shared.evictDriveCaches(for: driveURL)
+
+        // 3. Dưa Leo Truyện Strategy C chapter extraction MUST drop inline CSS display:none decoys AND `upbia` banners
+        let duaLeoChapterHTML = """
+        <html>
+        <head>
+        <style>.er1n30{display:none!important}.rno4b2 { display: none !important; }</style>
+        </head>
+        <body>
+          <div class="content_view_chap">
+            <img src="https://img.imgdualeo1.com/upbia/banner_promo.jpg" alt="Banner">
+            <img class="er1n30" src="https://cdn22.imgdualeo1.com/decoy_01.jpg">
+            <div class="rno4b2"><img src="https://cdn22.imgdualeo1.com/decoy_02.jpg"></div>
+            <img style="display: none" src="https://cdn22.imgdualeo1.com/decoy_03.jpg">
+            <img data-src="https://cdn22.imgdualeo1.com/chap1/page_01.jpg" src="/loading.gif">
+            <img src="https://cdn22.imgdualeo1.com/chap1/page_02.webp">
+          </div>
+        </body>
+        </html>
+        """
+        let duaLeoChapURL = try XCTUnwrap(URL(string: "https://dualeotruyenxm.com/truyen-tranh/demo/chuong-1.html"))
+        let cleanedPages = MangaChapterPageResolver.extractHTMLChapterImages(html: duaLeoChapterHTML, pageURL: duaLeoChapURL)
+        XCTAssertEqual(cleanedPages, [
+            "https://cdn22.imgdualeo1.com/chap1/page_01.jpg",
+            "https://cdn22.imgdualeo1.com/chap1/page_02.webp"
+        ])
+
+        // 4. Keiyoushi v5.19 manifest puts 4 live Web VI sites enabled first & temporarily disables 3 broken/blocked APIs
+        let kei = MeineStarterSources.keiyoushiDefaultManga()
+        XCTAssertEqual(kei.version, "5.19")
+        let active = kei.activeUpstreams(includeNSFW: false)
+        XCTAssertEqual(active.map(\.id), [
+            "keiyoushi-dualeotruyen-web",
+            "keiyoushi-nhattruyen-web",
+            "keiyoushi-nettruyen-web",
+            "keiyoushi-truyenqq-web"
+        ])
+        XCTAssertEqual(active.first?.config["baseURL"]?.string, "https://dualeotruyenxm.com")
+        let disabled = kei.upstreams.filter { !$0.enabled }
+        XCTAssertEqual(Set(disabled.map(\.id)), [
+            "keiyoushi-mangadex-vi",
+            "keiyoushi-cuutruyen-vi",
+            "keiyoushi-mangadex-en"
+        ])
     }
 }

@@ -4961,7 +4961,6 @@ final class AppModel {
             mergedTemplate = blob.mergedTemplate ?? .shelf
             mergedSourceIDs = Set(blob.mergedSourceIDs ?? [])
 
-            var needsV516CachePurge = false
             if !blob.sources.isEmpty {
                 let decoder = JSONDecoder()
                 let isSplit = blob.splitSourceCatalogs == true
@@ -5032,13 +5031,13 @@ final class AppModel {
                     scheduleDebouncedPersist()
                 }
 
-                // One-time v5.18 migration: upgrade default Keiyoushi packs (`meine.manga.verified-bundle`,
-                // `keiyoushi.meine.manga`, `meine.manga.curated-api`) with v5.18 verified domains/mirrors
-                // (Dưa Leo Truyện dualeotruyentj.com + mirrors, NetTruyen nettruyenviet10.com, Nhật Truyện,
-                // TruyệnQQ, MangaDex VI/EN, Cứu Truyện + hetcuutruyen.net), migrate legacy `.rest` upstreams,
-                // purge forbidden shared cookies (MangaDex/Google), and clear stale pattern/mirror caches!
-                let migratedV518Key = "meine.migratedDefaults.v518"
-                if !UserDefaults.standard.bool(forKey: migratedV518Key) {
+                // One-time v5.19 migration: upgrade default Keiyoushi packs (`meine.manga.verified-bundle`,
+                // `keiyoushi.meine.manga`) to Web-first v5.19 — 4 live-verified Vietnamese manga web sites
+                // enabled first (Dưa Leo Truyện dualeotruyenxm.com, Nhật Truyện nhattruyenqq.com, NetTruyen
+                // nettruyenviet10.com, TruyệnQQ truyenqqko.com), with broken/ISP-blocked APIs (MangaDex VI/EN,
+                // Cứu Truyện) temporarily disabled (`enabled: false`), and clear stale pattern/mirror caches!
+                let migratedV519Key = "meine.migratedDefaults.v519"
+                if !UserDefaults.standard.bool(forKey: migratedV519Key) {
                     WebViewCookieBridge.purgeForbiddenSharedCookies()
                     let freshKei = MeineStarterSources.keiyoushiDefaultManga()
                     let deadLegacyIDs: Set<String> = [
@@ -5073,18 +5072,23 @@ final class AppModel {
                             try? FileManager.default.removeItem(at: keiSplitURL)
                         }
                         dirtySourceIDs.insert(keiSID)
-                        needsV516CachePurge = true
                     }
 
-                    // Upgrade legacy `.rest` MangaDex / Cứu Truyện upstreams & drop dead OTruyen from `curated-api`
+                    // Upgrade legacy `.rest` MangaDex / Cứu Truyện upstreams, drop dead OTruyen from `curated-api`,
+                    // and temporarily disable `.otruyen` on multi-site web bundles (`mihon.bundle.*`) that have working `.wpManga` sites
                     for sIdx in migratedSources.indices {
                         let sid = migratedSources[sIdx].id.rawValue
+                        let hasWorkingWebManga = migratedSources[sIdx].upstreams.contains { $0.kind == .wpManga && $0.enabled }
                         var changed = false
                         var newUps: [UpstreamDescriptor] = []
                         for var up in migratedSources[sIdx].upstreams {
                             if sid == "meine.manga.curated-api" && up.kind == .otruyen {
                                 changed = true
                                 continue
+                            }
+                            if sid.hasPrefix("mihon.bundle.") && hasWorkingWebManga && up.kind == .otruyen && up.enabled {
+                                up.enabled = false
+                                changed = true
                             }
                             let cfg = up.config
                             let candidateURL = (cfg["listURL"]?.string ?? cfg["baseURL"]?.string ?? cfg["url"]?.string ?? "")
@@ -5125,15 +5129,15 @@ final class AppModel {
                             deferredCatalogIDs.removeAll { $0 == sid }
                             pendingSplitCatalogIDs.remove(sid)
                             dirtySourceIDs.insert(sid)
-                            needsV516CachePurge = true
                         }
                     }
 
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v515")
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v516")
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v517")
-                    UserDefaults.standard.set(true, forKey: migratedV518Key)
-                    UserDefaults.standard.set(false, forKey: "meine.migratedDefaults.v518.cachePurged")
+                    UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v518")
+                    UserDefaults.standard.set(true, forKey: migratedV519Key)
+                    UserDefaults.standard.set(false, forKey: "meine.migratedDefaults.v519.cachePurged")
                     scheduleDebouncedPersist()
                 }
                 sources = migratedSources
@@ -5245,15 +5249,12 @@ final class AppModel {
                 offlineTTSVoiceID = novelSystemVoiceID
             }
             if let upMap = blob.activeUpstreamIDsBySource { activeUpstreamIDsBySource = upMap }
-            // Prune any persisted upstream selections that no longer exist on the source (e.g. removed dead sites)
+            // Prune any persisted upstream selections that no longer exist or are temporarily disabled on the source
             for src in sources {
                 let sid = src.id.rawValue
                 if var sel = activeUpstreamIDsBySource[sid] {
-                    let validIDs = Set(src.upstreams.map(\.id))
+                    let validIDs = Set(src.upstreams.filter(\.enabled).map(\.id))
                     sel.removeAll { !validIDs.contains($0) }
-                    if needsV516CachePurge && sid == "meine.manga.verified-bundle" && sel == ["keiyoushi-cuutruyen-vi"] {
-                        sel = ["keiyoushi-mangadex-vi"]
-                    }
                     if sel.isEmpty {
                         activeUpstreamIDsBySource.removeValue(forKey: sid)
                     } else {
@@ -5273,7 +5274,7 @@ final class AppModel {
             rebuildSourceIndex()
         }
 
-        // Wipe any forbidden shared cookies (MangaDex / Google) on startup before API calls fire
+        // Wipe any forbidden shared cookies (MangaDex) on startup before API calls fire (Google Drive cookies preserved!)
         WebViewCookieBridge.purgeForbiddenSharedCookies()
 
         if let active = selectedHomeSource {
@@ -5281,8 +5282,8 @@ final class AppModel {
             let includeNSFW = effectiveShowNSFW(for: active.id)
             let targetUps = effectiveUpstreamIDs(for: active)
             let upCacheKey: String? = targetUps.isEmpty ? nil : targetUps.sorted().joined(separator: ",")
-            let shouldPurgeV518Caches = UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v518")
-                && !UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v518.cachePurged")
+            let shouldPurgeV519Caches = UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v519")
+                && !UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v519.cachePurged")
             let activeUsesBrowseTabs = UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: includeNSFW, upstreamIDs: targetUps)
             let activeScopedEmpty = targetUps.isEmpty
                 ? active.catalog.isEmpty
@@ -5297,7 +5298,7 @@ final class AppModel {
             prefetchLeadingCovers(for: active, limit: 12)
             // Serialize cache purge BEFORE seeding/hydration so HomeView never races stale disk caches!
             Task(priority: .userInitiated) { [weak self] in
-                if shouldPurgeV518Caches {
+                if shouldPurgeV519Caches {
                     await BrowsePageCache.shared.clear(sourceID: "meine.manga.verified-bundle")
                     await BrowsePageCache.shared.clear(sourceID: "keiyoushi.meine.manga")
                     await BrowsePageCache.shared.clear(sourceID: "meine.manga.curated-api")
@@ -5309,6 +5310,7 @@ final class AppModel {
                     await MirrorFailoverCache.shared.clearAll()
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v517.cachePurged")
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v518.cachePurged")
+                    UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v519.cachePurged")
                 }
                 CloudHTTPAuthRegistry.shared.registerFromManifest(activeSnap)
                 if !activeSnap.catalog.isEmpty, activeUsesBrowseTabs {
