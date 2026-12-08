@@ -314,10 +314,31 @@ enum ParkCryptoNative {
         return String(data: outBuffer, encoding: .utf8)
     }
 
+    private static func decodeAESKey(_ key: String) -> Data? {
+        if let b64 = Data(base64Encoded: key), [16, 24, 32].contains(b64.count) {
+            return b64
+        }
+        let utf8 = Data(key.utf8)
+        if [16, 24, 32].contains(utf8.count) {
+            return utf8
+        }
+        return nil
+    }
+
+    private static func decodeGCMIV(_ iv: String) -> Data? {
+        if let b64 = Data(base64Encoded: iv), b64.count == 12 {
+            return b64
+        }
+        let utf8 = Data(iv.utf8)
+        if utf8.count >= 12 {
+            return utf8
+        }
+        return Data(base64Encoded: iv)
+    }
+
     static func aesGcmEncrypt(plaintext: String, key: String, iv: String, aad: String) -> String? {
-        let keyData = Data(base64Encoded: key) ?? Data(key.utf8)
-        let ivData = Data(base64Encoded: iv) ?? Data(iv.utf8)
-        guard [16, 24, 32].contains(keyData.count), !ivData.isEmpty,
+        guard let keyData = decodeAESKey(key),
+              let ivData = decodeGCMIV(iv), !ivData.isEmpty,
               let nonce = try? AES.GCM.Nonce(data: ivData) else { return nil }
         let symKey = SymmetricKey(data: keyData)
         let sealed: AES.GCM.SealedBox?
@@ -335,10 +356,9 @@ enum ParkCryptoNative {
 
     static func aesGcmDecrypt(ciphertext: String, key: String, iv: String, aad: String) -> String? {
         guard let raw = Data(base64Encoded: ciphertext, options: .ignoreUnknownCharacters),
-              raw.count > 16 else { return nil }
-        let keyData = Data(base64Encoded: key) ?? Data(key.utf8)
-        let ivData = Data(base64Encoded: iv) ?? Data(iv.utf8)
-        guard [16, 24, 32].contains(keyData.count), !ivData.isEmpty,
+              raw.count > 16,
+              let keyData = decodeAESKey(key),
+              let ivData = decodeGCMIV(iv), !ivData.isEmpty,
               let nonce = try? AES.GCM.Nonce(data: ivData) else { return nil }
         let ct = raw.prefix(raw.count - 16)
         let tag = raw.suffix(16)

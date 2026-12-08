@@ -205,95 +205,95 @@ struct ShortsFeedView: View {
         let feedAccent = Color(hex: app.theme.darkFilledAccentHex)
         let pillShape = app.theme.uiTemplate.pillShape()
 
-        return VStack {
-            MeineGlassContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: feedAccent) {
-                        if let activeID { persist(activeID) }
-                        dismiss()
-                    }
-                    .meinePlayerGlassCircle(tone: .orb, interactive: true)
+        return ShortsScrubDimContainer(clock: playbackClockState, reduceMotion: reduceMotion, dimmedOpacity: 0.0) {
+            VStack {
+                MeineGlassContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: feedAccent) {
+                            if let activeID { persist(activeID) }
+                            dismiss()
+                        }
+                        .meinePlayerGlassCircle(tone: .orb, interactive: true)
 
-                    Spacer(minLength: 4)
+                        Spacer(minLength: 4)
 
-                    // Center TikTok Feed Pill: shows "Đề xuất" or active Series Playlist with 1-tap return!
-                    if let lockedTitle = lockedSeriesTitle {
-                        HStack(spacing: 6) {
-                            Image(systemName: "rectangle.stack.fill")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(feedAccent)
-                            Text(lockedTitle)
-                                .font(.caption.weight(.bold))
-                                .lineLimit(1)
-                            if initialLockedSeriesTitle == nil {
-                                Button {
-                                    HapticTap.light()
-                                    returnToContinuousFeed()
-                                } label: {
-                                    Text("Đề xuất")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.black)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(Color.white.opacity(0.92), in: Capsule())
-                                        .frame(minHeight: 44)
-                                        .contentShape(Rectangle())
+                        // Center TikTok Feed Pill: shows "Đề xuất" or active Series Playlist with 1-tap return!
+                        if let lockedTitle = lockedSeriesTitle {
+                            HStack(spacing: 6) {
+                                Image(systemName: "rectangle.stack.fill")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(feedAccent)
+                                Text(lockedTitle)
+                                    .font(.caption.weight(.bold))
+                                    .lineLimit(1)
+                                if initialLockedSeriesTitle == nil {
+                                    Button {
+                                        HapticTap.light()
+                                        returnToContinuousFeed()
+                                    } label: {
+                                        Text("Đề xuất")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Color.white.opacity(0.92), in: Capsule())
+                                            .frame(minHeight: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Quay lại luồng Đề xuất liên tục")
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Quay lại luồng Đề xuất liên tục")
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.leading, 12)
+                            .padding(.trailing, initialLockedSeriesTitle == nil ? 6 : 12)
+                            .frame(minHeight: 44)
+                            .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
+                        } else if feedItems.count > 1 {
+                            HStack(spacing: 5) {
+                                Text("Đề xuất")
+                                    .font(.caption.weight(.bold))
+                                Text("·")
+                                    .opacity(0.55)
+                                Text("\(currentIndex + 1)/\(feedItems.count)")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .opacity(0.85)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        IconButton(
+                            systemName: autoScrollNext ? "arrow.down.to.line.circle.fill" : "arrow.down.to.line.circle",
+                            tooltip: autoScrollNext ? "Tắt tự lướt video tiếp" : "Bật tự lướt video tiếp",
+                            isActive: autoScrollNext,
+                            hierarchical: false,
+                            activeColor: feedAccent
+                        ) {
+                            autoScrollNext.toggle()
+                            app.showHUD(autoScrollNext ? "Tự lướt sang video tiếp theo khi hết" : "Lặp lại video hiện tại")
+                        }
+                        .meinePlayerGlassCircle(tone: .orb, interactive: true)
+
+                        IconButton(systemName: "eye.slash", tooltip: "Chế độ sạch (ẩn giao diện)", hierarchical: false, activeColor: feedAccent) {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                cleanMode = true
                             }
                         }
-                        .foregroundStyle(.white)
-                        .padding(.leading, 12)
-                        .padding(.trailing, initialLockedSeriesTitle == nil ? 6 : 12)
-                        .frame(minHeight: 44)
-                        .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
-                    } else if feedItems.count > 1 {
-                        HStack(spacing: 5) {
-                            Text("Đề xuất")
-                                .font(.caption.weight(.bold))
-                            Text("·")
-                                .opacity(0.55)
-                            Text("\(currentIndex + 1)/\(feedItems.count)")
-                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                .opacity(0.85)
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill)
+                        .meinePlayerGlassCircle(tone: .orb, interactive: true)
                     }
-
-                    Spacer(minLength: 4)
-
-                    IconButton(
-                        systemName: autoScrollNext ? "arrow.down.to.line.circle.fill" : "arrow.down.to.line.circle",
-                        tooltip: autoScrollNext ? "Tắt tự lướt video tiếp" : "Bật tự lướt video tiếp",
-                        isActive: autoScrollNext,
-                        hierarchical: false,
-                        activeColor: feedAccent
-                    ) {
-                        autoScrollNext.toggle()
-                        app.showHUD(autoScrollNext ? "Tự lướt sang video tiếp theo khi hết" : "Lặp lại video hiện tại")
-                    }
-                    .meinePlayerGlassCircle(tone: .orb, interactive: true)
-
-                    IconButton(systemName: "eye.slash", tooltip: "Chế độ sạch (ẩn giao diện)", hierarchical: false, activeColor: feedAccent) {
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                            cleanMode = true
-                        }
-                    }
-                    .meinePlayerGlassCircle(tone: .orb, interactive: true)
                 }
+                .foregroundStyle(.white)
+                .padding(.leading, max(insets.leading, isLandscape ? 24 : 12))
+                .padding(.trailing, max(insets.trailing, isLandscape ? 24 : 12))
+                .padding(.top, max(safeTop, 10) + 4)
+                Spacer()
             }
-            .foregroundStyle(.white)
-            .padding(.leading, max(insets.leading, isLandscape ? 24 : 12))
-            .padding(.trailing, max(insets.trailing, isLandscape ? 24 : 12))
-            .padding(.top, max(safeTop, 10) + 4)
-            Spacer()
         }
-        .opacity(isScrubbing ? 0.0 : 1.0)
-        .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: isScrubbing)
     }
 
     private func cleanModeRestoreOverlay(insets: EdgeInsets, isLandscape: Bool) -> some View {
@@ -1279,11 +1279,12 @@ private struct ShortsBufferingBadge: View {
 private struct ShortsScrubDimContainer<Content: View>: View {
     var clock: ShortsPlaybackClock
     var reduceMotion: Bool
+    var dimmedOpacity: Double = 0.22
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         content()
-            .opacity(clock.isScrubbing ? 0.22 : 1.0)
+            .opacity(clock.isScrubbing ? dimmedOpacity : 1.0)
             .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: clock.isScrubbing)
     }
 }
