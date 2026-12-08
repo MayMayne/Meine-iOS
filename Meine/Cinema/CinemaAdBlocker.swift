@@ -345,6 +345,33 @@ enum HLSAdCleaner {
         }
         flushBlock()
 
+        // Live HLS safeguard (IPTV / live sliding windows): NEVER strip segments or reorder tags when
+        // `#EXT-X-ENDLIST` is absent, because removing segments breaks `#EXT-X-MEDIA-SEQUENCE` continuity.
+        if !hasEndList {
+            var liveOut: [String] = []
+            liveOut.reserveCapacity(lines.count)
+            for rawLine in lines {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty { continue }
+                if trimmed.hasPrefix("#") {
+                    if trimmed.contains("URI=\"") {
+                        liveOut.append(resolveEmbeddedURIs(in: trimmed, baseURL: baseURL, proxySubPlaylists: false) { $0 })
+                    } else {
+                        liveOut.append(trimmed)
+                    }
+                } else {
+                    let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL ?? baseURL
+                    liveOut.append(resolved.absoluteString)
+                }
+            }
+            return HLSCleanResult(
+                cleanedPlaylist: liveOut.joined(separator: "\n") + "\n",
+                removedSegments: 0,
+                removedSeconds: 0,
+                learnedSignatures: []
+            )
+        }
+
         // Find dominant movie host, directory, AND segment URL-path pattern across all non-cue segments
         var durationByHost: [String: Double] = [:]
         var durationByDir: [String: Double] = [:]
@@ -735,6 +762,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
 
     private func serveCleanedPlaylist(upstream: URL, conn: NWConnection) async {
         var req = URLRequest(url: upstream)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 15
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
@@ -799,7 +827,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     }
 
     private func sendResponse(conn: NWConnection, status: String, contentType: String, body: Data) {
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(body)
         conn.send(content: payload, completion: .contentProcessed { _ in
@@ -816,44 +844,65 @@ final class LocalHLSProxyServer: @unchecked Sendable {
 final class LocalMediaHeaderProxy: @unchecked Sendable {
     static let shared = LocalMediaHeaderProxy()
 
+    fileprivate final class RelaySessionBox: @unchecked Sendable {
+        let lock = NSLock()
+        var currentTaskID: Int = 0
+        var closed = false
+        let sendQueue = DispatchQueue(label: "app.meine.media.header.proxy.conn", qos: .userInitiated)
+    }
+
     fileprivate final class ActiveRelay: @unchecked Sendable {
         let taskID: Int
         let method: String
         let upstream: URL
         let rangeHeader: String?
+        /// Immutable byte offset of the client's original request (never shifts across mid-stream resumes!).
+        let originalRequestedStart: Int64
+        /// Start byte of this specific upstream Range task.
         let requestedStart: Int64
         let requestedEndExclusive: Int64?
         let filenameHint: String?
         let badgeHint: String?
         let didRetryDrive: Bool
+        let usedHotCDN: Bool
+        let didRetryHotCDNFallback: Bool
         let resumeAttempts: Int
         let skipHeadersOnResume: Bool
+        let priorBytesForwarded: Int64
         let conn: NWConnection
+        let sessionBox: RelaySessionBox
         weak var task: URLSessionDataTask?
         let lock = NSLock()
         var headersSent = false
         var finished = false
         var inFlightBytes = 0
-        var bytesForwarded: Int64 = 0
+        /// Bytes forwarded strictly by THIS URLSessionDataTask (add `priorBytesForwarded` for total).
+        var segmentBytesForwarded: Int64 = 0
         var expectedBodyLength: Int64? = nil
         var isSuspended = false
         var isInspectingHTMLOrError = false
+        var isBufferingHLSPlaylist = false
         var responseHTTP: HTTPURLResponse?
         var errorHTMLBuffer = Data()
+        var hlsPlaylistBuffer = Data()
 
         init(
             taskID: Int,
             method: String,
             upstream: URL,
             rangeHeader: String?,
+            originalRequestedStart: Int64? = nil,
             filenameHint: String?,
             badgeHint: String?,
             didRetryDrive: Bool,
+            usedHotCDN: Bool = false,
+            didRetryHotCDNFallback: Bool = false,
             resumeAttempts: Int = 0,
             skipHeadersOnResume: Bool = false,
             priorBytesForwarded: Int64 = 0,
             expectedBodyLength: Int64? = nil,
-            conn: NWConnection
+            conn: NWConnection,
+            sessionBox: RelaySessionBox
         ) {
             self.taskID = taskID
             self.method = method
@@ -861,16 +910,20 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             self.rangeHeader = rangeHeader
             let parsed = LocalMediaHeaderProxy.parseByteRange(rangeHeader)
             self.requestedStart = parsed?.start ?? 0
+            self.originalRequestedStart = originalRequestedStart ?? (parsed?.start ?? 0)
             self.requestedEndExclusive = parsed?.endExclusive
             self.filenameHint = filenameHint
             self.badgeHint = badgeHint
             self.didRetryDrive = didRetryDrive
+            self.usedHotCDN = usedHotCDN
+            self.didRetryHotCDNFallback = didRetryHotCDNFallback
             self.resumeAttempts = resumeAttempts
             self.skipHeadersOnResume = skipHeadersOnResume
             self.headersSent = skipHeadersOnResume
-            self.bytesForwarded = priorBytesForwarded
+            self.priorBytesForwarded = priorBytesForwarded
             self.expectedBodyLength = expectedBodyLength
             self.conn = conn
+            self.sessionBox = sessionBox
         }
     }
 
@@ -883,6 +936,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             lock.lock()
             relays[relay.taskID] = relay
             lock.unlock()
+            relay.sessionBox.lock.lock()
+            relay.sessionBox.currentTaskID = relay.taskID
+            relay.sessionBox.lock.unlock()
         }
 
         func cancel(taskID: Int) {
@@ -892,9 +948,34 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             if let relay {
                 relay.lock.lock()
                 relay.finished = true
+                let wasSuspended = relay.isSuspended
+                relay.isSuspended = false
                 let t = relay.task
                 relay.lock.unlock()
+                // CRITICAL: CFNetwork leaks suspended tasks if cancelled without resuming first!
+                if wasSuspended { t?.resume() }
                 t?.cancel()
+            }
+        }
+
+        func cancelAll() {
+            lock.lock()
+            let all = Array(relays.values)
+            relays.removeAll()
+            lock.unlock()
+            for relay in all {
+                relay.lock.lock()
+                relay.finished = true
+                let wasSuspended = relay.isSuspended
+                relay.isSuspended = false
+                let t = relay.task
+                relay.lock.unlock()
+                relay.sessionBox.lock.lock()
+                relay.sessionBox.closed = true
+                relay.sessionBox.lock.unlock()
+                if wasSuspended { t?.resume() }
+                t?.cancel()
+                relay.conn.cancel()
             }
         }
 
@@ -953,6 +1034,27 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let isHTMLOrAuthError = (ctype.contains("text/html") && (200..<300).contains(http.statusCode)) || http.statusCode == 403
             let isDriveUpstream = DrivePublicResolver.isGoogleDriveDownloadURL(relay.upstream)
                 || (relay.upstream.host?.lowercased().contains("googleusercontent.com") ?? false)
+
+            // If a cached hot CDN edge URL expired (4xx/5xx/HTML), evict and fall back once to canonical URL immediately!
+            if relay.usedHotCDN && !relay.didRetryHotCDNFallback && (http.statusCode >= 400 || isHTMLOrAuthError) {
+                _ = remove(dataTask.taskIdentifier)
+                completionHandler(.cancel)
+                if let owner {
+                    owner.fallbackFromExpiredHotCDN(relay: relay)
+                } else {
+                    relay.conn.cancel()
+                }
+                return
+            }
+
+            // Capture ephemeral hot CDN edge URL (e.g. doc-*-docs.googleusercontent.com) for 180s zero-redirect seeks!
+            if (200..<300).contains(http.statusCode),
+               !ctype.contains("text/html"),
+               let finalURL = http.url,
+               CloudMediaTypeSniffer.isEphemeralRedirectURL(finalURL) {
+                owner?.recordHotCDN(finalURL, for: relay.upstream)
+            }
+
             if isHTMLOrAuthError && !relay.didRetryDrive && isDriveUpstream {
                 relay.lock.lock()
                 relay.isInspectingHTMLOrError = true
@@ -989,11 +1091,28 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return
             }
 
+            // Buffer small HLS playlists (.m3u8) so relative & cross-host variant/segment/key URIs are rewritten
+            // back through LocalMediaHeaderProxy (prevents 400 Bad Request / 403 Forbidden on header-gated IPTV HLS!).
+            let isHLSResponse = relay.method == "GET"
+                && (200..<300).contains(http.statusCode)
+                && (ctype.contains("mpegurl")
+                    || HLSAdCleaner.isHLSURL(relay.upstream)
+                    || (http.url.map { HLSAdCleaner.isHLSURL($0) } ?? false))
+            if isHLSResponse {
+                relay.lock.lock()
+                relay.responseHTTP = http
+                relay.isBufferingHLSPlaylist = true
+                let alreadyFinished = relay.finished
+                relay.lock.unlock()
+                completionHandler(alreadyFinished ? .cancel : .allow)
+                return
+            }
+
             let rawCT = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             let startsAtByteZero = LocalMediaHeaderProxy.rangeStartsAtZero(relay.rangeHeader)
             let needsSniff = relay.method == "GET"
                 && startsAtByteZero
-                && (rawCT.isEmpty || rawCT.contains("octet-stream") || rawCT.contains("force-download"))
+                && (rawCT.isEmpty || rawCT.contains("octet-stream") || rawCT.contains("force-download") || rawCT.contains("text/plain"))
             relay.lock.lock()
             relay.responseHTTP = http
             if relay.expectedBodyLength == nil {
@@ -1023,22 +1142,28 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let headerBlob = buildHTTPHeaderBlob(from: http, relay: relay, sniffBytes: nil)
             if relay.method == "HEAD" {
                 _ = remove(relay.taskID)
-                relay.conn.send(content: headerBlob, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak relay] _ in
+                relay.sessionBox.sendQueue.async { [weak relay] in
                     guard let relay else { return }
-                    relay.lock.lock()
-                    let t = relay.task
-                    relay.lock.unlock()
-                    t?.cancel()
-                    relay.conn.cancel()
-                })
-            } else {
-                relay.conn.send(content: headerBlob, completion: .contentProcessed { [weak self, weak relay] err in
-                    guard let self, let relay else { return }
-                    if err != nil {
-                        self.cancel(taskID: relay.taskID)
+                    relay.conn.send(content: headerBlob, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak relay] _ in
+                        guard let relay else { return }
+                        relay.lock.lock()
+                        let t = relay.task
+                        relay.lock.unlock()
+                        t?.cancel()
                         relay.conn.cancel()
-                    }
-                })
+                    })
+                }
+            } else {
+                relay.sessionBox.sendQueue.async { [weak self, weak relay] in
+                    guard let self, let relay else { return }
+                    relay.conn.send(content: headerBlob, completion: .contentProcessed { [weak self, weak relay] err in
+                        guard let self, let relay else { return }
+                        if err != nil {
+                            self.cancel(taskID: relay.taskID)
+                            relay.conn.cancel()
+                        }
+                    })
+                }
             }
 
             completionHandler(relay.method == "HEAD" ? .cancel : .allow)
@@ -1080,6 +1205,15 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             return Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
         }
 
+        private static func looksLikeHLSPlaylistPrefix(_ data: Data) -> Bool {
+            let sample = data.prefix(64)
+            guard var text = String(data: sample, encoding: .utf8) ?? String(data: sample, encoding: .isoLatin1) else {
+                return false
+            }
+            if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U")
+        }
+
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             guard !data.isEmpty, let relay = lookup(dataTask.taskIdentifier) else { return }
             relay.lock.lock()
@@ -1098,15 +1232,34 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 return
             }
 
+            // Extensionless IPTV HLS playlist sniffed via `#EXTM3U` magic bytes on first chunk
+            if !relay.headersSent && !relay.isBufferingHLSPlaylist && Self.looksLikeHLSPlaylistPrefix(data) {
+                relay.isBufferingHLSPlaylist = true
+            }
+            if relay.isBufferingHLSPlaylist {
+                let maxPlaylistBytes = 2_097_152
+                if relay.hlsPlaylistBuffer.count + data.count <= maxPlaylistBytes {
+                    relay.hlsPlaylistBuffer.append(data)
+                    relay.lock.unlock()
+                    return
+                } else {
+                    relay.finished = true
+                    relay.lock.unlock()
+                    dataTask.cancel()
+                    LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                    return
+                }
+            }
+
             var prefixBlobToSend: Data? = nil
             if !relay.headersSent, let http = relay.responseHTTP {
                 relay.headersSent = true
                 prefixBlobToSend = buildHTTPHeaderBlob(from: http, relay: relay, sniffBytes: data)
             }
-            relay.bytesForwarded += Int64(data.count)
+            relay.segmentBytesForwarded += Int64(data.count)
             relay.inFlightBytes += data.count
-            // Smooth 8 MB high-water / 3 MB low-water backpressure keeps VLC topped off while preventing RAM bloat
-            let shouldSuspend = relay.inFlightBytes > 8_388_608 && !relay.isSuspended
+            // Tight 2 MB high-water / 512 KB low-water backpressure keeps seeks snappy and prevents Google zero-window drops
+            let shouldSuspend = relay.inFlightBytes > 2_097_152 && !relay.isSuspended
             if shouldSuspend { relay.isSuspended = true }
             relay.lock.unlock()
             if shouldSuspend {
@@ -1122,57 +1275,127 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 chunkPayload = data
             }
 
-            relay.conn.send(content: chunkPayload, completion: .contentProcessed { [weak self, weak relay] err in
+            let byteCount = data.count
+            relay.sessionBox.sendQueue.async { [weak self, weak relay] in
                 guard let self, let relay else { return }
-                if let err {
-                    _ = err
-                    self.cancel(taskID: relay.taskID)
-                    relay.conn.cancel()
-                    return
-                }
-                relay.lock.lock()
-                relay.inFlightBytes = max(0, relay.inFlightBytes - data.count)
-                let shouldResume = relay.isSuspended && relay.inFlightBytes < 3_145_728 && !relay.finished
-                if shouldResume { relay.isSuspended = false }
-                let taskToResume = shouldResume ? relay.task : nil
-                relay.lock.unlock()
-                if let taskToResume {
-                    taskToResume.resume()
-                }
-            })
+                relay.conn.send(content: chunkPayload, completion: .contentProcessed { [weak self, weak relay] err in
+                    guard let self, let relay else { return }
+                    if err != nil {
+                        self.cancel(taskID: relay.taskID)
+                        relay.conn.cancel()
+                        return
+                    }
+                    relay.lock.lock()
+                    relay.inFlightBytes = max(0, relay.inFlightBytes - byteCount)
+                    let shouldResume = relay.isSuspended && relay.inFlightBytes < 524_288 && !relay.finished
+                    if shouldResume { relay.isSuspended = false }
+                    let taskToResume = shouldResume ? relay.task : nil
+                    relay.lock.unlock()
+                    if let taskToResume {
+                        taskToResume.resume()
+                    }
+                })
+            }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             guard let relay = remove(task.taskIdentifier) else { return }
             relay.lock.lock()
             let inspecting = relay.isInspectingHTMLOrError
+            let bufferingHLS = relay.isBufferingHLSPlaylist
             let htmlData = relay.errorHTMLBuffer
+            let hlsData = relay.hlsPlaylistBuffer
             let sentHeaders = relay.headersSent
             let wasFinished = relay.finished
             let httpResp = relay.responseHTTP
-            let forwarded = relay.bytesForwarded
+            let segForwarded = relay.segmentBytesForwarded
+            let totalForwarded = relay.priorBytesForwarded + segForwarded
             let expectedLen = relay.expectedBodyLength
+            let isDriveUpstream = DrivePublicResolver.isGoogleDriveDownloadURL(relay.upstream)
+                || (relay.upstream.host?.lowercased().contains("googleusercontent.com") ?? false)
+            // Only mid-stream Range-resume bounded VOD / Drive streams (NEVER live unbounded IPTV TS streams!).
+            let hasRemainingExpectedBytes: Bool = {
+                if let expectedLen, expectedLen > 0 {
+                    return totalForwarded < expectedLen
+                }
+                return isDriveUpstream && error != nil
+            }()
+            let canHotCDNFallback = !inspecting
+                && !wasFinished
+                && !sentHeaders
+                && relay.usedHotCDN
+                && !relay.didRetryHotCDNFallback
+                && error != nil
+                && ((error as NSError?)?.code != NSURLErrorCancelled)
             let canMidStreamResume = !inspecting
+                && !bufferingHLS
                 && !wasFinished
                 && sentHeaders
                 && relay.method == "GET"
-                && forwarded > 0
+                && totalForwarded > 0
                 && relay.resumeAttempts < 4
-                && (expectedLen.map { forwarded < $0 } ?? (error != nil))
+                && hasRemainingExpectedBytes
                 && ((error as NSError?)?.code != NSURLErrorCancelled)
-            if !inspecting && !canMidStreamResume {
+            if !inspecting && !canMidStreamResume && !canHotCDNFallback {
                 relay.finished = true
             }
             relay.lock.unlock()
 
             if inspecting && !wasFinished, let owner {
                 let html = String(data: htmlData, encoding: .utf8) ?? ""
-                owner.recoverDriveRelayAndRetry(relay: relay, html: html)
+                owner.recoverDriveRelayAndRetry(relay: relay, html: html, totalBytesForwarded: totalForwarded)
+                return
+            }
+
+            if canHotCDNFallback, let owner {
+                owner.fallbackFromExpiredHotCDN(relay: relay)
+                return
+            }
+
+            if bufferingHLS && !wasFinished {
+                if error == nil,
+                   let raw = String(data: hlsData, encoding: .utf8) ?? String(data: hlsData, encoding: .isoLatin1),
+                   let owner {
+                    let effectiveBase = httpResp?.url ?? relay.upstream
+                    let inheritedHeaders = CloudHTTPAuthRegistry.shared.headers(for: relay.upstream)
+                    if !inheritedHeaders.isEmpty,
+                       let upHost = relay.upstream.host?.lowercased(),
+                       let effHost = effectiveBase.host?.lowercased(),
+                       upHost != effHost {
+                        CloudHTTPAuthRegistry.shared.register(
+                            host: effHost,
+                            headers: inheritedHeaders,
+                            allowHTTP: effectiveBase.scheme?.lowercased() == "http"
+                        )
+                    }
+                    let port = owner.currentListeningPort()
+                    let rewritten = LocalMediaHeaderProxy.rewriteRelayedHLSPlaylist(
+                        raw,
+                        baseURL: effectiveBase,
+                        port: port,
+                        registerHeaders: inheritedHeaders
+                    )
+                    let body = Data(rewritten.utf8)
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl; charset=utf-8\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    var packet = Data(hdr.utf8)
+                    packet.append(body)
+                    relay.sessionBox.sendQueue.async {
+                        relay.conn.send(content: packet, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            relay.conn.cancel()
+                        })
+                    }
+                } else {
+                    LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
+                }
                 return
             }
 
             if canMidStreamResume, let owner {
-                owner.resumeDroppedRelayMidStream(relay: relay, priorBytesForwarded: forwarded, expectedBodyLength: expectedLen)
+                owner.resumeDroppedRelayMidStream(
+                    relay: relay,
+                    totalBytesForwarded: totalForwarded,
+                    expectedBodyLength: expectedLen
+                )
                 return
             }
 
@@ -1180,16 +1403,20 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             if !sentHeaders {
                 if let httpResp, relay.method == "GET", error == nil {
                     let blob = buildHTTPHeaderBlob(from: httpResp, relay: relay, sniffBytes: nil)
-                    relay.conn.send(content: blob, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                        relay.conn.cancel()
-                    })
+                    relay.sessionBox.sendQueue.async {
+                        relay.conn.send(content: blob, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            relay.conn.cancel()
+                        })
+                    }
                 } else {
                     LocalMediaHeaderProxy.sendSimple(conn: relay.conn, status: "502 Bad Gateway")
                 }
             } else {
-                relay.conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                    relay.conn.cancel()
-                })
+                relay.sessionBox.sendQueue.async {
+                    relay.conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                        relay.conn.cancel()
+                    })
+                }
             }
         }
     }
@@ -1202,6 +1429,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     private var startToken: UInt64 = 0
     private var pendingStarts: [CheckedContinuation<UInt16, Never>] = []
     private var resolvedDriveCache: [String: (url: URL, expiresAt: Date)] = [:]
+    private var hotCDNCache: [String: (url: URL, expiresAt: Date)] = [:]
     private let relayDelegate = RelaySessionDelegate()
     private lazy var relaySession: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -1211,13 +1439,14 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         cfg.httpShouldSetCookies = true
         cfg.networkServiceType = .avStreaming
         cfg.httpMaximumConnectionsPerHost = 12
-        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForRequest = 25
         // CRITICAL: On iOS CFNetwork, timeoutIntervalForResource = 0 is a 0-second deadline (immediate -1001 timeout!).
         cfg.timeoutIntervalForResource = 86_400
         cfg.waitsForConnectivity = true
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.media.header.proxy.session"
-        // CRITICAL: Serial delegate queue guarantees strictly in-order packet delivery to NWConnection (zero NALU corruption!)
+        // CRITICAL: Serial delegate queue guarantees strictly in-order callbacks per task, while NWConnection writes
+        // offload onto each connection's dedicated serial sendQueue so seeks never queue behind dying relays!
         opQueue.maxConcurrentOperationCount = 1
         opQueue.qualityOfService = .userInitiated
         return URLSession(configuration: cfg, delegate: relayDelegate, delegateQueue: opQueue)
@@ -1225,6 +1454,116 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
     private init() {
         relayDelegate.owner = self
+    }
+
+    /// Immediately cancels all active upstream relay tasks and closes loopback connections (called on stop/seek/zap).
+    func cancelAllRelays() {
+        relayDelegate.cancelAll()
+    }
+
+    fileprivate func currentListeningPort() -> UInt16 {
+        stateLock.withLock { listeningPort }
+    }
+
+    fileprivate func recordHotCDN(_ finalURL: URL, for upstream: URL) {
+        let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: upstream)
+        let expiry = Date().addingTimeInterval(180)
+        stateLock.lock()
+        hotCDNCache[canonicalKey] = (finalURL, expiry)
+        stateLock.unlock()
+    }
+
+    fileprivate func evictHotCDN(for upstream: URL) {
+        let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: upstream)
+        stateLock.lock()
+        hotCDNCache.removeValue(forKey: canonicalKey)
+        stateLock.unlock()
+    }
+
+    /// Computes exact byte offset for transparent mid-stream Range resume without double-counting prior segments.
+    static func nextResumeByteOffset(
+        originalStart: Int64,
+        priorBytesForwarded: Int64,
+        segmentBytesForwarded: Int64
+    ) -> Int64 {
+        originalStart + priorBytesForwarded + segmentBytesForwarded
+    }
+
+    /// Rewrites relative & absolute variant/segment/key URIs in a relayed HLS playlist back through `LocalMediaHeaderProxy`,
+    /// propagating channel auth/Referer/Cookie headers onto any cross-host CDN segments so header-gated IPTV streams work cleanly.
+    static func rewriteRelayedHLSPlaylist(
+        _ raw: String,
+        baseURL: URL,
+        port: UInt16,
+        registerHeaders: [String: String] = [:]
+    ) -> String {
+        guard port > 0 else { return raw }
+        func proxyFor(_ target: URL) -> URL {
+            let scheme = target.scheme?.lowercased() ?? ""
+            guard scheme == "http" || scheme == "https" else { return target }
+            if target.host == "127.0.0.1" || target.host == "localhost" { return target }
+            if !registerHeaders.isEmpty,
+               let targetHost = target.host?.lowercased(),
+               targetHost != baseURL.host?.lowercased() {
+                CloudHTTPAuthRegistry.shared.register(
+                    host: targetHost,
+                    headers: registerHeaders,
+                    allowHTTP: scheme == "http"
+                )
+            }
+            let rawExt = target.pathExtension.lowercased()
+            let ext: String
+            if !rawExt.isEmpty && rawExt.count <= 6 && rawExt.allSatisfy(\.isASCII) {
+                ext = rawExt
+            } else if HLSAdCleaner.isHLSURL(target) {
+                ext = "m3u8"
+            } else {
+                ext = "ts"
+            }
+            let encoded = encodeBase64URL(target.absoluteString)
+            return URL(string: "http://127.0.0.1:\(port)/relay.\(ext)?u=\(encoded)") ?? target
+        }
+
+        let uriRegex = try? NSRegularExpression(pattern: #"URI="([^"]+)""#)
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        var output: [String] = []
+        output.reserveCapacity(lines.count)
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            if trimmed.hasPrefix("#") {
+                if let uriRegex, trimmed.contains("URI=\"") {
+                    let ns = trimmed as NSString
+                    let matches = uriRegex.matches(in: trimmed, range: NSRange(location: 0, length: ns.length))
+                    if !matches.isEmpty {
+                        var rewrittenLine = trimmed
+                        for match in matches.reversed() {
+                            let uriRange = match.range(at: 1)
+                            let rawURI = ns.substring(with: uriRange)
+                            if let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL,
+                               let swiftRange = Range(uriRange, in: rewrittenLine) {
+                                rewrittenLine.replaceSubrange(swiftRange, with: proxyFor(resolved).absoluteString)
+                            }
+                        }
+                        output.append(rewrittenLine)
+                    } else {
+                        output.append(trimmed)
+                    }
+                } else {
+                    output.append(trimmed)
+                }
+            } else if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL {
+                output.append(proxyFor(resolved).absoluteString)
+            } else {
+                output.append(trimmed)
+            }
+        }
+        return output.joined(separator: "\n") + "\n"
     }
 
     /// Strict RFC 9110 ASCII HTTP status reason phrases (prevents `HTTPURLResponse.localizedString` from
@@ -1536,7 +1875,6 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 .flatMap { Self.decodeBase64String($0) }
 
             var clientRange: String?
-            var clientWantsClose = false
             for line in lines.dropFirst() {
                 if line.isEmpty { break }
                 if let colon = line.firstIndex(of: ":") {
@@ -1544,280 +1882,96 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                     if name == "range" {
                         clientRange = val
-                    } else if name == "connection" && val.lowercased().contains("close") {
-                        clientWantsClose = true
                     }
                 }
             }
 
-            // Continuous single-stream pass-through relay (1 TTFB, full TCP/HTTP2/HTTP3 cwnd ramp, 0 wasted seek bytes,
-            // strictly serial delegate queue, 8 MB backpressure, transparent mid-stream Range-resume on Google drops!).
-            // Reuse canonical cached Drive confirmed URL (keyed by gdrive:<fileID>) so VLC seeks skip HTML confirm RTTs!
-            let effectiveUpstream: URL = {
-                let rawKey = upstream.absoluteString
-                let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: upstream)
-                let now = Date()
-                self.stateLock.lock()
-                let localHit = self.resolvedDriveCache[canonicalKey] ?? self.resolvedDriveCache[rawKey]
-                self.stateLock.unlock()
-                if let hit = localHit, hit.expiresAt > now {
-                    return hit.url
-                }
-                if let snap = CloudMediaChunkBuffer.shared.cachedSnapshot(for: upstream) {
-                    return snap.canonicalResolvedURL
-                }
-                return upstream
-            }()
+            // Continuous single-stream pass-through relay (1 TTFB, hotCDN edge reuse for 0-redirect seeks,
+            // per-connection serial sendQueue, 2 MB / 512 KB backpressure, fixed mid-stream Range-resume!).
+            let resolved = self.resolveEffectiveTarget(for: upstream, allowHotCDN: true)
+            let sessionBox = RelaySessionBox()
 
             self.startDelegateRelay(
-                upstream: effectiveUpstream,
+                upstream: resolved.url,
                 cacheKeyURL: upstream,
                 method: method,
                 rangeHeader: clientRange,
+                originalRequestedStart: Self.parseByteRange(clientRange)?.start ?? 0,
                 filenameHint: fnHint,
                 badgeHint: bgHint,
                 didRetryDrive: false,
-                conn: conn
+                usedHotCDN: resolved.usedHotCDN,
+                didRetryHotCDNFallback: false,
+                conn: conn,
+                sessionBox: sessionBox,
+                installDisconnectWatcher: true
             )
         }
     }
 
-    /// Streams Google Drive / Cloud bytes directly from `CloudMediaChunkBuffer` over `TCP_NODELAY` loopback with HTTP/1.1 keep-alive.
-    private func serveFromChunkBuffer(
-        upstream: URL,
-        method: String,
-        rangeHeader: String?,
-        filenameHint: String?,
-        badgeHint: String?,
-        keepAlive: Bool,
-        conn: NWConnection
-    ) {
-        let parsedRange = Self.parseByteRange(rangeHeader)
-        let startOffset = parsedRange?.start ?? 0
-        let requestedEndExclusive = parsedRange?.endExclusive
-        let hasClientRange = (parsedRange != nil)
-        let isHead = (method == "HEAD")
+    private func resolveEffectiveTarget(for upstream: URL, allowHotCDN: Bool) -> (url: URL, usedHotCDN: Bool) {
+        let rawKey = upstream.absoluteString
+        let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: upstream)
+        let now = Date()
+        stateLock.lock()
+        let hotHit = allowHotCDN ? hotCDNCache[canonicalKey] : nil
+        let localHit = resolvedDriveCache[canonicalKey] ?? resolvedDriveCache[rawKey]
+        stateLock.unlock()
 
-        final class ProxyStreamBox: @unchecked Sendable {
-            let lock = NSLock()
-            var token: CloudMediaChunkBuffer.ReaderToken?
-            var headersSent = false
-            var responseCanKeepAlive = false
-            var closed = false
-            var totalLength: Int64?
-            var mimeType: String = "video/mp4"
-            var pendingQueue: [Data] = []
-            var sending = false
-            var readerDone = false
-            var readerError: Error?
+        if let hotHit, hotHit.expiresAt > now {
+            return (hotHit.url, true)
         }
-
-        let box = ProxyStreamBox()
-        let proxyQueue = self.queue
-
-        func cancelBoxAndConn() {
-            let tok: CloudMediaChunkBuffer.ReaderToken? = box.lock.withLock {
-                if box.closed { return nil }
-                box.closed = true
-                let t = box.token
-                box.token = nil
-                box.pendingQueue.removeAll()
-                return t
-            }
-            if let tok {
-                CloudMediaChunkBuffer.shared.cancelReader(tok)
-            }
-            conn.cancel()
+        if allowHotCDN, let snapHot = CloudMediaChunkBuffer.shared.cachedSnapshot(for: upstream)?.hotCDNURL {
+            return (snapHot, true)
         }
-
-        func buildHeaders(totalLen: Int64?, mime: String) -> (Data, Bool) {
-            let effectiveStart = startOffset
-            if let totalLen, totalLen > 0 {
-                if effectiveStart >= totalLen {
-                    let payload = Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalLen)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-                    return (payload, false)
-                }
-                let endExclusive = min(requestedEndExclusive ?? totalLen, totalLen)
-                let contentLen = max(Int64(0), endExclusive - effectiveStart)
-                let use206 = hasClientRange
-                var lines: [String] = [use206 ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"]
-                lines.append("Content-Type: \(mime)")
-                lines.append("Content-Length: \(contentLen)")
-                if use206 {
-                    lines.append("Content-Range: bytes \(effectiveStart)-\(max(effectiveStart, endExclusive - 1))/\(totalLen)")
-                }
-                lines.append("Accept-Ranges: bytes")
-                let allowKA = keepAlive && (isHead || contentLen > 0)
-                lines.append(allowKA ? "Connection: keep-alive" : "Connection: close")
-                return (Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8), allowKA)
-            } else {
-                var lines: [String] = ["HTTP/1.1 200 OK"]
-                lines.append("Content-Type: \(mime)")
-                lines.append("Accept-Ranges: bytes")
-                lines.append("Connection: close")
-                return (Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8), false)
-            }
+        if let localHit, localHit.expiresAt > now {
+            return (localHit.url, false)
         }
-
-        func flushNextLocked() {
-            guard !box.closed, !box.sending else { return }
-            if !box.pendingQueue.isEmpty {
-                // Coalesce small packets into up to 256 KB loopback writes for minimal syscall overhead
-                var batch = box.pendingQueue.removeFirst()
-                while !box.pendingQueue.isEmpty && batch.count < 262_144 {
-                    batch.append(box.pendingQueue.removeFirst())
-                }
-                box.sending = true
-                box.lock.unlock()
-                conn.send(content: batch, completion: .contentProcessed { err in
-                    if err != nil {
-                        cancelBoxAndConn()
-                        return
-                    }
-                    box.lock.lock()
-                    box.sending = false
-                    flushNextLocked()
-                })
-                return
-            }
-            if box.readerDone {
-                let canKeepAlive = box.responseCanKeepAlive && box.readerError == nil && box.headersSent
-                let hadHeaders = box.headersSent
-                let hadErr = box.readerError != nil
-                box.closed = true
-                box.token = nil
-                box.lock.unlock()
-                if !hadHeaders {
-                    if hadErr {
-                        Self.sendSimple(conn: conn, status: "502 Bad Gateway")
-                    } else {
-                        let (hdr, _) = buildHeaders(totalLen: box.totalLength, mime: box.mimeType)
-                        conn.send(content: hdr, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                            conn.cancel()
-                        })
-                    }
-                } else if canKeepAlive {
-                    // Reuse warm loopback TCP socket for libvlc's next HEAD/Range/seek request!
-                    proxyQueue.async { [weak self] in
-                        self?.receiveHTTPHeaders(on: conn, accumulated: Data())
-                    }
-                } else {
-                    conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                        conn.cancel()
-                    })
-                }
-                return
-            }
-            box.lock.unlock()
-        }
-
-        func startBufferReader(resolvedTarget: URL) {
-            let token = CloudMediaChunkBuffer.shared.openReader(
-                for: upstream,
-                resolvedTarget: resolvedTarget,
-                filenameHint: filenameHint,
-                badgeHint: badgeHint,
-                startOffset: startOffset,
-                endOffset: requestedEndExclusive,
-                isContentInfoOnly: isHead,
-                onMetadata: { totalLen, detected in
-                    box.lock.lock()
-                    guard !box.closed else { box.lock.unlock(); return }
-                    box.totalLength = totalLen
-                    box.mimeType = detected.mimeType
-                    if !box.headersSent {
-                        box.headersSent = true
-                        let (hdr, canKA) = buildHeaders(totalLen: totalLen, mime: detected.mimeType)
-                        box.responseCanKeepAlive = canKA
-                        box.pendingQueue.append(hdr)
-                        flushNextLocked()
-                    } else {
-                        box.lock.unlock()
-                    }
-                },
-                onData: { chunk in
-                    guard !isHead, !chunk.isEmpty else { return }
-                    box.lock.lock()
-                    guard !box.closed else { box.lock.unlock(); return }
-                    if !box.headersSent {
-                        box.headersSent = true
-                        let (hdr, canKA) = buildHeaders(totalLen: box.totalLength, mime: box.mimeType)
-                        box.responseCanKeepAlive = canKA
-                        box.pendingQueue.append(hdr)
-                    }
-                    box.pendingQueue.append(chunk)
-                    flushNextLocked()
-                },
-                onComplete: { err in
-                    box.lock.lock()
-                    guard !box.closed else { box.lock.unlock(); return }
-                    box.readerDone = true
-                    box.readerError = err
-                    flushNextLocked()
-                }
-            )
-            let alreadyClosed: Bool = box.lock.withLock {
-                if box.closed { return true }
-                box.token = token
-                return false
-            }
-            if alreadyClosed {
-                CloudMediaChunkBuffer.shared.cancelReader(token)
-            }
-        }
-
-        conn.stateUpdateHandler = { state in
-            switch state {
-            case .cancelled, .failed:
-                cancelBoxAndConn()
-            default:
-                break
-            }
-        }
-
-        if !keepAlive {
-            // When not keep-alive, watch for client EOF/RST so seeking cancels the old chunk reader immediately
-            func watchEOF() {
-                conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { _, _, isComplete, error in
-                    if isComplete || error != nil {
-                        cancelBoxAndConn()
-                    } else {
-                        let done = box.lock.withLock { box.closed }
-                        if !done { watchEOF() }
-                    }
-                }
-            }
-            watchEOF()
-        }
-
-        // If CloudMediaChunkBuffer already has fresh metadata (from boot/prewarm), open immediately in 0ms;
-        // otherwise resolve Google Drive virus-confirm URL once (1-RTT 256 KB probe) before opening!
         if let snap = CloudMediaChunkBuffer.shared.cachedSnapshot(for: upstream) {
-            startBufferReader(resolvedTarget: snap.canonicalResolvedURL)
-        } else if DrivePublicResolver.isGoogleDriveDownloadURL(upstream) {
-            Task.detached(priority: .userInitiated) {
-                let resolved = await DrivePublicResolver.resolveDirectPlayableURL(
-                    for: upstream,
-                    filenameHint: filenameHint,
-                    badgeHint: badgeHint
-                )
-                let closed = box.lock.withLock { box.closed }
-                guard !closed else { return }
-                if resolved.errorMessage != nil {
-                    Self.sendSimple(conn: conn, status: "403 Forbidden")
-                    return
-                }
-                startBufferReader(resolvedTarget: resolved.url)
-            }
-        } else {
-            startBufferReader(resolvedTarget: upstream)
+            return (snap.canonicalResolvedURL, false)
         }
+        return (upstream, false)
     }
 
-    fileprivate func recoverDriveRelayAndRetry(relay: ActiveRelay, html: String) {
+    fileprivate func fallbackFromExpiredHotCDN(relay: ActiveRelay) {
+        let closed: Bool = relay.sessionBox.lock.withLock { relay.sessionBox.closed }
+        guard !closed else {
+            relay.conn.cancel()
+            return
+        }
+        evictHotCDN(for: relay.upstream)
+        let fallback = resolveEffectiveTarget(for: relay.upstream, allowHotCDN: false)
+        startDelegateRelay(
+            upstream: fallback.url,
+            cacheKeyURL: relay.upstream,
+            method: relay.method,
+            rangeHeader: relay.rangeHeader,
+            originalRequestedStart: relay.originalRequestedStart,
+            filenameHint: relay.filenameHint,
+            badgeHint: relay.badgeHint,
+            didRetryDrive: relay.didRetryDrive,
+            usedHotCDN: false,
+            didRetryHotCDNFallback: true,
+            resumeAttempts: relay.resumeAttempts,
+            skipHeadersOnResume: relay.skipHeadersOnResume,
+            priorBytesForwarded: relay.priorBytesForwarded,
+            expectedBodyLength: relay.expectedBodyLength,
+            conn: relay.conn,
+            sessionBox: relay.sessionBox,
+            installDisconnectWatcher: false
+        )
+    }
+
+    fileprivate func recoverDriveRelayAndRetry(relay: ActiveRelay, html: String, totalBytesForwarded: Int64) {
         let orig = relay.upstream
+        evictHotCDN(for: orig)
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else {
+                relay.conn.cancel()
+                return
+            }
+            let closed: Bool = relay.sessionBox.lock.withLock { relay.sessionBox.closed }
+            guard !closed else {
                 relay.conn.cancel()
                 return
             }
@@ -1849,31 +2003,50 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                     self.resolvedDriveCache[cleanCanonical.absoluteString] = (targetURL, Date().addingTimeInterval(600))
                 }
             }
+            let closedAfter: Bool = relay.sessionBox.lock.withLock { relay.sessionBox.closed }
+            guard !closedAfter else {
+                relay.conn.cancel()
+                return
+            }
             self.startDelegateRelay(
                 upstream: targetURL,
                 cacheKeyURL: orig,
                 method: relay.method,
                 rangeHeader: relay.rangeHeader,
+                originalRequestedStart: relay.originalRequestedStart,
                 filenameHint: relay.filenameHint,
                 badgeHint: relay.badgeHint,
                 didRetryDrive: true,
+                usedHotCDN: false,
+                didRetryHotCDNFallback: true,
                 resumeAttempts: relay.resumeAttempts,
                 skipHeadersOnResume: relay.skipHeadersOnResume,
-                priorBytesForwarded: relay.bytesForwarded,
+                priorBytesForwarded: totalBytesForwarded,
                 expectedBodyLength: relay.expectedBodyLength,
-                conn: relay.conn
+                conn: relay.conn,
+                sessionBox: relay.sessionBox,
+                installDisconnectWatcher: false
             )
         }
     }
 
-    /// Seamlessly resumes an upstream HTTP stream from `requestedStart + priorBytesForwarded` on the SAME loopback
-    /// `NWConnection` if Google Drive drops an idle/long connection mid-movie, so VLC never stalls or drops audio!
+    /// Seamlessly resumes an upstream HTTP stream from `originalRequestedStart + totalBytesForwarded` on the SAME loopback
+    /// `NWConnection` if Google Drive drops a connection mid-movie, without ever double-counting prior segments!
     fileprivate func resumeDroppedRelayMidStream(
         relay: ActiveRelay,
-        priorBytesForwarded: Int64,
+        totalBytesForwarded: Int64,
         expectedBodyLength: Int64?
     ) {
-        let nextStart = relay.requestedStart + priorBytesForwarded
+        let closed: Bool = relay.sessionBox.lock.withLock { relay.sessionBox.closed }
+        guard !closed else {
+            relay.conn.cancel()
+            return
+        }
+        let nextStart = Self.nextResumeByteOffset(
+            originalStart: relay.originalRequestedStart,
+            priorBytesForwarded: relay.priorBytesForwarded,
+            segmentBytesForwarded: totalBytesForwarded - relay.priorBytesForwarded
+        )
         let nextRange: String
         if let endExcl = relay.requestedEndExclusive, endExcl > nextStart {
             nextRange = "bytes=\(nextStart)-\(endExcl - 1)"
@@ -1881,39 +2054,46 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             nextRange = "bytes=\(nextStart)-"
         }
         let orig = relay.upstream
-        let canonicalKey = CloudMediaChunkBuffer.canonicalKey(for: orig)
-        let now = Date()
-        stateLock.lock()
-        let cached = resolvedDriveCache[canonicalKey] ?? resolvedDriveCache[orig.absoluteString]
-        stateLock.unlock()
-        let target: URL = (cached != nil && cached!.expiresAt > now)
-            ? cached!.url
-            : (CloudMediaChunkBuffer.shared.cachedSnapshot(for: orig)?.canonicalResolvedURL ?? orig)
+        let resolved = resolveEffectiveTarget(for: orig, allowHotCDN: true)
 
         startDelegateRelay(
-            upstream: target,
+            upstream: resolved.url,
             cacheKeyURL: orig,
             method: "GET",
             rangeHeader: nextRange,
+            originalRequestedStart: relay.originalRequestedStart,
             filenameHint: relay.filenameHint,
             badgeHint: relay.badgeHint,
             didRetryDrive: relay.didRetryDrive,
+            usedHotCDN: resolved.usedHotCDN,
+            didRetryHotCDNFallback: false,
             resumeAttempts: relay.resumeAttempts + 1,
             skipHeadersOnResume: true,
-            priorBytesForwarded: priorBytesForwarded,
+            priorBytesForwarded: totalBytesForwarded,
             expectedBodyLength: expectedBodyLength,
-            conn: relay.conn
+            conn: relay.conn,
+            sessionBox: relay.sessionBox,
+            installDisconnectWatcher: false
         )
     }
 
-    private func watchClientDisconnect(conn: NWConnection, taskID: Int) {
+    private func watchClientDisconnect(conn: NWConnection, sessionBox: RelaySessionBox) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, isComplete, error in
             guard let self else { return }
             if isComplete || error != nil {
-                self.relayDelegate.cancel(taskID: taskID)
+                let currentID: Int = sessionBox.lock.withLock {
+                    sessionBox.closed = true
+                    return sessionBox.currentTaskID
+                }
+                if currentID != 0 {
+                    self.relayDelegate.cancel(taskID: currentID)
+                }
                 conn.cancel()
             } else {
-                self.watchClientDisconnect(conn: conn, taskID: taskID)
+                let closed: Bool = sessionBox.lock.withLock { sessionBox.closed }
+                if !closed {
+                    self.watchClientDisconnect(conn: conn, sessionBox: sessionBox)
+                }
             }
         }
     }
@@ -1923,18 +2103,23 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         cacheKeyURL: URL,
         method: String,
         rangeHeader: String?,
+        originalRequestedStart: Int64,
         filenameHint: String?,
         badgeHint: String?,
         didRetryDrive: Bool,
+        usedHotCDN: Bool,
+        didRetryHotCDNFallback: Bool,
         resumeAttempts: Int = 0,
         skipHeadersOnResume: Bool = false,
         priorBytesForwarded: Int64 = 0,
         expectedBodyLength: Int64? = nil,
-        conn: NWConnection
+        conn: NWConnection,
+        sessionBox: RelaySessionBox,
+        installDisconnectWatcher: Bool
     ) {
         var req = URLRequest(url: upstream)
         req.httpMethod = method
-        req.timeoutInterval = 30
+        req.timeoutInterval = 25
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
@@ -1951,27 +2136,37 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             method: method,
             upstream: cacheKeyURL,
             rangeHeader: rangeHeader,
+            originalRequestedStart: originalRequestedStart,
             filenameHint: filenameHint,
             badgeHint: badgeHint,
             didRetryDrive: didRetryDrive,
+            usedHotCDN: usedHotCDN,
+            didRetryHotCDNFallback: didRetryHotCDNFallback,
             resumeAttempts: resumeAttempts,
             skipHeadersOnResume: skipHeadersOnResume,
             priorBytesForwarded: priorBytesForwarded,
             expectedBodyLength: expectedBodyLength,
-            conn: conn
+            conn: conn,
+            sessionBox: sessionBox
         )
         relay.task = task
         relayDelegate.register(relay)
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .cancelled, .failed:
-                self?.relayDelegate.cancel(taskID: taskID)
-            default:
-                break
+        if installDisconnectWatcher {
+            conn.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .cancelled, .failed:
+                    let currentID: Int = sessionBox.lock.withLock {
+                        sessionBox.closed = true
+                        return sessionBox.currentTaskID
+                    }
+                    if currentID != 0 {
+                        self?.relayDelegate.cancel(taskID: currentID)
+                    }
+                default:
+                    break
+                }
             }
-        }
-        if !skipHeadersOnResume {
-            watchClientDisconnect(conn: conn, taskID: taskID)
+            watchClientDisconnect(conn: conn, sessionBox: sessionBox)
         }
         task.resume()
     }

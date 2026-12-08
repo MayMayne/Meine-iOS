@@ -887,7 +887,7 @@ struct HomeView: View {
             LiveTVHubView { sid, channel in
                 activeSheet = nil
                 Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(220))
+                    await Task.yield()
                     homePath.append(Route.item(sid.rawValue, channel.id, nil))
                 }
             }

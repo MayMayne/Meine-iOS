@@ -6958,9 +6958,9 @@ final class MeineLogicTests: XCTestCase {
         let coTruyen = MihonSourceEntry(id: "s1", name: "Cổ Truyện", lang: "vi", baseURL: "https://cotruyenday1.com", mirrorURLs: [])
         XCTAssertEqual(MihonRepoParser.resolvedEngineKind(for: coTruyen), .wpManga)
 
-        // 3. Default Keiyoushi pack v5.17 ships 7 live API + Web VI sources including Dưa Leo Truyện & TruyệnQQ
+        // 3. Default Keiyoushi pack v5.18 ships 7 live API + Web VI sources including Dưa Leo Truyện & TruyệnQQ
         let kei = MeineStarterSources.keiyoushiDefaultManga()
-        XCTAssertEqual(kei.version, "5.17")
+        XCTAssertEqual(kei.version, "5.18")
         XCTAssertEqual(kei.upstreams.first?.id, "keiyoushi-mangadex-vi")
         XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-nettruyen-web" })
         XCTAssertTrue(kei.upstreams.contains { $0.id == "keiyoushi-dualeotruyen-web" })
@@ -7409,8 +7409,230 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(GlassFrostLevel.clear.opticalBlurFraction, 0.10)
         XCTAssertLessThanOrEqual(GlassFrostLevel.thick.opticalBlurFraction, 0.90)
     }
+
+    func testV518DriveSeekMangaWebAndIPTVPipeline() throws {
+        // MARK: 1) Google Drive Zero-Stall Seeking & Sniffer
+        XCTAssertEqual(CloudMediaChunkBuffer.chunkSize, 512 * 1024)
+
+        // Sequential mid-stream Range resume offset MUST NOT double-count prior bytes
+        let seg1Start: Int64 = 1_000_000
+        let seg1Sent: Int64 = 250_000
+        let resume1 = LocalMediaHeaderProxy.nextResumeByteOffset(originalStart: seg1Start, priorBytesForwarded: 0, segmentBytesForwarded: seg1Sent)
+        XCTAssertEqual(resume1, 1_250_000)
+        let seg2Sent: Int64 = 120_000
+        let resume2 = LocalMediaHeaderProxy.nextResumeByteOffset(originalStart: seg1Start, priorBytesForwarded: seg1Sent, segmentBytesForwarded: seg2Sent)
+        XCTAssertEqual(resume2, 1_370_000)
+        let seg3Sent: Int64 = 80_000
+        let resume3 = LocalMediaHeaderProxy.nextResumeByteOffset(originalStart: seg1Start, priorBytesForwarded: seg1Sent + seg2Sent, segmentBytesForwarded: seg3Sent)
+        XCTAssertEqual(resume3, 1_450_000)
+
+        // Magic-byte sniffer: 188-byte MPEG-TS, 192-byte M2TS, and #EXTM3U
+        var tsBytes = [UInt8](repeating: 0, count: 200)
+        tsBytes[0] = 0x47
+        tsBytes[188] = 0x47
+        let tsInfo = CloudMediaTypeSniffer.infer(dataPrefix: Data(tsBytes))
+        XCTAssertEqual(tsInfo?.fileExtension, "ts")
+
+        var m2tsBytes = [UInt8](repeating: 0, count: 204)
+        m2tsBytes[4] = 0x47
+        m2tsBytes[196] = 0x47
+        let m2tsInfo = CloudMediaTypeSniffer.infer(dataPrefix: Data(m2tsBytes))
+        XCTAssertEqual(m2tsInfo?.fileExtension, "ts")
+
+        let hlsInfo = CloudMediaTypeSniffer.infer(dataPrefix: Data("#EXTM3U\n#EXT-X-VERSION:3\n".utf8))
+        XCTAssertEqual(hlsInfo?.fileExtension, "m3u8")
+
+        // MARK: 2) Manga APIs & Web Resilience (DuaLeoV10Decoder, CuuTruyen, MangaDex, WPComics AJAX)
+        let seed2 = Data("seed2-v518-test".utf8)
+        let plainCfg = Data(#"{"attr":"data-p","sigAttr":"data-sig","hmacKey":"dGVzdC1zZWVkLWtleQ==","prefix":"http://imgdualeo1.com"}"#.utf8)
+        let encCfg = DuaLeoV10Decoder.xorPayload(plainCfg, seed2: seed2)
+        XCTAssertNotEqual(encCfg, plainCfg)
+        XCTAssertEqual(DuaLeoV10Decoder.xorPayload(encCfg, seed2: seed2), plainCfg)
+
+        let hmacKey = Data("test-seed-key".utf8)
+        XCTAssertTrue(DuaLeoV10Decoder.verifyHMAC24(message: "/pages/001.webp", key: hmacKey, expectedHex24: "642e63c89de747319e49d055"))
+        XCTAssertFalse(DuaLeoV10Decoder.verifyHMAC24(message: "/pages/001.webp", key: hmacKey, expectedHex24: "000000000000000000000000"))
+
+        let v10Attr = "v10|aabbcc|\(seed2.base64EncodedString())|\(encCfg.base64EncodedString())|001122"
+        let v10HTML = """
+        <html><head><script data-dlcfg1="\(v10Attr)"></script></head><body>
+        <div class="content_view_chap">
+          <img data-p="/pages/001.webp" data-sig="642e63c89de747319e49d055" />
+          <img data-p="/pages/decoy.webp" data-sig="000000000000000000000000" />
+        </div>
+        </body></html>
+        """
+        let dlPageURL = try XCTUnwrap(URL(string: "https://dualeotruyentj.com/truyen-tranh/demo/chapter-1.html"))
+        let decodedV10 = DuaLeoV10Decoder.extractPages(fromHTML: v10HTML, pageURL: dlPageURL)
+        XCTAssertEqual(decodedV10, ["https://imgdualeo1.com/pages/001.webp"])
+
+        // Dead CuuTruyen CDN host rewrite
+        XCTAssertEqual(
+            LiveMangaSourceEngine.rewriteDeadCuuTruyenCDN("https://storage-ct.lrclib.net/file/cuutruyen/abc.jpg"),
+            "https://storage-bravo.cuutruyen.net/file/cuutruyen/abc.jpg"
+        )
+        XCTAssertEqual(
+            LiveMangaSourceEngine.rewriteDeadCuuTruyenCDN("https://storage-alpha.cuutruyen.net/file/cuutruyen/xyz.jpg"),
+            "https://storage-bravo.cuutruyen.net/file/cuutruyen/xyz.jpg"
+        )
+
+        // MangaDex lang normalization & CDN Referer inference
+        XCTAssertEqual(LiveMangaSourceEngine.normalizedMangaDexLang("vi-VN"), "vi")
+        XCTAssertEqual(LiveMangaSourceEngine.normalizedMangaDexLang("zh-Hant"), "zh-hk")
+        XCTAssertEqual(LiveMangaSourceEngine.normalizedMangaDexLang("pt-BR"), "pt-br")
+        XCTAssertEqual(
+            LiveMangaSourceEngine.inferredCDNReferer(for: try XCTUnwrap(URL(string: "https://imgdualeo1.com/a/1.jpg"))),
+            "https://dualeotruyentj.com/"
+        )
+        XCTAssertEqual(
+            LiveMangaSourceEngine.inferredCDNReferer(for: try XCTUnwrap(URL(string: "https://storage-bravo.cuutruyen.net/img.jpg"))),
+            "https://cuutruyen.net/"
+        )
+        XCTAssertEqual(
+            LiveMangaSourceEngine.inferredCDNReferer(for: try XCTUnwrap(URL(string: "https://cdn.truyenvua.com/1.jpg"))),
+            "https://truyenqqko.com/"
+        )
+
+        // WPComics AJAX chapter JSON parser (both ProcessChapterList & ChapterList?slug schemas)
+        let dummyWork = CatalogWorkGrouper.group(items: [
+            CatalogItem(id: "w-net", title: "NetTruyen Demo", subtitle: "NetTruyen", kind: .manga, symbol: "book.pages")
+        ], sourceID: SourceID(rawValue: "test"))[0]
+        let netURL = try XCTUnwrap(URL(string: "https://nettruyenviet10.com/truyen-tranh/solo-leveling"))
+
+        let procJSON = Data("""
+        {"chapters":[{"name":"Chapter 10","url":"/truyen-tranh/solo-leveling/chap-10"},{"name":"Chapter 2","url":"/truyen-tranh/solo-leveling/chap-2"}]}
+        """.utf8)
+        let procChapters = LiveMangaSourceEngine.parseWPComicsChapterListJSON(procJSON, mangaURL: netURL, work: dummyWork)
+        XCTAssertEqual(procChapters.map(\.badge), ["Ch.2", "Ch.10"])
+
+        let slugJSON = Data("""
+        {"data":[{"chapter_slug":"chapter-5","chapter_name":"Chapter 5","chapter_num":5},{"chapter_slug":"chapter-1","chapter_name":"Chapter 1","chapter_num":1}]}
+        """.utf8)
+        let slugChapters = LiveMangaSourceEngine.parseWPComicsChapterListJSON(slugJSON, mangaURL: netURL, work: dummyWork)
+        XCTAssertEqual(slugChapters.count, 2)
+        XCTAssertTrue(slugChapters.first?.detailURL?.contains("/truyen-tranh/solo-leveling/chapter-1") == true)
+
+        // Expanded VI listing selectors (.manga-vertical / .comic-item)
+        let expandedHTML = """
+        <html><body>
+        <div class="manga-vertical">
+          <a href="/truyen-tranh/dai-quan-gia">
+            <img data-original="https://cdn.example.com/dqg.jpg" alt="Đại Quản Gia">
+            <h3>Đại Quản Gia</h3>
+          </a>
+        </div>
+        </body></html>
+        """
+        let expandedItems = LiveMangaSourceEngine.parseWPMangaHTML(
+            expandedHTML,
+            targetURL: try XCTUnwrap(URL(string: "https://nettruyenviet10.com/")),
+            rawBase: "https://nettruyenviet10.com",
+            upstreamID: "keiyoushi-nettruyen-web",
+            sourceName: "NetTruyen"
+        )
+        XCTAssertEqual(expandedItems.count, 1)
+        XCTAssertEqual(expandedItems.first?.title, "Đại Quản Gia")
+
+        // Cloudflare challenge detection & forbidden shared cookie guards
+        XCTAssertTrue(HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: "<div class='cf-turnstile'></div>", title: "Just a moment..."))
+        XCTAssertFalse(HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: "<html><body><h1>Manga</h1></body></html>", title: "Dưa Leo Truyện"))
+        XCTAssertTrue(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "api.mangadex.org"))
+        XCTAssertTrue(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "drive.usercontent.google.com"))
+        XCTAssertFalse(WebViewCookieBridge.shouldSkipStaticRegistry(forHost: "dualeotruyentj.com"))
+
+        // MARK: 3) IPTV Streaming Pipeline Optimization
+        for schemeURL in ["rtmp://live.example.com/app/stream", "rtsp://cam.example.com:554/h264", "udp://239.0.0.1:1234", "srt://ingest.example.com:9000"] {
+            let parsedURL = try XCTUnwrap(MediaLocator.url(for: schemeURL))
+            XCTAssertTrue(CinemaFormatSupport.requiresExtendedDecoder(parsedURL, badge: "LIVE"))
+        }
+
+        // Extended M3U parsing: UTF-8 BOM, multi-url-tvg, #EXTVLCOPT HTTP-only filtering, #KODIPROP headers, tokenized VOD detection, mirror merge & Codable httpHeaders
+        let bomM3U = "\u{FEFF}" + """
+        #EXTM3U url-tvg="https://epg1.example.com/guide.xml.gz, https://epg2.example.com/guide.xml"
+        #EXTINF:-1 tvg-id="vtv1.vn" group-title="Việt Nam",VTV1 HD
+        #EXTVLCOPT:http-user-agent=IPTVPlayer/2.0
+        #EXTVLCOPT:http-referrer=https://tv.example.com/
+        #EXTVLCOPT:network-caching=1500
+        #KODIPROP:inputstream.adaptive.stream_headers=Authorization=Bearer%20tok123
+        https://cdn1.example.com/live/vtv1/index.m3u8
+        #EXTINF:-1 tvg-id="vtv1.vn" group-title="Việt Nam",VTV1 HD
+        https://cdn2.example.com/live/vtv1/backup.m3u8
+        #EXTINF:-1 group-title="VOD",Movie Tokenized
+        https://vod.example.com/movies/film.mp4?token=abc123&exp=999
+        """
+        let parsedM3U = IPTVExtendedParser.parseExtendedM3U(bomM3U, upstreamID: "iptv-test")
+        XCTAssertEqual(parsedM3U.epgURLs, ["https://epg1.example.com/guide.xml.gz", "https://epg2.example.com/guide.xml"])
+        XCTAssertEqual(parsedM3U.items.count, 2, "Duplicate VTV1 HD channel must merge into mirrors")
+
+        let vtv1 = try XCTUnwrap(parsedM3U.items.first(where: { $0.title == "VTV1 HD" }))
+        XCTAssertEqual(vtv1.mirrors.count, 1)
+        XCTAssertEqual(vtv1.mirrors.first?.streamURL, "https://cdn2.example.com/live/vtv1/backup.m3u8")
+        XCTAssertEqual(vtv1.httpHeaders?["User-Agent"], "IPTVPlayer/2.0")
+        XCTAssertEqual(vtv1.httpHeaders?["Referer"], "https://tv.example.com/")
+        XCTAssertEqual(vtv1.httpHeaders?["Authorization"], "Bearer tok123")
+        XCTAssertNil(vtv1.httpHeaders?["network-caching"], "Non-HTTP VLC options must never become HTTP headers")
+
+        // Persisted CatalogItem.httpHeaders Codable round-trip
+        let roundTrippedVTV = try JSONDecoder().decode(CatalogItem.self, from: JSONEncoder().encode(vtv1))
+        XCTAssertEqual(roundTrippedVTV.httpHeaders?["Referer"], "https://tv.example.com/")
+
+        let vodItem = try XCTUnwrap(parsedM3U.items.first(where: { $0.title == "Movie Tokenized" }))
+        XCTAssertEqual(vodItem.badge, "VOD")
+
+        // LocalMediaHeaderProxy live HLS playlist rewriter (relative segment, absolute variant, #EXT-X-KEY URI)
+        let rawHLS = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-KEY:METHOD=AES-128,URI="keys/enc.key"
+        #EXTINF:4.0,
+        seg001.ts
+        #EXTINF:4.0,
+        https://other-cdn.example.com/seg002.ts
+        """
+        let hlsBase = try XCTUnwrap(URL(string: "https://origin.example.com/live/ch1/playlist.m3u8"))
+        let rewrittenHLS = LocalMediaHeaderProxy.rewriteRelayedHLSPlaylist(
+            rawHLS,
+            baseURL: hlsBase,
+            port: 18999,
+            registerHeaders: ["Referer": "https://origin.example.com/"]
+        )
+        XCTAssertTrue(rewrittenHLS.contains("http://127.0.0.1:18999/stream?u="))
+        XCTAssertTrue(rewrittenHLS.contains("URI=\"http://127.0.0.1:18999/stream?u="))
+        XCTAssertTrue(rewrittenHLS.contains("other-cdn.example.com"))
+
+        // HLSAdCleaner MUST NOT strip segments or break #EXT-X-MEDIA-SEQUENCE on live playlists (!hasEndList)
+        let livePlaylist = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-MEDIA-SEQUENCE:4201
+        #EXT-X-DISCONTINUITY
+        #EXTINF:6.0,
+        chunk_4201.ts
+        #EXTINF:6.0,
+        chunk_4202.ts
+        """
+        let liveCleaned = HLSAdCleaner.cleanMediaPlaylist(livePlaylist, baseURL: hlsBase)
+        XCTAssertEqual(liveCleaned.removedSegments, 0)
+        XCTAssertTrue(liveCleaned.playlist.contains("#EXT-X-MEDIA-SEQUENCE:4201"))
+        XCTAssertTrue(liveCleaned.playlist.contains("https://origin.example.com/live/ch1/chunk_4201.ts"))
+        XCTAssertTrue(liveCleaned.playlist.contains("https://origin.example.com/live/ch1/chunk_4202.ts"))
+
+        // Zero-allocation ASCII XMLTV date parser (UTC, +0700, -0500)
+        let dUTC = try XCTUnwrap(IPTVEPGStore.parseXMLTVDate("20261207120000 +0000"))
+        let dVN = try XCTUnwrap(IPTVEPGStore.parseXMLTVDate("20261207190000 +0700"))
+        let dEST = try XCTUnwrap(IPTVEPGStore.parseXMLTVDate("20261207070000 -0500"))
+        XCTAssertEqual(dUTC.timeIntervalSince1970, dVN.timeIntervalSince1970, accuracy: 0.5)
+        XCTAssertEqual(dUTC.timeIntervalSince1970, dEST.timeIntervalSince1970, accuracy: 0.5)
+
+        // Native Compression RFC 1952 gzip decompression (.xml.gz / .m3u.gz)
+        let gzBytes: [UInt8] = [
+            0x1F, 0x8B, 0x08, 0x00, 0x9F, 0x59, 0x17, 0x6B, 0x02, 0xFF,
+            0xB3, 0x29, 0x29, 0xB3, 0xB3, 0x49, 0xCE, 0x48, 0xCC, 0xCB,
+            0x4B, 0xCD, 0x51, 0xC8, 0x4C, 0xB1, 0x55, 0x2A, 0x2B, 0x29,
+            0x33, 0x54, 0xD2, 0xB7, 0xB3, 0xD1, 0x07, 0x4A, 0x00, 0x00,
+            0xB8, 0x19, 0xA5, 0xD3, 0x1D, 0x00, 0x00, 0x00
+        ]
+        let inflated = IPTVExtendedParser.gunzipIfNeeded(Data(gzBytes))
+        XCTAssertEqual(String(data: inflated, encoding: .utf8), #"<tv><channel id="vtv1"/></tv>"#)
+    }
 }
-
-
-
-

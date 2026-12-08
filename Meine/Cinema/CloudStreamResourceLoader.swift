@@ -22,7 +22,16 @@ enum CloudMediaTypeSniffer {
     ) -> DetectedType? {
         // 1) Magic bytes (highest fidelity; defeats Google Drive's generic `application/octet-stream`)
         if let bytes = dataPrefix, bytes.count >= 4 {
-            let b = [UInt8](bytes.prefix(64))
+            let b = [UInt8](bytes.prefix(384))
+            // HLS M3U8 text header (`#EXTM3U`, optional UTF-8 BOM)
+            if b.count >= 7 {
+                let startIdx = (b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0
+                if b.count >= startIdx + 7,
+                   let tag = String(bytes: b[startIdx..<(startIdx + 7)], encoding: .ascii),
+                   tag == "#EXTM3U" {
+                    return DetectedType(mimeType: "application/vnd.apple.mpegurl", uti: "public.m3u-playlist", fileExtension: "m3u8")
+                }
+            }
             // ISO BMFF (`....ftyp`) -> MP4 / M4V / M4A / MOV
             if b.count >= 12 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 {
                 let brand = String(bytes: b[8..<12], encoding: .ascii)?.lowercased() ?? ""
@@ -39,7 +48,7 @@ enum CloudMediaTypeSniffer {
             }
             // EBML (`1A 45 DF A3`) -> WebM vs Matroska MKV
             if b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3 {
-                let headerStr = String(bytes: b, encoding: .isoLatin1)?.lowercased() ?? ""
+                let headerStr = String(bytes: b.prefix(64), encoding: .isoLatin1)?.lowercased() ?? ""
                 if headerStr.contains("webm") {
                     let webmUTI = UTType(filenameExtension: "webm")?.identifier ?? "org.webmproject.webm"
                     return DetectedType(mimeType: "video/webm", uti: webmUTI, fileExtension: "webm")
@@ -74,8 +83,9 @@ enum CloudMediaTypeSniffer {
             if b[0] == 0x46 && b[1] == 0x4C && b[2] == 0x56 {
                 return DetectedType(mimeType: "video/x-flv", uti: "com.adobe.flash-video", fileExtension: "flv")
             }
-            // MPEG-TS (`0x47` sync byte spaced every 188 bytes or at offset 0/188)
-            if b.count >= 189 && b[0] == 0x47 && b[188] == 0x47 {
+            // MPEG-TS (`0x47` sync byte spaced every 188 bytes at offset 0 & 188, or 192-byte M2TS at offset 4 & 196)
+            if (b.count >= 189 && b[0] == 0x47 && b[188] == 0x47)
+                || (b.count >= 197 && b[4] == 0x47 && b[196] == 0x47) {
                 return DetectedType(mimeType: "video/mp2t", uti: UTType.mpeg2TransportStream.identifier, fileExtension: "ts")
             }
         }
@@ -237,10 +247,10 @@ enum CloudMediaTypeSniffer {
 final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let shared = CloudMediaChunkBuffer()
 
-    static let chunkSize: Int64 = 2 * 1024 * 1024 // 2 MB aligned chunks
-    static let maxChunksPerStream = 14 // 28 MB RAM cap per active stream
+    static let chunkSize: Int64 = 512 * 1024 // 512 KB aligned chunks (4x lower worst-case seek prefix latency on OAuth/Private Drive)
+    static let maxChunksPerStream = 48 // 24 MB RAM cap per active stream
     static let maxCachedStreams = 3
-    static let readAheadCount = 3 // 6 MB parallel lookahead ahead of cursor
+    static let readAheadCount = 3 // 1.5–2 MB parallel lookahead ahead of cursor
     static let hotCDNTTL: TimeInterval = 210 // 3.5 min in-RAM direct CDN fast-path
 
     struct ReaderToken: Hashable, Sendable {
@@ -582,12 +592,32 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     func cancelReader(_ token: ReaderToken) {
+        var tasksToCancel: [URLSessionDataTask] = []
         lock.lock()
         if let state = streams[token.streamKey], let reader = state.readers.removeValue(forKey: token.readerID) {
             reader.cancelled = true
             reader.finished = true
+            let tailIdx = state.lastChunkIndex()
+            if state.readers.isEmpty {
+                // No active readers remain (e.g., AVPlayer cancelled old request right before a seek):
+                // immediately abort non-header/non-tail in-flight prefetches so Drive bandwidth is free for the seek!
+                let orphanIndices = state.inFlight.keys.filter { idx in
+                    idx != 0 && idx != tailIdx
+                }
+                for idx in orphanIndices {
+                    if let fetch = state.inFlight.removeValue(forKey: idx) {
+                        fetch.cancelledExplicitly = true
+                        fetchesByTaskID.removeValue(forKey: fetch.taskID)
+                        if let t = fetch.task { tasksToCancel.append(t) }
+                    }
+                }
+            } else if let anchorReader = state.readers.values.first {
+                let center = Int(anchorReader.cursor / Self.chunkSize)
+                cancelStalePrefetchesLocked(state: state, aroundChunk: center, tasksToCancel: &tasksToCancel)
+            }
         }
         lock.unlock()
+        for t in tasksToCancel { t.cancel() }
     }
 
     func cancelAllReadersAndPrefetches() {
@@ -916,14 +946,24 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
         // Cancel stale far-away speculative prefetch chunks that no reader needs anymore (frees connections on seek!)
         cancelStalePrefetchesLocked(state: state, aroundChunk: neededChunk, tasksToCancel: &tasksToCancel)
 
+        let neededChunkHasData = state.chunks[neededChunk] != nil
+            || !(state.inFlight[neededChunk]?.data.isEmpty ?? true)
         if state.chunks[neededChunk] == nil && state.inFlight[neededChunk] == nil {
             if let t = startChunkFetchLocked(state: state, chunkIndex: neededChunk, retryCount: 0, didRecoverDrive: false) {
                 tasksToResume.append(t)
             }
         }
 
-        // Schedule speculative parallel read-ahead chunks (neededChunk + 1 ... + readAheadCount)
-        scheduleReadAheadLocked(state: state, fromChunk: neededChunk + 1, tasksToResume: &tasksToResume, tasksToCancel: &tasksToCancel)
+        // Schedule speculative parallel read-ahead chunks: cap to 1 while waiting for the first byte of a fresh seek
+        // so speculative fetches never starve the primary seek chunk on Google Drive's edge connection!
+        let readAheadLimit = neededChunkHasData ? Self.readAheadCount : 1
+        scheduleReadAheadLocked(
+            state: state,
+            fromChunk: neededChunk + 1,
+            maxReadAhead: readAheadLimit,
+            tasksToResume: &tasksToResume,
+            tasksToCancel: &tasksToCancel
+        )
     }
 
     private func cancelStalePrefetchesLocked(
@@ -950,15 +990,18 @@ final class CloudMediaChunkBuffer: NSObject, URLSessionDataDelegate, @unchecked 
     private func scheduleReadAheadLocked(
         state: StreamState,
         fromChunk startChunk: Int,
+        maxReadAhead: Int = CloudMediaChunkBuffer.readAheadCount,
         tasksToResume: inout [URLSessionDataTask],
         tasksToCancel: inout [URLSessionDataTask]
     ) {
         guard !state.isResolvingDrive else { return }
+        let effectiveAhead = max(0, min(maxReadAhead, Self.readAheadCount))
+        guard effectiveAhead > 0 else { return }
         let maxChunkIdx: Int? = state.lastChunkIndex()
-        // Limit total simultaneous network tasks per stream to 4 (active chunk + 3 parallel read-ahead workers)
-        let maxConcurrentFetches = Self.readAheadCount + 1
+        // Limit total simultaneous network tasks per stream to active chunk + effectiveAhead workers
+        let maxConcurrentFetches = effectiveAhead + 1
         var target = max(0, startChunk)
-        let upper = startChunk + Self.readAheadCount
+        let upper = startChunk + effectiveAhead
         while target < upper && state.inFlight.count < maxConcurrentFetches {
             if let maxIdx = maxChunkIdx, target > maxIdx { break }
             if state.chunks[target] == nil && state.inFlight[target] == nil {

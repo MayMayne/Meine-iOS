@@ -154,7 +154,10 @@ struct CinemaPlayerView: View {
     @State private var selectedChannelGroup = "Tất cả"
     @State private var liveFailoverAttempts = 0
     @State private var liveStallTicks = 0
+    @State private var liveHealthyTicks = 0
     @State private var lastTickSeconds: Double = -1
+    @State private var quickSeekDebounceTask: Task<Void, Never>? = nil
+    @State private var zapDebounceTask: Task<Void, Never>? = nil
 
     // TorrServer P2P Live Stats
     @State private var torrStatsLabel: String? = nil
@@ -574,7 +577,7 @@ struct CinemaPlayerView: View {
                     }
                     .padding(20)
                     .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                } else if host.isOpeningStream && !host.isPlaying {
+                } else if (host.isOpeningStream && !host.isPlaying) || host.isBuffering {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.15)
@@ -935,11 +938,7 @@ struct CinemaPlayerView: View {
                             .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
                         } else {
                             IconButton(systemName: "gobackward.10", tooltip: "Tua lùi 10 giây", hierarchical: false, activeColor: hudCyan) {
-                                let t = max(0, clock.seconds - 10)
-                                host.seek(to: t)
-                                clock.seconds = t
-                                subtitleTTS.handleSeek()
-                                armHide()
+                                performQuickSeekDelta(-10)
                             }
                             .frame(width: 52, height: 52)
                             .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
@@ -998,11 +997,7 @@ struct CinemaPlayerView: View {
                             .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
                         } else {
                             IconButton(systemName: "goforward.10", tooltip: "Tua tới 10 giây", hierarchical: false, activeColor: hudCyan) {
-                                let t = min(max(clock.length, 1), clock.seconds + 10)
-                                host.seek(to: t)
-                                clock.seconds = t
-                                subtitleTTS.handleSeek()
-                                armHide()
+                                performQuickSeekDelta(10)
                             }
                             .frame(width: 52, height: 52)
                             .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
@@ -1061,7 +1056,9 @@ struct CinemaPlayerView: View {
                     Button {
                         HapticTap.light()
                         liveFailoverAttempts = 0
-                        boot(for: activeItem)
+                        liveStallTicks = 0
+                        liveHealthyTicks = 0
+                        boot(for: activeItem, forceReload: true)
                         app.showHUD("Đang tải lại luồng trực tiếp…")
                     } label: {
                         Image(systemName: "arrow.clockwise")
@@ -1085,11 +1082,13 @@ struct CinemaPlayerView: View {
                         host.seek(to: target, tolerance: CMTime(seconds: 0.35, preferredTimescale: 600))
                     },
                     onSeekCommit: { target in
+                        quickSeekDebounceTask?.cancel()
+                        quickSeekDebounceTask = nil
                         app.cinemaSession.pendingSeekTarget = target
-                        app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(0.9)
+                        app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
                         let tol: CMTime = (playURL?.isFileURL == true)
                             ? .zero
-                            : CMTime(seconds: 0.5, preferredTimescale: 600)
+                            : CMTime(seconds: 2.5, preferredTimescale: 600)
                         host.seek(to: target, tolerance: tol)
                         clock.seconds = target
                         subtitleTTS.handleSeek()
@@ -3354,7 +3353,7 @@ struct CinemaPlayerView: View {
                                 }
                                 adjustVolume(from: dragStartVolume ?? volume, dy: dy, height: size.height)
                             }
-                        } else if abs(dx) >= abs(dy) {
+                        } else if !isLiveChannel && abs(dx) >= abs(dy) {
                             if dragStartSeconds == nil {
                                 dragStartSeconds = clock.seconds
                             }
@@ -3378,9 +3377,11 @@ struct CinemaPlayerView: View {
                             clearScrub()
                             return
                         }
-                        if let target = scrubTarget {
+                        if !isLiveChannel, let target = scrubTarget {
+                            quickSeekDebounceTask?.cancel()
+                            quickSeekDebounceTask = nil
                             app.cinemaSession.pendingSeekTarget = target
-                            app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(0.9)
+                            app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
                             host.seek(to: target)
                             clock.seconds = target
                             subtitleTTS.handleSeek()
@@ -3651,25 +3652,51 @@ struct CinemaPlayerView: View {
         app.showHUD("Đã lưu mốc Outro (\(TimeCodes.format(remaining)) cuối tập) cho cả bộ phim")
     }
 
+    private func performQuickSeekDelta(_ delta: Double) {
+        let base = app.cinemaSession.pendingSeekTarget ?? clock.seconds
+        let upper = clock.length > 1 ? clock.length : max(base + max(0, delta), 1)
+        let target = min(upper, max(0, base + delta))
+        clock.seconds = target
+        app.cinemaSession.pendingSeekTarget = target
+        app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
+        subtitleTTS.handleSeek()
+        armHide()
+
+        quickSeekDebounceTask?.cancel()
+        let isLocalFile = playURL?.isFileURL == true
+        if isLocalFile {
+            host.seek(to: target, tolerance: .zero)
+            return
+        }
+        // Coalesce rapid ±10s taps over 160ms so 4 rapid taps fire ONE clean Range jump instead of 4 conflicting seeks!
+        quickSeekDebounceTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            host.seek(to: target, tolerance: CMTime(seconds: 2.5, preferredTimescale: 600))
+            quickSeekDebounceTask = nil
+        }
+    }
+
     private func performSmoothSkip(to target: Double, label: String, undoable: Bool) {
         guard !isPerformingSmoothSkip else { return }
+        quickSeekDebounceTask?.cancel()
+        quickSeekDebounceTask = nil
         let clampedTarget = max(0, clock.length > 1 ? min(target, clock.length - 0.5) : target)
         let origin = clock.seconds
         isPerformingSmoothSkip = true
         introCountdownRemaining = nil
+        clock.seconds = clampedTarget
+        app.cinemaSession.pendingSeekTarget = clampedTarget
+        app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(4.0)
+        subtitleTTS.handleSeek()
 
         Task {
-            defer { isPerformingSmoothSkip = false }
-            // Silky 160ms audio fade-out before jumping keyframes (eliminates harsh audio pops)
-            if !reduceMotion {
-                for g in [Float(0.68), 0.34, 0.06] {
-                    host.setTransitionGain(g)
-                    try? await Task.sleep(nanoseconds: 45_000_000)
-                }
-            } else {
-                host.setTransitionGain(0.08)
+            defer {
+                host.setTransitionGain(1.0)
+                isPerformingSmoothSkip = false
             }
-
+            // Start keyframe seek IMMEDIATELY with zero pre-sleep while gently ducking audio to avoid pop
+            host.setTransitionGain(0.15)
             await host.seekAsync(to: clampedTarget)
             clock.seconds = clampedTarget
 
@@ -3679,11 +3706,10 @@ struct CinemaPlayerView: View {
                 app.showHUD(label)
             }
 
-            // Silky 180ms audio fade-in after keyframe lands
             if !reduceMotion {
-                for g in [Float(0.22), 0.54, 0.82, 1.0] {
+                for g in [Float(0.45), 0.78, 1.0] {
                     host.setTransitionGain(g)
-                    try? await Task.sleep(nanoseconds: 45_000_000)
+                    try? await Task.sleep(nanoseconds: 35_000_000)
                 }
             } else {
                 host.setTransitionGain(1.0)
@@ -3972,7 +3998,16 @@ struct CinemaPlayerView: View {
         let gen = bootGeneration
         liveFailoverAttempts = 0
         liveStallTicks = 0
+        liveHealthyTicks = 0
         lastTickSeconds = -1
+        quickSeekDebounceTask?.cancel()
+        quickSeekDebounceTask = nil
+        if let persistedHeaders = target.httpHeaders, !persistedHeaders.isEmpty, let rawStream = target.streamURL {
+            IPTVExtendedParser.registerStreamHeaders(persistedHeaders, forStreamURL: rawStream)
+            for m in target.mirrors where !m.isEmpty {
+                IPTVExtendedParser.registerStreamHeaders(persistedHeaders, forStreamURL: m)
+            }
+        }
 
         cues = SubtitleParser.parse(target.subtitles ?? "")
         let mediaKey = "\(sourceID.rawValue)::\(target.id)"
@@ -4288,12 +4323,14 @@ struct CinemaPlayerView: View {
                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
             }
 
+            let isHLS = HLSAdCleaner.isHLSURL(playable)
+            let isExtensionlessLive = targetIsLive && playable.pathExtension.isEmpty && !isHLS
             let preferVLC: Bool
             switch engineMode {
             case .ffmpegVLC: preferVLC = true
             case .videoToolbox: preferVLC = false
             case .auto:
-                if (targetIsLive && app.cinemaDefaults.iptvPreferVLCForLive)
+                if (targetIsLive && (app.cinemaDefaults.iptvPreferVLCForLive || isExtensionlessLive))
                     || (isTorrStream && app.torrServerConfig.preferVLC) {
                     preferVLC = true
                 } else {
@@ -4306,7 +4343,6 @@ struct CinemaPlayerView: View {
             // Tier 1: Route VOD HLS .m3u8 playlists through our Ad Cleaner Proxy (NEVER intercept Live IPTV streams!)
             // Route progressive Cloud/Drive AVPlayer streams via in-process CloudStreamResourceLoader (`meine-stream://`)
             // and relay VLCKit streams with headers + MIME/extension sniffing via LocalMediaHeaderProxy (`/relay.<ext>`).
-            let isHLS = HLSAdCleaner.isHLSURL(playable)
             var effectiveURL = playable
             if !targetIsLive && !isTorrStream && app.cinemaHLSAdBlockEnabled && isHLS {
                 effectiveURL = await LocalHLSProxyServer.shared.proxiedURL(for: playable)
@@ -4328,27 +4364,39 @@ struct CinemaPlayerView: View {
             }
             guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
 
+            let savedResume: (seconds: Double, toast: String?)? = targetIsLive ? nil : resolvedResumeMark(for: target, explicitResumeAt: resumeAt)
+            let vlcStartSec = (preferVLC && !targetIsLive) ? savedResume?.seconds : nil
+
             isResolvingStream = false
-            host.load(url: effectiveURL, preferVLC: preferVLC, isLive: targetIsLive, badge: target.badge, contentType: driveContentType, isDriveStream: isDriveSource)
+            host.load(
+                url: effectiveURL,
+                preferVLC: preferVLC,
+                isLive: targetIsLive,
+                badge: target.badge,
+                contentType: driveContentType,
+                isDriveStream: isDriveSource,
+                startTime: vlcStartSec
+            )
             host.setVolume(Float(volume))
             host.setRate(targetIsLive ? 1.0 : playbackRate)
             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
             host.configureColorPreset(app.effectiveCinemaColorPreset(forSeriesKey: activeSeriesKey), attachNow: false)
-            if !targetIsLive {
-                if let resumeAt, resumeAt > 1 {
-                    host.seek(to: resumeAt)
-                    clock.seconds = resumeAt
-                } else {
-                    restore(for: target)
+            if !targetIsLive, let mark = savedResume {
+                if !preferVLC {
+                    host.seek(to: mark.seconds)
                 }
+                clock.seconds = mark.seconds
+                if let toast = mark.toast { app.showHUD(toast) }
             }
             host.play()
             armHide()
-            if !host.usingVLC {
+            if !host.usingVLC && !targetIsLive {
                 await host.attachAudioMixIfPossible()
                 guard !Task.isCancelled, bootGeneration == gen else { return }
                 await host.attachVideoColorCompositionIfNeeded()
                 guard !Task.isCancelled, bootGeneration == gen else { return }
+                await readNaturalSize()
+            } else if !host.usingVLC && targetIsLive {
                 await readNaturalSize()
             }
         }
@@ -4463,29 +4511,41 @@ struct CinemaPlayerView: View {
     }
 
     private func switchToEpisode(_ next: CatalogItem) {
-        persist()
+        if !isLiveChannel {
+            persist()
+        }
         activeItem = next
         clock.seconds = 0
         app.showHUD("Đang chuyển: \(next.title)")
-        boot(for: next)
+        zapDebounceTask?.cancel()
+        if isLiveChannel {
+            // Coalesce rapid Prev/Next channel zapping by 150ms so 5 rapid taps open ONLY the final channel!
+            zapDebounceTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled, activeItem.id == next.id else { return }
+                zapDebounceTask = nil
+                boot(for: next)
+            }
+        } else {
+            zapDebounceTask = nil
+            boot(for: next)
+        }
     }
 
-    private func restore(for target: CatalogItem) {
+    private func resolvedResumeMark(for target: CatalogItem, explicitResumeAt: Double?) -> (seconds: Double, toast: String?)? {
+        if let explicitResumeAt, explicitResumeAt > 1 {
+            return (explicitResumeAt, nil)
+        }
         let ref = app.mediaRef(sourceID: sourceID, item: target)
-        guard let snapshot = app.progress(for: ref) else { return }
+        guard let snapshot = app.progress(for: ref) else { return nil }
         let playing = clock.length > 0 ? Duration.seconds(clock.length) : nil
         let decision = ResumePolicy.decide(snapshot: snapshot, nowPlayingDuration: playing)
         switch decision.action {
         case .resume(let from, let toast):
             let mark = Double(from.components.seconds) + Double(from.components.attoseconds) / 1e18
-            host.seek(to: mark)
-            clock.seconds = mark
-            app.showHUD(toast)
-        case .restart:
-            host.seek(to: 0)
-            clock.seconds = 0
+            return mark > 1 ? (mark, toast) : nil
         default:
-            break
+            return nil
         }
     }
 
@@ -4569,11 +4629,15 @@ struct CinemaPlayerView: View {
             let total = host.durationSeconds()
             if total.isFinite && total > 0 && abs(clock.length - total) >= 0.5 { clock.length = total }
             if !isLiveChannel && clock.length > 30 && skipDetectAttemptedItemID != activeItem.id {
-                triggerRealSkipDetectionIfNeeded(for: activeItem, duration: clock.length)
+                let driveBufferReady = !host.isLoadedURLDriveStream
+                    || (clock.seconds > 6.0 && clock.bufferedSeconds > clock.seconds + 5.0)
+                if driveBufferReady {
+                    triggerRealSkipDetectionIfNeeded(for: activeItem, duration: clock.length)
+                }
             }
 
             // Sync Tier 1 HLS ad-block stats ONLY for active HLS streams (zero lock traffic on Drive/MP4/MKV!)
-            if host.isLoadedURLHLS {
+            if host.isLoadedURLHLS && !isLiveChannel {
                 let stats = LocalHLSProxyServer.shared.currentStats()
                 if stats.segments != hlsAdBlockedStats.segments {
                     hlsAdBlockedStats = stats
@@ -4586,9 +4650,22 @@ struct CinemaPlayerView: View {
             }
 
             // Bidirectional AVPlayer <-> VLCKit Failover + Mirror Rotation + Explicit Error Surfacing (VOD & Live!)
-            let avFailed = !host.usingVLC && host.player.currentItem?.status == .failed
+            let avFailed = !host.usingVLC && (host.player.currentItem?.status == .failed || host.consumeAVFailedEndFlag())
             let vlcFailed = host.usingVLC && host.isVLCFailedOrStopped(isLive: isLiveChannel)
+
+            // Reset live failover counter after 15 seconds of continuous healthy live playback so long sessions stay self-healing
+            if isLiveChannel && host.isPlaying && !host.isBuffering && !avFailed && !vlcFailed {
+                liveHealthyTicks += 1
+                if liveHealthyTicks >= 60 {
+                    liveHealthyTicks = 0
+                    liveFailoverAttempts = 0
+                }
+            } else if isLiveChannel {
+                liveHealthyTicks = 0
+            }
+
             if !isResolvingStream, (avFailed || vlcFailed), playbackErrorMessage == nil, let url = playURL {
+                let failGen = bootGeneration
                 let unwrapped: (httpStatus: Int?, message: String?) = avFailed
                     ? Self.unwrapAVPlayerErrorInfo(item: host.player.currentItem)
                     : (httpStatus: nil, message: nil)
@@ -4602,12 +4679,94 @@ struct CinemaPlayerView: View {
                     DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) || CloudMediaTypeSniffer.isCloudHost(rawOrigURL)
                 )
 
-                if engineMode == .auto && liveFailoverAttempts < 4 {
+                let canLiveReconnect = isLiveChannel && app.cinemaDefaults.iptvAutoReconnect && liveFailoverAttempts < 4
+                let canAutoFailover = engineMode == .auto && liveFailoverAttempts < 4
+                if canLiveReconnect || canAutoFailover {
                     liveFailoverAttempts += 1
                     liveStallTicks = 0
+                    liveHealthyTicks = 0
+
+                    // Dedicated Live IPTV Auto-Reconnect + Multi-Link Mirror Failover (works across ALL engine modes!)
+                    if isLiveChannel && app.cinemaDefaults.iptvAutoReconnect {
+                        let liveMirrors = activeItem.mirrors.compactMap(MediaLocator.url)
+                        if activeMirrorIndex < liveMirrors.count {
+                            let mirrorURL = liveMirrors[activeMirrorIndex]
+                            activeMirrorIndex += 1
+                            if let hdrs = activeItem.httpHeaders, !hdrs.isEmpty {
+                                IPTVExtendedParser.registerStreamHeaders(hdrs, forStreamURL: mirrorURL.absoluteString)
+                            }
+                            let mirrorIsHLS = HLSAdCleaner.isHLSURL(mirrorURL)
+                            let mirrorUseVLC: Bool = {
+                                switch engineMode {
+                                case .ffmpegVLC: return true
+                                case .videoToolbox: return false
+                                case .auto:
+                                    return app.cinemaDefaults.iptvPreferVLCForLive
+                                        || (mirrorURL.pathExtension.isEmpty && !mirrorIsHLS)
+                                        || CinemaFormatSupport.requiresExtendedDecoder(mirrorURL, badge: activeItem.badge)
+                                }
+                            }()
+                            let nextURL: URL
+                            if mirrorUseVLC {
+                                let prep = await prepareVLCURL(from: mirrorURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                                nextURL = prep.url
+                            } else {
+                                nextURL = mirrorURL
+                            }
+                            cachedResolvedPlayURLItemID = activeItem.id
+                            cachedResolvedPlayURL = mirrorURL
+                            host.load(
+                                url: nextURL,
+                                preferVLC: mirrorUseVLC,
+                                isLive: true,
+                                badge: activeItem.badge,
+                                liveReconnectAttempt: liveFailoverAttempts
+                            )
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            host.play()
+                            app.showHUD("Chuyển link dự phòng trực tiếp (\(activeMirrorIndex)/\(liveMirrors.count))…")
+                            continue
+                        }
+
+                        let backoffNs = UInt64(min(liveFailoverAttempts, 3)) * 1_200_000_000
+                        app.showHUD("Đang kết nối lại luồng trực tiếp (\(liveFailoverAttempts)/4)…")
+                        try? await Task.sleep(nanoseconds: backoffNs)
+                        guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                        let targetUseVLC: Bool = {
+                            switch engineMode {
+                            case .ffmpegVLC: return true
+                            case .videoToolbox: return false
+                            case .auto:
+                                if avFailed { return true }
+                                let canTryAV = (liveFailoverAttempts == 1) && HLSAdCleaner.isHLSURL(url)
+                                return !canTryAV
+                            }
+                        }()
+                        let nextURL: URL
+                        if targetUseVLC {
+                            let prep = await prepareVLCURL(from: url, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                            nextURL = prep.url
+                        } else {
+                            nextURL = url
+                        }
+                        host.load(
+                            url: nextURL,
+                            preferVLC: targetUseVLC,
+                            isLive: true,
+                            badge: activeItem.badge,
+                            liveReconnectAttempt: liveFailoverAttempts
+                        )
+                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                        host.play()
+                        continue
+                    }
+
                     if liveFailoverAttempts == 1 {
                         if DrivePublicResolver.isGoogleDriveDownloadURL(rawOrigURL) {
                             await DrivePublicResolver.invalidateCachedDirectURL(for: rawOrigURL.absoluteString)
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
                         }
                     }
                     if avFailed && (isTerminalHTTP || isQuotaMsg) {
@@ -4618,20 +4777,29 @@ struct CinemaPlayerView: View {
                             var resolvedMirror = mirrorURL
                             if CloudDriveResolver.isDeferredCloudURL(resolvedMirror) {
                                 let res = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(resolvedMirror, sourceIDKey: sourceID.rawValue)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
                                 if res.errorMessage == nil { resolvedMirror = res.url }
                             }
                             if DrivePublicResolver.isGoogleDriveDownloadURL(resolvedMirror) {
                                 let dRes = await DrivePublicResolver.resolveDirectPlayableURL(for: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
                                 if dRes.errorMessage == nil { resolvedMirror = dRes.url }
                             }
                             let isHLS = HLSAdCleaner.isHLSURL(resolvedMirror)
-                            let useLoader = !isLiveChannel && !isHLS && CloudStreamResourceLoader.shouldUseResourceLoader(for: resolvedMirror, isLive: false, isHLS: false)
-                            let loadURL = useLoader
-                                ? CloudStreamResourceLoader.resourceLoaderURL(for: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
-                                : resolvedMirror
+                            let mirrorNeedsVLC = CinemaFormatSupport.requiresExtendedDecoder(resolvedMirror, badge: activeItem.badge)
+                            let loadURL: URL
+                            if mirrorNeedsVLC {
+                                let prep = await prepareVLCURL(from: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
+                                loadURL = prep.url
+                            } else if !isLiveChannel && !isHLS && CloudStreamResourceLoader.shouldUseResourceLoader(for: resolvedMirror, isLive: false, isHLS: false) {
+                                loadURL = CloudStreamResourceLoader.resourceLoaderURL(for: resolvedMirror, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            } else {
+                                loadURL = resolvedMirror
+                            }
                             cachedResolvedPlayURLItemID = activeItem.id
                             cachedResolvedPlayURL = resolvedMirror
-                            host.load(url: loadURL, preferVLC: false, isLive: isLiveChannel, badge: activeItem.badge, isDriveStream: DrivePublicResolver.isGoogleDriveDownloadURL(resolvedMirror) || CloudMediaTypeSniffer.isCloudHost(resolvedMirror))
+                            host.load(url: loadURL, preferVLC: mirrorNeedsVLC, isLive: isLiveChannel, badge: activeItem.badge, isDriveStream: DrivePublicResolver.isGoogleDriveDownloadURL(resolvedMirror) || CloudMediaTypeSniffer.isCloudHost(resolvedMirror))
                             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
                             if !isLiveChannel && clock.seconds > 1 { host.seek(to: clock.seconds) }
                             host.play()
@@ -4646,11 +4814,13 @@ struct CinemaPlayerView: View {
                        let src = app.sources.first(where: { $0.id == sourceID }),
                        src.upstreams.contains(where: { $0.kind.hasExpiringDownloadURLs }) {
                         await app.rehydrateSource(sourceID, force: true)
+                        guard !Task.isCancelled && bootGeneration == failGen else { continue }
                         if let refreshed = app.sources.first(where: { $0.id == sourceID })?.catalog.first(where: { $0.id == activeItem.id || $0.title == activeItem.title }),
                            let freshRaw = refreshed.streamURL,
                            var freshURL = MediaLocator.url(for: freshRaw) {
                             if CloudDriveResolver.isDeferredCloudURL(freshURL) {
                                 let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(freshURL, sourceIDKey: sourceID.rawValue)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
                                 if d.errorMessage == nil { freshURL = d.url }
                             }
                             if freshURL != url {
@@ -4661,6 +4831,7 @@ struct CinemaPlayerView: View {
                                 let readyURL: URL
                                 if useVLC {
                                     let prep = await prepareVLCURL(from: freshURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                                    guard !Task.isCancelled && bootGeneration == failGen else { continue }
                                     if let err = prep.errorMessage {
                                         playbackErrorMessage = err
                                         host.stopAll()
@@ -4683,32 +4854,16 @@ struct CinemaPlayerView: View {
                     }
                     if avFailed {
                         let prep = await prepareVLCURL(from: url, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                        guard !Task.isCancelled && bootGeneration == failGen else { continue }
                         if let err = prep.errorMessage {
                             playbackErrorMessage = err
                             host.stopAll()
                             continue
                         }
-                        host.load(url: prep.url, preferVLC: true, isLive: isLiveChannel, badge: activeItem.badge, isDriveStream: isCloudDriveURL)
+                        host.load(url: prep.url, preferVLC: true, isLive: isLiveChannel, badge: activeItem.badge, isDriveStream: isCloudDriveURL, startTime: (!isLiveChannel && clock.seconds > 2) ? clock.seconds : nil)
                         host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
-                        if !isLiveChannel && clock.seconds > 1 { host.seek(to: clock.seconds) }
                         host.play()
                         app.showHUD("Đã chuyển trình phát mở rộng (VLC)")
-                    } else if isLiveChannel && app.cinemaDefaults.iptvAutoReconnect {
-                        let backoffNs = UInt64(min(liveFailoverAttempts, 3)) * 1_500_000_000
-                        app.showHUD("Đang kết nối lại luồng trực tiếp (\(liveFailoverAttempts)/4)…")
-                        try? await Task.sleep(nanoseconds: backoffNs)
-                        guard !Task.isCancelled else { break }
-                        let tryAVPlayer = (liveFailoverAttempts == 1) && HLSAdCleaner.isHLSURL(url)
-                        let nextURL: URL
-                        if tryAVPlayer {
-                            nextURL = url
-                        } else {
-                            let prep = await prepareVLCURL(from: url, filenameHint: activeItem.title, badgeHint: activeItem.badge)
-                            nextURL = prep.url
-                        }
-                        host.load(url: nextURL, preferVLC: !tryAVPlayer, isLive: true, badge: activeItem.badge)
-                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
-                        host.play()
                     } else {
                         // VOD VLC failed: try mirror first, else fall back to native AVPlayer!
                         let mirrors = activeItem.mirrors.compactMap(MediaLocator.url)
@@ -4717,9 +4872,11 @@ struct CinemaPlayerView: View {
                             activeMirrorIndex += 1
                             if CloudDriveResolver.isDeferredCloudURL(mirrorURL) {
                                 let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(mirrorURL, sourceIDKey: sourceID.rawValue)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
                                 if d.errorMessage == nil { mirrorURL = d.url }
                             }
                             let prep = await prepareVLCURL(from: mirrorURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)
+                            guard !Task.isCancelled && bootGeneration == failGen else { continue }
                             if let err = prep.errorMessage {
                                 playbackErrorMessage = err
                                 host.stopAll()
@@ -4727,9 +4884,8 @@ struct CinemaPlayerView: View {
                             }
                             cachedResolvedPlayURLItemID = activeItem.id
                             cachedResolvedPlayURL = mirrorURL
-                            host.load(url: prep.url, preferVLC: true, isLive: false, badge: activeItem.badge, isDriveStream: DrivePublicResolver.isGoogleDriveDownloadURL(mirrorURL) || CloudMediaTypeSniffer.isCloudHost(mirrorURL))
+                            host.load(url: prep.url, preferVLC: true, isLive: false, badge: activeItem.badge, isDriveStream: DrivePublicResolver.isGoogleDriveDownloadURL(mirrorURL) || CloudMediaTypeSniffer.isCloudHost(mirrorURL), startTime: clock.seconds > 2 ? clock.seconds : nil)
                             host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
-                            if clock.seconds > 1 { host.seek(to: clock.seconds) }
                             host.play()
                             app.showHUD("Đang thử đường truyền dự phòng (\(activeMirrorIndex)/\(mirrors.count))…")
                         } else if liveFailoverAttempts <= 2 {
@@ -4737,6 +4893,7 @@ struct CinemaPlayerView: View {
                             var avContentType: String?
                             if CloudDriveResolver.isDeferredCloudURL(avURL) {
                                 let d = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(avURL, sourceIDKey: sourceID.rawValue)
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
                                 if let err = d.errorMessage {
                                     playbackErrorMessage = err
                                 } else {
@@ -4749,6 +4906,7 @@ struct CinemaPlayerView: View {
                                     filenameHint: activeItem.title,
                                     badgeHint: activeItem.badge
                                 )
+                                guard !Task.isCancelled && bootGeneration == failGen else { continue }
                                 if let err = resolved.errorMessage {
                                     playbackErrorMessage = err
                                 } else {
@@ -4788,21 +4946,45 @@ struct CinemaPlayerView: View {
                 }
             }
 
-            // Live stall detector: if live channel freezes > 14s while marked playing, auto-reconnect once
+            // Live stall detector: ignore healthy PTS-less MPEG-TS/RTMP streams reporting 0s while VLC is `.playing`;
+            // reconnect with escalated buffer or backup mirror if a live stream genuinely stalls > 14s!
             if isLiveChannel && app.cinemaDefaults.iptvAutoReconnect && host.isPlaying && liveFailoverAttempts < 4 {
-                if abs(clock.seconds - lastTickSeconds) < 0.01 {
+                let isHealthyPTSLessVLC = host.usingVLC && host.isVLCActivelyPlaying && clock.seconds < 0.25 && lastTickSeconds < 0.25
+                let isAVStalled = !host.usingVLC && (host.consumeAVStalledFlag() || (host.isBuffering && abs(clock.seconds - lastTickSeconds) < 0.01))
+                let isClockFrozen = !isHealthyPTSLessVLC && abs(clock.seconds - lastTickSeconds) < 0.01
+                if isClockFrozen || isAVStalled {
                     liveStallTicks += 1
                     if liveStallTicks >= 56, let url = playURL {
+                        let stallGen = bootGeneration
                         liveStallTicks = 0
+                        liveHealthyTicks = 0
                         liveFailoverAttempts += 1
                         app.showHUD("Luồng bị đứng — đang tự kết nối lại…")
+                        let liveMirrors = activeItem.mirrors.compactMap(MediaLocator.url)
+                        let targetURL: URL
+                        if activeMirrorIndex < liveMirrors.count {
+                            targetURL = liveMirrors[activeMirrorIndex]
+                            activeMirrorIndex += 1
+                            if let hdrs = activeItem.httpHeaders, !hdrs.isEmpty {
+                                IPTVExtendedParser.registerStreamHeaders(hdrs, forStreamURL: targetURL.absoluteString)
+                            }
+                        } else {
+                            targetURL = url
+                        }
                         let reconnectURL: URL
                         if host.usingVLC {
-                            reconnectURL = (await prepareVLCURL(from: url)).url
+                            reconnectURL = (await prepareVLCURL(from: targetURL, filenameHint: activeItem.title, badgeHint: activeItem.badge)).url
+                            guard !Task.isCancelled && bootGeneration == stallGen else { continue }
                         } else {
-                            reconnectURL = url
+                            reconnectURL = targetURL
                         }
-                        host.load(url: reconnectURL, preferVLC: host.usingVLC, isLive: true, badge: activeItem.badge)
+                        host.load(
+                            url: reconnectURL,
+                            preferVLC: host.usingVLC,
+                            isLive: true,
+                            badge: activeItem.badge,
+                            liveReconnectAttempt: liveFailoverAttempts
+                        )
                         host.play()
                     }
                 } else {
@@ -4830,7 +5012,8 @@ struct CinemaPlayerView: View {
             }
 
             // Smooth Per-Series Intro Auto-Skip Countdown (only auto-counts when user saved series markers with autoSkipIntro enabled!)
-            if smartSkipEnabled,
+            if !isLiveChannel,
+               smartSkipEnabled,
                !introSkipCancelledForEpisode,
                !isPerformingSmoothSkip,
                skipUndoContext == nil,
@@ -4855,7 +5038,8 @@ struct CinemaPlayerView: View {
             }
 
             // Smooth Outro Auto-Next Episode Countdown (strictly requires real detected or manual outro markers)
-            if smartSkipEnabled,
+            if !isLiveChannel,
+               smartSkipEnabled,
                !outroSkipCancelledForEpisode,
                !sleepEndOfEpisode,
                !isPerformingSmoothSkip,
@@ -4880,8 +5064,9 @@ struct CinemaPlayerView: View {
                 outroCountdownRemaining = nil
             }
 
-            // Tier 2: Safe Anti-Loop Burn-In Interstitial Ad Probe (Center-zone Vision OCR + Lookahead Circuit Breaker)
-            if app.cinemaBurnInAdDetectEnabled,
+            // Tier 2: Safe Anti-Loop Burn-In Interstitial Ad Probe (NEVER runs on Live TV or Google Drive!)
+            if !isLiveChannel,
+               app.cinemaBurnInAdDetectEnabled,
                !host.usingVLC,
                !host.isLoadedURLDriveStream,
                host.isPlaying,
@@ -4908,7 +5093,7 @@ struct CinemaPlayerView: View {
                 }
             }
 
-            // End-of-episode handling + 85% Next-Episode Prewarm (skip in Low Power Mode)
+            // End-of-episode handling + 85% Next-Episode Prewarm (strictly VOD only!)
             if !isLiveChannel {
                 app.cinemaSession.prewarmNextEpisodeIfNeeded(
                     currentSeconds: clock.seconds,
@@ -4916,18 +5101,18 @@ struct CinemaPlayerView: View {
                     nextItem: nextEpisode,
                     sourceID: sourceID
                 )
-            }
-            if clock.length > 2 && clock.seconds >= clock.length - 0.5 && host.isPlaying && !isPerformingSmoothSkip {
-                if sleepEndOfEpisode {
-                    host.pause()
-                    sleepEndOfEpisode = false
-                    app.showHUD("Đã dừng theo hẹn giờ hết tập")
-                } else if smartSkipEnabled, let next = nextEpisode {
-                    smoothSwitchToEpisode(next)
+                if clock.length > 2 && clock.seconds >= clock.length - 0.5 && host.isPlaying && !isPerformingSmoothSkip {
+                    if sleepEndOfEpisode {
+                        host.pause()
+                        sleepEndOfEpisode = false
+                        app.showHUD("Đã dừng theo hẹn giờ hết tập")
+                    } else if smartSkipEnabled, let next = nextEpisode {
+                        smoothSwitchToEpisode(next)
+                    }
                 }
             }
 
-            if now.timeIntervalSince(lastSave) >= max(ResumePolicy.autosaveInterval, 15.0) {
+            if !isLiveChannel && now.timeIntervalSince(lastSave) >= max(ResumePolicy.autosaveInterval, 15.0) {
                 persist()
                 lastSave = now
             }
@@ -4936,6 +5121,7 @@ struct CinemaPlayerView: View {
     }
 
     private func persist() {
+        guard !isLiveChannel else { return }
         let total = max(clock.length, 0.01)
         let completed = ResumePolicy.markCompleted(current: clock.seconds, duration: total)
         app.saveProgress(
@@ -5756,12 +5942,20 @@ final class CinemaPlaybackHost {
     var usingVLC = false
     var isPlaying = false
     var isOpeningStream = false
+    var isBuffering = false
     var vlcErrorOccurred = false
     var hasLiveAudioTap = false
     var hasLiveVideoComposition = false
     @ObservationIgnored private var loadedURLIsHLS = false
     @ObservationIgnored private var loadedURLIsRemote = false
     @ObservationIgnored private var loadedURLIsDriveStream = false
+    @ObservationIgnored private var loadedURLIsLive = false
+    @ObservationIgnored private var lastSeekInitiatedAt: Date? = nil
+    @ObservationIgnored private var stablePlayingSince: Date? = nil
+    @ObservationIgnored private var avItemStallObserver: NSObjectProtocol? = nil
+    @ObservationIgnored private var avItemFailedEndObserver: NSObjectProtocol? = nil
+    @ObservationIgnored private var avStalledFlag = false
+    @ObservationIgnored private var avFailedEndFlag = false
     @ObservationIgnored private var desiredRate: Float = 1.0
     @ObservationIgnored private var baseVolume: Float = 0.85
     @ObservationIgnored private var sleepGain: Float = 1.0
@@ -5780,6 +5974,7 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private var vlcDrawableAttached = false
     @ObservationIgnored private var pendingVLCPlay = false
     @ObservationIgnored private var vlcPlayRequested = false
+    @ObservationIgnored private var vlcExpectedPlaying = false
     @ObservationIgnored private var pendingVLCSeekSeconds: Double?
     @ObservationIgnored private var vlcHasEverPlayed = false
     @ObservationIgnored private var vlcLoadStartedAt: Date?
@@ -5790,6 +5985,26 @@ final class CinemaPlaybackHost {
 
     var isLoadedURLHLS: Bool { loadedURLIsHLS }
     var isLoadedURLDriveStream: Bool { loadedURLIsDriveStream }
+
+    var isVLCActivelyPlaying: Bool {
+        #if canImport(VLCKitSPM)
+        return usingVLC && vlcPlayer.state == .playing
+        #else
+        return false
+        #endif
+    }
+
+    func consumeAVStalledFlag() -> Bool {
+        let v = avStalledFlag
+        avStalledFlag = false
+        return v
+    }
+
+    func consumeAVFailedEndFlag() -> Bool {
+        let v = avFailedEndFlag
+        avFailedEndFlag = false
+        return v
+    }
 
     init() {
         #if canImport(VLCKitSPM)
@@ -5806,6 +6021,12 @@ final class CinemaPlaybackHost {
     }
 
     deinit {
+        if let obs = avItemStallObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = avItemFailedEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         #if canImport(VLCKitSPM)
         if let obs = vlcStateObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -5831,6 +6052,7 @@ final class CinemaPlaybackHost {
         let alreadyRequestedForSession = vlcPlayRequested
         pendingVLCPlay = false
         vlcPlayRequested = true
+        vlcExpectedPlaying = true
         // Only skip if we ALREADY called play() for THIS loaded media session (VLCKit 4 stop() is async and can transiently report stale .opening/.playing!)
         if alreadyRequestedForSession && (st == .opening || st == .playing) { return }
         vlcLoadStartedAt = Date()
@@ -5840,15 +6062,46 @@ final class CinemaPlaybackHost {
     #endif
 
     func syncAVPlayerState() {
-        guard !usingVLC, player.currentItem != nil else { return }
+        guard !usingVLC, let item = player.currentItem else { return }
         let status = player.timeControlStatus
         let waiting = (status == .waitingToPlayAtSpecifiedRate)
         if isOpeningStream != waiting {
             isOpeningStream = waiting
         }
+        if isBuffering != waiting {
+            isBuffering = waiting
+        }
         let playingNow = (status == .playing || (waiting && player.rate > 0))
         if isPlaying != playingNow {
             isPlaying = playingNow
+        }
+
+        let now = Date()
+        if status == .playing {
+            if stablePlayingSince == nil {
+                stablePlayingSince = now
+            }
+            // Adaptive Drive forward buffer ramp: start/seek tight (3-4s) for instant resume, then ramp to 16s after 3.5s smooth playback!
+            if loadedURLIsDriveStream && !loadedURLIsLive,
+               let since = stablePlayingSince,
+               now.timeIntervalSince(since) >= 3.5,
+               item.preferredForwardBufferDuration < 15.0 {
+                item.preferredForwardBufferDuration = 16.0
+            }
+        } else {
+            stablePlayingSince = nil
+            // Post-seek quick-resume on Drive/Remote: if AVPlayer waits in `.toMinimizeStalls` after a seek
+            // despite >= 1.8s of forward buffer already decoded, kick playback immediately instead of waiting 8-12s!
+            if waiting && !loadedURLIsLive && loadedURLIsRemote,
+               let seekAt = lastSeekInitiatedAt,
+               now.timeIntervalSince(seekAt) <= 6.0,
+               player.reasonForWaitingToPlay == .toMinimizeStalls {
+                let forwardBuffered = bufferedEndSeconds() - currentSeconds()
+                if forwardBuffered >= 1.8 {
+                    lastSeekInitiatedAt = nil
+                    player.playImmediately(atRate: max(0.5, desiredRate))
+                }
+            }
         }
     }
 
@@ -5880,8 +6133,12 @@ final class CinemaPlaybackHost {
             vlcHasSeenOpening = true
             if vlcErrorOccurred { vlcErrorOccurred = false }
             if !vlcHasEverPlayed && !isOpeningStream { isOpeningStream = true }
+            if isBuffering { isBuffering = false }
+        case .buffering:
+            if !isBuffering { isBuffering = true }
         case .playing:
             if isOpeningStream { isOpeningStream = false }
+            if isBuffering { isBuffering = false }
             if vlcErrorOccurred { vlcErrorOccurred = false }
             vlcHasEverPlayed = true
             pendingVLCPlay = false
@@ -5892,7 +6149,7 @@ final class CinemaPlaybackHost {
                 applyEffectiveVolume()
                 applyVLCModeEQ()
             }
-            if abs(vlcPlayer.rate - desiredRate) > 0.02 {
+            if !loadedURLIsLive && abs(vlcPlayer.rate - desiredRate) > 0.02 {
                 vlcPlayer.rate = desiredRate
             }
             if let seekSec = pendingVLCSeekSeconds {
@@ -5903,18 +6160,27 @@ final class CinemaPlaybackHost {
             }
         case .paused:
             if isOpeningStream { isOpeningStream = false }
+            if isBuffering { isBuffering = false }
             if isPlaying { isPlaying = false }
         case .error:
             if isOpeningStream { isOpeningStream = false }
+            if isBuffering { isBuffering = false }
             if isPlaying { isPlaying = false }
             pendingVLCPlay = false
             vlcPlayRequested = false
             if !vlcErrorOccurred { vlcErrorOccurred = true }
         case .stopped, .stopping:
             if isOpeningStream { isOpeningStream = false }
+            if isBuffering { isBuffering = false }
             if isPlaying { isPlaying = false }
             let elapsed = vlcLoadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
-            if !vlcHasEverPlayed && vlcPlayRequested {
+            if loadedURLIsLive && vlcExpectedPlaying && vlcHasEverPlayed {
+                // CRITICAL: Mid-stream live IPTV drop! `isPlaying` just became false, so flag `vlcErrorOccurred`
+                // directly from `vlcExpectedPlaying` so auto-reconnect ALWAYS triggers!
+                if !vlcErrorOccurred { vlcErrorOccurred = true }
+                pendingVLCPlay = false
+                vlcPlayRequested = false
+            } else if !vlcHasEverPlayed && vlcPlayRequested {
                 // Ignore stale asynchronous `.stopped` notifications emitted by the previous `stopAll()`
                 if vlcHasSeenOpening || elapsed > 3.0 {
                     if !vlcErrorOccurred { vlcErrorOccurred = true }
@@ -5931,7 +6197,16 @@ final class CinemaPlaybackHost {
         #endif
     }
 
-    func load(url: URL, preferVLC: Bool, isLive: Bool = false, badge: String? = nil, contentType: String? = nil, isDriveStream: Bool = false) {
+    func load(
+        url: URL,
+        preferVLC: Bool,
+        isLive: Bool = false,
+        badge: String? = nil,
+        contentType: String? = nil,
+        isDriveStream: Bool = false,
+        startTime: Double? = nil,
+        liveReconnectAttempt: Int = 0
+    ) {
         stopAll()
         #if canImport(VLCKitSPM)
         vlcSessionToken &+= 1
@@ -5941,7 +6216,13 @@ final class CinemaPlaybackHost {
         if hasLiveAudioTap { hasLiveAudioTap = false }
         if hasLiveVideoComposition { hasLiveVideoComposition = false }
         if vlcErrorOccurred { vlcErrorOccurred = false }
+        if isBuffering { isBuffering = false }
         if !isOpeningStream { isOpeningStream = true }
+        avStalledFlag = false
+        avFailedEndFlag = false
+        lastSeekInitiatedAt = nil
+        stablePlayingSince = nil
+
         let headerLookupURL = LocalHLSProxyServer.decodeUpstreamURL(from: url)
             ?? LocalMediaHeaderProxy.decodeUpstreamURL(from: url)
             ?? CloudStreamResourceLoader.decodeOriginalURL(from: url)
@@ -5949,12 +6230,14 @@ final class CinemaPlaybackHost {
         loadedURLIsHLS = HLSAdCleaner.isHLSURL(headerLookupURL) || url.absoluteString.contains("/proxy.m3u8")
         loadedURLIsRemote = !headerLookupURL.isFileURL
         loadedURLIsDriveStream = isDriveStream
+        loadedURLIsLive = isLive
         #if canImport(VLCKitSPM)
         if preferVLC {
             if !usingVLC { usingVLC = true }
             vlcHasEverPlayed = false
             pendingVLCPlay = false
             vlcPlayRequested = false
+            vlcExpectedPlaying = false
             pendingVLCSeekSeconds = nil
             vlcLoadStartedAt = Date()
             imageGenerator = nil
@@ -5964,18 +6247,38 @@ final class CinemaPlaybackHost {
             let targetVLCURL = (!isCustomLoaderScheme && headerLookupURL != url) ? url : vlcResolved.url
             let media = VLCMedia(url: targetVLCURL)
             for opt in vlcResolved.options { media?.addOption(opt) }
+            media?.addOption(":avcodec-fast")
             if isLive {
-                media?.addOption(":network-caching=1500")
-                media?.addOption(":live-caching=1500")
+                // Escalate live jitter buffer only on reconnects (800ms -> 1800ms -> 2500ms) for snappy first zapping!
+                let liveCacheMs = liveReconnectAttempt == 0 ? 800 : (liveReconnectAttempt == 1 ? 1800 : 2500)
+                media?.addOption(":network-caching=\(liveCacheMs)")
+                media?.addOption(":live-caching=\(liveCacheMs)")
+                media?.addOption(":tcp-caching=\(liveCacheMs)")
                 media?.addOption(":http-reconnect")
-                media?.addOption(":http-continuous")
-                media?.addOption(":clock-jitter=0")
+                // Apply `:http-continuous` ONLY to continuous non-HLS HTTP TS streams (NEVER HLS or RTSP/RTMP!)
+                let schemeLower = headerLookupURL.scheme?.lowercased() ?? ""
+                if !loadedURLIsHLS && (schemeLower == "http" || schemeLower == "https") {
+                    media?.addOption(":http-continuous")
+                }
+                if schemeLower == "rtsp" || schemeLower == "rtsps" {
+                    media?.addOption(":rtsp-tcp")
+                }
+                media?.addOption(":drop-late-frames")
+                media?.addOption(":deinterlace=-1")
+                media?.addOption(":deinterlace-mode=auto")
             } else {
-                // NEVER set `:http-continuous` on VOD (disables Range seeking) or `:clock-jitter=0` / `:skip-frames`
-                // (causes aggressive A/V clock resync stutters and visibly dropped B-frames on Google Drive jitter!).
-                media?.addOption(":network-caching=\(isDriveStream ? 3500 : 2500)")
+                // Zero-stall Drive/VOD seeking: fast keyframe seek + low 1.2s pre-roll + capped 4 MB prefetch + direct :start-time!
+                media?.addOption(":network-caching=\(isDriveStream ? 1200 : 1000)")
+                media?.addOption(":input-fast-seek")
                 media?.addOption(":http-reconnect")
                 media?.addOption(":drop-late-frames")
+                if isDriveStream {
+                    media?.addOption(":prefetch-buffer-size=4096")
+                    media?.addOption(":prefetch-read-size=262144")
+                }
+                if let startTime, startTime > 2.0 {
+                    media?.addOption(":start-time=\(Int(startTime))")
+                }
             }
             vlcPlayer.media = media
             applyEffectiveVolume()
@@ -5992,13 +6295,33 @@ final class CinemaPlaybackHost {
             asset = AVURLAsset(url: url, options: nil)
             asset.resourceLoader.setDelegate(CloudStreamResourceLoader.shared, queue: CloudStreamResourceLoader.shared.loaderQueue)
         } else {
+            let customHdrs = CloudHTTPAuthRegistry.shared.headers(for: headerLookupURL)
+            let customUA = customHdrs.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value
             var baseOpts: [String: Any] = [
-                AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+                AVURLAssetHTTPUserAgentKey: customUA ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
             ]
             if let mime = CinemaFormatSupport.mimeType(forBadge: badge, url: headerLookupURL, contentType: contentType) {
                 baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
             }
             var collectedCookies: [HTTPCookie] = HTTPCookieStorage.shared.cookies(for: headerLookupURL) ?? []
+            if let rawCookie = customHdrs.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value,
+               let host = headerLookupURL.host {
+                for pair in rawCookie.split(separator: ";") {
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    guard kv.count == 2 else { continue }
+                    let cName = String(kv[0]).trimmingCharacters(in: .whitespaces)
+                    let cVal = String(kv[1]).trimmingCharacters(in: .whitespaces)
+                    guard !cName.isEmpty else { continue }
+                    if let cookie = HTTPCookie(properties: [
+                        .domain: host,
+                        .path: "/",
+                        .name: cName,
+                        .value: cVal
+                    ]) {
+                        collectedCookies.append(cookie)
+                    }
+                }
+            }
             let lowerHost = (headerLookupURL.host ?? "").lowercased()
             if lowerHost.contains("google") || lowerHost.contains("googleusercontent") {
                 for extraStr in ["https://drive.google.com", "https://drive.usercontent.google.com"] {
@@ -6044,15 +6367,34 @@ final class CinemaPlaybackHost {
 
         let item = AVPlayerItem(asset: asset)
         if isLive {
-            item.preferredForwardBufferDuration = 3.0
+            item.preferredForwardBufferDuration = liveReconnectAttempt == 0 ? 2.5 : 5.0
+            item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         } else {
-            // Direct native iOS 18 AVURLAsset (HTTP/3 QUIC + HTTP/2 + kernel flow control):
-            // 25s forward buffer completely absorbs Google Drive throughput dips without stalling!
-            item.preferredForwardBufferDuration = isDriveStream ? 25.0 : 14.0
+            // Adaptive Drive forward buffer: start snappy at 4.0s for rapid start/seek, then ramp to 16.0s after 3.5s stable play!
+            item.preferredForwardBufferDuration = isDriveStream ? 4.0 : 12.0
         }
-        player.automaticallyWaitsToMinimizeStalling = !isLive && !url.isFileURL
+        player.automaticallyWaitsToMinimizeStalling = !url.isFileURL
         player.replaceCurrentItem(with: item)
         player.actionAtItemEnd = .pause
+        avItemStallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.avStalledFlag = true
+                self?.syncAVPlayerState()
+            }
+        }
+        avItemFailedEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.avFailedEndFlag = true
+            }
+        }
         applyEffectiveVolume()
     }
 
@@ -6066,7 +6408,7 @@ final class CinemaPlaybackHost {
         if st == .stopped || st == .stopping {
             let elapsed = vlcLoadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
             if !vlcHasEverPlayed && vlcPlayRequested && (vlcHasSeenOpening || elapsed > 3.0) { return true }
-            if isLive && isPlaying && currentSeconds() > 2.0 { return true }
+            if isLive && vlcExpectedPlaying && vlcHasEverPlayed { return true }
         }
         if vlcPlayRequested && !vlcHasEverPlayed,
            let started = vlcLoadStartedAt,
@@ -6096,7 +6438,7 @@ final class CinemaPlaybackHost {
     }
 
     func attachVideoColorCompositionIfNeeded() async {
-        guard !usingVLC, !loadedURLIsHLS,
+        guard !usingVLC, !loadedURLIsHLS, !loadedURLIsLive,
               let currentItem = player.currentItem,
               !colorGradeBox.current().isNeutral else {
             hasLiveVideoComposition = false
@@ -6124,8 +6466,8 @@ final class CinemaPlaybackHost {
         CinemaAudioDSPProcessor.applyAudioSessionTuning(for: mode)
         applyEffectiveVolume()
         applyVLCModeEQ()
-        // Lazily attach MTAudioProcessingTap only when user enables Cinema DSP or Volume Boost (never on HLS!)
-        if !usingVLC && !loadedURLIsHLS && !hasLiveAudioTap && (mode != .standard || currentVolumeBoost > 1.005) {
+        // Lazily attach MTAudioProcessingTap only when user enables Cinema DSP or Volume Boost (never on HLS or Live!)
+        if !usingVLC && !loadedURLIsHLS && !loadedURLIsLive && !hasLiveAudioTap && (mode != .standard || currentVolumeBoost > 1.005) {
             Task { [weak self] in
                 await self?.attachAudioMixIfPossible()
             }
@@ -6152,8 +6494,8 @@ final class CinemaPlaybackHost {
     }
 
     func attachAudioMixIfPossible(forceForLiveSTT: Bool = false) async {
-        // Never attach MTAudioProcessingTap on HLS playlists (CoreMedia rejects/mutes HLS taps) or VLC
-        guard !usingVLC, !loadedURLIsHLS, let currentItem = player.currentItem else {
+        // Never attach MTAudioProcessingTap on HLS playlists (CoreMedia rejects/mutes HLS taps), Live TV, or VLC
+        guard !usingVLC, !loadedURLIsHLS, !loadedURLIsLive, let currentItem = player.currentItem else {
             hasLiveAudioTap = false
             return
         }
@@ -6182,6 +6524,7 @@ final class CinemaPlaybackHost {
             if vlcErrorOccurred { vlcErrorOccurred = false }
             pendingVLCPlay = true
             vlcPlayRequested = true
+            vlcExpectedPlaying = true
             if vlcDrawableAttached && vlcPlayer.drawable != nil {
                 startVLCPlaybackNow()
             } else if !isOpeningStream {
@@ -6190,6 +6533,18 @@ final class CinemaPlaybackHost {
             return
         }
         #endif
+        // Snap paused Live TV HLS streams right back to the live edge upon unpause!
+        if loadedURLIsLive,
+           let item = player.currentItem,
+           let lastRange = item.seekableTimeRanges.last?.timeRangeValue {
+            let liveEdge = CMTimeAdd(lastRange.start, lastRange.duration)
+            if liveEdge.isValid && liveEdge.seconds.isFinite && liveEdge.seconds > 0 {
+                let behind = liveEdge.seconds - currentSeconds()
+                if behind > 8.0 {
+                    player.seek(to: liveEdge, toleranceBefore: CMTime(seconds: 1.5, preferredTimescale: 600), toleranceAfter: .zero)
+                }
+            }
+        }
         if abs(desiredRate - 1.0) < 0.01 {
             player.play()
         } else {
@@ -6204,14 +6559,17 @@ final class CinemaPlaybackHost {
         if usingVLC {
             pendingVLCPlay = false
             vlcPlayRequested = false
+            vlcExpectedPlaying = false
             vlcPlayer.pause()
             if isPlaying { isPlaying = false }
+            if isBuffering { isBuffering = false }
             return
         }
         #endif
         player.pause()
         if isPlaying { isPlaying = false }
         if isOpeningStream { isOpeningStream = false }
+        if isBuffering { isBuffering = false }
     }
 
     func togglePlayPause() {
@@ -6219,11 +6577,24 @@ final class CinemaPlaybackHost {
     }
 
     func stopAll() {
+        if let obs = avItemStallObserver {
+            NotificationCenter.default.removeObserver(obs)
+            avItemStallObserver = nil
+        }
+        if let obs = avItemFailedEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+            avItemFailedEndObserver = nil
+        }
+        avStalledFlag = false
+        avFailedEndFlag = false
+        lastSeekInitiatedAt = nil
+        stablePlayingSince = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         activeAsset?.cancelLoading()
         activeAsset = nil
         CloudStreamResourceLoader.shared.cancelActiveTransfers()
+        LocalMediaHeaderProxy.shared.cancelAllRelays()
         pip?.stopPictureInPicture()
         ocrBox.set(nil)
         #if canImport(VLCKitSPM)
@@ -6232,13 +6603,17 @@ final class CinemaPlaybackHost {
         vlcAudioConfiguredForSession = false
         pendingVLCPlay = false
         vlcPlayRequested = false
+        vlcExpectedPlaying = false
         pendingVLCSeekSeconds = nil
         vlcHasEverPlayed = false
         vlcLoadStartedAt = nil
-        vlcPlayer.stop()
-        vlcPlayer.media = nil
+        if vlcPlayer.media != nil || vlcPlayer.isPlaying || vlcPlayer.state != .stopped {
+            vlcPlayer.stop()
+            vlcPlayer.media = nil
+        }
         #endif
         if isOpeningStream { isOpeningStream = false }
+        if isBuffering { isBuffering = false }
         if vlcErrorOccurred { vlcErrorOccurred = false }
         if isPlaying { isPlaying = false }
     }
@@ -6256,7 +6631,13 @@ final class CinemaPlaybackHost {
             return
         }
         #endif
-        let resolvedTol = tolerance ?? (loadedURLIsRemote ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero)
+        lastSeekInitiatedAt = Date()
+        stablePlayingSince = nil
+        if loadedURLIsDriveStream && !loadedURLIsLive {
+            // Drop forward buffer target to 3.0s during Drive seek so CoreMedia resumes as soon as target GOP arrives!
+            player.currentItem?.preferredForwardBufferDuration = 3.0
+        }
+        let resolvedTol = tolerance ?? (loadedURLIsRemote ? CMTime(seconds: 2.5, preferredTimescale: 600) : .zero)
         player.seek(to: CMTime(seconds: safe, preferredTimescale: 600), toleranceBefore: resolvedTol, toleranceAfter: resolvedTol)
     }
 
@@ -6275,7 +6656,12 @@ final class CinemaPlaybackHost {
         }
         #endif
         guard player.currentItem != nil else { return }
-        let tol: CMTime = loadedURLIsRemote ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
+        lastSeekInitiatedAt = Date()
+        stablePlayingSince = nil
+        if loadedURLIsDriveStream && !loadedURLIsLive {
+            player.currentItem?.preferredForwardBufferDuration = 3.0
+        }
+        let tol: CMTime = loadedURLIsRemote ? CMTime(seconds: 2.5, preferredTimescale: 600) : .zero
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             player.seek(
                 to: CMTime(seconds: safe, preferredTimescale: 600),

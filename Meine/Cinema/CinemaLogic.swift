@@ -68,7 +68,14 @@ enum CinemaFormatSupport {
         return ""
     }
 
+    static let extendedStreamSchemes: Set<String> = [
+        "rtmp", "rtmps", "rtsp", "rtsps", "udp", "rtp", "mms", "mmsh", "srt"
+    ]
+
     static func requiresExtendedDecoder(_ url: URL?, badge: String? = nil, contentType: String? = nil) -> Bool {
+        if let scheme = url?.scheme?.lowercased(), extendedStreamSchemes.contains(scheme) {
+            return true
+        }
         if let rawCT = contentType?.split(separator: ";").first?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased(),

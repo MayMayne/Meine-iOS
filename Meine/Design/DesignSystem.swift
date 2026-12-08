@@ -4576,6 +4576,13 @@ private actor CoverImageCoordinator {
             var req = URLRequest(url: url, timeoutInterval: 14)
             req.cachePolicy = .returnCacheDataElseLoad
             CloudHTTPAuthRegistry.shared.apply(to: &req)
+            if req.value(forHTTPHeaderField: "User-Agent") == nil {
+                req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
+            }
+            if req.value(forHTTPHeaderField: "Referer") == nil,
+               let inferredRef = LiveMangaSourceEngine.inferredCDNReferer(for: url) {
+                req.setValue(inferredRef, forHTTPHeaderField: "Referer")
+            }
 
             guard let (data, resp) = try? await MeineNetwork.imageSession.data(for: req),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
@@ -5655,6 +5662,14 @@ enum MediaLocator {
             return URL(string: trimmed)
         }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        // Standard IPTV / live streaming protocols (routed to VLCKit extended decoder)
+        if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtmps://")
+            || lower.hasPrefix("rtsp://") || lower.hasPrefix("rtsps://")
+            || lower.hasPrefix("udp://") || lower.hasPrefix("rtp://")
+            || lower.hasPrefix("mms://") || lower.hasPrefix("mmsh://")
+            || lower.hasPrefix("srt://") {
             return URL(string: trimmed)
         }
         if lower.hasPrefix("file://") {

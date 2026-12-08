@@ -1,12 +1,12 @@
 {
   "id": "keiyoushi.meine.manga",
   "name": "Keiyoushi Manga (VI + Global)",
-  "version": "5.3",
+  "version": "5.18",
   "updateURL": "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/keiyoushi-meine.json",
   "passwordProtected": false,
   "design": {
     "eyebrow": "KEIYOUSHI · MIHON ECOSYSTEM",
-    "tagline": "OTruyen (VI) · MangaDex (VI/EN) · Cứu Truyện · Tìm kiếm trực tiếp",
+    "tagline": "MangaDex (VI/EN) · Cứu Truyện · Dưa Leo · Nhật Truyện · NetTruyen · TruyệnQQ",
     "iconSymbol": "books.vertical.fill",
     "accentHex": "#FF6740",
     "fontStyle": "editorialSerif",
@@ -15,16 +15,7 @@
   },
   "upstreams": [
     {
-      "id": "kei-otruyen-vi",
-      "kind": "otruyen",
-      "config": {
-        "baseURL": "https://otruyenapi.com/v1/api",
-        "lang": "vi",
-        "sourceName": "OTruyen (VI)"
-      }
-    },
-    {
-      "id": "kei-mangadex-vi",
+      "id": "keiyoushi-mangadex-vi",
       "kind": "mangadex",
       "config": {
         "baseURL": "https://api.mangadex.org",
@@ -33,19 +24,69 @@
       }
     },
     {
-      "id": "kei-cuutruyen-vi",
+      "id": "keiyoushi-cuutruyen-vi",
       "kind": "cuutruyen",
       "config": {
         "baseURL": "https://cuutruyen.net/api/v2",
         "mirrors": [
-          "https://cuutruyen.moe/api/v2"
+          "https://hetcuutruyen.net/api/v2"
         ],
         "lang": "vi",
         "sourceName": "Cứu Truyện (VI)"
       }
     },
     {
-      "id": "kei-mangadex-en",
+      "id": "keiyoushi-dualeotruyen-web",
+      "kind": "wpManga",
+      "config": {
+        "baseURL": "https://dualeotruyentj.com",
+        "mirrors": [
+          "https://dualeotruyenxm.com",
+          "https://dualeotruyenko.com"
+        ],
+        "lang": "vi",
+        "sourceName": "Dưa Leo Truyện (VI)"
+      }
+    },
+    {
+      "id": "keiyoushi-nhattruyen-web",
+      "kind": "wpManga",
+      "config": {
+        "baseURL": "https://nhattruyenqq.com",
+        "mirrors": [
+          "https://nhattruyenx.com"
+        ],
+        "lang": "vi",
+        "sourceName": "Nhật Truyện (VI)"
+      }
+    },
+    {
+      "id": "keiyoushi-nettruyen-web",
+      "kind": "wpManga",
+      "config": {
+        "baseURL": "https://nettruyenviet10.com",
+        "mirrors": [
+          "https://nettruyenviet11.com",
+          "https://nettruyenar.com"
+        ],
+        "lang": "vi",
+        "sourceName": "NetTruyen (VI)"
+      }
+    },
+    {
+      "id": "keiyoushi-truyenqq-web",
+      "kind": "wpManga",
+      "config": {
+        "baseURL": "https://truyenqqko.com",
+        "mirrors": [
+          "https://truyenqqgo.com"
+        ],
+        "lang": "vi",
+        "sourceName": "TruyệnQQ (VI)"
+      }
+    },
+    {
+      "id": "keiyoushi-mangadex-en",
       "kind": "mangadex",
       "config": {
         "baseURL": "https://api.mangadex.org",

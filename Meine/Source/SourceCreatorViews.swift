@@ -3180,7 +3180,8 @@ struct SourceImportSheet: View {
             "includeVOD": .bool(xtreamIncludeVOD),
             "includeSeries": .bool(xtreamIncludeSeries)
         ])
-        let res = await XtreamCodesEngine.fetchCatalog(upstreamID: "xtream-test", config: cfg)
+        let upID = XtreamCodesEngine.upstreamID(forServerURL: xtreamServerURL, username: xtreamUsername)
+        let res = await XtreamCodesEngine.fetchCatalog(upstreamID: upID, config: cfg)
         if let err = res.error, res.items.isEmpty {
             xtreamTestSummary = err
         } else {

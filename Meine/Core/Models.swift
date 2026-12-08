@@ -289,6 +289,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var episode: Int?
     var episodeTotal: Int?
     var detailURL: String?
+    var httpHeaders: [String: String]?
 
     init(
         id: String,
@@ -327,7 +328,8 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         season: Int? = nil,
         episode: Int? = nil,
         episodeTotal: Int? = nil,
-        detailURL: String? = nil
+        detailURL: String? = nil,
+        httpHeaders: [String: String]? = nil
     ) {
         self.id = id
         self.title = title
@@ -366,6 +368,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         self.episode = episode
         self.episodeTotal = episodeTotal
         self.detailURL = detailURL
+        self.httpHeaders = (httpHeaders?.isEmpty == false) ? httpHeaders : nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -375,6 +378,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         case cast, actors, genres, rating, badge, tags, mirrors
         case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, lyricOptions, subtitles, subtitleURL
         case duration, artist, album, seriesID, seriesTitle, edition, season, episode, episodeTotal, detailURL
+        case httpHeaders
     }
 
     private static let fallbackSlugRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"[^a-z0-9]+"#)
@@ -463,6 +467,8 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         episode = decodeFlexibleInt(.episode)
         episodeTotal = decodeFlexibleInt(.episodeTotal)
         detailURL = decodeFlexibleString([.detailURL])
+        let decodedHeaders = c.contains(.httpHeaders) ? (try? c.decodeIfPresent([String: String].self, forKey: .httpHeaders)) : nil
+        httpHeaders = (decodedHeaders?.isEmpty == false) ? decodedHeaders : nil
 
         if c.contains(.kind), let explicitKind = try? c.decodeIfPresent(MediaKind.self, forKey: .kind) {
             kind = explicitKind
@@ -536,6 +542,9 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         try c.encodeIfPresent(episode, forKey: .episode)
         try c.encodeIfPresent(episodeTotal, forKey: .episodeTotal)
         try c.encodeIfPresent(detailURL, forKey: .detailURL)
+        if let httpHeaders, !httpHeaders.isEmpty {
+            try c.encode(httpHeaders, forKey: .httpHeaders)
+        }
     }
 }
 

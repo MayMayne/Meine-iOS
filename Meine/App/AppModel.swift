@@ -189,7 +189,7 @@ final class AppModel {
     var mergedSourceIDs: Set<String> = []
     var activeUpstreamIDsBySource: [String: [String]] = [:]
     @ObservationIgnored private var hydratedUpstreamKeys: Set<String> = []
-    @ObservationIgnored private var autoFailedOverBrowseSources: Set<String> = []
+    @ObservationIgnored private var failedBrowseUpstreamsBySource: [String: Set<String>] = [:]
     var activeRootTab: Int = 0
     var presentedDetailSourceID: SourceID? = nil
     let cinemaSession = CinemaSessionManager()
@@ -4421,29 +4421,44 @@ final class AppModel {
             if !paintedCache {
                 st.errorMessage = err
             }
-            // If a single Manga API fails on default open (e.g. ISP block in Vietnam), automatically fail over
-            // once per session to the first sibling live Web site (e.g. Nhật Truyện / NetTruyen / Dưa Leo Truyện)
-            // so the user immediately sees readable manga instead of an error screen!
+            // Multi-hop automatic failover (up to 3 hops per session) across sibling manga API & Web upstreams
+            // so if one API or web mirror is ISP-blocked/down, Meine smoothly switches to the next healthy upstream
+            // (e.g., MangaDex VI -> Dưa Leo Truyện -> Nhật Truyện -> NetTruyen) without stranding the user!
             if reset,
                chosenGenres.isEmpty,
                !paintedCache,
                upstreamIDs.count == 1,
                let failedID = upstreamIDs.first,
-               !autoFailedOverBrowseSources.contains(sourceID.rawValue),
                let failedUp = src.upstreams.first(where: { $0.id == failedID }),
-               (failedUp.kind == .mangadex || failedUp.kind == .cuutruyen || failedUp.kind == .otruyen) {
-                let activeUps = src.activeUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID))
-                if let fallbackWeb = activeUps.first(where: { $0.id != failedID && $0.kind == .wpManga }) {
-                    autoFailedOverBrowseSources.insert(sourceID.rawValue)
-                    browseStates[key] = st
-                    activeBrowseTasks.removeValue(forKey: key)
-                    activeUpstreamIDsBySource[sourceID.rawValue] = [fallbackWeb.id]
-                    showHUD("API không kết nối được — tự chuyển sang \(fallbackWeb.displayTitle)")
-                    loadBrowseTab(sourceID: sourceID, upstreamIDs: Set([fallbackWeb.id]), sort: chosenSort, reset: true)
-                    return
+               (failedUp.kind == .mangadex || failedUp.kind == .cuutruyen || failedUp.kind == .otruyen || failedUp.kind == .wpManga) {
+                var failedSet = failedBrowseUpstreamsBySource[sourceID.rawValue] ?? []
+                failedSet.insert(failedID)
+                failedBrowseUpstreamsBySource[sourceID.rawValue] = failedSet
+                if failedSet.count <= 3 {
+                    let activeUps = src.activeUpstreams(includeNSFW: effectiveShowNSFW(for: sourceID))
+                    let mangaKinds: Set<UpstreamKind> = [.mangadex, .cuutruyen, .wpManga]
+                    let candidates = activeUps.filter { !failedSet.contains($0.id) && mangaKinds.contains($0.kind) }
+                    // When an API fails, prioritize a working Web site first (or another healthy API if none);
+                    // when a Web site fails, try the next sibling Web or API upstream in order.
+                    let nextUp: UpstreamDescriptor? = (failedUp.kind != .wpManga)
+                        ? (candidates.first(where: { $0.kind == .wpManga }) ?? candidates.first)
+                        : candidates.first
+                    if let nextUp {
+                        browseStates[key] = st
+                        activeBrowseTasks.removeValue(forKey: key)
+                        activeUpstreamIDsBySource[sourceID.rawValue] = [nextUp.id]
+                        showHUD("\(failedUp.displayTitle) tạm lỗi — tự chuyển sang \(nextUp.displayTitle)")
+                        loadBrowseTab(sourceID: sourceID, upstreamIDs: Set([nextUp.id]), sort: chosenSort, reset: true)
+                        return
+                    }
                 }
             }
         } else if !result.items.isEmpty || !paintedCache {
+            if !result.items.isEmpty {
+                for id in upstreamIDs {
+                    failedBrowseUpstreamsBySource[sourceID.rawValue]?.remove(id)
+                }
+            }
             st.items = groupedPayload.mergedItems
             st.works = groupedPayload.works
             for item in result.items {
@@ -5017,12 +5032,14 @@ final class AppModel {
                     scheduleDebouncedPersist()
                 }
 
-                // One-time v5.17 migration: upgrade default Keiyoushi pack (v5.17 with MangaDex VI/EN, Cứu Truyện,
-                // Nhật Truyện, NetTruyen nettruyenar.com, Dưa Leo Truyện, TruyệnQQ), migrate ALL legacy `.rest`
-                // MangaDex/Cứu Truyện upstreams to native engines (eliminating browserUA edge-challenge HTML!),
-                // drop dead OTruyen/cuutruyen.moe from curated-api, and serialize cache purge before hydration.
-                let migratedV517Key = "meine.migratedDefaults.v517"
-                if !UserDefaults.standard.bool(forKey: migratedV517Key) {
+                // One-time v5.18 migration: upgrade default Keiyoushi packs (`meine.manga.verified-bundle`,
+                // `keiyoushi.meine.manga`, `meine.manga.curated-api`) with v5.18 verified domains/mirrors
+                // (Dưa Leo Truyện dualeotruyentj.com + mirrors, NetTruyen nettruyenviet10.com, Nhật Truyện,
+                // TruyệnQQ, MangaDex VI/EN, Cứu Truyện + hetcuutruyen.net), migrate legacy `.rest` upstreams,
+                // purge forbidden shared cookies (MangaDex/Google), and clear stale pattern/mirror caches!
+                let migratedV518Key = "meine.migratedDefaults.v518"
+                if !UserDefaults.standard.bool(forKey: migratedV518Key) {
+                    WebViewCookieBridge.purgeForbiddenSharedCookies()
                     let freshKei = MeineStarterSources.keiyoushiDefaultManga()
                     let deadLegacyIDs: Set<String> = [
                         "keiyoushi-otruyen-vi",
@@ -5032,7 +5049,11 @@ final class AppModel {
                         "manga-mangadex-vi",
                         "manga-mangadex-en"
                     ]
-                    if let idx = migratedSources.firstIndex(where: { $0.id.rawValue == "meine.manga.verified-bundle" }) {
+                    let keiyoushiPackIDs: Set<String> = [
+                        "meine.manga.verified-bundle",
+                        "keiyoushi.meine.manga"
+                    ]
+                    for idx in migratedSources.indices where keiyoushiPackIDs.contains(migratedSources[idx].id.rawValue) {
                         let existing = migratedSources[idx]
                         let keiSID = existing.id.rawValue
                         let freshIDs = Set(freshKei.upstreams.map(\.id))
@@ -5110,8 +5131,9 @@ final class AppModel {
 
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v515")
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v516")
-                    UserDefaults.standard.set(true, forKey: migratedV517Key)
-                    UserDefaults.standard.set(false, forKey: "meine.migratedDefaults.v517.cachePurged")
+                    UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v517")
+                    UserDefaults.standard.set(true, forKey: migratedV518Key)
+                    UserDefaults.standard.set(false, forKey: "meine.migratedDefaults.v518.cachePurged")
                     scheduleDebouncedPersist()
                 }
                 sources = migratedSources
@@ -5251,17 +5273,22 @@ final class AppModel {
             rebuildSourceIndex()
         }
 
+        // Wipe any forbidden shared cookies (MangaDex / Google) on startup before API calls fire
+        WebViewCookieBridge.purgeForbiddenSharedCookies()
+
         if let active = selectedHomeSource {
             let activeSnap = active
             let includeNSFW = effectiveShowNSFW(for: active.id)
             let targetUps = effectiveUpstreamIDs(for: active)
             let upCacheKey: String? = targetUps.isEmpty ? nil : targetUps.sorted().joined(separator: ",")
-            let shouldPurgeV517Caches = UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v517")
-                && !UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v517.cachePurged")
+            let shouldPurgeV518Caches = UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v518")
+                && !UserDefaults.standard.bool(forKey: "meine.migratedDefaults.v518.cachePurged")
+            let activeUsesBrowseTabs = UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: includeNSFW, upstreamIDs: targetUps)
             let activeScopedEmpty = targetUps.isEmpty
                 ? active.catalog.isEmpty
                 : !active.catalog.contains { item in targetUps.contains { Self.itemMatchesUpstream(item, upstreamID: $0) } }
-            let needsHydration = active.hasDynamicUpstream && activeScopedEmpty
+            // Avoid cold-start double-fetch race: browse-tab sources (KKPhim, Keiyoushi) load directly via `performBrowseTabLoad`!
+            let needsHydration = active.hasDynamicUpstream && activeScopedEmpty && !activeUsesBrowseTabs
             let sid = active.id
             let key = sid.rawValue
             if needsHydration {
@@ -5270,17 +5297,21 @@ final class AppModel {
             prefetchLeadingCovers(for: active, limit: 12)
             // Serialize cache purge BEFORE seeding/hydration so HomeView never races stale disk caches!
             Task(priority: .userInitiated) { [weak self] in
-                if shouldPurgeV517Caches {
+                if shouldPurgeV518Caches {
                     await BrowsePageCache.shared.clear(sourceID: "meine.manga.verified-bundle")
+                    await BrowsePageCache.shared.clear(sourceID: "keiyoushi.meine.manga")
                     await BrowsePageCache.shared.clear(sourceID: "meine.manga.curated-api")
                     await SourceGenreCache.shared.clear(sourceID: "meine.manga.verified-bundle")
+                    await SourceGenreCache.shared.clear(sourceID: "keiyoushi.meine.manga")
                     await SourceGenreCache.shared.clear(sourceID: "meine.manga.curated-api")
                     await CuuTruyenMirrorCache.shared.clearAll()
+                    await WPMangaPatternCache.shared.clearAll()
+                    await MirrorFailoverCache.shared.clearAll()
                     UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v517.cachePurged")
+                    UserDefaults.standard.set(true, forKey: "meine.migratedDefaults.v518.cachePurged")
                 }
                 CloudHTTPAuthRegistry.shared.registerFromManifest(activeSnap)
-                if !activeSnap.catalog.isEmpty,
-                   UpstreamRunner.supportsBrowseTabs(for: activeSnap, includeNSFW: includeNSFW, upstreamIDs: targetUps) {
+                if !activeSnap.catalog.isEmpty, activeUsesBrowseTabs {
                     let existing = await BrowsePageCache.shared.get(
                         sourceID: activeSnap.id.rawValue,
                         upstreamID: upCacheKey,
@@ -5356,6 +5387,7 @@ final class AppModel {
                 guard let self else { return }
                 if !loadedCatalogs.isEmpty {
                     var updatedSources = self.sources
+                    var mergedForHeaders: [SourceManifest] = []
                     var anyMerged = false
                     for (sid, items) in loadedCatalogs {
                         guard self.pendingSplitCatalogIDs.remove(sid) != nil else { continue }
@@ -5364,23 +5396,38 @@ final class AppModel {
                             updatedSources[idx].catalog = items
                             self.lastPersistedSourceVersion[sid] = self.sourceCatalogVersions[sid] ?? 0
                             anyMerged = true
+                            let src = updatedSources[idx]
+                            if src.upstreams.contains(where: { $0.kind == .iptvM3U || $0.kind == .xtreamCodes || $0.kind == .directMedia }) {
+                                mergedForHeaders.append(src)
+                            }
                         }
                     }
                     if anyMerged {
                         self.sources = updatedSources
                         self.rebuildSourceIndex()
                     }
+                    // Register persisted `CatalogItem.httpHeaders` for split-hydrated IPTV/DirectMedia sources immediately!
+                    if !mergedForHeaders.isEmpty {
+                        let headerBatch = mergedForHeaders
+                        Task.detached(priority: .userInitiated) {
+                            for src in headerBatch {
+                                CloudHTTPAuthRegistry.shared.registerFromManifest(src)
+                            }
+                        }
+                    }
                 }
                 self.pendingSplitCatalogIDs.removeAll()
                 self.loadingSplitCatalogIDs.removeAll()
 
-                // If the user switched to an empty dynamic source (or its selected upstream is empty) while Phase 2a was running, hydrate it immediately.
+                // If the user switched to an empty non-browse-tab dynamic source while Phase 2a was running, hydrate it immediately.
                 if let active = self.selectedHomeSource, active.hasDynamicUpstream {
+                    let includeNSFW = self.effectiveShowNSFW(for: active.id)
                     let targetUps = self.effectiveUpstreamIDs(for: active)
+                    let usesBrowseTabs = UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: includeNSFW, upstreamIDs: targetUps)
                     let scopedEmpty = targetUps.isEmpty
                         ? active.catalog.isEmpty
                         : !active.catalog.contains { item in targetUps.contains { Self.itemMatchesUpstream(item, upstreamID: $0) } }
-                    if scopedEmpty {
+                    if scopedEmpty && !usesBrowseTabs {
                         await self.rehydrateSource(active.id, force: false)
                     }
                 }

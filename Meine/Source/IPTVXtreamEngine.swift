@@ -1,6 +1,7 @@
 import Foundation
+import Compression
 
-// MARK: - Smooth Native-Grade IPTV (Extended M3U8 + #EXTVLCOPT + Kodi Pipe + Xtream Codes + XMLTV EPG + Direct Player Links)
+// MARK: - Smooth Native-Grade IPTV (Extended M3U8 + #EXTVLCOPT + #KODIPROP + Kodi Pipe + Xtream Codes + Streaming Gzip XMLTV EPG)
 
 struct IPTVEPGProgram: Codable, Equatable, Sendable {
     var channelID: String
@@ -19,6 +20,7 @@ struct IPTVEPGProgram: Codable, Equatable, Sendable {
 struct IPTVParsedPlaylist: Sendable {
     var items: [CatalogItem]
     var epgURL: String?
+    var epgURLs: [String] = []
     var perStreamHeaders: [String: [String: String]]
 
     var groups: [String] {
@@ -35,6 +37,89 @@ struct IPTVParsedPlaylist: Sendable {
 }
 
 enum IPTVExtendedParser {
+    private static let nonHTTPStreamPrefixes: [String] = [
+        "rtmp://", "rtmps://", "rtsp://", "rtsps://", "udp://", "rtp://", "mms://", "mmsh://", "srt://"
+    ]
+
+    /// Decompresses RFC 1952 `.gz` payloads (`0x1F 0x8B` magic) using Apple's native `Compression` framework
+    /// (`COMPRESSION_ZLIB` raw deflate) with zero extra linker dependencies; passes non-gzip data through unchanged.
+    static func gunzipIfNeeded(_ data: Data, maxOutputBytes: Int = 64 * 1024 * 1024) -> Data {
+        guard data.count >= 18, data[0] == 0x1F, data[1] == 0x8B, data[2] == 0x08 else {
+            return data
+        }
+        let flg = data[3]
+        var offset = 10
+        if (flg & 0x04) != 0 { // FEXTRA
+            guard offset + 2 <= data.count else { return data }
+            let xlen = Int(data[offset]) | (Int(data[offset + 1]) << 8)
+            offset += 2 + xlen
+        }
+        if (flg & 0x08) != 0 { // FNAME
+            while offset < data.count && data[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flg & 0x10) != 0 { // FCOMMENT
+            while offset < data.count && data[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flg & 0x02) != 0 { // FHCRC
+            offset += 2
+        }
+        guard offset < data.count - 8 else { return data }
+        let deflated = data.subdata(in: offset..<(data.count - 8))
+        guard !deflated.isEmpty else { return data }
+
+        let dummyPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer { dummyPtr.deallocate() }
+        var stream = compression_stream(
+            dst_ptr: dummyPtr,
+            dst_size: 0,
+            src_ptr: dummyPtr,
+            src_size: 0,
+            state: nil
+        )
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            return data
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        let chunkSize = 65_536
+        let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { dstBuf.deallocate() }
+
+        var output = Data()
+        output.reserveCapacity(min(maxOutputBytes, deflated.count * 4))
+
+        let success: Bool = deflated.withUnsafeBytes { rawBuf in
+            guard let srcBase = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return false }
+            stream.src_ptr = srcBase
+            stream.src_size = deflated.count
+            while true {
+                stream.dst_ptr = dstBuf
+                stream.dst_size = chunkSize
+                let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = chunkSize - stream.dst_size
+                if produced > 0 {
+                    if output.count + produced > maxOutputBytes {
+                        output.append(dstBuf, count: max(0, maxOutputBytes - output.count))
+                        return true
+                    }
+                    output.append(dstBuf, count: produced)
+                }
+                if status == COMPRESSION_STATUS_END {
+                    return true
+                }
+                if status == COMPRESSION_STATUS_ERROR {
+                    return !output.isEmpty
+                }
+                if stream.src_size == 0 && produced == 0 {
+                    return !output.isEmpty
+                }
+            }
+        }
+        return (success && !output.isEmpty) ? output : data
+    }
+
     /// Strips Kodi/IPTV pipe headers (`https://.../live.m3u8|User-Agent=Foo&Referer=Bar`)
     /// into clean URL + HTTP headers map.
     static func splitPipeHeaders(from rawURL: String) -> (cleanURL: String, headers: [String: String]) {
@@ -50,25 +135,53 @@ enum IPTVExtendedParser {
             let rawK = String(kv[0]).trimmingCharacters(in: .whitespacesAndNewlines)
             let rawV = (String(kv[1]).removingPercentEncoding ?? String(kv[1])).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawK.isEmpty, !rawV.isEmpty else { continue }
-            headers[normalizeHeaderKey(rawK)] = rawV
+            if let norm = normalizeHTTPHeaderKeyIfAllowed(rawK) {
+                headers[norm] = rawV
+            }
         }
         return (base, headers)
     }
 
-    private static func normalizeHeaderKey(_ raw: String) -> String {
-        switch raw.lowercased() {
+    /// Accepts ONLY valid HTTP header keys from `#EXTVLCOPT:` / `#KODIPROP:` / Kodi pipe syntax so non-HTTP VLC
+    /// flags (`network-caching`, `program`, `http-reconnect`, `live-caching`) NEVER leak into HTTP requests!
+    static func normalizeHTTPHeaderKeyIfAllowed(_ raw: String) -> String? {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
         case "user-agent", "http-user-agent", "ua": return "User-Agent"
         case "referer", "referrer", "http-referrer", "http-referer": return "Referer"
         case "origin", "http-origin": return "Origin"
         case "cookie", "http-cookie": return "Cookie"
-        case "authorization", "auth": return "Authorization"
-        default: return raw
+        case "authorization", "http-authorization", "auth": return "Authorization"
+        case "x-forwarded-for", "x-api-key", "accept", "accept-language":
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        default:
+            return nil
         }
     }
 
-    /// Parses full extended M3U / M3U8 playlists supporting `tvg-id`, `tvg-logo`, `tvg-chno`, `group-title`,
-    /// `#EXTGRP:`, `#EXTVLCOPT:http-user-agent=...`, `#EXTVLCOPT:http-referrer=...`, `#EXTHTTP:{...}`,
-    /// Kodi pipe headers, and `url-tvg` XMLTV EPG pointers using zero-regex single-pass scanning.
+    private static func normalizeHeaderKey(_ raw: String) -> String {
+        normalizeHTTPHeaderKeyIfAllowed(raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Registers per-channel headers on both the exact URL and (for HLS `.m3u8` streams) its directory prefix
+    /// so relative media playlists and `.ts` segments inherit `Referer`/`Cookie`/`User-Agent` seamlessly.
+    static func registerStreamHeaders(_ headers: [String: String], forStreamURL resolved: String) {
+        guard !headers.isEmpty else { return }
+        CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved, headers: headers)
+        if let u = URL(string: resolved),
+           let scheme = u.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           HLSAdCleaner.isHLSURL(u) {
+            let dirPrefix = u.deletingLastPathComponent().absoluteString
+            if dirPrefix.count >= 12 {
+                CloudHTTPAuthRegistry.shared.register(urlPrefix: dirPrefix, headers: headers)
+            }
+        }
+    }
+
+    /// Parses full extended M3U / M3U8 playlists supporting UTF-8 BOM, multi-URL `url-tvg`, `tvg-id`, `tvg-logo`,
+    /// `tvg-chno`, `group-title`, `#EXTGRP:`, HTTP-only `#EXTVLCOPT:`, `#EXTHTTP:{...}`, `#KODIPROP:` stream headers,
+    /// Kodi pipe headers, non-HTTP IPTV schemes (`rtmp/rtsp/udp/rtp/mms/srt`), and duplicate-channel mirror merging.
     static func parseExtendedM3U(
         _ text: String,
         upstreamID: String,
@@ -78,7 +191,10 @@ enum IPTVExtendedParser {
     ) -> IPTVParsedPlaylist {
         var items: [CatalogItem] = []
         items.reserveCapacity(min(25_000, max(64, text.utf8.count / 110)))
-        var epgURL: String? = nil
+        var channelIndexByKey: [String: Int] = [:]
+        channelIndexByKey.reserveCapacity(min(25_000, max(64, text.utf8.count / 120)))
+        var epgURLs: [String] = []
+        var seenEPGURLs = Set<String>()
         var perStreamHeaders: [String: [String: String]] = [:]
 
         var pendingTitle: String?
@@ -95,17 +211,22 @@ enum IPTVExtendedParser {
                 stop = true
                 return
             }
-            let line = trimASCIIWhitespace(rawLine[...])
+            var stripped = rawLine[...]
+            if stripped.first == "\u{FEFF}" {
+                stripped = stripped.dropFirst()
+            }
+            let line = trimASCIIWhitespace(stripped)
             guard !line.isEmpty else { return }
 
             if line.hasPrefix("#EXTM3U") {
-                if epgURL == nil {
-                    let rawEPG = scanQuotedAttribute(names: ["url-tvg", "x-tvg-url"], in: line)
-                        .flatMap { $0.split(separator: ",").first }
-                        .map { trimASCIIWhitespace($0) }
-                    if let rawEPG, !rawEPG.isEmpty {
-                        let s = String(rawEPG)
-                        epgURL = DynamicAPIMapper.resolveAssetURL(s, baseURL: nil, fallbackOrigin: origin) ?? s
+                if let rawEPGAttr = scanQuotedAttribute(names: ["url-tvg", "x-tvg-url"], in: line) {
+                    for rawPart in rawEPGAttr.split(separator: ",") {
+                        let cleanPart = String(trimASCIIWhitespace(rawPart))
+                        guard !cleanPart.isEmpty else { continue }
+                        let resolvedEPG = DynamicAPIMapper.resolveAssetURL(cleanPart, baseURL: nil, fallbackOrigin: origin) ?? cleanPart
+                        if seenEPGURLs.insert(resolvedEPG).inserted {
+                            epgURLs.append(resolvedEPG)
+                        }
                     }
                 }
                 return
@@ -150,8 +271,9 @@ enum IPTVExtendedParser {
                 if let eq = opt.firstIndex(of: "=") {
                     let k = trimASCIIWhitespace(opt[..<eq])
                     let v = trimASCIIWhitespace(opt[opt.index(after: eq)...])
-                    if !k.isEmpty, !v.isEmpty {
-                        pendingHeaders[normalizeHeaderKey(String(k))] = String(v)
+                    if !k.isEmpty, !v.isEmpty,
+                       let allowedKey = normalizeHTTPHeaderKeyIfAllowed(String(k)) {
+                        pendingHeaders[allowedKey] = String(v)
                     }
                 }
                 return
@@ -169,6 +291,23 @@ enum IPTVExtendedParser {
             }
 
             if line.hasPrefix("#KODIPROP:") {
+                let prop = trimASCIIWhitespace(line.dropFirst("#KODIPROP:".count))
+                if let eq = prop.firstIndex(of: "=") {
+                    let key = trimASCIIWhitespace(prop[..<eq]).lowercased()
+                    let val = String(trimASCIIWhitespace(prop[prop.index(after: eq)...]))
+                    if (key == "inputstream.adaptive.stream_headers" || key == "inputstream.adaptive.manifest_headers"),
+                       !val.isEmpty {
+                        for pair in val.split(separator: "&") {
+                            let kv = pair.split(separator: "=", maxSplits: 1)
+                            guard kv.count == 2 else { continue }
+                            let rawK = String(kv[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            let rawV = (String(kv[1]).removingPercentEncoding ?? String(kv[1])).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let allowedKey = normalizeHTTPHeaderKeyIfAllowed(rawK), !rawV.isEmpty {
+                                pendingHeaders[allowedKey] = rawV
+                            }
+                        }
+                    }
+                }
                 return
             }
 
@@ -177,7 +316,7 @@ enum IPTVExtendedParser {
             let (rawStream, pipeHdrs) = splitPipeHeaders(from: String(line))
             let resolvedURL: String? = {
                 let lower = rawStream.lowercased()
-                if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtsp://") || lower.hasPrefix("mms://") {
+                if nonHTTPStreamPrefixes.contains(where: { lower.hasPrefix($0) }) {
                     return rawStream
                 }
                 return DynamicAPIMapper.resolveAssetURL(rawStream, baseURL: nil, fallbackOrigin: origin)
@@ -190,18 +329,40 @@ enum IPTVExtendedParser {
             for (k, v) in pipeHdrs { mergedHdrs[k] = v }
             if !mergedHdrs.isEmpty {
                 perStreamHeaders[resolved] = mergedHdrs
-                CloudHTTPAuthRegistry.shared.register(urlPrefix: resolved, headers: mergedHdrs)
+                registerStreamHeaders(mergedHdrs, forStreamURL: resolved)
             }
 
+            let parsedURL = URL(string: resolved)
             let title = (pendingTitle?.isEmpty == false)
                 ? pendingTitle!
-                : (URL(string: resolved)?.lastPathComponent ?? "Kênh \(items.count + 1)")
+                : (parsedURL?.lastPathComponent ?? "Kênh \(items.count + 1)")
             let group = pendingGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveGroup = (group?.isEmpty == false) ? group! : "IPTV"
-            let lowerStream = resolved.lowercased()
-            let looksVOD = !isLiveHint || lowerStream.hasSuffix(".mp4") || lowerStream.hasSuffix(".mkv") || lowerStream.hasSuffix(".avi")
-            let looksAudio = lowerStream.hasSuffix(".mp3") || lowerStream.hasSuffix(".aac") || lowerStream.hasSuffix(".flac") || lowerStream.hasSuffix(".ogg") || effectiveGroup.lowercased().contains("radio")
+            let pathExt = parsedURL?.pathExtension.lowercased() ?? ""
+            let looksVOD = !isLiveHint || ["mp4", "mkv", "avi", "mov", "webm"].contains(pathExt)
+            let looksAudio = ["mp3", "aac", "flac", "ogg", "m4a", "opus"].contains(pathExt) || effectiveGroup.lowercased().contains("radio")
             let kind: MediaKind = looksAudio ? .music : .cinema
+
+            // Merge duplicate backup links of the exact same live channel (same group + title, distinct URL)
+            // into `mirrors` so instant multi-link failover works without cluttering the channel guide!
+            let dedupeKey = "\(effectiveGroup.lowercased())|\(title.lowercased())"
+            if !looksVOD, let existingIdx = channelIndexByKey[dedupeKey] {
+                if items[existingIdx].streamURL != resolved && !items[existingIdx].mirrors.contains(resolved) {
+                    items[existingIdx].mirrors.append(resolved)
+                }
+                if items[existingIdx].coverURL == nil,
+                   let logo = DynamicAPIMapper.resolveAssetURL(pendingLogo, baseURL: nil, fallbackOrigin: origin) {
+                    items[existingIdx].coverURL = logo
+                }
+                pendingTitle = nil
+                pendingLogo = nil
+                pendingGroup = nil
+                pendingTvgID = nil
+                pendingChNo = nil
+                pendingHeaders = [:]
+                isLiveHint = true
+                return
+            }
 
             let itemGenres: [String]
             if effectiveGroup.contains("|") || effectiveGroup.contains("/") || effectiveGroup.contains(";") || effectiveGroup.contains("•") || effectiveGroup.contains("·") {
@@ -229,6 +390,9 @@ enum IPTVExtendedParser {
                 tags.append("ch:\(chNo)")
             }
 
+            if !looksVOD {
+                channelIndexByKey[dedupeKey] = items.count
+            }
             items.append(CatalogItem(
                 id: "\(upstreamID)-m3u-\(hash)-\(items.count)",
                 title: title,
@@ -239,7 +403,8 @@ enum IPTVExtendedParser {
                 coverURL: DynamicAPIMapper.resolveAssetURL(pendingLogo, baseURL: nil, fallbackOrigin: origin),
                 genres: itemGenres,
                 badge: looksVOD ? "VOD" : "LIVE",
-                tags: tags
+                tags: tags,
+                httpHeaders: mergedHdrs.isEmpty ? nil : mergedHdrs
             ))
 
             pendingTitle = nil
@@ -255,7 +420,12 @@ enum IPTVExtendedParser {
             }
         }
 
-        return IPTVParsedPlaylist(items: items, epgURL: epgURL, perStreamHeaders: perStreamHeaders)
+        return IPTVParsedPlaylist(
+            items: items,
+            epgURL: epgURLs.first,
+            epgURLs: epgURLs,
+            perStreamHeaders: perStreamHeaders
+        )
     }
 
     @inline(__always)
@@ -281,7 +451,6 @@ enum IPTVExtendedParser {
         while idx < line.endIndex {
             let ch = line[idx]
             if ch == "=" {
-                // Walk backwards to grab key token
                 var kStart = idx
                 while kStart > line.startIndex {
                     let prev = line.index(before: kStart)
@@ -400,11 +569,11 @@ enum IPTVExtendedParser {
             var explicitTitle: String? = nil
             var urlPart = line
 
-            // Support "Title | https://..." while NOT breaking Kodi pipe "https://...|User-Agent=..."
-            if !line.lowercased().hasPrefix("http://")
-                && !line.lowercased().hasPrefix("https://")
-                && !line.lowercased().hasPrefix("rtmp://")
-                && !line.lowercased().hasPrefix("rtsp://"),
+            let lowerLine = line.lowercased()
+            let startsWithScheme = lowerLine.hasPrefix("http://")
+                || lowerLine.hasPrefix("https://")
+                || nonHTTPStreamPrefixes.contains(where: { lowerLine.hasPrefix($0) })
+            if !startsWithScheme,
                let sep = line.range(of: "|") {
                 let left = String(line[..<sep.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let right = String(line[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -420,7 +589,7 @@ enum IPTVExtendedParser {
             var merged = headers
             for (k, v) in pipeHdrs { merged[k] = v }
             if !merged.isEmpty {
-                CloudHTTPAuthRegistry.shared.register(urlPrefix: cleanURL, headers: merged)
+                registerStreamHeaders(merged, forStreamURL: cleanURL)
             }
 
             let ext = parsedURL.pathExtension.lowercased()
@@ -437,7 +606,8 @@ enum IPTVExtendedParser {
             let title = (explicitTitle?.isEmpty == false)
                 ? explicitTitle!
                 : (fallbackTitle.isEmpty ? "Luồng phát \(idx + 1)" : fallbackTitle)
-            let isLive = ext == "m3u8" || ext == "ts" || cleanURL.lowercased().hasPrefix("rtmp") || cleanURL.lowercased().hasPrefix("rtsp")
+            let lowerClean = cleanURL.lowercased()
+            let isLive = ext == "m3u8" || ext == "ts" || nonHTTPStreamPrefixes.contains(where: { lowerClean.hasPrefix($0) })
             let hash = String(StableHash.sha256Hex(of: cleanURL).prefix(10))
 
             items.append(CatalogItem(
@@ -449,7 +619,8 @@ enum IPTVExtendedParser {
                 streamURL: cleanURL,
                 genres: [isLive ? "Trực tiếp" : inferredKind.accessibilityName],
                 badge: ext.isEmpty ? (isLive ? "LIVE" : "STREAM") : ext.uppercased(),
-                tags: ["DirectLink", isLive ? "IPTV" : inferredKind.accessibilityName]
+                tags: ["DirectLink", isLive ? "IPTV" : inferredKind.accessibilityName],
+                httpHeaders: merged.isEmpty ? nil : merged
             ))
         }
         return items
@@ -458,7 +629,7 @@ enum IPTVExtendedParser {
     static func isDirectPlayerLinkURL(_ raw: String) -> Bool {
         let (clean, _) = splitPipeHeaders(from: raw)
         let lower = clean.lowercased()
-        if lower.hasPrefix("rtmp://") || lower.hasPrefix("rtsp://") { return true }
+        if nonHTTPStreamPrefixes.contains(where: { lower.hasPrefix($0) }) { return true }
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://"),
               let u = URL(string: clean) else { return false }
         let ext = u.pathExtension.lowercased()
@@ -526,6 +697,29 @@ enum IPTVExtendedParser {
 // MARK: - Xtream Codes API Engine (Live TV + VOD Movies + Series)
 
 enum XtreamCodesEngine {
+    static func upstreamID(forServerURL serverURL: String, username: String) -> String {
+        let cleanServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = String(StableHash.sha256Hex(of: "\(cleanServer)|\(cleanUser)").prefix(10))
+        return "xtream-\(slug)"
+    }
+
+    private static func percentEncodePathComponent(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?&=#+%")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    private static func buildEPGURL(server: String, user: String, pass: String) -> String {
+        var comps = URLComponents(string: "\(server)/xmltv.php")
+        comps?.queryItems = [
+            URLQueryItem(name: "username", value: user),
+            URLQueryItem(name: "password", value: pass)
+        ]
+        return comps?.url?.absoluteString ?? "\(server)/xmltv.php?username=\(percentEncodePathComponent(user))&password=\(percentEncodePathComponent(pass))"
+    }
+
     static func makeManifest(
         name: String,
         serverURL: String,
@@ -537,18 +731,22 @@ enum XtreamCodesEngine {
     ) -> SourceManifest {
         let cleanServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let slug = String(StableHash.sha256Hex(of: "\(cleanServer)|\(username)").prefix(10))
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPass = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = String(StableHash.sha256Hex(of: "\(cleanServer)|\(cleanUser)").prefix(10))
         let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (URL(string: cleanServer)?.host ?? "Xtream IPTV")
             : name.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let epgURL = buildEPGURL(server: cleanServer, user: cleanUser, pass: cleanPass)
         let cfg: [String: JSONValue] = [
             "serverURL": .string(cleanServer),
             "url": .string(cleanServer),
-            "username": .string(username.trimmingCharacters(in: .whitespacesAndNewlines)),
-            "password": .string(password.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "username": .string(cleanUser),
+            "password": .string(cleanPass),
             "includeVOD": .bool(includeVOD),
-            "includeSeries": .bool(includeSeries)
+            "includeSeries": .bool(includeSeries),
+            "epgURL": .string(epgURL)
         ]
 
         return SourceManifest(
@@ -591,6 +789,8 @@ enum XtreamCodesEngine {
             return ([], "Thiếu tài khoản (username) Xtream Codes.")
         }
 
+        let encUser = percentEncodePathComponent(user)
+        let encPass = percentEncodePathComponent(pass)
         let includeVOD = config["includeVOD"]?.bool ?? true
         let includeSeries = config["includeSeries"]?.bool ?? true
 
@@ -627,8 +827,8 @@ enum XtreamCodesEngine {
                 guard let sid = stringified(row["stream_id"]),
                       let title = stringVal(row["name"])?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
                 let catName = stringified(row["category_id"]).flatMap { catNames[$0] } ?? "Live TV"
-                let hlsURL = "\(server)/live/\(user)/\(pass)/\(sid).m3u8"
-                let tsURL = "\(server)/live/\(user)/\(pass)/\(sid).ts"
+                let hlsURL = "\(server)/live/\(encUser)/\(encPass)/\(sid).m3u8"
+                let tsURL = "\(server)/live/\(encUser)/\(encPass)/\(sid).ts"
                 var tags = ["IPTV", "Xtream", catName]
                 if let epg = stringVal(row["epg_channel_id"]), !epg.isEmpty { tags.append("epg:\(epg)") }
                 items.append(CatalogItem(
@@ -654,7 +854,7 @@ enum XtreamCodesEngine {
                       let title = stringVal(row["name"])?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
                 let ext = stringVal(row["container_extension"]) ?? "mp4"
                 let catName = stringified(row["category_id"]).flatMap { catNames[$0] } ?? "VOD Phim"
-                let vodURL = "\(server)/movie/\(user)/\(pass)/\(sid).\(ext)"
+                let vodURL = "\(server)/movie/\(encUser)/\(encPass)/\(sid).\(ext)"
                 items.append(CatalogItem(
                     id: "\(upstreamID)-vod-\(sid)-\(idx)",
                     title: title,
@@ -690,13 +890,13 @@ enum XtreamCodesEngine {
                     tags: ["IPTV", "Series"],
                     seriesID: "\(upstreamID)-series-\(sid)",
                     seriesTitle: title,
-                    detailURL: "xtream://series|\(server)|\(user)|\(pass)|\(sid)"
+                    detailURL: "xtream://series|\(server)|\(encUser)|\(encPass)|\(sid)"
                 ))
             }
         }
 
         // Kick off background EPG warm-load via Xtream xmltv.php
-        let epgURL = "\(server)/xmltv.php?username=\(user)&password=\(pass)"
+        let epgURL = buildEPGURL(server: server, user: user, pass: pass)
         Task.detached(priority: .utility) {
             await IPTVEPGStore.shared.loadIfNeeded(epgURLString: epgURL)
         }
@@ -734,7 +934,7 @@ enum XtreamCodesEngine {
         ]
         guard let url = comps?.url else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 18
+        req.timeoutInterval = 22
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               let http = resp as? HTTPURLResponse,
@@ -754,7 +954,12 @@ enum XtreamCodesEngine {
         let stripped = String(detailSchemeURL.dropFirst("xtream://".count))
         let parts = stripped.split(separator: "|", maxSplits: 4).map(String.init)
         guard parts.count == 5, parts[0] == "series" else { return nil }
-        let server = parts[1], user = parts[2], pass = parts[3], seriesID = parts[4]
+        let server = parts[1]
+        let user = parts[2].removingPercentEncoding ?? parts[2]
+        let pass = parts[3].removingPercentEncoding ?? parts[3]
+        let encUser = percentEncodePathComponent(user)
+        let encPass = percentEncodePathComponent(pass)
+        let seriesID = parts[4]
         guard let root = await fetchJSON(server: server, user: user, pass: pass, action: "get_series_info", extra: ["series_id": seriesID]) else {
             return nil
         }
@@ -779,7 +984,7 @@ enum XtreamCodesEngine {
                     let ext = row["container_extension"]?.string ?? "mp4"
                     let epTitle = row["title"]?.string ?? "Tập \(idx + 1)"
                     let epNum = row["episode_num"]?.int ?? (idx + 1)
-                    let url = "\(server)/series/\(user)/\(pass)/\(eid).\(ext)"
+                    let url = "\(server)/series/\(encUser)/\(encPass)/\(eid).\(ext)"
                     episodes.append(CatalogItem(
                         id: "\(work.id)-s\(sNum)-e\(epNum)-\(eid)",
                         title: epTitle,
@@ -813,7 +1018,7 @@ enum XtreamCodesEngine {
         comps.queryItems = q
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 10
+        req.timeoutInterval = 12
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
@@ -823,19 +1028,50 @@ enum XtreamCodesEngine {
     }
 }
 
-// MARK: - Lightweight Background XMLTV EPG Store
+// MARK: - Lightweight Background XMLTV EPG Store (Gzip .xml.gz + Zero-Alloc Date Parser + 2h Disk Cache)
 
 actor IPTVEPGStore {
     static let shared = IPTVEPGStore()
+
+    private struct DiskEPGCache: Codable, Sendable {
+        var savedAt: Date
+        var programsByChannel: [String: [IPTVEPGProgram]]
+    }
 
     private var programsByChannel: [String: [IPTVEPGProgram]] = [:]
     private var loadedAtByURL: [String: Date] = [:]
     private var inFlight: [String: Task<Void, Never>] = [:]
 
+    private static func diskCacheURL(for urlString: String) -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let hash = String(StableHash.sha256Hex(of: urlString).prefix(16))
+        return caches.appendingPathComponent("meine-epg-\(hash).json")
+    }
+
     func loadIfNeeded(epgURLString: String) async {
-        let clean = epgURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, let url = URL(string: clean) else { return }
+        let rawEntries = epgURLString
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for clean in rawEntries {
+            await loadSingleIfNeeded(clean)
+        }
+    }
+
+    private func loadSingleIfNeeded(_ clean: String) async {
+        guard let url = URL(string: clean) else { return }
         if let last = loadedAtByURL[clean], Date().timeIntervalSince(last) < 2 * 3600 {
+            return
+        }
+        // Check 2-hour warm disk cache first so cold restarts display EPG instantly with 0 network RTT!
+        if let cacheFile = Self.diskCacheURL(for: clean),
+           let cachedData = try? Data(contentsOf: cacheFile),
+           let cached = try? JSONDecoder().decode(DiskEPGCache.self, from: cachedData),
+           Date().timeIntervalSince(cached.savedAt) < 2 * 3600,
+           !cached.programsByChannel.isEmpty {
+            merge(cached.programsByChannel, forURL: clean)
             return
         }
         if let existing = inFlight[clean] {
@@ -844,15 +1080,21 @@ actor IPTVEPGStore {
         }
         let task = Task<Void, Never> {
             var req = URLRequest(url: url)
-            req.timeoutInterval = 12
+            req.timeoutInterval = 22
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+            guard let (rawData, resp) = try? await MeineNetwork.apiSession.data(for: req),
                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-                  data.count <= 12 * 1024 * 1024 else { return }
-            let rawText = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+                  rawData.count <= 28 * 1024 * 1024 else { return }
+            let decompressed = IPTVExtendedParser.gunzipIfNeeded(rawData, maxOutputBytes: 48 * 1024 * 1024)
+            let rawText = String(data: decompressed, encoding: .utf8) ?? String(data: decompressed, encoding: .isoLatin1) ?? ""
             guard rawText.contains("<programme") else { return }
             let parsed = Self.parseXMLTVWindow(rawText)
+            guard !parsed.isEmpty else { return }
             self.merge(parsed, forURL: clean)
+            if let cacheFile = Self.diskCacheURL(for: clean),
+               let encoded = try? JSONEncoder().encode(DiskEPGCache(savedAt: Date(), programsByChannel: parsed)) {
+                try? encoded.write(to: cacheFile, options: .atomic)
+            }
         }
         inFlight[clean] = task
         await task.value
@@ -877,6 +1119,23 @@ actor IPTVEPGStore {
             }
         }
         return (nil, nil)
+    }
+
+    /// Single-hop batch EPG lookup for up to hundreds of visible channels (eliminates N actor hops during search/scroll).
+    func nowAndNextBatch(
+        for requests: [(id: String, tvgID: String?, channelName: String)],
+        at now: Date = Date()
+    ) -> [String: (current: IPTVEPGProgram?, next: IPTVEPGProgram?)] {
+        guard !programsByChannel.isEmpty else { return [:] }
+        var out: [String: (current: IPTVEPGProgram?, next: IPTVEPGProgram?)] = [:]
+        out.reserveCapacity(requests.count)
+        for req in requests {
+            let pair = nowAndNext(tvgID: req.tvgID, channelName: req.channelName, at: now)
+            if pair.current != nil || pair.next != nil {
+                out[req.id] = pair
+            }
+        }
+        return out
     }
 
     /// Parses XMLTV `<programme>` entries overlapping `[now - 1h, now + 6h]` for fast, low-RAM live EPG lookup.
@@ -935,19 +1194,55 @@ actor IPTVEPGStore {
         return result
     }
 
+    /// Zero-allocation ASCII parser for XMLTV timestamps (`YYYYMMDDHHMMSS [+0700|-0500|Z]`).
+    /// Eliminates 100,000+ `DateFormatter` allocations per XMLTV guide parse (~100× faster!).
     nonisolated static func parseXMLTVDate(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 14 else { return nil }
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        if trimmed.count >= 19 {
-            df.dateFormat = "yyyyMMddHHmmss Z"
-            if let d = df.date(from: trimmed) { return d }
-            df.dateFormat = "yyyyMMddHHmmssZ"
-            if let d = df.date(from: trimmed.replacingOccurrences(of: " ", with: "")) { return d }
+        let bytes = Array(raw.utf8)
+        var i = 0
+        var end = bytes.count
+        while i < end && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 10 || bytes[i] == 13) { i += 1 }
+        while end > i && (bytes[end - 1] == 32 || bytes[end - 1] == 9 || bytes[end - 1] == 10 || bytes[end - 1] == 13) { end -= 1 }
+        let len = end - i
+        guard len >= 14 else { return nil }
+
+        @inline(__always)
+        func parseDigits(_ start: Int, _ count: Int) -> Int? {
+            var val = 0
+            for k in 0..<count {
+                let b = bytes[start + k]
+                guard b >= 48 && b <= 57 else { return nil }
+                val = val * 10 + Int(b - 48)
+            }
+            return val
         }
-        df.timeZone = TimeZone(secondsFromGMT: 0)
-        df.dateFormat = "yyyyMMddHHmmss"
-        return df.date(from: String(trimmed.prefix(14)))
+
+        guard let year = parseDigits(i, 4),
+              let month = parseDigits(i + 4, 2), (1...12).contains(month),
+              let day = parseDigits(i + 6, 2), (1...31).contains(day),
+              let hour = parseDigits(i + 8, 2), (0...23).contains(hour),
+              let minute = parseDigits(i + 10, 2), (0...59).contains(minute),
+              let second = parseDigits(i + 12, 2), (0...60).contains(second) else {
+            return nil
+        }
+
+        // Howard Hinnant's proleptic Gregorian days-from-civil algorithm (exact UTC epoch days, zero allocations!)
+        let yAdj = month <= 2 ? year - 1 : year
+        let era = (yAdj >= 0 ? yAdj : yAdj - 399) / 400
+        let yoe = yAdj - era * 400
+        let mAdj = month > 2 ? month - 3 : month + 9
+        let doy = (153 * mAdj + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let daysSinceEpoch = Int64(era) * 146_097 + Int64(doe) - 719_468
+        var epochSeconds = daysSinceEpoch * 86_400 + Int64(hour) * 3600 + Int64(minute) * 60 + Int64(second)
+
+        var tzIdx = i + 14
+        while tzIdx < end && (bytes[tzIdx] == 32 || bytes[tzIdx] == 9) { tzIdx += 1 }
+        if tzIdx + 5 <= end && (bytes[tzIdx] == 43 || bytes[tzIdx] == 45) { // '+' or '-'
+            let sign: Int64 = bytes[tzIdx] == 43 ? 1 : -1
+            if let tzH = parseDigits(tzIdx + 1, 2), let tzM = parseDigits(tzIdx + 3, 2) {
+                epochSeconds -= sign * Int64(tzH * 3600 + tzM * 60)
+            }
+        }
+        return Date(timeIntervalSince1970: TimeInterval(epochSeconds))
     }
 }

@@ -43,52 +43,69 @@ struct LiveTVHubView: View {
     var onSelectChannel: ((SourceID, CatalogItem) -> Void)? = nil
 
     @State private var searchText = ""
+    @State private var debouncedSearch = ""
+    @State private var searchDebounceTask: Task<Void, Never>? = nil
     @State private var selectedCategory = "Tất cả"
     @State private var showAddIPTV = false
     @State private var isRefreshing = false
     @State private var refreshTask: Task<Void, Never>? = nil
     @State private var playingTarget: LiveTVPlayTarget? = nil
     @State private var epgByChannelID: [String: ChannelEPGPair] = [:]
+    @State private var cachedChannels: [LiveTVChannelEntry] = []
+    @State private var cachedFavorites: [LiveTVChannelEntry] = []
+    @State private var cachedCategories: [String] = ["Tất cả"]
+    @State private var cachedFiltered: [LiveTVChannelEntry] = []
 
     private func isChannelFavorite(_ entry: LiveTVChannelEntry) -> Bool {
         app.isFavoriteLiveChannel(entry.id) || app.isFavoriteLiveChannel(entry.item.id)
     }
 
-    private var allChannels: [LiveTVChannelEntry] {
-        app.allLiveTVChannels.map { LiveTVChannelEntry(source: $0.source, item: $0.item) }
+    private var sourceCatalogVersionKey: String {
+        let count = app.visibleSources.reduce(0) { $0 + $1.catalog.count }
+        return "\(app.visibleSources.count)-\(count)-\(app.favoriteLiveChannelIDs.count)"
     }
 
-    private var favoriteChannels: [LiveTVChannelEntry] {
-        allChannels.filter { isChannelFavorite($0) }
-    }
+    private func rebuildChannelCaches() {
+        let all = app.allLiveTVChannels.map { LiveTVChannelEntry(source: $0.source, item: $0.item) }
+        cachedChannels = all
+        let favs = all.filter { isChannelFavorite($0) }
+        cachedFavorites = favs
 
-    private var categories: [String] {
         var seen: Set<String> = []
         var groups: [String] = []
-        for entry in allChannels {
+        for entry in all {
             let g = channelGroupTitle(for: entry.item)
             if !g.isEmpty && seen.insert(g).inserted {
                 groups.append(g)
             }
         }
         groups.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-        var result = ["Tất cả"]
-        if !favoriteChannels.isEmpty {
-            result.append("Yêu thích ★")
+        var cats = ["Tất cả"]
+        if !favs.isEmpty {
+            cats.append("Yêu thích ★")
         }
-        result.append(contentsOf: groups)
-        return result
+        cats.append(contentsOf: groups)
+        cachedCategories = cats
+        if !cats.contains(selectedCategory) {
+            selectedCategory = "Tất cả"
+        }
+        rebuildFilteredChannels()
     }
 
-    private var filteredChannels: [LiveTVChannelEntry] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return allChannels.filter { entry in
+    private func rebuildFilteredChannels() {
+        let query = debouncedSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cat = selectedCategory
+        if cat == "Tất cả" && query.isEmpty {
+            cachedFiltered = cachedChannels
+            return
+        }
+        cachedFiltered = cachedChannels.filter { entry in
             let item = entry.item
             let group = channelGroupTitle(for: item)
-            if selectedCategory == "Yêu thích ★" {
+            if cat == "Yêu thích ★" {
                 guard isChannelFavorite(entry) else { return false }
-            } else if selectedCategory != "Tất cả" {
-                guard group == selectedCategory else { return false }
+            } else if cat != "Tất cả" {
+                guard group == cat else { return false }
             }
             if query.isEmpty { return true }
             return item.title.lowercased().contains(query)
@@ -98,7 +115,7 @@ struct LiveTVHubView: View {
     }
 
     private var epgTaskKey: String {
-        "\(allChannels.count)-\(selectedCategory)-\(filteredChannels.prefix(4).map(\.id).joined(separator: ","))"
+        "\(cachedChannels.count)-\(selectedCategory)-\(debouncedSearch)-\(cachedFiltered.prefix(4).map(\.id).joined(separator: ","))"
     }
 
     var body: some View {
@@ -116,14 +133,14 @@ struct LiveTVHubView: View {
     private var hubContent: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                if allChannels.isEmpty {
+                if cachedChannels.isEmpty {
                     emptyStateView
                 } else {
                     categoryStrip
 
                     if selectedCategory == "Tất cả",
-                       searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       !favoriteChannels.isEmpty {
+                       debouncedSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       !cachedFavorites.isEmpty {
                         favoritesRail
                     }
 
@@ -146,7 +163,7 @@ struct LiveTVHubView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if !allChannels.isEmpty {
+                if !cachedChannels.isEmpty {
                     Button {
                         refreshIPTVSources()
                     } label: {
@@ -178,10 +195,35 @@ struct LiveTVHubView: View {
         .sheet(isPresented: $showAddIPTV) {
             SourceImportSheet()
         }
+        .onAppear {
+            rebuildChannelCaches()
+        }
+        .onChange(of: sourceCatalogVersionKey) { _, _ in
+            rebuildChannelCaches()
+        }
+        .onChange(of: selectedCategory) { _, _ in
+            rebuildFilteredChannels()
+        }
+        .onChange(of: searchText) { _, newValue in
+            searchDebounceTask?.cancel()
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                debouncedSearch = ""
+                rebuildFilteredChannels()
+                return
+            }
+            searchDebounceTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled else { return }
+                debouncedSearch = newValue
+                rebuildFilteredChannels()
+            }
+        }
         .task(id: epgTaskKey) {
             await loadVisibleEPG()
         }
         .onDisappear {
+            searchDebounceTask?.cancel()
+            searchDebounceTask = nil
             refreshTask?.cancel()
             refreshTask = nil
         }
@@ -220,8 +262,8 @@ struct LiveTVHubView: View {
 
     private var categoryStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(categories, id: \.self) { category in
+            LazyHStack(spacing: 8) {
+                ForEach(cachedCategories, id: \.self) { category in
                     let selected = selectedCategory == category
                     Button {
                         HapticTap.selection()
@@ -257,7 +299,7 @@ struct LiveTVHubView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 12) {
-                    ForEach(favoriteChannels) { entry in
+                    ForEach(cachedFavorites) { entry in
                         Button {
                             playChannel(source: entry.source, item: entry.item)
                         } label: {
@@ -305,20 +347,20 @@ struct LiveTVHubView: View {
     private var channelListSection: some View {
         LazyVStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("\(filteredChannels.count) kênh")
+                Text("\(cachedFiltered.count) kênh")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(app.theme.secondaryInkColor)
                 Spacer()
             }
 
-            if filteredChannels.isEmpty {
+            if cachedFiltered.isEmpty {
                 Text("Không tìm thấy kênh phù hợp.")
                     .font(.subheadline)
                     .foregroundStyle(app.theme.secondaryInkColor)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 32)
             } else {
-                ForEach(filteredChannels) { entry in
+                ForEach(cachedFiltered) { entry in
                     channelRow(entry: entry)
                 }
             }
@@ -464,13 +506,14 @@ struct LiveTVHubView: View {
                 await app.rehydrateSource(src.id, force: true)
             }
             if !Task.isCancelled {
+                rebuildChannelCaches()
                 await loadVisibleEPG()
             }
         }
     }
 
     private func loadVisibleEPG() async {
-        let sample = Array(filteredChannels.prefix(250))
+        let sample = Array(cachedFiltered.prefix(250))
         guard !sample.isEmpty else { return }
 
         var epgURLs: [String] = []
@@ -478,9 +521,13 @@ struct LiveTVHubView: View {
         for src in app.visibleSources {
             for up in src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id)) {
                 if let raw = up.config["epgURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !raw.isEmpty,
-                   seenEPGs.insert(raw).inserted {
-                    epgURLs.append(raw)
+                   !raw.isEmpty {
+                    for part in raw.split(separator: ",") {
+                        let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty, seenEPGs.insert(clean).inserted {
+                            epgURLs.append(clean)
+                        }
+                    }
                 }
             }
         }
@@ -488,23 +535,19 @@ struct LiveTVHubView: View {
             if Task.isCancelled { return }
             await IPTVEPGStore.shared.loadIfNeeded(epgURLString: epgURL)
         }
+        guard !Task.isCancelled else { return }
 
         let now = Date()
+        let requests = sample.map { entry in
+            (id: entry.id, tvgID: tagValue(prefix: "epg:", in: entry.item.tags), channelName: entry.item.title)
+        }
+        let batch = await IPTVEPGStore.shared.nowAndNextBatch(for: requests, at: now)
+        guard !Task.isCancelled else { return }
         var loaded: [String: ChannelEPGPair] = [:]
-        for entry in sample {
-            if Task.isCancelled { return }
-            let tvgID = tagValue(prefix: "epg:", in: entry.item.tags)
-            let pair = await IPTVEPGStore.shared.nowAndNext(
-                tvgID: tvgID,
-                channelName: entry.item.title,
-                at: now
-            )
-            if pair.current != nil || pair.next != nil {
-                loaded[entry.id] = ChannelEPGPair(current: pair.current, next: pair.next)
-            }
+        loaded.reserveCapacity(batch.count)
+        for (id, pair) in batch {
+            loaded[id] = ChannelEPGPair(current: pair.current, next: pair.next)
         }
-        if !Task.isCancelled {
-            epgByChannelID = loaded
-        }
+        epgByChannelID = loaded
     }
 }
