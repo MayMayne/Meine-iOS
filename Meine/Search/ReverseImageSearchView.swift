@@ -846,9 +846,10 @@ struct ReverseImageSearchView: View {
         resultsByEngine = Dictionary(uniqueKeysWithValues: selected.map { ($0, ReverseEngineState.loading) })
 
         searchTask = Task {
-            guard let prepared = await Task.detached(priority: .userInitiated) {
+            let preparedOpt = await Task.detached(priority: .userInitiated) {
                 ReverseImagePreprocessor.cropAndEncodeJPEG(normalizedImage: base, normalizedCropRect: crop)
-            }.value else {
+            }.value
+            guard let prepared = preparedOpt else {
                 isSearching = false
                 inputError = "Không thể nén ảnh sang JPEG để tìm kiếm."
                 return

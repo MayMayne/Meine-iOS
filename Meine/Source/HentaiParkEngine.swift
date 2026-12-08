@@ -1,6 +1,7 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
+import Security
 import WebKit
 
 // MARK: - Hentai-Park Catalog & Repo Parser
@@ -290,6 +291,7 @@ enum ParkCryptoNative {
         guard validKeyLengths.contains(keyData.count) else { return nil }
 
         var outBuffer = Data(count: cipher.count + kCCBlockSizeAES128)
+        let outCapacity = outBuffer.count
         var outMoved: size_t = 0
         let status: CCCryptorStatus = outBuffer.withUnsafeMutableBytes { outPtr in
             cipher.withUnsafeBytes { inPtr in
@@ -301,7 +303,7 @@ enum ParkCryptoNative {
                         keyPtr.baseAddress, keyData.count,
                         nil,
                         inPtr.baseAddress, cipher.count,
-                        outPtr.baseAddress, outBuffer.count,
+                        outPtr.baseAddress, outCapacity,
                         &outMoved
                     )
                 }
