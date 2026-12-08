@@ -4555,14 +4555,14 @@ private actor CoverImageCoordinator {
         let task = Task<UIImage?, Never>(priority: taskPriority) { [weak self] in
             guard let self else { return nil }
             let urlString = url.absoluteString
-            if !url.isFileURL && url.scheme?.lowercased() != "meine-cover" && (await self.isNegativelyCached(urlString)) {
+            if !url.isFileURL, url.scheme?.lowercased() != "meine-cover", await self.isNegativelyCached(urlString) {
                 return nil
             }
             let acquired = await self.acquireSlot(isPrefetch: isPrefetch, isDrive: isDrive)
             guard acquired else { return nil }
             defer { Task { await self.releaseSlot(isPrefetch: isPrefetch, isDrive: isDrive) } }
             guard !Task.isCancelled else { return nil }
-            if await self.isCurrentlyPrefetchOnly(memKey: memKey) && (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive) { return nil }
+            if await self.isCurrentlyPrefetchOnly(memKey: memKey), (ScrollMotionGate.isCurrentlyScrolling || PlaybackBandwidthGate.isActive) { return nil }
 
             // Fast concurrent, actor-free pre-downsampled thumbnail disk hit (applies to BOTH local files/archives & HTTP URLs so Frame 1 renders immediately!)
             let diskHit: UIImage? = await Task.detached(priority: taskPriority) {
