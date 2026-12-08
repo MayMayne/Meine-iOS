@@ -35,20 +35,16 @@ struct ShortsFeedView: View {
     @State private var liked: Set<String> = []
     @State private var hearts: [String: Int] = [:]
     @State private var commentsByItem: [String: [String]] = [:]
-    @State private var seconds: Double = 0
+    @State private var playbackClockState = ShortsPlaybackClock()
     @State private var pausedIndicator = false
-    @State private var isBuffering = false
     @State private var cleanMode = false
-    @State private var scrubPreviewSeconds: Double?
     @State private var heartBursts: [ShortsHeartBurst] = []
     @State private var lastTapTime: Date = .distantPast
     @State private var lastHold2xEndedAt: Date = .distantPast
     @State private var singleTapTask: Task<Void, Never>?
     @State private var activeModal: ShortsModal?
     @State private var commentDraft = ""
-    @State private var lastSaved = Date.distantPast
     @GestureState private var isHolding2x = false
-    @GestureState private var scrubGestureActive = false
 
     private let pool = ShortsPlayerPool.shared
 
@@ -64,10 +60,6 @@ struct ShortsFeedView: View {
         self.initialLockedSeriesTitle = initialLockedSeriesTitle
         self._feedItems = State(initialValue: items)
         self._lockedSeriesTitle = State(initialValue: initialLockedSeriesTitle)
-    }
-
-    private var isScrubbing: Bool {
-        scrubGestureActive && scrubPreviewSeconds != nil
     }
 
     private var currentItem: CatalogItem? {
@@ -165,12 +157,6 @@ struct ShortsFeedView: View {
                 pool.setRate(1.0)
             }
         }
-        .onChange(of: scrubGestureActive) { _, active in
-            // Guaranteed cleanup whenever ScrollView or system swipe cancels the scrub gesture!
-            if !active {
-                scrubPreviewSeconds = nil
-            }
-        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 if let activeID { persist(activeID) }
@@ -179,7 +165,7 @@ struct ShortsFeedView: View {
         }
         .onDisappear {
             singleTapTask?.cancel()
-            scrubPreviewSeconds = nil
+            playbackClockState.clearScrub()
             pool.onPlayToEnd = nil
             pool.autoLoop = true
             pool.setRate(1.0)
@@ -188,7 +174,7 @@ struct ShortsFeedView: View {
         }
         .onChange(of: activeID) { old, new in
             singleTapTask?.cancel()
-            scrubPreviewSeconds = nil
+            playbackClockState.clearScrub()
             heartBursts.removeAll()
             pool.setRate(1.0)
             if let old, old != new { persist(old) }
@@ -412,30 +398,25 @@ struct ShortsFeedView: View {
                     .meinePlayerGlassCircle(tone: .orb, interactive: false)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
                     .allowsHitTesting(false)
-            } else if isCurrent && isBuffering && hasPlayableStream(item) {
-                ProgressView()
-                    .progressViewStyle(.circular)
-                    .tint(.white)
-                    .scaleEffect(1.15)
-                    .padding(16)
-                    .meinePlayerGlassCircle(tone: .clearLens, interactive: false)
-                    .allowsHitTesting(false)
+            } else if isCurrent && hasPlayableStream(item) {
+                ShortsBufferingBadge(clock: playbackClockState)
             }
 
             // TikTok / Douyin bottom metadata + Series Playlist pill + right rail + slim interactive scrub bar
             if !cleanMode {
+                let eps = seriesEpisodes(for: item)
                 VStack(spacing: 0) {
                     Spacer()
 
-                    HStack(alignment: .bottom, spacing: 14) {
-                        bottomInfoBlock(item, isLandscape: isLandscape)
-                        rightActionRail(item, isCurrent: isCurrent, isLandscape: isLandscape)
+                    ShortsScrubDimContainer(clock: playbackClockState, reduceMotion: reduceMotion) {
+                        HStack(alignment: .bottom, spacing: 14) {
+                            bottomInfoBlock(item, episodes: eps, isLandscape: isLandscape)
+                            rightActionRail(item, episodes: eps, isCurrent: isCurrent, isLandscape: isLandscape)
+                        }
+                        .padding(.leading, leadPad)
+                        .padding(.trailing, trailPad)
+                        .padding(.bottom, isLandscape ? 4 : 8)
                     }
-                    .padding(.leading, leadPad)
-                    .padding(.trailing, trailPad)
-                    .padding(.bottom, isLandscape ? 4 : 8)
-                    .opacity(isScrubbing ? 0.22 : 1.0)
-                    .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: isScrubbing)
 
                     bottomScrubBar(item, width: size.width, safeBottom: insets.bottom)
                 }
@@ -530,8 +511,7 @@ struct ShortsFeedView: View {
         }
     }
 
-    private func bottomInfoBlock(_ item: CatalogItem, isLandscape: Bool) -> some View {
-        let eps = seriesEpisodes(for: item)
+    private func bottomInfoBlock(_ item: CatalogItem, episodes eps: [CatalogItem], isLandscape: Bool) -> some View {
         let feedAccent = Color(hex: app.theme.darkFilledAccentHex)
         let pillShape = app.theme.uiTemplate.pillShape()
         let sTitle = ShortsFeedBuilder.seriesDisplayTitle(for: item, episodes: eps)
@@ -605,13 +585,12 @@ struct ShortsFeedView: View {
         .frame(maxWidth: isLandscape ? 360 : .infinity, alignment: .leading)
     }
 
-    private func rightActionRail(_ item: CatalogItem, isCurrent: Bool, isLandscape: Bool) -> some View {
+    private func rightActionRail(_ item: CatalogItem, episodes eps: [CatalogItem], isCurrent: Bool, isLandscape: Bool) -> some View {
         let isLiked = liked.contains(item.id)
         let likeCount = hearts[item.id, default: 0]
         let commentCount = commentsByItem[item.id, default: []].count
         let saved = app.inVault(sourceID: sourceID, item: item)
         let dlStatus = app.downloads.status(sourceID: sourceID, itemID: item.id)
-        let eps = seriesEpisodes(for: item)
         let feedAccent = Color(hex: app.theme.darkFilledAccentHex)
 
         return MeineGlassContainer(spacing: 10) {
@@ -775,79 +754,21 @@ struct ShortsFeedView: View {
     }
 
     /// Slim TikTok/Douyin scrub bar (3pt at rest -> expands to 8pt with live timecode while scrubbing horizontally).
-    /// Driven by `@GestureState` + horizontal drag intent so vertical paging swipes NEVER hijack or stick UI state!
+    /// Isolated in `ShortsBottomScrubBar` so 5Hz playback ticks & 120Hz scrub drags never re-evaluate the entire Shorts feed!
     private func bottomScrubBar(_ item: CatalogItem, width: CGFloat, safeBottom: CGFloat) -> some View {
         let total = max(item.duration ?? lengthFallback, 0.01)
-        let activeScrub = item.id == activeID && isScrubbing
-        let displayedSec = activeScrub ? (scrubPreviewSeconds ?? seconds) : seconds
-        let fraction = item.id == activeID
-            ? min(1, max(0, displayedSec / total))
-            : savedFraction(item)
-        let barHeight: CGFloat = activeScrub ? 8 : 3
-
-        return VStack(spacing: 6) {
-            if activeScrub {
-                HStack(spacing: 6) {
-                    Text(TimeCodes.format(displayedSec))
-                        .foregroundStyle(.white)
-                    Text("/")
-                        .foregroundStyle(.white.opacity(0.55))
-                    Text(TimeCodes.format(total))
-                        .foregroundStyle(.white.opacity(0.75))
-                }
-                .font(.callout.monospacedDigit().weight(.bold))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .meinePlayerGlassCapsule(tone: .pill)
-                .transition(.opacity)
-            }
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(.white.opacity(0.28))
-                    .frame(height: barHeight)
-                Capsule()
-                    .fill(.white)
-                    .frame(width: max(barHeight, width * fraction), height: barHeight)
-                if activeScrub {
-                    Circle()
-                        .fill(.white)
-                        .frame(width: 14, height: 14)
-                        .shadow(color: .black.opacity(0.4), radius: 4)
-                        .offset(x: min(max(0, width * fraction - 7), max(0, width - 14)))
-                }
-            }
-            .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: activeScrub)
-            .frame(height: 44, alignment: .bottom)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 6)
-                    .updating($scrubGestureActive) { value, state, _ in
-                        if abs(value.translation.width) >= abs(value.translation.height) {
-                            state = true
-                        }
-                    }
-                    .onChanged { value in
-                        guard item.id == activeID,
-                              abs(value.translation.width) >= abs(value.translation.height) else { return }
-                        let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
-                        scrubPreviewSeconds = ratio * total
-                    }
-                    .onEnded { value in
-                        guard item.id == activeID, scrubPreviewSeconds != nil else {
-                            scrubPreviewSeconds = nil
-                            return
-                        }
-                        let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
-                        let target = ratio * total
-                        seconds = target
-                        pool.seek(target)
-                        scrubPreviewSeconds = nil
-                    }
-            )
-            Color.clear.frame(height: max(safeBottom, 6))
+        let isCurrent = item.id == activeID
+        return ShortsBottomScrubBar(
+            clock: playbackClockState,
+            isCurrent: isCurrent,
+            total: total,
+            savedFraction: isCurrent ? 0 : savedFraction(item),
+            width: width,
+            safeBottom: safeBottom,
+            reduceMotion: reduceMotion
+        ) { target in
+            pool.seek(target)
         }
-        .accessibilityLabel("Thanh tiến trình video ngắn")
     }
 
     // MARK: - TikTok Series Playlist & Full-Series Watch Drawer
@@ -1230,7 +1151,7 @@ struct ShortsFeedView: View {
             applyResume(item)
         } else {
             pool.seek(0)
-            seconds = 0
+            playbackClockState.seconds = 0
         }
         if url != nil { pool.play() }
         preloadNeighbors(of: id)
@@ -1240,7 +1161,7 @@ struct ShortsFeedView: View {
         let ref = app.mediaRef(sourceID: sourceID, item: item)
         guard let snapshot = app.progress(for: ref) else {
             pool.seek(0)
-            seconds = 0
+            playbackClockState.seconds = 0
             return
         }
         let playing = (item.duration ?? 0) > 0 ? Duration.seconds(item.duration ?? 0) : nil
@@ -1249,10 +1170,10 @@ struct ShortsFeedView: View {
         case .resume(let from, _):
             let mark = Double(from.components.seconds) + Double(from.components.attoseconds) / 1e18
             pool.seek(mark)
-            seconds = mark
+            playbackClockState.seconds = mark
         default:
             pool.seek(0)
-            seconds = 0
+            playbackClockState.seconds = 0
         }
     }
 
@@ -1270,11 +1191,17 @@ struct ShortsFeedView: View {
     private func playbackClock() async {
         while !Task.isCancelled {
             if let currentID = activeID, !currentID.isEmpty {
-                if !isScrubbing {
-                    seconds = pool.seconds
+                if !playbackClockState.isScrubbing {
+                    let s = pool.seconds
+                    if abs(playbackClockState.seconds - s) >= 0.04 {
+                        playbackClockState.seconds = s
+                    }
                 }
-                isBuffering = pool.isBuffering() && !pausedIndicator
-                if Date().timeIntervalSince(lastSaved) >= ResumePolicy.autosaveInterval {
+                let nextBuf = pool.isBuffering() && !pausedIndicator
+                if playbackClockState.isBuffering != nextBuf {
+                    playbackClockState.isBuffering = nextBuf
+                }
+                if Date().timeIntervalSince(playbackClockState.lastSaved) >= ResumePolicy.autosaveInterval {
                     persist(currentID)
                 }
             }
@@ -1285,7 +1212,7 @@ struct ShortsFeedView: View {
     private func persist(_ id: String) {
         guard let item = feedItems.first(where: { $0.id == id }) else { return }
         let total = max(item.duration ?? lengthFallback, 0.01)
-        let now = item.id == activeID ? seconds : savedSeconds(item)
+        let now = item.id == activeID ? playbackClockState.seconds : savedSeconds(item)
         let completed = ResumePolicy.markCompleted(current: now, duration: total)
         app.saveProgress(
             ProgressSnapshot(
@@ -1294,7 +1221,7 @@ struct ShortsFeedView: View {
                 payload: .cinema(current: .seconds(now), duration: .seconds(total), completed: completed)
             )
         )
-        lastSaved = Date()
+        playbackClockState.lastSaved = Date()
     }
 
     private var lengthFallback: Double {
@@ -1312,6 +1239,151 @@ struct ShortsFeedView: View {
         return Double(current.components.seconds) + Double(current.components.attoseconds) / 1e18
     }
 }
+
+// MARK: - Isolated 120Hz Shorts Playback & Scrub Leaf State
+
+@MainActor
+@Observable
+private final class ShortsPlaybackClock {
+    var seconds: Double = 0
+    var isBuffering: Bool = false
+    var isScrubbing: Bool = false
+    var scrubPreviewSeconds: Double? = nil
+    @ObservationIgnored var lastSaved: Date = .distantPast
+
+    func clearScrub() {
+        scrubPreviewSeconds = nil
+        if isScrubbing {
+            isScrubbing = false
+        }
+    }
+}
+
+private struct ShortsBufferingBadge: View {
+    var clock: ShortsPlaybackClock
+
+    var body: some View {
+        if clock.isBuffering {
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(.white)
+                .scaleEffect(1.15)
+                .padding(16)
+                .meinePlayerGlassCircle(tone: .clearLens, interactive: false)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct ShortsScrubDimContainer<Content: View>: View {
+    var clock: ShortsPlaybackClock
+    var reduceMotion: Bool
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        content()
+            .opacity(clock.isScrubbing ? 0.22 : 1.0)
+            .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: clock.isScrubbing)
+    }
+}
+
+private struct ShortsBottomScrubBar: View {
+    var clock: ShortsPlaybackClock
+    var isCurrent: Bool
+    var total: Double
+    var savedFraction: Double
+    var width: CGFloat
+    var safeBottom: CGFloat
+    var reduceMotion: Bool
+    var onCommitSeek: (Double) -> Void
+
+    @GestureState private var scrubGestureActive = false
+
+    private var activeScrub: Bool {
+        isCurrent && scrubGestureActive && clock.scrubPreviewSeconds != nil
+    }
+
+    var body: some View {
+        let displayedSec = activeScrub ? (clock.scrubPreviewSeconds ?? clock.seconds) : clock.seconds
+        let fraction = isCurrent
+            ? min(1, max(0, displayedSec / total))
+            : savedFraction
+        let barHeight: CGFloat = activeScrub ? 8 : 3
+
+        VStack(spacing: 6) {
+            if activeScrub {
+                HStack(spacing: 6) {
+                    Text(TimeCodes.format(displayedSec))
+                        .foregroundStyle(.white)
+                    Text("/")
+                        .foregroundStyle(.white.opacity(0.55))
+                    Text(TimeCodes.format(total))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .font(.callout.monospacedDigit().weight(.bold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .meinePlayerGlassCapsule(tone: .pill)
+                .transition(.opacity)
+            }
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(.white.opacity(0.28))
+                    .frame(height: barHeight)
+                Capsule()
+                    .fill(.white)
+                    .frame(width: max(barHeight, width * fraction), height: barHeight)
+                if activeScrub {
+                    Circle()
+                        .fill(.white)
+                        .frame(width: 14, height: 14)
+                        .shadow(color: .black.opacity(0.4), radius: 4)
+                        .offset(x: min(max(0, width * fraction - 7), max(0, width - 14)))
+                }
+            }
+            .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState, value: activeScrub)
+            .frame(height: 44, alignment: .bottom)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 6)
+                    .updating($scrubGestureActive) { value, state, _ in
+                        if abs(value.translation.width) >= abs(value.translation.height) {
+                            state = true
+                        }
+                    }
+                    .onChanged { value in
+                        guard isCurrent,
+                              abs(value.translation.width) >= abs(value.translation.height) else { return }
+                        let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
+                        clock.scrubPreviewSeconds = ratio * total
+                        if !clock.isScrubbing {
+                            clock.isScrubbing = true
+                        }
+                    }
+                    .onEnded { value in
+                        guard isCurrent, clock.scrubPreviewSeconds != nil else {
+                            clock.clearScrub()
+                            return
+                        }
+                        let ratio = min(max(Double(value.location.x / max(width, 1)), 0), 1)
+                        let target = ratio * total
+                        clock.seconds = target
+                        clock.clearScrub()
+                        onCommitSeek(target)
+                    }
+            )
+            Color.clear.frame(height: max(safeBottom, 6))
+        }
+        .onChange(of: scrubGestureActive) { _, active in
+            if !active && isCurrent {
+                clock.clearScrub()
+            }
+        }
+        .accessibilityLabel("Thanh tiến trình video ngắn")
+    }
+}
+
 
 // MARK: - Double-Tap Heart Burst Particle (TikTok / Douyin Signature)
 

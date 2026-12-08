@@ -1427,6 +1427,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
     fileprivate final class PullChunkConnectionBox: @unchecked Sendable {
         let id: UInt64
+        let canonicalKey: String
         let conn: NWConnection
         let sendQueue = DispatchQueue(label: "app.meine.media.proxy.pull", qos: .userInitiated)
         let lock = NSLock()
@@ -1436,8 +1437,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         var initialSliceRequested = false
         var closed = false
 
-        init(id: UInt64, conn: NWConnection) {
+        init(id: UInt64, canonicalKey: String, conn: NWConnection) {
             self.id = id
+            self.canonicalKey = canonicalKey
             self.conn = conn
         }
 
@@ -1468,8 +1470,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     private var hotCDNCache: [String: (url: URL, expiresAt: Date)] = [:]
     private var nextPullBoxID: UInt64 = 1
     private var activePullBoxes: [UInt64: PullChunkConnectionBox] = [:]
-    private let relayDelegate = RelaySessionDelegate()
-    private lazy var relaySession: URLSession = {
+    private let relayDelegate: RelaySessionDelegate
+    private let relaySession: URLSession
+
+    private init() {
+        let delegate = RelaySessionDelegate()
         let cfg = URLSessionConfiguration.default
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -1487,11 +1492,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         // offload onto each connection's dedicated serial sendQueue so seeks never queue behind dying relays!
         opQueue.maxConcurrentOperationCount = 1
         opQueue.qualityOfService = .userInitiated
-        return URLSession(configuration: cfg, delegate: relayDelegate, delegateQueue: opQueue)
-    }()
-
-    private init() {
-        relayDelegate.owner = self
+        self.relayDelegate = delegate
+        self.relaySession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: opQueue)
+        delegate.owner = self
     }
 
     fileprivate func unregisterPullBox(id: UInt64) {
@@ -1509,6 +1512,28 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         for box in pullBoxes {
             box.closeAndCancel(owner: nil)
         }
+    }
+
+    /// Scoped cancellation for a single upstream stream (safe to call from Audio without killing active Cinema/PiP relays!).
+    func cancelRelays(for upstreamURL: URL) {
+        let targetKey = CloudMediaChunkBuffer.canonicalKey(for: upstreamURL)
+        let matching: [PullChunkConnectionBox] = stateLock.withLock {
+            let ids = activePullBoxes.compactMap { $0.value.canonicalKey == targetKey ? $0.key : nil }
+            var out: [PullChunkConnectionBox] = []
+            for id in ids {
+                if let b = activePullBoxes.removeValue(forKey: id) {
+                    out.append(b)
+                }
+            }
+            return out
+        }
+        for box in matching {
+            box.closeAndCancel(owner: nil)
+        }
+    }
+
+    func prewarmListener() async {
+        _ = await ensureStarted()
     }
 
     func currentListeningPort() -> UInt16 {
@@ -1716,7 +1741,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         for upstreamURL: URL,
         filenameHint: String? = nil,
         badgeHint: String? = nil,
-        isAudio: Bool = false
+        isAudio: Bool = false,
+        useChunkBuffer: Bool = false
     ) async -> URL {
         guard let scheme = upstreamURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
@@ -1734,6 +1760,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         var query = "u=\(encoded)"
         if isAudio {
             query += "&mp=a"
+        }
+        if useChunkBuffer {
+            query += "&cb=1"
         }
         if let filenameHint, !filenameHint.isEmpty {
             query += "&fn=\(Self.encodeBase64URL(filenameHint))"
@@ -1945,6 +1974,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let bgHint = comps.queryItems?.first(where: { $0.name == "bg" })?.value
                 .flatMap { Self.decodeBase64String($0) }
             let mpFlag = comps.queryItems?.first(where: { $0.name == "mp" })?.value
+            let cbFlag = comps.queryItems?.first(where: { $0.name == "cb" })?.value == "1"
             let profile: CloudMediaChunkBuffer.StreamProfile = (mpFlag == "a") ? .audio : .video
 
             var clientRange: String?
@@ -1961,7 +1991,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
 
             let isHLSUpstream = HLSAdCleaner.isHLSURL(upstream)
             let isDriveOrCloudVOD = !isHLSUpstream
-                && (DrivePublicResolver.isGoogleDriveDownloadURL(upstream) || CloudMediaTypeSniffer.isCloudHost(upstream))
+                && (cbFlag || DrivePublicResolver.isGoogleDriveDownloadURL(upstream) || CloudMediaTypeSniffer.isCloudHost(upstream))
             if isDriveOrCloudVOD {
                 self.serveFromChunkBuffer(
                     upstream: upstream,
@@ -1997,8 +2027,25 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         }
     }
 
-    /// Pull-paced `CloudMediaChunkBuffer` responder (`Connection: close`, OS kernel TCP backpressure, 128 KB slice cursor,
-    /// coalesced cold Drive probe, passive peer-disconnect watcher, 0 ms HEAD/NVMe seeks!).
+    private func watchPullClientDisconnect(conn: NWConnection, box: PullChunkConnectionBox) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self, weak box] _, _, isComplete, error in
+            guard let self, let box else { return }
+            if error != nil {
+                box.closeAndCancel(owner: self)
+                return
+            }
+            if isComplete {
+                // Fix L2: Clean TCP half-close (SHUT_WR after HTTP GET) — client (VLC/CFNetwork) is still reading the response body!
+                return
+            }
+            if !box.lock.withLock({ box.closed }) {
+                self.watchPullClientDisconnect(conn: conn, box: box)
+            }
+        }
+    }
+
+    /// Pull-paced `CloudMediaChunkBuffer` responder (`Connection: close`, OS kernel TCP backpressure, 256 KB coalesced slices,
+    /// coalesced cold Drive probe, half-close-safe peer-disconnect watcher, 0 ms HEAD/NVMe seeks!).
     private func serveFromChunkBuffer(
         upstream: URL,
         method: String,
@@ -2028,10 +2075,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             return
         }
 
+        let canonKey = CloudMediaChunkBuffer.canonicalKey(for: upstream)
         let box: PullChunkConnectionBox = stateLock.withLock {
             let bid = nextPullBoxID
             nextPullBoxID &+= 1
-            let created = PullChunkConnectionBox(id: bid, conn: conn)
+            let created = PullChunkConnectionBox(id: bid, canonicalKey: canonKey, conn: conn)
             activePullBoxes[bid] = created
             return created
         }
@@ -2045,14 +2093,10 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
         }
 
-        // Passive peer-disconnect watcher so abandoned AVPlayer/VLC seeks cancel upstream readers within <5ms!
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self, weak box] _, _, isComplete, error in
-            if isComplete || error != nil {
-                box?.closeAndCancel(owner: self)
-            }
-        }
+        // Half-close-safe peer-disconnect watcher so abandoned AVPlayer/VLC seeks cancel upstream readers without killing SHUT_WR clients!
+        watchPullClientDisconnect(conn: conn, box: box)
 
-        // Coalesce cold Google Drive resolution BEFORE opening reader (prevents concurrent Range bursts before confirm!)
+        // Coalesce cold Google Drive resolution BEFORE opening reader (with Direct Stride Promotion!)
         if CloudMediaChunkBuffer.shared.cachedSnapshot(for: upstream) == nil
             && DrivePublicResolver.isGoogleDriveDownloadURL(upstream) {
             Task.detached(priority: .userInitiated) { [weak self] in
@@ -2060,7 +2104,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 let resolved = await DrivePublicResolver.resolveDirectPlayableURL(
                     for: upstream,
                     filenameHint: filenameHint,
-                    badgeHint: badgeHint
+                    badgeHint: badgeHint,
+                    playIntent: true,
+                    profile: profile
                 )
                 let stillOpen: Bool = box.lock.withLock { !box.closed }
                 guard stillOpen else { return }
@@ -2119,6 +2165,8 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         conn: NWConnection,
         box: PullChunkConnectionBox
     ) {
+        let sliceSize = 262_144
+
         func buildHeaderBlob(totalLen: Int64?, detected: CloudMediaTypeSniffer.DetectedType) -> (data: Data, is416: Bool) {
             if isHead {
                 var h = "HTTP/1.1 200 OK\r\nContent-Type: \(detected.mimeType)\r\nAccept-Ranges: bytes\r\n"
@@ -2167,7 +2215,6 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 let shouldSend: Bool = box.lock.withLock {
                     guard !box.closed && !box.headersSent else { return false }
                     box.headersSent = true
-                    // Mark closed immediately before sending terminal HEAD/416 so `onComplete(nil)` NEVER double-sends `.finalMessage`!
                     if isTerminalHeader { box.closed = true }
                     return true
                 }
@@ -2191,7 +2238,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         return t
                     }
                     if let activeTok {
-                        CloudMediaChunkBuffer.shared.requestNextSlice(activeTok, maxBytes: 131_072)
+                        CloudMediaChunkBuffer.shared.requestNextSlice(activeTok, maxBytes: sliceSize)
                     }
                 })
             },
@@ -2224,7 +2271,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                         box.closed ? nil : box.token
                     }
                     if let activeTok {
-                        CloudMediaChunkBuffer.shared.requestNextSlice(activeTok, maxBytes: 131_072)
+                        CloudMediaChunkBuffer.shared.requestNextSlice(activeTok, maxBytes: sliceSize)
                     }
                 })
             },
@@ -2252,7 +2299,6 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                             conn.cancel()
                         })
                     } else {
-                        // Drain previously queued `onData` sends cleanly before closing socket!
                         conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
                             self?.unregisterPullBox(id: box.id)
                             conn.cancel()
@@ -2290,7 +2336,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             return
         }
         if let readyToKick {
-            CloudMediaChunkBuffer.shared.requestNextSlice(readyToKick, maxBytes: 131_072)
+            CloudMediaChunkBuffer.shared.requestNextSlice(readyToKick, maxBytes: sliceSize)
         }
     }
 

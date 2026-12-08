@@ -299,7 +299,8 @@ private struct AppearanceMaterialSettingsView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground(animated: false))
+        .background(Color.clear)
+        .meineTransparentNavigation()
         .navigationTitle("Giao diện & Chất liệu")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
@@ -507,7 +508,8 @@ struct SourceManagerView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground(animated: false))
+        .background(Color.clear)
+        .meineTransparentNavigation()
         .navigationTitle("Nguồn")
         .hidesMeineTabBar()
         .refreshable {
@@ -699,6 +701,10 @@ private struct EditableUpstreamDraft: Identifiable {
             setOrRemove(&dict, key: "pluginZipURL", value: pluginZipURL)
             setOrRemove(&dict, key: "sourceURL", value: sourceURL)
             setOrRemove(&dict, key: "pluginType", value: pluginType)
+
+        case .hentaiPark:
+            if !pURL.isEmpty { dict["scriptURL"] = .string(pURL) }
+            setOrRemove(&dict, key: "homepage", value: sourceURL)
 
         case .iptvM3U:
             if !pURL.isEmpty { dict["url"] = .string(pURL) }
@@ -1408,7 +1414,8 @@ struct SourceDetailManagementView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground(animated: false))
+        .background(Color.clear)
+        .meineTransparentNavigation()
     }
 
     private func safeDraftBinding(id: String) -> Binding<EditableUpstreamDraft>? {
@@ -1483,6 +1490,10 @@ struct SourceDetailManagementView: View {
                     Text("Âm thanh (audio)").tag("audio")
                 }
                 .font(.caption)
+
+            case .hentaiPark:
+                monoField("URL script plugin (.js)", text: binding.primaryURL)
+                monoField("Trang web gốc (homepage)", text: binding.sourceURL)
 
             case .iptvM3U:
                 monoField("Playlist URL (.m3u / .m3u8)", text: binding.primaryURL)
@@ -2389,7 +2400,8 @@ struct PlayerReaderSettingsView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground(animated: false))
+        .background(Color.clear)
+        .meineTransparentNavigation()
         .navigationTitle("Trình phát & Trình đọc")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
@@ -2592,7 +2604,8 @@ struct CacheQuotaView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground(animated: false))
+        .background(Color.clear)
+        .meineTransparentNavigation()
         .navigationTitle("Bộ nhớ đệm")
         .hidesMeineTabBar()
         .task {
@@ -2848,7 +2861,8 @@ struct LinkedStorageSettingsView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground(animated: false))
+        .background(Color.clear)
+        .meineTransparentNavigation()
         .navigationTitle("Kho lưu trữ liên kết")
         .hidesMeineTabBar()
     }
@@ -2987,7 +3001,8 @@ struct BackupRestoreView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(MetallicCanvasBackground(animated: false))
+        .background(Color.clear)
+        .meineTransparentNavigation()
         .navigationTitle("Sao lưu")
         .hidesMeineTabBar()
         .sheet(item: $activeSheet, onDismiss: {

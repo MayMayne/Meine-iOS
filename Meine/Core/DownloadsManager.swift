@@ -422,12 +422,16 @@ final class OfflineDownloadManager {
         return filesDirectory.appendingPathComponent(file)
     }
 
-    func localLyricData(sourceID: SourceID, itemID: String) -> (data: Data, ext: String)? {
+    func localLyricURL(sourceID: SourceID, itemID: String) -> (url: URL, ext: String)? {
         let key = Self.makeKey(sourceID: sourceID, itemID: itemID)
         guard let rec = recordByKey[key], let file = rec.localLyricFile, !file.isEmpty else { return nil }
-        let url = filesDirectory.appendingPathComponent(file)
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-        return (data, rec.localLyricExt ?? "lrc")
+        return (filesDirectory.appendingPathComponent(file), rec.localLyricExt ?? "lrc")
+    }
+
+    func localLyricData(sourceID: SourceID, itemID: String) -> (data: Data, ext: String)? {
+        guard let loc = localLyricURL(sourceID: sourceID, itemID: itemID) else { return nil }
+        guard let data = try? Data(contentsOf: loc.url), !data.isEmpty else { return nil }
+        return (data, loc.ext)
     }
 
     func localCoverURL(sourceID: SourceID, itemID: String) -> URL? {

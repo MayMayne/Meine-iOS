@@ -17,7 +17,11 @@ struct NovelReaderView: View {
 
     @State private var chapters: [TextChapter] = []
     @State private var chapterIndex = 0
-    @State private var paragraphIndex = 0
+    @State private var positionTracker = NovelPositionTracker()
+    private var paragraphIndex: Int {
+        get { positionTracker.paragraphIndex }
+        nonmutating set { positionTracker.paragraphIndex = newValue }
+    }
     @State private var pageIndex = 0
     @State private var textKitPages: [TextKitPage] = []
     @State private var readerViewportSize: CGSize = CGSize(width: 340, height: 640)
@@ -25,7 +29,6 @@ struct NovelReaderView: View {
     // Wattpad-Style Continuous Multi-Chapter Vertical Scroll State
     @State private var loadedChapterIndices: [Int] = []
     @State private var paragraphsByChapter: [Int: [String]] = [:]
-    @State private var visibleAnchors: Set<NovelParagraphAnchor> = []
     @State private var appendingNextChapter = false
     @State private var suppressTrackingUntil: Date = .distantPast
     @State private var pendingScrollAnchor: NovelParagraphAnchor?
@@ -84,8 +87,7 @@ struct NovelReaderView: View {
     @State private var phoneticSource = ""
     @State private var phoneticTarget = ""
 
-    // Scroll & Anchor (scroll offset stored in non-observed box to eliminate 120Hz full-tree re-renders)
-    @State private var anchorID: String?
+    // Scroll & Anchor (scroll offset & visible anchors stored in non-observed box to eliminate 120Hz full-tree re-renders)
     @State private var scrollPosition = ScrollPosition(edge: .top)
     @State private var scrollBox = NovelScrollOffsetBox()
     @State private var didRestore = false
@@ -127,6 +129,7 @@ struct NovelReaderView: View {
                                     )
                                 )
                             }
+                            .drawingGroup(opaque: true)
                     } else {
                         app.theme.backgroundColor
                     }
@@ -303,12 +306,6 @@ struct NovelReaderView: View {
             if pageMode {
                 rebuildTextKitPages(anchorParagraph: paragraphIndex)
             }
-            anchorID = NovelParagraphAnchor(chapterIndex: newIdx, paragraphIndex: paragraphIndex).domID
-            persist()
-        }
-        .onChange(of: paragraphIndex) { _, newValue in
-            guard didRestore else { return }
-            anchorID = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: newValue).domID
             persist()
         }
         .onChange(of: fontScale) { _, _ in
@@ -444,8 +441,13 @@ struct NovelReaderView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(app.theme.hsbInkColor)
                             .lineLimit(1)
-                        ProgressView(value: currentWorkPercent)
-                            .tint(app.theme.filledAccentColor)
+                        NovelWorkProgressBar(
+                            tracker: positionTracker,
+                            chapterIndex: chapterIndex,
+                            chapterCount: chapters.count,
+                            paragraphCount: paragraphs.count,
+                            tint: app.theme.filledAccentColor
+                        )
                     }
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .contentShape(Rectangle())
@@ -752,7 +754,7 @@ struct NovelReaderView: View {
                                             handleParagraphAppear(anchor: anchor, chapterTotalParagraphs: chapParagraphs.count)
                                         }
                                         .onDisappear {
-                                            visibleAnchors.remove(anchor)
+                                            scrollBox.visibleAnchors.remove(anchor)
                                         }
                                 }
                             }
@@ -868,13 +870,20 @@ struct NovelReaderView: View {
     }
 
     private func handleParagraphAppear(anchor: NovelParagraphAnchor, chapterTotalParagraphs: Int) {
-        visibleAnchors.insert(anchor)
+        scrollBox.visibleAnchors.insert(anchor)
         if Date() >= suppressTrackingUntil {
-            if let topmost = visibleAnchors.min() {
+            if let topmost = scrollBox.visibleAnchors.min() {
                 if chapterIndex != topmost.chapterIndex {
                     chapterIndex = topmost.chapterIndex
                 }
-                paragraphIndex = topmost.paragraphIndex
+                if positionTracker.paragraphIndex != topmost.paragraphIndex {
+                    positionTracker.paragraphIndex = topmost.paragraphIndex
+                    let now = Date()
+                    if didRestore && now.timeIntervalSince(scrollBox.lastPersistAt) >= 4.0 {
+                        scrollBox.lastPersistAt = now
+                        persist()
+                    }
+                }
             }
         }
         // Automatically append Chapter N+1 seamlessly when approaching the last 3 paragraphs of the last loaded chapter!
@@ -897,7 +906,7 @@ struct NovelReaderView: View {
         inflateLazyChapterIfNeeded(index: targetIndex)
         let clampedP = max(0, min(startParagraph, max(paragraphsForChapter(targetIndex).count - 1, 0)))
         suppressTrackingUntil = Date().addingTimeInterval(0.50)
-        visibleAnchors.removeAll()
+        scrollBox.visibleAnchors.removeAll()
         chapterIndex = targetIndex
         paragraphIndex = clampedP
         pageIndex = 0
@@ -1969,6 +1978,13 @@ struct NovelReaderView: View {
             }
             return nil
         }
+        if trimmed.hasPrefix("hentaipark://novel|") {
+            if let body = await HentaiParkUpstreamEngine.fetchNovelText(novelSchemeURL: trimmed),
+               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return body
+            }
+            return nil
+        }
         guard let url = URL(string: trimmed),
               url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" else {
             return nil
@@ -2020,12 +2036,12 @@ struct NovelReaderView: View {
                 loaded = DocumentTextExtractor.extractChapters(from: fileURL)
             }
         } else {
-            // Check multi-chapter vBook / Web Scraper / Drive hydrated episodes for seamless Wattpad continuous scrolling!
+            // Check multi-chapter vBook / Hentai-Park / Web Scraper / Drive hydrated episodes for seamless Wattpad continuous scrolling!
             let seriesEpisodes = app.hydratedEpisodes(forSeriesID: item.seriesID, sourceID: sourceID)
             let remoteEpisodes = seriesEpisodes.filter { ep in
                 let d = ep.detailURL ?? ""
                 let s = ep.streamURL ?? ""
-                return d.hasPrefix("vbook://chap|") || d.hasPrefix("http://") || d.hasPrefix("https://")
+                return d.hasPrefix("vbook://chap|") || d.hasPrefix("hentaipark://novel|") || d.hasPrefix("http://") || d.hasPrefix("https://")
                     || s.hasPrefix("http://") || s.hasPrefix("https://")
             }
             if !remoteEpisodes.isEmpty {
@@ -2037,7 +2053,7 @@ struct NovelReaderView: View {
                 applyRestoredChapters(mapped, overrideStartChapterIndex: startIdx)
                 return
             }
-            if let detail = item.detailURL, detail.hasPrefix("vbook://chap|") {
+            if let detail = item.detailURL, (detail.hasPrefix("vbook://chap|") || detail.hasPrefix("hentaipark://novel|")) {
                 let single = [TextChapter(id: item.id, title: item.title, body: "", archiveEntryPath: detail)]
                 applyRestoredChapters(single, overrideStartChapterIndex: 0)
                 return
@@ -2144,7 +2160,6 @@ struct NovelReaderView: View {
         let clamped = paragraphs.indices.contains(paragraphIndex) ? paragraphIndex : 0
         paragraphIndex = clamped
         let initialAnchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: clamped)
-        anchorID = initialAnchor.domID
         rebuildTextKitPages(anchorParagraph: clamped)
         didRestore = true
         if !pageMode && clamped > 0 {
@@ -2159,7 +2174,7 @@ struct NovelReaderView: View {
     private func inflateLazyChapterIfNeeded(index: Int) {
         guard chapters.indices.contains(index), bodies.indices.contains(index) else { return }
         if bodies[index].isEmpty, let entryPath = chapters[index].archiveEntryPath {
-            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
+            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("hentaipark://novel|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
                 let targetChapID = chapters[index].id
                 loadingRemoteNovel = true
                 remoteChapterError = nil
@@ -2220,7 +2235,7 @@ struct NovelReaderView: View {
 
         if bodies.indices.contains(nextIdx), bodies[nextIdx].isEmpty,
            let entryPath = chapters[nextIdx].archiveEntryPath {
-            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
+            if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("hentaipark://novel|") || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
                 if let body = await fetchDynamicChapterText(ref: entryPath),
                    chapters.indices.contains(nextIdx), bodies.indices.contains(nextIdx) {
                     chapters[nextIdx].body = body
@@ -2482,7 +2497,6 @@ struct NovelReaderView: View {
                 }
                 paragraphIndex = lockedParagraph
                 let lockedAnchor = NovelParagraphAnchor(chapterIndex: targetIdx, paragraphIndex: lockedParagraph)
-                anchorID = lockedAnchor.domID
                 pendingScrollAnchor = lockedAnchor
             }
             if loadedChapterIndices.contains(targetIdx) {
@@ -2731,10 +2745,39 @@ struct NovelParagraphAnchor: Hashable, Comparable, Sendable {
     }
 }
 
-/// Non-observed scroll offset box preventing 120Hz SwiftUI body invalidation during continuous novel scroll.
+/// Non-observed scroll offset & visible anchor box preventing 120Hz SwiftUI body invalidation during continuous novel scroll.
 @MainActor
 private final class NovelScrollOffsetBox {
     var y: CGFloat = 0
+    var visibleAnchors: Set<NovelParagraphAnchor> = []
+    var lastPersistAt: Date = .distantPast
+}
+
+@MainActor
+@Observable
+private final class NovelPositionTracker {
+    var paragraphIndex: Int = 0
+}
+
+private struct NovelWorkProgressBar: View {
+    var tracker: NovelPositionTracker
+    var chapterIndex: Int
+    var chapterCount: Int
+    var paragraphCount: Int
+    var tint: Color
+
+    var body: some View {
+        let percent: Double = {
+            guard chapterCount > 0 else { return 0 }
+            let chapFrac = Double(chapterIndex) / Double(chapterCount)
+            let paraFrac = paragraphCount == 0
+                ? 0
+                : (Double(tracker.paragraphIndex) / Double(max(paragraphCount, 1))) / Double(chapterCount)
+            return min(1, max(0, chapFrac + paraFrac))
+        }()
+        ProgressView(value: percent)
+            .tint(tint)
+    }
 }
 
 /// Fetches & caches remote novel files (EPUB, TXT, HTML, JSON chapter payloads) off-MainActor for Gutendex, OPDS, REST, and Web novel sources.

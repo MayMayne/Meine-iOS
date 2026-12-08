@@ -721,7 +721,6 @@ private final class ScrollFlagBox: @unchecked Sendable {
 }
 
 @MainActor
-@Observable
 final class ScrollMotionGate {
     static let shared = ScrollMotionGate()
     private nonisolated static let atomicFlag = ScrollFlagBox()
@@ -734,6 +733,19 @@ final class ScrollMotionGate {
         didSet {
             Self.atomicFlag.set(isScrolling)
         }
+    }
+}
+
+/// Lightweight observable epoch bumped ONLY when security-scoped local folder bookmarks finish restoring.
+/// Read exclusively by `CachedCoverImage` instances displaying unresolved local `file://` covers (zero overhead on remote cards!).
+@MainActor
+@Observable
+final class LocalBookmarkSignal {
+    static let shared = LocalBookmarkSignal()
+    private(set) var epoch: Int = 0
+
+    func bump() {
+        epoch &+= 1
     }
 }
 
@@ -1470,30 +1482,80 @@ struct MetallicSilkBackdropView: View {
 }
 
 /// Full-bleed adaptive Home & App Canvas rendered with zero-clock static Metal shaders & optical light fields (0% idle CPU).
+/// Delegates heavy shader layers to an `Equatable` `StaticCanvasBackdropLayer` with `.drawingGroup(opaque: true)` so
+/// scrolling or unrelated AppModel updates never re-evaluate or re-rasterize full-screen Metal backdrops.
 struct MetallicCanvasBackground: View {
     @Environment(AppModel.self) private var app
     var animated: Bool = false
-
-    private var paletteTri: (Color, Color, Color) {
-        let p = app.theme.homeEffectPalette
-        return (Color(hex: p.primaryHex), Color(hex: p.secondaryHex), Color(hex: p.tertiaryHex))
-    }
-
-    private var effectiveDark: Bool {
-        app.effectiveCanvasIsDark
-    }
 
     private var activeSourceBgHex: String? {
         let hex = app.activeCanvasSourceDesign?.backgroundHex?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (hex?.isEmpty == false) ? hex : nil
     }
 
+    var body: some View {
+        let dark = app.effectiveCanvasIsDark
+        let wallpaper = app.theme.homeWallpaperBlurredImage ?? app.theme.homeWallpaperImage
+        StaticCanvasBackdropLayer(
+            backdropMode: app.theme.homeBackdropMode,
+            uiTemplate: app.theme.uiTemplate,
+            metallicFinish: app.theme.metallicFinish,
+            effectPalette: app.theme.homeEffectPalette,
+            dark: dark,
+            activeSourceBgHex: activeSourceBgHex,
+            solidHSBHex: app.theme.background.baseHex,
+            solidHSBSat: Int((app.theme.background.saturation * 1000).rounded()),
+            solidHSBBright: Int((app.theme.background.brightness * 1000).rounded()),
+            solidBackgroundColor: app.theme.backgroundColor,
+            isDarkHSBCanvas: app.theme.isDarkHSBCanvas,
+            wallpaperID: wallpaper.map { ObjectIdentifier($0) },
+            wallpaper: wallpaper,
+            allowShader: !ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
+        .equatable()
+        .allowsHitTesting(false)
+    }
+}
+
+private struct StaticCanvasBackdropLayer: View, Equatable {
+    let backdropMode: HomeBackdropMode
+    let uiTemplate: AppUIStyleTemplate
+    let metallicFinish: MetallicFinish
+    let effectPalette: AudioEffectPalette
+    let dark: Bool
+    let activeSourceBgHex: String?
+    let solidHSBHex: String
+    let solidHSBSat: Int
+    let solidHSBBright: Int
+    let solidBackgroundColor: Color
+    let isDarkHSBCanvas: Bool
+    let wallpaperID: ObjectIdentifier?
+    let wallpaper: UIImage?
+    let allowShader: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.backdropMode == rhs.backdropMode
+            && lhs.uiTemplate == rhs.uiTemplate
+            && lhs.metallicFinish == rhs.metallicFinish
+            && lhs.effectPalette == rhs.effectPalette
+            && lhs.dark == rhs.dark
+            && lhs.activeSourceBgHex == rhs.activeSourceBgHex
+            && lhs.solidHSBHex == rhs.solidHSBHex
+            && lhs.solidHSBSat == rhs.solidHSBSat
+            && lhs.solidHSBBright == rhs.solidHSBBright
+            && lhs.isDarkHSBCanvas == rhs.isDarkHSBCanvas
+            && lhs.wallpaperID == rhs.wallpaperID
+            && lhs.allowShader == rhs.allowShader
+    }
+
+    private var paletteTri: (Color, Color, Color) {
+        (Color(hex: effectPalette.primaryHex), Color(hex: effectPalette.secondaryHex), Color(hex: effectPalette.tertiaryHex))
+    }
+
     @ViewBuilder
     private var templateSignatureStaticBackdrop: some View {
-        let dark = effectiveDark
         let srcColor = activeSourceBgHex.map(Color.init(hex:))
-        let allowShader = !ProcessInfo.processInfo.isLowPowerModeEnabled
-        switch app.theme.uiTemplate {
+        switch uiTemplate {
         case .cinemaOLED:
             ZStack {
                 (dark ? (srcColor ?? Color.black) : (srcColor ?? Color(hex: "#F6F5F1")))
@@ -1521,6 +1583,7 @@ struct MetallicCanvasBackground: View {
                                 )
                             )
                         }
+                        .drawingGroup(opaque: true)
                 } else {
                     LinearGradient(
                         colors: dark
@@ -1548,6 +1611,7 @@ struct MetallicCanvasBackground: View {
                                 )
                             )
                         }
+                        .drawingGroup(opaque: true)
                 } else {
                     paperCol
                 }
@@ -1568,6 +1632,7 @@ struct MetallicCanvasBackground: View {
                                 )
                             )
                         }
+                        .drawingGroup(opaque: true)
                 } else {
                     LinearGradient(
                         colors: dark
@@ -1595,6 +1660,7 @@ struct MetallicCanvasBackground: View {
                                 )
                             )
                         }
+                        .drawingGroup(opaque: true)
                 } else {
                     LinearGradient(
                         colors: dark
@@ -1625,6 +1691,7 @@ struct MetallicCanvasBackground: View {
                                 )
                             )
                         }
+                        .drawingGroup(opaque: true)
                 } else {
                     LinearGradient(
                         colors: dark
@@ -1654,6 +1721,7 @@ struct MetallicCanvasBackground: View {
                                 )
                             )
                         }
+                        .drawingGroup(opaque: true)
                 } else {
                     paper
                 }
@@ -1675,6 +1743,7 @@ struct MetallicCanvasBackground: View {
                                 )
                             )
                         }
+                        .drawingGroup(opaque: true)
                 } else {
                     ZStack {
                         LinearGradient(
@@ -1710,6 +1779,7 @@ struct MetallicCanvasBackground: View {
                                 )
                             )
                         }
+                        .drawingGroup(opaque: true)
                 } else {
                     ZStack {
                         (dark ? (srcColor ?? Color(hex: "#0B0804")) : (srcColor ?? Color(hex: "#FBF3E0")))
@@ -1724,7 +1794,7 @@ struct MetallicCanvasBackground: View {
             }
             .ignoresSafeArea()
         case .liquidGlass:
-            // Sculpted zero-clock optical caustic light field gives Liquid Glass surfaces vivid luminance & color to refract (0% idle CPU).
+            // Sculpted zero-clock optical caustic light field on an opaque RGB base cached via `.drawingGroup(opaque: true)`!
             ZStack {
                 if let srcColor {
                     srcColor
@@ -1737,7 +1807,8 @@ struct MetallicCanvasBackground: View {
                         endRadius: 420
                     )
                 } else if allowShader {
-                    Color.clear
+                    Rectangle()
+                        .fill(dark ? Color(hex: "#070D1B") : Color(hex: "#ECF3FC"))
                         .visualEffect { content, proxy in
                             content.colorEffect(
                                 ShaderLibrary.meineLiquidGlassCanvas(
@@ -1746,6 +1817,7 @@ struct MetallicCanvasBackground: View {
                                 )
                             )
                         }
+                        .drawingGroup(opaque: true)
                 } else {
                     if dark {
                         LinearGradient(
@@ -1791,26 +1863,24 @@ struct MetallicCanvasBackground: View {
     }
 
     var body: some View {
-        let dark = effectiveDark
         let srcColor = activeSourceBgHex.map(Color.init(hex:))
-        let allowShader = !ProcessInfo.processInfo.isLowPowerModeEnabled
         Group {
-            switch app.theme.homeBackdropMode {
+            switch backdropMode {
             case .solidHSB:
                 if let srcColor {
                     srcColor.ignoresSafeArea()
                 } else {
-                    ((dark && !app.theme.isDarkHSBCanvas)
+                    ((dark && !isDarkHSBCanvas)
                         ? Color(hex: "#07080C")
-                        : app.theme.backgroundColor)
+                        : solidBackgroundColor)
                         .ignoresSafeArea()
                 }
 
             case .metallicSilk:
-                if app.theme.uiTemplate == .liquidGlass && app.theme.metallicFinish != .none {
+                if uiTemplate == .liquidGlass && metallicFinish != .none {
                     ZStack {
                         MetallicSilkBackdropView(
-                            finish: app.theme.metallicFinish,
+                            finish: metallicFinish,
                             dark: dark,
                             animated: false,
                             paused: true
@@ -1828,14 +1898,14 @@ struct MetallicCanvasBackground: View {
                             .ignoresSafeArea()
                         }
                     }
+                    .drawingGroup(opaque: true)
                 } else {
                     templateSignatureStaticBackdrop
                 }
 
             case .matrixRain:
-                let pal = app.theme.homeEffectPalette
-                let headCol = pal == .albumAuto ? Color(hex: "#B7FFD0") : Color(hex: pal.tertiaryHex)
-                let trailCol = pal == .albumAuto ? Color(hex: "#00E65A") : Color(hex: pal.primaryHex)
+                let headCol = effectPalette == .albumAuto ? Color(hex: "#B7FFD0") : Color(hex: effectPalette.tertiaryHex)
+                let trailCol = effectPalette == .albumAuto ? Color(hex: "#00E65A") : Color(hex: effectPalette.primaryHex)
                 Group {
                     if allowShader {
                         Rectangle()
@@ -1850,6 +1920,7 @@ struct MetallicCanvasBackground: View {
                                     )
                                 )
                             }
+                            .drawingGroup(opaque: true)
                     } else {
                         LinearGradient(
                             colors: [Color(hex: "#030B06"), trailCol.opacity(0.24), Color(hex: "#020604")],
@@ -1877,6 +1948,7 @@ struct MetallicCanvasBackground: View {
                                     )
                                 )
                             }
+                            .drawingGroup(opaque: true)
                     } else {
                         ZStack {
                             Color(hex: "#05070E")
@@ -1908,6 +1980,7 @@ struct MetallicCanvasBackground: View {
                                     )
                                 )
                             }
+                            .drawingGroup(opaque: true)
                     } else {
                         LinearGradient(
                             colors: [Color(hex: "#060914"), c0.opacity(0.35), Color(hex: "#05070E")],
@@ -1920,7 +1993,7 @@ struct MetallicCanvasBackground: View {
 
             case .personalPhoto:
                 ZStack {
-                    if let wallpaper = app.theme.homeWallpaperBlurredImage ?? app.theme.homeWallpaperImage {
+                    if let wallpaper {
                         Color.clear
                             .overlay {
                                 Image(uiImage: wallpaper)
@@ -1944,7 +2017,6 @@ struct MetallicCanvasBackground: View {
                 .ignoresSafeArea()
             }
         }
-        .allowsHitTesting(false)
     }
 }
 
@@ -2492,11 +2564,11 @@ struct MeineButtonStyle: ButtonStyle {
                     shape.strokeBorder(neutralBorder, lineWidth: borderWidth)
                 }
             }
-            .shadow(
+            .meineOptionalShadow(
                 color: tpl == .neoBrutal
                     ? (dark ? Color(hex: "#FFF8E7").opacity(0.85) : Color(hex: "#141518"))
                     : ((tpl == .cyberpunk && role == .primary && dark) ? Color(hex: "#00F0FF").opacity(0.24)
-                        : ((tpl == .retroCRT && role == .primary && dark) ? Color(hex: "#FFB000").opacity(0.28) : .clear)),
+                        : ((tpl == .retroCRT && role == .primary && dark) ? Color(hex: "#FFB000").opacity(0.28) : nil)),
                 radius: tpl == .neoBrutal ? 0 : 8,
                 x: tpl == .neoBrutal ? (brutalPress ? 0 : 3) : 0,
                 y: tpl == .neoBrutal ? (brutalPress ? 0 : 3) : 2
@@ -2604,22 +2676,16 @@ struct MeinePlayerControlStyle: ButtonStyle {
                         case .cinemaOLED:
                             shape.strokeBorder(Color.white.opacity(0.32), lineWidth: 0.9)
                         case .liquidGlass:
-                            MeineLiquidGlassRimOverlay(
-                                cornerRadius: 999,
-                                isDark: true,
-                                intensity: 1.15,
-                                pressGlow: configuration.isPressed ? 0.55 : 0.18
-                            )
-                            .clipShape(shape)
+                            MeineCrystalBevelOverlay(shape: shape, isDark: true, chromatic: true, pressGlow: configuration.isPressed ? 0.40 : 0.14)
                         case .minimalInk:
                             shape.strokeBorder(stageInk.opacity(0.15), lineWidth: 0.8)
                         }
                     }
-                    .shadow(
-                        color: primaryPlayShadowColor(for: tpl),
-                        radius: (tpl == .minimalInk || tpl == .neoBrutal) ? 0 : 12,
+                    .meineOptionalShadow(
+                        color: tpl == .minimalInk ? nil : primaryPlayShadowColor(for: tpl),
+                        radius: tpl == .neoBrutal ? 0 : 12,
                         x: tpl == .neoBrutal ? 3 : 0,
-                        y: tpl == .minimalInk ? 0 : (tpl == .neoBrutal ? 3 : 4)
+                        y: tpl == .neoBrutal ? 3 : 4
                     )
             } else {
                 configuration.label
@@ -2734,13 +2800,13 @@ struct MeineChoiceChip: View {
                     )
                 }
             }
-            .shadow(
+            .meineOptionalShadow(
                 color: tpl == .neoBrutal
                     ? brutalStroke.opacity(dark ? 0.85 : 1.0)
-                    : (tpl == .liquidGlass && isSelected ? app.theme.filledAccentColor.opacity(dark ? 0.28 : 0.20) : .clear),
-                radius: tpl == .neoBrutal ? 0 : (tpl == .liquidGlass && isSelected ? 6 : 0),
+                    : (tpl == .liquidGlass && isSelected ? app.theme.filledAccentColor.opacity(dark ? 0.28 : 0.20) : nil),
+                radius: tpl == .neoBrutal ? 0 : 6,
                 x: tpl == .neoBrutal ? 2 : 0,
-                y: tpl == .neoBrutal ? 2 : (tpl == .liquidGlass && isSelected ? 2 : 0)
+                y: tpl == .neoBrutal ? 2 : 2
             )
             .frame(minHeight: 44)
             .contentShape(Rectangle())
@@ -2923,9 +2989,8 @@ private struct HiFiCornerRivetsOverlay: View {
 
 // MARK: - Optical Liquid Glass Primitives (iOS 26 Native `.glassEffect` + Crisp Optical CABackdropLayer & Metal SDF Optics on iOS 18–25)
 
-/// Crisp calibrated optical blur backdrop for iOS 18–25 using a paused `UIViewPropertyAnimator` on `UIVisualEffectView`.
-/// Replaces stock 30pt milky `.ultraThinMaterial` fog with a 6–12pt crystal blur that preserves vivid underlying color & depth,
-/// safely tearing down its animator on dismantle/window detach and re-applying across foreground & trait changes.
+/// Static native `UIBlurEffect` backdrop for iOS 18–25 (zero `UIViewPropertyAnimator`s, zero `NotificationCenter` observers).
+/// Maps `blurFraction` directly to Apple's hardware-cached material tiers (returning `nil` below 0.20 for ultra-clear crystal lenses).
 struct MeineOpticalBackdropView: UIViewRepresentable {
     var blurFraction: CGFloat = 0.34
     var isDark: Bool = false
@@ -2944,21 +3009,15 @@ struct MeineOpticalBackdropView: UIViewRepresentable {
 }
 
 final class MeineOpticalBlurUIView: UIVisualEffectView {
-    private var animator: UIViewPropertyAnimator?
-    private var foregroundObserver: NSObjectProtocol?
-    private var targetBlurFraction: CGFloat
-    private var targetIsDark: Bool
+    private var appliedStyle: UIBlurEffect.Style?
+    private var appliedHasEffect: Bool = false
 
     init(blurFraction: CGFloat, isDark: Bool) {
-        self.targetBlurFraction = blurFraction
-        self.targetIsDark = isDark
         super.init(effect: nil)
         isUserInteractionEnabled = false
         backgroundColor = .clear
         clipsToBounds = true
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: MeineOpticalBlurUIView, _) in
-            self.reapplyOpticalBlur()
-        }
+        configure(blurFraction: blurFraction, isDark: isDark)
     }
 
     @available(*, unavailable)
@@ -2966,71 +3025,38 @@ final class MeineOpticalBlurUIView: UIVisualEffectView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private static func resolvedStyle(blurFraction: CGFloat, isDark: Bool) -> UIBlurEffect.Style? {
+        if UIAccessibility.isReduceTransparencyEnabled {
+            return isDark ? .systemMaterialDark : .systemMaterialLight
+        }
+        if blurFraction < 0.20 {
+            return nil
+        } else if blurFraction < 0.36 {
+            return isDark ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight
+        } else if blurFraction < 0.56 {
+            return isDark ? .systemThinMaterialDark : .systemThinMaterialLight
+        } else if blurFraction < 0.78 {
+            return isDark ? .systemMaterialDark : .systemMaterialLight
+        } else {
+            return isDark ? .systemThickMaterialDark : .systemThickMaterialLight
+        }
+    }
+
     func configure(blurFraction: CGFloat, isDark: Bool) {
-        let fractionChanged = abs(targetBlurFraction - blurFraction) > 0.01
-        let darkChanged = targetIsDark != isDark
-        targetBlurFraction = blurFraction
-        targetIsDark = isDark
-        if fractionChanged || darkChanged || (animator == nil && window != nil) {
-            reapplyOpticalBlur()
+        let nextStyle = Self.resolvedStyle(blurFraction: blurFraction, isDark: isDark)
+        let nextHasEffect = (nextStyle != nil)
+        if appliedHasEffect == nextHasEffect && appliedStyle == nextStyle {
+            return
         }
-    }
-
-    override func willMove(toWindow newWindow: UIWindow?) {
-        super.willMove(toWindow: newWindow)
-        if newWindow == nil {
-            teardownOpticalBlur()
-        }
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        guard window != nil else { return }
-        attachForegroundObserverIfNeeded()
-        reapplyOpticalBlur()
+        appliedStyle = nextStyle
+        appliedHasEffect = nextHasEffect
+        effect = nextStyle.map { UIBlurEffect(style: $0) }
     }
 
     func teardownOpticalBlur() {
-        if let obs = foregroundObserver {
-            NotificationCenter.default.removeObserver(obs)
-            foregroundObserver = nil
-        }
-        if let anim = animator {
-            anim.stopAnimation(true)
-            animator = nil
-        }
-    }
-
-    private func attachForegroundObserverIfNeeded() {
-        guard foregroundObserver == nil else { return }
-        foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.reapplyOpticalBlur()
-            }
-        }
-    }
-
-    private func reapplyOpticalBlur() {
-        if let anim = animator {
-            anim.stopAnimation(true)
-            animator = nil
-        }
-        if UIAccessibility.isReduceTransparencyEnabled {
-            effect = UIBlurEffect(style: targetIsDark ? .systemMaterialDark : .systemMaterialLight)
-            return
-        }
+        appliedStyle = nil
+        appliedHasEffect = false
         effect = nil
-        let targetEffect = UIBlurEffect(style: targetIsDark ? .dark : .light)
-        let anim = UIViewPropertyAnimator(duration: 1.0, curve: .linear) { [weak self] in
-            self?.effect = targetEffect
-        }
-        anim.pausesOnCompletion = true
-        anim.fractionComplete = min(max(targetBlurFraction, 0.10), 0.90)
-        animator = anim
     }
 }
 
@@ -3050,7 +3076,7 @@ final class TransparentNavigationController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.isUserInteractionEnabled = false
-        view.backgroundColor = .clear
+        if view.backgroundColor != .clear { view.backgroundColor = .clear }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -3064,14 +3090,20 @@ final class TransparentNavigationController: UIViewController {
     }
 
     func clearOpaqueContainers() {
-        view.backgroundColor = .clear
-        parent?.view.backgroundColor = .clear
-        navigationController?.view.backgroundColor = .clear
+        if view.backgroundColor != .clear { view.backgroundColor = .clear }
+        if let parentView = parent?.view, parentView.backgroundColor != .clear {
+            parentView.backgroundColor = .clear
+        }
+        if let navView = navigationController?.view, navView.backgroundColor != .clear {
+            navView.backgroundColor = .clear
+        }
         var ancestor = view.superview
         var depth = 0
         while let current = ancestor, depth < 3 {
             if !(current is UIScrollView) && !(current is UINavigationBar) && !(current is UITabBar) {
-                current.backgroundColor = .clear
+                if current.backgroundColor != .clear {
+                    current.backgroundColor = .clear
+                }
             }
             ancestor = current.superview
             depth += 1
@@ -3097,6 +3129,59 @@ struct MeineGlassContainer<Content: View>: View {
         #else
         content()
         #endif
+    }
+}
+
+/// 120Hz 2-Stroke 3D Crystal Bevel Rim (outer chromatic Fresnel catchlight + inset inner TIR depth crease).
+/// Renders crisp optical Liquid Glass edges with ZERO per-pixel Metal SDF shader passes and ZERO blur overhead.
+struct MeineCrystalBevelOverlay<S: InsettableShape>: View {
+    let shape: S
+    let isDark: Bool
+    var chromatic: Bool = true
+    var pressGlow: Double = 0.0
+
+    var body: some View {
+        ZStack {
+            shape.inset(by: 1.25).strokeBorder(
+                LinearGradient(
+                    colors: isDark
+                        ? [Color.black.opacity(0.14), Color.black.opacity(0.36)]
+                        : [Color(hex: "#1E3A5F").opacity(0.05), Color(hex: "#1E3A5F").opacity(0.13)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 0.75
+            )
+            shape.strokeBorder(
+                LinearGradient(
+                    stops: chromatic
+                        ? (isDark
+                            ? [
+                                .init(color: Color.white.opacity(min(0.95, 0.56 + pressGlow * 0.35)), location: 0.0),
+                                .init(color: Color(hex: "#7DD3FC").opacity(0.28 + pressGlow * 0.16), location: 0.24),
+                                .init(color: Color.white.opacity(0.08), location: 0.50),
+                                .init(color: Color(hex: "#C4B5FD").opacity(0.22 + pressGlow * 0.12), location: 0.80),
+                                .init(color: Color.white.opacity(0.30 + pressGlow * 0.18), location: 1.0)
+                            ]
+                            : [
+                                .init(color: Color.white.opacity(0.98), location: 0.0),
+                                .init(color: Color(hex: "#BAE6FD").opacity(0.55), location: 0.26),
+                                .init(color: Color.white.opacity(0.18), location: 0.50),
+                                .init(color: Color(hex: "#DDD6FE").opacity(0.42), location: 0.80),
+                                .init(color: Color.white.opacity(0.76), location: 1.0)
+                            ])
+                        : [
+                            .init(color: Color.white.opacity(isDark ? 0.44 : 0.96), location: 0.0),
+                            .init(color: Color.white.opacity(isDark ? 0.07 : 0.16), location: 0.46),
+                            .init(color: Color.white.opacity(isDark ? 0.24 : 0.68), location: 1.0)
+                        ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 1.0
+            )
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -3226,33 +3311,42 @@ struct MeinePlayerGlassModifier<S: Shape>: ViewModifier {
     @ViewBuilder
     private func fallbackGlass(_ content: Content) -> some View {
         let isLightTint = (tintColor == .white)
-        let blurFraction: CGFloat = {
-            switch tone {
-            case .hud: return 0.42
-            case .orb: return 0.32
-            case .pill: return 0.38
-            case .clearLens: return 0.18
-            }
-        }()
+        let usesStaticBackdrop = (tone == .hud)
         let fillAlpha: Double = {
             switch tone {
-            case .hud: return isLightTint ? 0.18 : 0.22
-            case .orb: return isLightTint ? 0.18 : 0.16
-            case .pill: return isLightTint ? 0.18 : 0.20
-            case .clearLens: return 0.08
+            case .hud: return isLightTint ? 0.20 : 0.24
+            case .orb: return isLightTint ? 0.26 : 0.34
+            case .pill: return isLightTint ? 0.24 : 0.32
+            case .clearLens: return 0.14
             }
         }()
         let tint = tintColor ?? Color(hex: "#09101E")
+        let rimStops: [Gradient.Stop] = isLightTint
+            ? [
+                .init(color: Color.white.opacity(0.95), location: 0.0),
+                .init(color: Color(hex: "#BAE6FD").opacity(0.45), location: 0.28),
+                .init(color: Color.white.opacity(0.16), location: 0.52),
+                .init(color: Color.white.opacity(0.62), location: 1.0)
+            ]
+            : [
+                .init(color: Color.white.opacity(tone == .orb ? 0.56 : 0.46), location: 0.0),
+                .init(color: Color(hex: "#7DD3FC").opacity(0.24), location: 0.26),
+                .init(color: Color.white.opacity(0.07), location: 0.52),
+                .init(color: Color(hex: "#C4B5FD").opacity(0.18), location: 0.80),
+                .init(color: Color.white.opacity(0.26), location: 1.0)
+            ]
         content
             .background {
                 ZStack {
-                    MeineOpticalBackdropView(blurFraction: blurFraction, isDark: !isLightTint)
+                    if usesStaticBackdrop {
+                        MeineOpticalBackdropView(blurFraction: 0.42, isDark: !isLightTint)
+                    }
                     shape.fill(tint.opacity(fillAlpha))
                     shape.fill(
                         LinearGradient(
                             stops: [
-                                .init(color: Color.white.opacity(isLightTint ? 0.34 : 0.14), location: 0.0),
-                                .init(color: Color.white.opacity(isLightTint ? 0.08 : 0.02), location: 0.38),
+                                .init(color: Color.white.opacity(isLightTint ? 0.42 : 0.18), location: 0.0),
+                                .init(color: Color.white.opacity(isLightTint ? 0.10 : 0.03), location: 0.40),
                                 .init(color: Color.clear, location: 1.0)
                             ],
                             startPoint: .topLeading,
@@ -3263,16 +3357,28 @@ struct MeinePlayerGlassModifier<S: Shape>: ViewModifier {
                 .clipShape(shape)
             }
             .overlay {
-                MeineLiquidGlassRimOverlay(
-                    cornerRadius: cornerRadius,
-                    isDark: !isLightTint,
-                    intensity: tone == .clearLens ? 1.18 : 1.04,
-                    pressGlow: tone == .orb ? 0.22 : 0.0
-                )
+                ZStack {
+                    shape.stroke(
+                        Color.black.opacity(isLightTint ? 0.08 : 0.30),
+                        lineWidth: 1.6
+                    )
+                    .padding(1.0)
+                    shape.stroke(
+                        LinearGradient(stops: rimStops, startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: 1.0
+                    )
+                }
                 .clipShape(shape)
+                .allowsHitTesting(false)
             }
-            .shadow(color: Color.black.opacity(isLightTint ? 0.06 : 0.18), radius: 2, y: 1)
-            .shadow(color: Color.black.opacity(isLightTint ? 0.10 : (tone == .clearLens ? 0.16 : 0.28)), radius: 12, y: 6)
+            .meineOptionalShadow(
+                color: (tone == .hud || tone == .orb)
+                    ? Color.black.opacity(isLightTint ? 0.10 : 0.26)
+                    : nil,
+                radius: tone == .hud ? 10 : 6,
+                x: 0,
+                y: tone == .hud ? 5 : 3
+            )
     }
 }
 
@@ -3429,20 +3535,23 @@ private struct MeineSurfaceModifier: ViewModifier {
         shape: MeineThemeShape,
         sdfCornerRadius: CGFloat
     ) -> some View {
+        // On iOS 18-25, reserve live `CABackdropLayer` blur strictly for `.floatingChrome` & `.capsule`;
+        // `.card` and `.scrollCard` use our luminous 120Hz Crystal Bevel + Top Meniscus Glaze!
+        let usesBackdropBlurRole = (role == .floatingChrome || role == .capsule)
+        let usesCrystalCardPath = (tpl == .liquidGlass && !usesBackdropBlurRole)
+
         let fillAlpha: Double = {
             if tpl == .liquidGlass {
-                if isScrollFast {
-                    // Obey userOpacity slider smoothly while letting the caustic light-field shine through crystal cards!
-                    if hasCustomTint { return min(0.42, 0.14 + userOpacity * 0.28) }
+                if usesCrystalCardPath {
+                    if hasCustomTint { return min(0.46, 0.16 + opacity * 0.28) }
                     return dark
-                        ? min(0.46, 0.22 + userOpacity * 0.24)
-                        : min(0.64, 0.34 + userOpacity * 0.30)
+                        ? min(0.50, 0.24 + opacity * 0.24)
+                        : min(0.68, 0.36 + opacity * 0.30)
                 }
                 if userOpacity <= 0.01 && minBackdropOpacity <= 0.01 { return 0.0 }
                 if hasCustomTint { return min(0.28, 0.08 + userOpacity * 0.22) }
-                // Crisp optical glass tint stays whisper-thin (<= 0.14 light / <= 0.12 dark) so CABackdropLayer shines!
-                let baseGlassTint = dark ? (0.04 + userOpacity * 0.09) : (0.06 + userOpacity * 0.10)
-                return min(dark ? 0.13 : 0.16, max(minBackdropOpacity > 0 ? 0.09 : 0.03, baseGlassTint))
+                let baseGlassTint = dark ? (0.06 + userOpacity * 0.10) : (0.08 + userOpacity * 0.10)
+                return min(dark ? 0.16 : 0.18, max(minBackdropOpacity > 0 ? 0.10 : 0.04, baseGlassTint))
             }
             if minBackdropOpacity > 0 {
                 return max(minBackdropOpacity, opacity * (dark ? 0.86 : 0.92))
@@ -3466,31 +3575,42 @@ private struct MeineSurfaceModifier: ViewModifier {
         }()
 
         let materialAlpha: Double = {
-            if isScrollFast { return 0.0 }
+            if isScrollFast || !usesBackdropBlurRole { return 0.0 }
             guard tpl.usesGlassMaterial else { return 0.0 }
             if minBackdropOpacity > 0 { return max(0.88, opacity) }
             guard frost.material != nil || tpl == .liquidGlass, userOpacity >= 0.06 else { return 0.0 }
             return min(1.0, max(0.76, userOpacity))
         }()
 
-        let shadowCol = isScrollFast && tpl != .neoBrutal ? Color.clear : surfaceShadowColor(for: tpl, dark: dark)
-        let shadowRadius: CGFloat = (shadowCol == .clear || tpl == .minimalInk || tpl == .cinemaOLED || tpl == .neoBrutal) ? 0 : (tpl == .liquidGlass ? 16 : 10)
-        let contactShadowCol: Color = (!isScrollFast && tpl == .liquidGlass)
-            ? Color.black.opacity(dark ? 0.22 : 0.06)
-            : .clear
+        let resolvedPrimaryShadowColor: Color? = {
+            if isScrollFast { return nil }
+            if tpl == .neoBrutal {
+                return dark ? Color(hex: "#FFF8E7").opacity(0.88) : Color(hex: "#141518")
+            }
+            if tpl == .minimalInk || tpl == .cinemaOLED { return nil }
+            if tpl == .liquidGlass {
+                return usesBackdropBlurRole
+                    ? Color.black.opacity(dark ? 0.30 : 0.10)
+                    : Color.black.opacity(dark ? 0.18 : 0.06)
+            }
+            return surfaceShadowColor(for: tpl, dark: dark)
+        }()
+        let shadowRadius: CGFloat = (tpl == .neoBrutal) ? 0 : (tpl == .liquidGlass ? (usesBackdropBlurRole ? 14 : 8) : 10)
+        let contactShadowCol: Color? = (usesBackdropBlurRole && tpl == .liquidGlass)
+            ? Color.black.opacity(dark ? 0.20 : 0.05)
+            : nil
 
         content
             .background {
                 ZStack {
-                    if tpl == .liquidGlass && !isScrollFast && materialAlpha > 0.01 {
-                        // Crisp calibrated CABackdropLayer blur (6–12pt optical clarity instead of 30pt milky fog!)
+                    if tpl == .liquidGlass && usesBackdropBlurRole && materialAlpha > 0.01 {
                         MeineOpticalBackdropView(
                             blurFraction: minBackdropOpacity > 0 ? max(frost.opticalBlurFraction, 0.38) : frost.opticalBlurFraction,
                             isDark: dark
                         )
                         .opacity(materialAlpha)
                         .clipShape(shape)
-                    } else if tpl.usesGlassMaterial,
+                    } else if tpl.usesGlassMaterial && usesBackdropBlurRole,
                               let mat = (minBackdropOpacity > 0 ? (frost.material ?? .ultraThinMaterial) : frost.material),
                               materialAlpha > 0.01 {
                         shape
@@ -3586,9 +3706,8 @@ private struct MeineSurfaceModifier: ViewModifier {
                             TactileScanlineOverlay(color: Color(hex: "#00F0FF").opacity(dark ? 0.055 : 0.03), spacing: 4.0)
                                 .clipShape(shape)
                         }
-                    } else if tpl == .liquidGlass && isScrollFast && !hasCustomTint {
-                        // Tier-3 120Hz Crystal Scroll Card: zero per-cell live blur, sculpted translucent body obeying userOpacity
-                        // + upper curved optical meniscus glaze so the caustic light-field glows visibly through cards!
+                    } else if usesCrystalCardPath && !hasCustomTint {
+                        // 120Hz Luminous Crystal Glass Card: translucent caustic-friendly body + top meniscus glaze!
                         shape.fill(
                             LinearGradient(
                                 colors: dark
@@ -3597,7 +3716,7 @@ private struct MeineSurfaceModifier: ViewModifier {
                                         Color(hex: "#0D1526").opacity(fillAlpha * 0.85)
                                     ]
                                     : [
-                                        Color.white.opacity(min(0.72, fillAlpha * 1.12)),
+                                        Color.white.opacity(min(0.74, fillAlpha * 1.12)),
                                         Color(hex: "#F0F6FE").opacity(max(0.28, fillAlpha * 0.72))
                                     ],
                                 startPoint: .topLeading,
@@ -3607,7 +3726,7 @@ private struct MeineSurfaceModifier: ViewModifier {
                         shape.fill(
                             LinearGradient(
                                 stops: [
-                                    .init(color: Color.white.opacity(dark ? 0.13 : 0.44), location: 0.0),
+                                    .init(color: Color.white.opacity(dark ? 0.14 : 0.48), location: 0.0),
                                     .init(color: Color.white.opacity(dark ? 0.03 : 0.10), location: 0.34),
                                     .init(color: Color.clear, location: 1.0)
                                 ],
@@ -3618,11 +3737,10 @@ private struct MeineSurfaceModifier: ViewModifier {
                     } else if fillAlpha > 0.005 {
                         shape.fill(baseTint.opacity(fillAlpha))
                         if tpl == .liquidGlass && !hasCustomTint {
-                            // Whisper-light top-left glass reflection meniscus
                             shape.fill(
                                 LinearGradient(
                                     stops: [
-                                        .init(color: Color.white.opacity(dark ? 0.16 : 0.38), location: 0.0),
+                                        .init(color: Color.white.opacity(dark ? 0.18 : 0.42), location: 0.0),
                                         .init(color: Color.white.opacity(dark ? 0.03 : 0.08), location: 0.34),
                                         .init(color: Color.clear, location: 1.0)
                                     ],
@@ -3730,41 +3848,13 @@ private struct MeineSurfaceModifier: ViewModifier {
                         dark ? Color.white.opacity(0.20) : Color.black.opacity(0.16),
                         lineWidth: 1.0
                     )
-                } else if tpl == .liquidGlass && !isScrollFast && !hasCustomTint {
-                    // True optical SDF Fresnel rim + TIR dark crystal groove + prismatic corner whisper
-                    MeineLiquidGlassRimOverlay(
-                        cornerRadius: sdfCornerRadius,
+                } else if tpl == .liquidGlass && !hasCustomTint {
+                    // 120Hz 2-Stroke 3D Crystal Bevel Rim (chromatic Fresnel outer edge + inset TIR depth crease; 0 SDF shaders!)
+                    MeineCrystalBevelOverlay(
+                        shape: shape,
                         isDark: dark,
-                        intensity: role == .floatingChrome ? 1.16 : 1.02,
-                        pressGlow: 0.0
+                        chromatic: !isScrollFast
                     )
-                    .clipShape(shape)
-                } else if tpl == .liquidGlass && isScrollFast && !hasCustomTint {
-                    // Tier-3 120Hz 2-Stroke 3D Crystal Bevel Rim (outer Fresnel catchlight + inset inner TIR depth crease)
-                    ZStack {
-                        shape.inset(by: 1.25).strokeBorder(
-                            LinearGradient(
-                                colors: dark
-                                    ? [Color.black.opacity(0.12), Color.black.opacity(0.32)]
-                                    : [Color(hex: "#1E3A5F").opacity(0.05), Color(hex: "#1E3A5F").opacity(0.12)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 0.75
-                        )
-                        shape.strokeBorder(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: Color.white.opacity(dark ? 0.42 : 0.96), location: 0.0),
-                                    .init(color: Color.white.opacity(dark ? 0.07 : 0.16), location: 0.45),
-                                    .init(color: Color.white.opacity(dark ? 0.22 : 0.68), location: 1.0)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1.0
-                        )
-                    }
                 } else {
                     // Custom tinted glass border
                     let topEdge: Color = hasCustomTint
@@ -3786,36 +3876,31 @@ private struct MeineSurfaceModifier: ViewModifier {
                     )
                 }
             }
-            .shadow(
-                color: contactShadowCol,
-                radius: contactShadowCol == .clear ? 0 : 2,
-                x: 0,
-                y: contactShadowCol == .clear ? 0 : 1
-            )
-            .shadow(
-                color: (role == .scrollCard || (shadowRadius <= 0 && tpl != .neoBrutal)) ? .clear : shadowCol,
-                radius: role == .scrollCard ? 0 : shadowRadius,
-                x: (role == .scrollCard || tpl != .neoBrutal) ? 0 : 4.0,
-                y: role == .scrollCard ? 0 : (tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 6 : 0))
+            .meineOptionalShadow(color: contactShadowCol, radius: 2, x: 0, y: 1)
+            .meineOptionalShadow(
+                color: resolvedPrimaryShadowColor,
+                radius: shadowRadius,
+                x: tpl == .neoBrutal ? 4.0 : 0,
+                y: tpl == .neoBrutal ? 4.0 : (shadowRadius > 0 ? 5 : 0)
             )
     }
 
-    private func surfaceShadowColor(for tpl: AppUIStyleTemplate, dark: Bool) -> Color {
+    private func surfaceShadowColor(for tpl: AppUIStyleTemplate, dark: Bool) -> Color? {
         switch tpl {
         case .neoBrutal:
             return dark ? Color(hex: "#FFF8E7").opacity(0.88) : Color(hex: "#141518")
         case .cyberpunk:
-            return dark ? Color(hex: "#00F0FF").opacity(0.12) : .clear
+            return dark ? Color(hex: "#00F0FF").opacity(0.12) : nil
         case .retroCRT:
-            return dark ? Color(hex: "#FFB000").opacity(0.14) : .clear
+            return dark ? Color(hex: "#FFB000").opacity(0.14) : nil
         case .frutigerAero:
             return Color(hex: "#0077B6").opacity(dark ? 0.18 : 0.12)
         case .y3kChrome:
-            return dark ? Color(hex: "#A5B4FC").opacity(0.14) : .clear
+            return dark ? Color(hex: "#A5B4FC").opacity(0.14) : nil
         case .liquidGlass:
-            return Color.black.opacity(dark ? 0.34 : 0.10)
+            return Color.black.opacity(dark ? 0.30 : 0.10)
         default:
-            return .clear
+            return nil
         }
     }
 }
@@ -3927,16 +4012,26 @@ private struct MeineMediaFrameModifier: ViewModifier {
                     )
                 }
             }
-            .shadow(
-                color: tpl == .neoBrutal ? brutalStroke.opacity(dark ? 0.85 : 1.0) : .clear,
+            .meineOptionalShadow(
+                color: tpl == .neoBrutal ? brutalStroke.opacity(dark ? 0.85 : 1.0) : nil,
                 radius: 0,
-                x: tpl == .neoBrutal ? 3.5 : 0,
-                y: tpl == .neoBrutal ? 3.5 : 0
+                x: 3.5,
+                y: 3.5
             )
     }
 }
 
 extension View {
+    /// Attaches a drop shadow ONLY when `color` is non-nil (eliminating hidden offscreen shadow passes for `.clear` shadows!).
+    @ViewBuilder
+    func meineOptionalShadow(color: Color?, radius: CGFloat, x: CGFloat = 0, y: CGFloat = 0) -> some View {
+        if let color {
+            self.shadow(color: color, radius: radius, x: x, y: y)
+        } else {
+            self
+        }
+    }
+
     func progressiveReveal(index: Int = 0, active: Bool = true) -> some View {
         modifier(ProgressiveRevealModifier(index: index, active: active))
     }
@@ -4870,7 +4965,6 @@ struct CachedCoverImage: View {
     var maxPixelSize: Int = 512
     @State private var image: UIImage?
     @State private var loadedKey: String?
-    @State private var localRetryEpoch: Int = 0
 
     private var isLocalCoverURL: Bool {
         guard let raw = urlString?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
@@ -4889,6 +4983,8 @@ struct CachedCoverImage: View {
             return CoverImagePipeline.residentFallbackImage(urlString: raw, excludingBucket: bucket)
         }()
         let resolvedImage: UIImage? = memoryHit ?? (loadedKey == memKey ? image : residentPlaceholder)
+        // Observe LocalBookmarkSignal ONLY for unresolved local covers (zero publisher/observation cost on remote cards!).
+        let localRetryEpoch: Int = (isLocalCoverURL && resolvedImage == nil) ? LocalBookmarkSignal.shared.epoch : 0
 
         Group {
             if let resolvedImage {
@@ -4910,11 +5006,6 @@ struct CachedCoverImage: View {
         }
         .task(id: "\(memKey ?? "")|\(localRetryEpoch)") {
             await load(expectedKey: memKey)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: LocalFileAccessBroker.bookmarksDidChangeNotification)) { _ in
-            if isLocalCoverURL && resolvedImage == nil {
-                localRetryEpoch &+= 1
-            }
         }
     }
 

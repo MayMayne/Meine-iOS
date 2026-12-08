@@ -1123,7 +1123,10 @@ struct AudioMixStudioSheet: View {
         } else if let cached = await AudioStreamCache.shared.cachedURL(for: currentTrack) {
             resolved = cached
         } else {
-            resolved = await AudioStreamCache.shared.cacheInBackground(item: currentTrack)
+            resolved = await AudioStreamCache.shared.cacheInBackground(
+                item: currentTrack,
+                sourceIDKey: app.activeAudioSourceID?.rawValue
+            )
         }
 
         localTrackURL = resolved
@@ -1206,7 +1209,10 @@ struct AudioMixStudioSheet: View {
         if let cached = await AudioStreamCache.shared.cachedURL(for: item) {
             return cached
         }
-        return await AudioStreamCache.shared.cacheInBackground(item: item)
+        let matchedSourceID = app.sources.first(where: { src in
+            src.items.contains(where: { $0.id == item.id })
+        })?.id.rawValue ?? app.activeAudioSourceID?.rawValue
+        return await AudioStreamCache.shared.cacheInBackground(item: item, sourceIDKey: matchedSourceID)
     }
 
     private func runExport(isMixMode: Bool) async {

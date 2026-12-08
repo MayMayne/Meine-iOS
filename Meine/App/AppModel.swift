@@ -100,7 +100,9 @@ struct SourceBrowseState: Sendable {
 @Observable
 final class AppModel {
     var theme = ThemeStore()
-    var sources: [SourceManifest] = []
+    var sources: [SourceManifest] = [] {
+        didSet { refreshActiveCanvasSourceDesign() }
+    }
     var progressByKey: [String: ProgressSnapshot] = [:]
     @ObservationIgnored private var recentSnapshotsCache: [ProgressSnapshot]? = nil
     var sortedRecentSnapshots: [ProgressSnapshot] {
@@ -132,7 +134,9 @@ final class AppModel {
     var activeLinkedStorageID: String? = nil
     var dismissedDocumentsSubpaths: Set<String> = []
     var browseStates: [String: SourceBrowseState] = [:]
-    var sourceRuntimeByID: [String: SourceRuntimeRecord] = [:]
+    var sourceRuntimeByID: [String: SourceRuntimeRecord] = [:] {
+        didSet { refreshActiveCanvasSourceDesign() }
+    }
 
     var activeLinkedStorageProfile: LinkedStorageProfile? {
         guard let id = activeLinkedStorageID else { return nil }
@@ -140,7 +144,9 @@ final class AppModel {
     }
 
     var passwords: [String: PasswordHash] = [:]
-    var unlocked: Set<String> = []
+    var unlocked: Set<String> = [] {
+        didSet { refreshActiveCanvasSourceDesign() }
+    }
     var sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
     var cacheQuotaGB: Double = 2
     var allowBackgroundTranslate = false
@@ -148,6 +154,8 @@ final class AppModel {
     var persistentErrorBanner: String?
     var activeBackgroundStatus: String?
     var pendingClipboard: SourceManifest?
+    /// Cross-modal trigger (e.g., from Reverse Image Search "Tìm trong Meine") to switch to Home and expand live search.
+    var pendingCrossSourceSearch: String? = nil
     var aiConfig = AIGatewayConfig.empty
     var aiProviders: [AIProviderInstance] = []
     var activeAIProviderID: String?
@@ -183,8 +191,12 @@ final class AppModel {
 
     // Isolated per-source workspace vs user-opted Merged Hub with fixed templates
     static let activeHomeSourceDefaultsKey = "meine.activeHomeSourceID"
-    var activeHomeSourceID: String?
-    var isMergedHome = false
+    var activeHomeSourceID: String? {
+        didSet { refreshActiveCanvasSourceDesign() }
+    }
+    var isMergedHome = false {
+        didSet { refreshActiveCanvasSourceDesign() }
+    }
     var mergedTemplate: MergedHomeTemplate = .shelf
     var mergedSourceIDs: Set<String> = []
     var activeUpstreamIDsBySource: [String: [String]] = [:]
@@ -192,9 +204,33 @@ final class AppModel {
     var pendingMihonRepoURL: String? = nil
     @ObservationIgnored private var hydratedUpstreamKeys: Set<String> = []
     @ObservationIgnored private var failedBrowseUpstreamsBySource: [String: Set<String>] = [:]
-    var activeRootTab: Int = 0
-    var presentedDetailSourceID: SourceID? = nil
+    var activeRootTab: Int = 0 {
+        didSet { refreshActiveCanvasSourceDesign() }
+    }
+    var presentedDetailSourceID: SourceID? = nil {
+        didSet { refreshActiveCanvasSourceDesign() }
+    }
     let cinemaSession = CinemaSessionManager()
+
+    /// Cached active source design updated ONLY when its resolved value actually changes,
+    /// preventing background catalog hydration / `sources` mutations from invalidating the root canvas & colorScheme!
+    private(set) var cachedActiveCanvasSourceDesign: SourceDesignTheme? = nil
+
+    private func computeActiveCanvasSourceDesign() -> SourceDesignTheme? {
+        if let detailID = presentedDetailSourceID,
+           let src = source(byID: detailID) {
+            return src.design
+        }
+        guard activeRootTab == 0, !isMergedHome else { return nil }
+        return selectedHomeSource?.design
+    }
+
+    private func refreshActiveCanvasSourceDesign() {
+        let next = computeActiveCanvasSourceDesign()
+        if next != cachedActiveCanvasSourceDesign {
+            cachedActiveCanvasSourceDesign = next
+        }
+    }
 
     func saveMihonRepo(name: String, repoURL: String, shortName: String = "EXT") {
         let normalized = MihonRepoParser.normalizedRepoURLString(from: repoURL)
@@ -227,10 +263,21 @@ final class AppModel {
         persistSoon()
     }
 
+    /// Dedicated isolated bundle ID for Hentai-Park 18+ sources so they NEVER merge into Keiyoushi or safe SFW sources.
+    static let defaultHentaiParkBundleID = SourceID(rawValue: "hentaipark.meine.bundle")
+
+    func defaultHentaiParkMergeTargetID() -> SourceID? {
+        if let existing = sources.first(where: { $0.id == Self.defaultHentaiParkBundleID }) {
+            return existing.id
+        }
+        return nil
+    }
+
     /// Picks the best existing manga source to merge newly added Keiyoushi sites into (preferring active manga source or default Keiyoushi bundle).
     func defaultKeiyoushiMergeTargetID() -> SourceID? {
         func isMangaBundle(_ src: SourceManifest) -> Bool {
-            src.id.rawValue == "meine.manga.verified-bundle"
+            if src.id == Self.defaultHentaiParkBundleID { return false }
+            return src.id.rawValue == "meine.manga.verified-bundle"
                 || src.id.rawValue == "keiyoushi.meine.manga"
                 || src.upstreams.contains(where: {
                     ($0.kind == .wpManga || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen)
@@ -339,12 +386,7 @@ final class AppModel {
 
     /// Active source design governing canvas pigment blending & color-scheme polarity across Home and WorkDetailView.
     var activeCanvasSourceDesign: SourceDesignTheme? {
-        if let detailID = presentedDetailSourceID,
-           let src = source(byID: detailID) {
-            return src.design
-        }
-        guard activeRootTab == 0, !isMergedHome else { return nil }
-        return selectedHomeSource?.design
+        cachedActiveCanvasSourceDesign
     }
 
     /// Canonical single source of truth for dark vs light canvas polarity across Home, WorkDetailView, and chrome.
@@ -1012,6 +1054,8 @@ final class AppModel {
         let trackID = currentTrack.id
         backgroundAutomixArmedTrackID = trackID
         backgroundAutomixTask?.cancel()
+        let currentSrcKey = activeAudioSourceID?.rawValue
+        let nextSrcKey = nextEntry.sourceID.rawValue
         backgroundAutomixTask = Task {
             let nextLocalURL: URL? = await {
                 if let raw = nextEntry.item.streamURL, let url = MediaLocator.url(for: raw), url.isFileURL {
@@ -1020,7 +1064,7 @@ final class AppModel {
                 if let cached = await AudioStreamCache.shared.cachedURL(for: nextEntry.item) {
                     return cached
                 }
-                return await AudioStreamCache.shared.cacheInBackground(item: nextEntry.item)
+                return await AudioStreamCache.shared.cacheInBackground(item: nextEntry.item, sourceIDKey: nextSrcKey)
             }()
             guard !Task.isCancelled,
                   audioAutomixEnabled,
@@ -1038,7 +1082,7 @@ final class AppModel {
                     if let cached = await AudioStreamCache.shared.cachedURL(for: currentTrack) {
                         return cached
                     }
-                    return await AudioStreamCache.shared.cacheInBackground(item: currentTrack)
+                    return await AudioStreamCache.shared.cacheInBackground(item: currentTrack, sourceIDKey: currentSrcKey)
                 }()
                 guard !Task.isCancelled, activeAudioItem?.id == trackID, let currentLocal else { return }
                 await audioEngine.ensureLocalStudioEngine(localURL: currentLocal, originalItem: currentTrack)
@@ -1357,6 +1401,26 @@ final class AppModel {
         }
     }
 
+    /// Loads `translated_chapters.json` off-MainActor and merges without overwriting newer in-memory entries.
+    func ensureTranslatedChaptersLoadedAsync() async {
+        guard !translatedChaptersLoaded else { return }
+        let fileURL = supportDir().appendingPathComponent("translated_chapters.json")
+        let decoded: [String: String]? = await Task.detached(priority: .utility) {
+            guard let data = try? Data(contentsOf: fileURL) else { return nil }
+            return try? JSONDecoder().decode([String: String].self, from: data)
+        }.value
+        guard !translatedChaptersLoaded else { return }
+        translatedChaptersLoaded = true
+        guard let decoded else { return }
+        if translatedChapters.isEmpty {
+            translatedChapters = decoded
+        } else {
+            for (k, v) in decoded where translatedChapters[k] == nil {
+                translatedChapters[k] = v
+            }
+        }
+    }
+
     func translatedChapterText(for key: String) -> String? {
         ensureTranslatedChaptersLoaded()
         return translatedChapters[key]
@@ -1380,7 +1444,7 @@ final class AppModel {
 
     func runBackgroundTranslationQueue() async -> Bool {
         guard allowBackgroundTranslate, !pendingBackgroundTranslations.isEmpty else { return true }
-        ensureTranslatedChaptersLoaded()
+        await ensureTranslatedChaptersLoadedAsync()
         while !pendingBackgroundTranslations.isEmpty && !Task.isCancelled {
             let job = pendingBackgroundTranslations.first!
             let key = TranslationContinue.cacheKey(chapterID: job.chapterID, original: job.originalText)
@@ -2090,32 +2154,66 @@ final class AppModel {
         Self.preserveHarvestedMetadata(incoming: incoming, existing: existing)
     }
 
-    /// Removes stale local `meine-artwork-cache` file URLs whose underlying files were evicted or container-relocated.
+    /// Removes stale local `meine-artwork-cache` file URLs off-MainActor and applies any cleanups in ONE batched `sources` assignment.
     func sanitizeStaleCacheCovers() {
-        var changed = false
-        for sIdx in sources.indices {
-            var sourceChanged = false
-            for iIdx in sources[sIdx].catalog.indices {
-                if let cover = sources[sIdx].catalog[iIdx].coverURL,
-                   cover.contains("meine-artwork-cache"),
-                   !AudioMetadataHarvester.artworkFileExists(for: cover) {
-                    sources[sIdx].catalog[iIdx].coverURL = nil
-                    sourceChanged = true
-                    changed = true
+        var urlsToCheck = Set<String>()
+        for src in sources {
+            for item in src.catalog {
+                if let cover = item.coverURL, cover.contains("meine-artwork-cache") {
+                    urlsToCheck.insert(cover)
                 }
             }
-            if sourceChanged {
-                invalidateSourceCaches(for: sources[sIdx].id)
+        }
+        if let activeCover = activeAudioItem?.coverURL, activeCover.contains("meine-artwork-cache") {
+            urlsToCheck.insert(activeCover)
+        }
+        guard !urlsToCheck.isEmpty else { return }
+        let snapshot = urlsToCheck
+        Task(priority: .utility) { [weak self] in
+            let missingURLs: Set<String> = await Task.detached(priority: .utility) {
+                var missing = Set<String>()
+                for raw in snapshot {
+                    if !AudioMetadataHarvester.artworkFileExists(for: raw) {
+                        missing.insert(raw)
+                    }
+                }
+                return missing
+            }.value
+            guard !missingURLs.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var updatedSources = self.sources
+                var changedSourceIDs: [SourceID] = []
+                for sIdx in updatedSources.indices {
+                    var sourceChanged = false
+                    for iIdx in updatedSources[sIdx].catalog.indices {
+                        if let cover = updatedSources[sIdx].catalog[iIdx].coverURL,
+                           missingURLs.contains(cover) {
+                            updatedSources[sIdx].catalog[iIdx].coverURL = nil
+                            sourceChanged = true
+                        }
+                    }
+                    if sourceChanged {
+                        changedSourceIDs.append(updatedSources[sIdx].id)
+                    }
+                }
+                var changed = false
+                if !changedSourceIDs.isEmpty {
+                    self.sources = updatedSources
+                    for sid in changedSourceIDs {
+                        self.invalidateSourceCaches(for: sid)
+                    }
+                    changed = true
+                }
+                if let activeCover = self.activeAudioItem?.coverURL, missingURLs.contains(activeCover) {
+                    self.activeAudioItem?.coverURL = nil
+                    changed = true
+                }
+                if changed {
+                    self.scheduleDebouncedPersist()
+                }
             }
         }
-        if let active = activeAudioItem,
-           let cover = active.coverURL,
-           cover.contains("meine-artwork-cache"),
-           !AudioMetadataHarvester.artworkFileExists(for: cover) {
-            activeAudioItem?.coverURL = nil
-            changed = true
-        }
-        if changed { scheduleDebouncedPersist() }
     }
 
     /// Clears harvested local artwork cache references after user empties cache in Settings so tracks cleanly re-harvest.
@@ -2154,7 +2252,7 @@ final class AppModel {
             .filter {
                 $0.kind == .music && $0.streamURL != nil
                     && !Self.isRateLimitedDriveURL($0.streamURL)
-                    && ($0.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: $0.coverURL) || $0.duration == nil)
+                    && ($0.coverURL == nil || $0.coverURL?.contains("meine-artwork-cache") == true || $0.duration == nil)
             }
             .prefix(limit)
         let snapshot = Array(targets)
@@ -2220,8 +2318,10 @@ final class AppModel {
               item.kind == .music,
               item.streamURL != nil,
               !Self.isRateLimitedDriveURL(item.streamURL) else { return }
-        let coverMissing = item.coverURL == nil || !AudioMetadataHarvester.artworkFileExists(for: item.coverURL)
-        guard coverMissing || item.duration == nil else { return }
+        let mayNeedHarvest = item.coverURL == nil
+            || item.coverURL?.contains("meine-artwork-cache") == true
+            || item.duration == nil
+        guard mayNeedHarvest else { return }
         if let meta = await AudioMetadataHarvester.shared.harvest(item: item) {
             pendingHarvestQueue[sourceID, default: []].append((itemID, meta))
             let queuedCount = pendingHarvestQueue[sourceID]?.count ?? 0
@@ -4023,7 +4123,7 @@ final class AppModel {
         if let pin, let hash = privateVaultPINHash {
             let ok = SourcePasswordHasher.verify(password: pin, stored: hash)
             if ok {
-                _ = ensureSealedPrivateCollectionsLoaded()
+                _ = await ensureSealedPrivateCollectionsLoadedAsync()
                 privateVaultUnlocked = true
                 showHUD("Đã mở khóa Kho Riêng Tư")
             }
@@ -4034,7 +4134,7 @@ final class AppModel {
         }
         let ok = await BiometricAuth.authenticate(reason: "Mở khóa Danh sách & Album Riêng tư trong Meine")
         if ok {
-            _ = ensureSealedPrivateCollectionsLoaded()
+            _ = await ensureSealedPrivateCollectionsLoadedAsync()
             privateVaultUnlocked = true
             showHUD("Đã mở khóa Kho Riêng Tư")
         }
@@ -5801,6 +5901,7 @@ final class AppModel {
             await self.syncDocumentsLibrarySources(force: false)
 
             self.sanitizeStaleCacheCovers()
+            await self.ensureTranslatedChaptersLoadedAsync()
 
             // Pre-warm at most 2 Drive video items for ONLY the currently visible source (no launch-time cloud storm).
             if let active = self.selectedHomeSource {
@@ -5810,6 +5911,47 @@ final class AppModel {
                 }
             }
         }
+    }
+
+    /// Loads `private_vault.sealed` off-MainActor at most once per launch. Never overwrites an existing sealed file if unreadable.
+    @discardableResult
+    private func ensureSealedPrivateCollectionsLoadedAsync() async -> Bool {
+        if privateVaultLoaded { return true }
+        let sealedURL = supportDir().appendingPathComponent("private_vault.sealed")
+        let result: (ok: Bool, collections: [VaultCollection]?, upgradeAAD: Bool) = await Task.detached(priority: .userInitiated) {
+            if !FileManager.default.fileExists(atPath: sealedURL.path) {
+                return (true, nil, false)
+            }
+            guard let sealed = try? Data(contentsOf: sealedURL),
+                  let key = try? VaultCrypto.devicePrivateVaultKey() else {
+                return (false, nil, false)
+            }
+            let plain: Data
+            var upgraded = false
+            if let v2 = try? VaultCrypto.open(combined: sealed, key: key, authenticating: VaultCrypto.privateVaultAAD) {
+                plain = v2
+            } else if let legacy = try? VaultCrypto.open(combined: sealed, key: key) {
+                plain = legacy
+                upgraded = true
+            } else {
+                return (false, nil, false)
+            }
+            guard let decoded = try? JSONDecoder().decode([VaultCollection].self, from: plain) else {
+                return (false, nil, false)
+            }
+            return (true, decoded, upgraded)
+        }.value
+        guard result.ok else { return false }
+        if !privateVaultLoaded {
+            if let decoded = result.collections {
+                privateCollections = decoded
+            }
+            if result.upgradeAAD {
+                privateVaultDirty = true
+            }
+            privateVaultLoaded = true
+        }
+        return true
     }
 
     /// Loads `private_vault.sealed` at most once per launch. Never overwrites an existing sealed file if unreadable.
@@ -5957,7 +6099,7 @@ final class AppModel {
         )
 
         let dir = supportDir()
-        let translatedSnapshot: [String: String]? = translatedChaptersDirty ? translatedChapters : nil
+        let translatedSnapshot: [String: String]? = (translatedChaptersLoaded && translatedChaptersDirty) ? translatedChapters : nil
         let privateSnapshot: [VaultCollection]? = (privateVaultLoaded && privateVaultDirty) ? privateCollections : nil
         let passwordsSnapshot: [String: PasswordHash]? = passwordsDirty ? passwords : nil
         let pinSnapshot: PasswordHash? = pinDirty ? privateVaultPINHash : nil

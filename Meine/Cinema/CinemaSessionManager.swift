@@ -261,7 +261,8 @@ final class CinemaSessionManager {
                     let rebound = await LocalMediaHeaderProxy.shared.relayedURL(
                         for: upstream,
                         filenameHint: titleHint,
-                        badgeHint: badgeHint
+                        badgeHint: badgeHint,
+                        useChunkBuffer: true
                     )
                     let effective: URL
                     if rebound.host == "127.0.0.1" {
@@ -307,10 +308,17 @@ final class CinemaSessionManager {
         currentSeconds: Double,
         duration: Double,
         nextItem: CatalogItem?,
-        sourceID: SourceID
+        sourceID: SourceID,
+        outroStart: Double? = nil,
+        currentBufferedAhead: Double = 15.0
     ) {
-        guard duration > 30,
-              currentSeconds / duration >= 0.85,
+        let reachedThreshold: Bool = {
+            if duration > 30 && currentSeconds / duration >= 0.80 { return true }
+            if let outroStart, outroStart > 20, currentSeconds >= outroStart - 15.0 { return true }
+            return false
+        }()
+        guard reachedThreshold,
+              currentBufferedAhead >= 12.0,
               let nextItem,
               prewarmedNextItemID != nextItem.id,
               !ProcessInfo.processInfo.isLowPowerModeEnabled,
@@ -331,11 +339,14 @@ final class CinemaSessionManager {
                 guard !Task.isCancelled, deferred.errorMessage == nil else { return }
                 candidate = deferred.url
             }
-            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
-                _ = await DrivePublicResolver.resolveDirectPlayableURL(
-                    for: candidate,
+            guard !Task.isCancelled else { return }
+            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isCloudHost(candidate) {
+                await CloudMediaChunkBuffer.shared.prewarmHead(
+                    url: candidate,
+                    targetBytes: 1_572_864,
                     filenameHint: titleHint,
-                    badgeHint: badgeHint
+                    badgeHint: badgeHint,
+                    profile: .video
                 )
             }
         }

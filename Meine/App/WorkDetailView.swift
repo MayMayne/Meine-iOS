@@ -21,6 +21,7 @@ struct WorkDetailView: View {
     @State private var selectedEdition: String? = nil
     @State private var selectedSeason: Int? = nil
     @State private var webViewTarget: WebSheetTarget?
+    @State private var prewarmCloudTask: Task<Void, Never>?
 
     private struct WebSheetTarget: Identifiable {
         let id = UUID()
@@ -173,6 +174,8 @@ struct WorkDetailView: View {
         .environment(\.colorScheme, scheme)
         .onDisappear {
             ScrollMotionGate.shared.isScrolling = false
+            prewarmCloudTask?.cancel()
+            prewarmCloudTask = nil
         }
         .task(id: workID) {
             await hydrateIfNeeded(force: false)
@@ -299,8 +302,10 @@ struct WorkDetailView: View {
         let controlShape = app.theme.controlShape()
         let actionLabel: String = {
             if resumeTarget.hasProgress {
+                if work.kind == .music { return "Nghe tiếp" }
                 return work.kind == .cinema || work.kind == .shortFilm ? "Xem tiếp" : "Đọc tiếp"
             }
+            if work.kind == .music { return "Nghe ngay" }
             return work.kind == .cinema || work.kind == .shortFilm ? "Xem ngay" : "Đọc ngay"
         }()
 
@@ -311,6 +316,7 @@ struct WorkDetailView: View {
                 || d.hasPrefix("otruyen://manga/")
                 || d.hasPrefix("comick://manga|")
                 || d.hasPrefix("wpmanga://manga|")
+                || d.hasPrefix("hentaipark://detail|")
         }()
         let waitingForMangaChapters = loadingDetail && isWorkLevelMangaPlaceholder
 
@@ -328,7 +334,9 @@ struct WorkDetailView: View {
                             .controlSize(.small)
                             .tint(sourceAccentInk)
                     } else {
-                        Image(systemName: work.kind == .cinema || work.kind == .shortFilm ? "play.fill" : "book.fill")
+                        Image(systemName: work.kind == .music
+                            ? "headphones"
+                            : (work.kind == .cinema || work.kind == .shortFilm ? "play.fill" : "book.fill"))
                             .font(.subheadline.weight(.bold))
                     }
                     Text(waitingForMangaChapters ? "Đang tải chương…" : actionLabel)
@@ -375,7 +383,7 @@ struct WorkDetailView: View {
                     .foregroundStyle(isBookmarked ? sourceAccent : .primary)
                     .contentTransition(.symbolEffect(.replace))
                     .frame(width: 48, height: 48)
-                    .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
+                    .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
             }
             .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
             .accessibilityLabel(isBookmarked ? "Bỏ lưu" : "Lưu vào Kho")
@@ -538,48 +546,72 @@ struct WorkDetailView: View {
                 }
             }
         } else if work.episodes.count > 1 || (hydratedWork != nil && !work.episodes.isEmpty) {
-            let editions = AppModel.distinctEditions(in: work.episodes)
-            let activeEdition: String? = {
-                guard editions.count > 1 else { return editions.first }
-                if let sel = selectedEdition, editions.contains(sel) { return sel }
-                return editions.first
-            }()
-            let editionEpisodes: [CatalogItem] = {
-                guard editions.count > 1, let activeEdition else { return work.episodes }
-                return work.episodes.filter {
-                    $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == activeEdition
+            let partition: (
+                editions: [String],
+                editionCounts: [String: Int],
+                activeEdition: String?,
+                editionEpisodes: [CatalogItem],
+                seasons: [Int],
+                activeSeason: Int?,
+                filteredEpisodes: [CatalogItem],
+                hasDistinctCovers: Bool
+            ) = {
+                var edOrder: [String] = []
+                var edBuckets: [String: [CatalogItem]] = [:]
+                for ep in work.episodes {
+                    guard let rawEd = ep.edition?.trimmingCharacters(in: .whitespacesAndNewlines), !rawEd.isEmpty else { continue }
+                    if edBuckets[rawEd] == nil { edOrder.append(rawEd) }
+                    edBuckets[rawEd, default: []].append(ep)
                 }
+                let counts = edBuckets.mapValues(\.count)
+                let activeEd: String? = {
+                    guard edOrder.count > 1 else { return edOrder.first }
+                    if let sel = selectedEdition, edBuckets[sel] != nil { return sel }
+                    return edOrder.first
+                }()
+                let edEps = (edOrder.count > 1 && activeEd != nil) ? (edBuckets[activeEd!] ?? work.episodes) : work.episodes
+                var seasonSet = Set<Int>()
+                var firstCover: String?
+                var distinctCovers = false
+                for ep in edEps {
+                    if let s = ep.season { seasonSet.insert(s) }
+                    if !distinctCovers, let c = ep.coverURL, !c.isEmpty {
+                        if firstCover == nil {
+                            firstCover = c
+                        } else if firstCover != c {
+                            distinctCovers = true
+                        }
+                    }
+                }
+                let sortedSeasons = seasonSet.sorted()
+                let activeSeas: Int? = {
+                    if let sel = selectedSeason, seasonSet.contains(sel) { return sel }
+                    return sortedSeasons.first
+                }()
+                let baseFiltered = sortedSeasons.count > 1
+                    ? edEps.filter { ($0.season ?? sortedSeasons.first) == activeSeas }
+                    : edEps
+                let finalEps = sortAscending ? baseFiltered : baseFiltered.reversed()
+                return (edOrder, counts, activeEd, edEps, sortedSeasons, activeSeas, finalEps, distinctCovers)
             }()
-            let seasons = Array(Set(editionEpisodes.compactMap(\.season))).sorted()
-            let activeSeason: Int? = {
-                if let sel = selectedSeason, seasons.contains(sel) { return sel }
-                return seasons.first
+            let displayCount = partition.editions.count > 1 ? partition.editionEpisodes.count : work.episodes.count
+            let sectionTitle: String = {
+                if work.kind == .music { return "Bản thu (\(displayCount))" }
+                if work.kind == .manga || work.kind == .novel { return "Chương (\(displayCount))" }
+                return "Tập phim (\(displayCount))"
             }()
-            let filteredEpisodes: [CatalogItem] = {
-                let base = seasons.count > 1
-                    ? editionEpisodes.filter { ($0.season ?? seasons.first) == activeSeason }
-                    : editionEpisodes
-                return sortAscending ? base : base.reversed()
-            }()
-            let hasDistinctCovers = Set(editionEpisodes.compactMap(\.coverURL).filter { !$0.isEmpty }).count > 1
-            let displayCount = editions.count > 1 ? editionEpisodes.count : work.episodes.count
-            let sectionTitle = (work.kind == .manga || work.kind == .novel)
-                ? "Chương (\(displayCount))"
-                : "Tập phim (\(displayCount))"
 
             LazyVStack(alignment: .leading, spacing: 10) {
-                sectionBar(title: sectionTitle, batchDownloadItems: filteredEpisodes)
+                sectionBar(title: sectionTitle, batchDownloadItems: partition.filteredEpisodes)
 
-                if editions.count > 1 {
+                if partition.editions.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(editions, id: \.self) { edition in
-                                let edCount = work.episodes.filter {
-                                    $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == edition
-                                }.count
+                            ForEach(partition.editions, id: \.self) { edition in
+                                let edCount = partition.editionCounts[edition] ?? 0
                                 MeineChoiceChip(
                                     title: edCount > 1 ? "\(edition) (\(edCount))" : edition,
-                                    isSelected: activeEdition == edition
+                                    isSelected: partition.activeEdition == edition
                                 ) {
                                     HapticTap.selection()
                                     withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
@@ -592,11 +624,11 @@ struct WorkDetailView: View {
                     }
                 }
 
-                if seasons.count > 1 {
+                if partition.seasons.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(seasons, id: \.self) { season in
-                                MeineChoiceChip(title: "Mùa \(season)", isSelected: activeSeason == season) {
+                            ForEach(partition.seasons, id: \.self) { season in
+                                MeineChoiceChip(title: "Mùa \(season)", isSelected: partition.activeSeason == season) {
                                     HapticTap.selection()
                                     selectedSeason = season
                                 }
@@ -605,23 +637,25 @@ struct WorkDetailView: View {
                     }
                 }
 
-                ForEach(filteredEpisodes) { ep in
-                    episodeRow(ep, work: work, showThumbnail: hasDistinctCovers)
+                ForEach(partition.filteredEpisodes) { ep in
+                    episodeRow(ep, work: work, showThumbnail: partition.hasDistinctCovers)
                 }
             }
         }
     }
 
     private func sectionBar(title: String, batchDownloadItems: [CatalogItem]) -> some View {
-        let downloadableItems = batchDownloadItems.filter { app.downloads.isDownloadable($0) }
+        let hasDownloadable = batchDownloadItems.contains { app.downloads.isDownloadable($0) }
         return HStack(spacing: 10) {
             Text(title)
                 .font(.headline)
             Spacer()
-            if !downloadableItems.isEmpty {
+            if hasDownloadable {
                 Button {
                     HapticTap.light()
-                    let entries = downloadableItems.map { (sourceID: sourceID, item: $0) }
+                    let entries = batchDownloadItems
+                        .filter { app.downloads.isDownloadable($0) }
+                        .map { (sourceID: sourceID, item: $0) }
                     app.downloads.downloadPlaylist(entries: entries) { msg in
                         app.showHUD(msg)
                     }
@@ -911,6 +945,8 @@ struct WorkDetailView: View {
     }
 
     private func prewarmCloudMediaIfNeeded(item: CatalogItem, sourceIDKey: String) {
+        prewarmCloudTask?.cancel()
+        prewarmCloudTask = nil
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
               !PlaybackBandwidthGate.isActive,
               let raw = item.streamURL,
@@ -918,19 +954,28 @@ struct WorkDetailView: View {
               !url.isFileURL else { return }
         let titleHint = item.title
         let badgeHint = item.badge
-        Task.detached(priority: .utility) {
-            guard !PlaybackBandwidthGate.isActive else { return }
+        let profile: CloudMediaChunkBuffer.StreamProfile = (item.kind == .music) ? .audio : .video
+        prewarmCloudTask = Task(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
+            if profile == .video {
+                await LocalMediaHeaderProxy.shared.prewarmListener()
+            }
+            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
             var candidate = url
             if CloudDriveResolver.isDeferredCloudURL(candidate) {
                 let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
                 guard !Task.isCancelled, !PlaybackBandwidthGate.isActive, deferred.errorMessage == nil else { return }
                 candidate = deferred.url
             }
-            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) {
-                _ = await DrivePublicResolver.resolveDirectPlayableURL(
-                    for: candidate,
+            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
+            if DrivePublicResolver.isGoogleDriveDownloadURL(candidate) || CloudMediaTypeSniffer.isCloudHost(candidate) {
+                await CloudMediaChunkBuffer.shared.prewarmHead(
+                    url: candidate,
+                    targetBytes: 524_288,
                     filenameHint: titleHint,
-                    badgeHint: badgeHint
+                    badgeHint: badgeHint,
+                    profile: profile
                 )
             }
         }

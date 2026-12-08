@@ -106,6 +106,10 @@ actor AudioMetadataHarvester {
             }
         }
         let key = stableHash(for: item)
+        let hasValidCover = Self.artworkFileExists(for: item.coverURL)
+        if !force && hasValidCover && item.duration != nil {
+            return nil
+        }
         if !force && completedKeys.contains(key) {
             if let existingArt = cachedArtworkURL(for: item) {
                 return HarvestedAudioMetadata(

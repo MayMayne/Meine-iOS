@@ -395,12 +395,20 @@ struct ActiveKineticLyricRowView: View {
             size: fontSize,
             fallbackDesign: fallbackDesign
         )
-        let activeTick = isPlaying && !reduceMotion && scenePhase == .active
+        let needsContinuousAnimation = hasActiveChibi
+            || (syncMode == .wordSynced && !line.words.isEmpty)
+            || !line.backgroundLines.isEmpty
+            || displayStyle == .karaokeSweep
+            || displayStyle == .waveRipple
+            || displayStyle == .typewriterGlow
+            || displayStyle == .cometSweep
+            || displayStyle == .liquidPulse
+        let activeTick = isPlaying && !reduceMotion && scenePhase == .active && needsContinuousAnimation
         let endBoundary = max(line.time + 0.45, line.endTime ?? nextLineTime ?? (line.time + 3.5))
         let customScale = CGFloat(CustomChibiManager.shared.profile(for: customChibiID)?.scale ?? 1.0)
         let headShift: CGFloat = hasActiveChibi ? (hasActiveCustomChibi ? max(42, 46 * customScale) : 44) : 0
 
-        return TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !activeTick)) { ctx in
+        return TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeTick)) { ctx in
             let now = liveTimeProvider(ctx.date)
             let lineDur = max(0.35, endBoundary - line.time)
             let lineProgress = min(max((now - line.time) / lineDur, 0), 1)
@@ -424,13 +432,15 @@ struct ActiveKineticLyricRowView: View {
                         chibiOverlay(now: now, lineProgress: lineProgress, headShift: headShift)
                     }
                 }
-                .background(
-                    GeometryReader { geo in
-                        Color.clear
-                            .onAppear { flowWidth = geo.size.width }
-                            .onChange(of: geo.size.width) { _, w in flowWidth = w }
+                .background {
+                    if hasActiveChibi {
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear { flowWidth = geo.size.width }
+                                .onChange(of: geo.size.width) { _, w in flowWidth = w }
+                        }
                     }
-                )
+                }
 
                 // TTML Nested Background Vocals (`ttm:role="x-bg"`)
                 if !line.backgroundLines.isEmpty {
@@ -729,35 +739,37 @@ struct ActiveKineticLyricRowView: View {
             ForEach(Array(line.words.enumerated()), id: \.offset) { idx, word in
                 let end = max(word.time + 0.06, word.endTime ?? (word.time + 0.30))
                 let progress = min(max((now - word.time) / (end - word.time), 0), 1)
-                let isLit = progress > 0.02
                 let isCurrentlySung = progress > 0.02 && progress < 0.95
                 let spacer = (idx + 1 < line.words.count && word.trailingSpace) ? " " : ""
                 let lift: CGFloat = (waveBounce && !reduceMotion && isCurrentlySung)
                     ? CGFloat(-sin(progress * .pi) * 4.5)
                     : 0
 
+                // Constant `.bold` weight prevents flow-layout width jitter & full-line reflow on every word flip!
                 Text(word.text + spacer)
-                    .font(font.weight(isLit ? .bold : .medium))
+                    .font(font.weight(.bold))
                     .foregroundStyle(
                         isCurrentlySung
                             ? accent
                             : stageInk.opacity(progress >= 0.95 ? 1.0 : 0.38)
                     )
-                    .shadow(color: (cometGlow && isCurrentlySung) ? accent.opacity(0.7) : .clear, radius: 6, y: 0)
+                    .meineOptionalShadow(color: (cometGlow && isCurrentlySung) ? accent.opacity(0.7) : nil, radius: 6, y: 0)
                     .offset(y: lift)
-                    .background(
-                        GeometryReader { wg in
-                            Color.clear.preference(
-                                key: LyricWordFrameKey.self,
-                                value: [idx: wg.frame(in: .named("activeLyricFlow"))]
-                            )
+                    .background {
+                        if hasActiveChibi {
+                            GeometryReader { wg in
+                                Color.clear.preference(
+                                    key: LyricWordFrameKey.self,
+                                    value: [idx: wg.frame(in: .named("activeLyricFlow"))]
+                                )
+                            }
                         }
-                    )
+                    }
             }
         }
         .coordinateSpace(name: "activeLyricFlow")
         .onPreferenceChange(LyricWordFrameKey.self) { frames in
-            if frames != wordFrames {
+            if hasActiveChibi && frames != wordFrames {
                 wordFrames = frames
             }
         }

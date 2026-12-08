@@ -60,6 +60,9 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
                 sanitized.setValue(origOrigin, forHTTPHeaderField: "Origin")
             }
         }
+        if let newURL = sanitized.url, CloudMediaTypeSniffer.isGoogleHTTPSHost(newURL) {
+            sanitized.assumesHTTP3Capable = true
+        }
         sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
         sanitized.setValue(nil, forHTTPHeaderField: "x-goog-api-key")
         sanitized.setValue(nil, forHTTPHeaderField: "x-api-key")
@@ -75,11 +78,15 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
             && (newHost.hasSuffix(".dropboxusercontent.com") || newHost.hasSuffix(".dropbox.com")) {
             return true
         }
-        if (oldHost == "drive.google.com" || oldHost.hasSuffix(".google.com") || oldHost.hasSuffix(".googleusercontent.com"))
+        if (oldHost == "drive.google.com" || oldHost == "www.googleapis.com" || oldHost.hasSuffix(".google.com") || oldHost.hasSuffix(".googleusercontent.com"))
             && (newHost.hasSuffix(".googleusercontent.com") || newHost == "drive.google.com" || newHost == "drive.usercontent.google.com" || newHost.hasSuffix(".usercontent.google.com")) {
             return true
         }
         if oldHost.hasSuffix(".sharepoint.com") && newHost.hasSuffix(".sharepoint.com") {
+            return true
+        }
+        if (oldHost == "gofile.io" || oldHost.hasSuffix(".gofile.io"))
+            && (newHost == "gofile.io" || newHost.hasSuffix(".gofile.io")) {
             return true
         }
         return false
@@ -698,7 +705,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
     case yandexDisk, mediaFire
     case mangadex, otruyen, cuutruyen, wpManga, stremioAddon
     case opds, iptvM3U, podcastRSS, suwayomi
-    case vbookJS, xtreamCodes, directMedia, torrServer
+    case vbookJS, hentaiPark, xtreamCodes, directMedia, torrServer
     case local
 
     init(from decoder: Decoder) throws {
@@ -751,6 +758,8 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
             self = .wpManga
         case "vbook", "vbookjs", "vbook_js", "vbook-js", "vbookplugin", "nuvio", "nuviPlugin", "nuvio_plugin", "nuvioplugin":
             self = .vbookJS
+        case "hentaipark", "hentai_park", "hentai-park", "park", "parkjs", "park_js":
+            self = .hentaiPark
         case "stremio", "stremioaddon", "stremio_addon", "stremio-addon":
             self = .stremioAddon
         case "opds", "opds1", "opds2", "ebook", "calibre", "komga", "kavita":
@@ -778,7 +787,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         switch self {
         case .rest, .graphql, .mangadex, .otruyen, .cuutruyen, .stremioAddon, .opds, .suwayomi:
             return .api
-        case .scraper, .wpManga, .vbookJS:
+        case .scraper, .wpManga, .vbookJS, .hentaiPark:
             return .web
         case .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS, .torrServer:
             return .streamIPTV
@@ -796,7 +805,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
              .pcloudPublic, .pixeldrain, .gofile, .yandexDisk, .mediaFire:
             return true
         case .scraper, .rest, .graphql, .local,
-             .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .stremioAddon,
+             .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .stremioAddon,
              .opds, .iptvM3U, .xtreamCodes, .directMedia, .podcastRSS, .suwayomi, .torrServer:
             return false
         }
@@ -831,6 +840,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .cuutruyen: return "Cứu Truyện API"
         case .wpManga: return "Manga Web"
         case .vbookJS: return "Tiện ích vBook / Plugin"
+        case .hentaiPark: return "Hentai-Park Plugin"
         case .stremioAddon: return "Stremio Addon"
         case .opds: return "OPDS Sách / Truyện chữ"
         case .iptvM3U: return "IPTV / M3U Playlist"
@@ -863,6 +873,7 @@ enum UpstreamKind: String, Codable, Sendable, CaseIterable {
         case .mediaFire: return "flame.fill"
         case .mangadex, .otruyen, .cuutruyen, .wpManga: return "books.vertical.fill"
         case .vbookJS: return "puzzlepiece.extension.fill"
+        case .hentaiPark: return "sparkles.rectangle.stack.fill"
         case .stremioAddon: return "film.stack.fill"
         case .opds: return "book.closed.fill"
         case .iptvM3U: return "tv.fill"
@@ -1134,7 +1145,7 @@ struct SourceManifest: Codable, Sendable, Equatable, Identifiable {
     func hasLiveAPISearch(includeNSFW: Bool = false) -> Bool {
         activeUpstreams(includeNSFW: includeNSFW).contains { up in
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .stremioAddon, .suwayomi:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .stremioAddon, .suwayomi:
                 return true
             default:
                 let s = up.config["searchURL"]?.string
@@ -1657,12 +1668,19 @@ struct CatalogWork: Codable, Identifiable, Hashable, Sendable {
         }
     }
 
-    /// Cinema, short films, manga, and novels open the rich `WorkDetailView` first; music & vertical shorts play immediately.
+    /// Cinema, short films, manga, novels, and multi-track / deferred-detail audio works open `WorkDetailView` first; single playable songs & vertical shorts play immediately.
     var shouldOpenDetailView: Bool {
         switch kind {
         case .cinema, .shortFilm, .manga, .novel:
             return true
-        case .music, .shorts:
+        case .music:
+            if let d = detailURL, (d.hasPrefix("hentaipark://detail|") || d.hasPrefix("vbook://detail|")) {
+                return true
+            }
+            if episodes.count > 1 { return true }
+            return (primaryItem.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                && (detailURL?.isEmpty == false)
+        case .shorts:
             return false
         }
     }
@@ -3310,7 +3328,7 @@ enum DrivePublicResolver {
         let host = (url.host ?? "").lowercased()
         let path = url.path.lowercased()
         if host == "drive.usercontent.google.com" && path.contains("/download") { return true }
-        if host == "drive.google.com" && (path.hasPrefix("/uc") || path.contains("/file/d/")) { return true }
+        if (host == "drive.google.com" || host == "docs.google.com") && (path.hasPrefix("/uc") || path.contains("/file/d/")) { return true }
         if host == "www.googleapis.com" && path.contains("/drive/v3/files/") { return true }
         return false
     }
@@ -3495,20 +3513,34 @@ enum DrivePublicResolver {
         return rawCT.isEmpty ? nil : rawCT
     }
 
-    /// Probes the confirmed Drive download URL for `bytes=0-16383` (16 KB) via OOM-proof HTTP/3 BoundedPrefixFetcher,
-    /// capturing `hotCDNURL`, total `Content-Length`, magic-byte `DetectedType`, and MP4 top-level box headers (`moov` locator)!
+    /// Probes the confirmed Drive download URL via OOM-proof HTTP/3 BoundedPrefixFetcher (or Direct Stride Promotion when `playIntent == true`),
+    /// capturing `hotCDNURL`, total `Content-Length`, magic-byte `DetectedType`, and MP4/MKV container headers!
     private static func probeConfirmedAndSeedBuffer(
         originalURL: URL,
         confirmedURL: URL,
         filenameHint: String?,
-        badgeHint: String?
+        badgeHint: String?,
+        playIntent: Bool,
+        profile: CloudMediaChunkBuffer.StreamProfile
     ) async -> String? {
-        guard let probed = await CloudMediaChunkBuffer.shared.probePrefix(
-            url: confirmedURL,
-            maxBinaryBytes: 16_384,
-            maxHTMLBytes: 131_072,
-            timeout: 10
-        ) else {
+        let probed: BoundedPrefixFetcher.Result?
+        if playIntent {
+            probed = await CloudMediaChunkBuffer.shared.primePlayStream(
+                originalURL: originalURL,
+                targetURL: confirmedURL,
+                filenameHint: filenameHint,
+                badgeHint: badgeHint,
+                profile: profile
+            )
+        } else {
+            probed = await CloudMediaChunkBuffer.shared.probePrefix(
+                url: confirmedURL,
+                maxBinaryBytes: 16_384,
+                maxHTMLBytes: 131_072,
+                timeout: 10
+            )
+        }
+        guard let probed else {
             return nil
         }
         let http = probed.response
@@ -3535,17 +3567,20 @@ enum DrivePublicResolver {
             detectedType: sniffed,
             headData: data.count <= 16_384 ? data : Data(data.prefix(16_384)),
             filenameHint: filenameHint,
-            badgeHint: badgeHint
+            badgeHint: badgeHint,
+            profile: profile
         )
         return sniffed?.mimeType ?? inferredMediaContentType(from: http)
     }
 
     /// Resolves Google Drive virus-scan HTML confirm pages (`>100MB` files) into a persistent streamable URL (10-min actor cache),
-    /// keyed by BOTH URL and canonical `gdrive:<fileID>`, coalescing concurrent prewarm + play calls with a bounded 16 KB HTTP/3 probe!
+    /// keyed by BOTH URL and canonical `gdrive:<fileID>`, coalescing concurrent prewarm + play calls with optional Direct Stride Promotion!
     static func resolveDirectPlayableURL(
         for url: URL,
         filenameHint: String? = nil,
-        badgeHint: String? = nil
+        badgeHint: String? = nil,
+        playIntent: Bool = false,
+        profile: CloudMediaChunkBuffer.StreamProfile = .video
     ) async -> (url: URL, contentType: String?, errorMessage: String?) {
         guard isGoogleDriveDownloadURL(url) else { return (url, nil, nil) }
         let fileID = extractFileID(from: url)
@@ -3568,7 +3603,9 @@ enum DrivePublicResolver {
                 cacheKey: cacheKey,
                 fileIDKey: fileIDKey,
                 filenameHint: filenameHint,
-                badgeHint: badgeHint
+                badgeHint: badgeHint,
+                playIntent: playIntent,
+                profile: profile
             )
         }
     }
@@ -3579,7 +3616,9 @@ enum DrivePublicResolver {
         cacheKey: String,
         fileIDKey: String?,
         filenameHint: String?,
-        badgeHint: String?
+        badgeHint: String?,
+        playIntent: Bool,
+        profile: CloudMediaChunkBuffer.StreamProfile
     ) async -> (url: URL, contentType: String?, errorMessage: String?) {
         let rk = resourceKey(from: url.absoluteString)
         let probeURL = (url.path.contains("/file/d/"), fileID)
@@ -3587,14 +3626,26 @@ enum DrivePublicResolver {
         let hintedCType = inferredMediaContentType(filenameHint: filenameHint, badgeHint: badgeHint)
         let isOAuthGoogleAPI = (probeURL.host ?? "").lowercased() == "www.googleapis.com"
 
-        // Bounded 16 KB HTTP/3 probe: binary files return 206 with Content-Range + magic bytes + MP4 top-level boxes + hotCDNURL;
-        // >100MB virus-scan HTML confirm pages return capped <=131 KB HTML (never OOMs even if a server ignores Range!).
-        guard let probed = await CloudMediaChunkBuffer.shared.probePrefix(
-            url: probeURL,
-            maxBinaryBytes: 16_384,
-            maxHTMLBytes: 131_072,
-            timeout: 12
-        ) else {
+        // Direct Stride Promotion on `playIntent` keeps the exact HTTP/3 QUIC stream open on binary hits (0 wasted RTT!),
+        // while still capping HTML virus-scan confirm forms to <= 131 KB!
+        let probed: BoundedPrefixFetcher.Result?
+        if playIntent {
+            probed = await CloudMediaChunkBuffer.shared.primePlayStream(
+                originalURL: url,
+                targetURL: probeURL,
+                filenameHint: filenameHint,
+                badgeHint: badgeHint,
+                profile: profile
+            )
+        } else {
+            probed = await CloudMediaChunkBuffer.shared.probePrefix(
+                url: probeURL,
+                maxBinaryBytes: 16_384,
+                maxHTMLBytes: 131_072,
+                timeout: 12
+            )
+        }
+        guard let probed else {
             return (probeURL, hintedCType, nil)
         }
 
@@ -3624,7 +3675,8 @@ enum DrivePublicResolver {
                 detectedType: sniffed,
                 headData: rawData.count <= 16_384 ? rawData : Data(rawData.prefix(16_384)),
                 filenameHint: filenameHint,
-                badgeHint: badgeHint
+                badgeHint: badgeHint,
+                profile: profile
             )
             let storeKeys = [cacheKey, probeURL.absoluteString, fileIDKey].compactMap { $0 }
             await DriveDirectURLCache.shared.set(probeURL, contentType: detectedCType, for: storeKeys)
@@ -3647,7 +3699,9 @@ enum DrivePublicResolver {
                 originalURL: url,
                 confirmedURL: confirmed,
                 filenameHint: filenameHint,
-                badgeHint: badgeHint
+                badgeHint: badgeHint,
+                playIntent: playIntent,
+                profile: profile
             )
             let confirmedCType = probedCType ?? hintedCType
             let storeKeys = [cacheKey, confirmed.absoluteString, probeURL.absoluteString, fileIDKey].compactMap { $0 }
@@ -8360,6 +8414,10 @@ enum UpstreamRunner {
                 let res = await VBookUpstreamEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1, genre: nil)
                 return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
 
+            case .hentaiPark:
+                let res = await HentaiParkUpstreamEngine.fetchCatalogPage(upstreamID: upstream.id, config: upstream.config, sort: .popular, page: 1, genre: nil)
+                return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
+
             case .stremioAddon:
                 let res = await StremioAddonEngine.fetchCatalog(upstreamID: upstream.id, config: upstream.config)
                 return UpstreamResult(index: idx, upstreamID: upstream.id, seriesPrefix: nil, items: res.items, errorMessage: res.error)
@@ -8636,6 +8694,10 @@ enum UpstreamRunner {
                 let res = await VBookUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
+            case .hentaiPark:
+                let res = await HentaiParkUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
+                return SearchBatch(index: idx, items: res.items, error: res.error)
+
             case .stremioAddon:
                 let res = await StremioAddonEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed)
                 return SearchBatch(index: idx, items: res.items, error: res.error)
@@ -8839,6 +8901,10 @@ enum UpstreamRunner {
         // 0) vBook JS Extension detail (`vbook://detail|<zipURL>|<bookURL>`)
         if let detail = work.detailURL, detail.hasPrefix("vbook://detail|") {
             return await VBookUpstreamEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
+        }
+        // 0a) Hentai-Park Plugin detail (`hentaipark://detail|<key>|<workID>|<scriptURL>`)
+        if let detail = work.detailURL, detail.hasPrefix("hentaipark://detail|") {
+            return await HentaiParkUpstreamEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
         }
         // 0b) Xtream Codes Series detail (`xtream://series|...`)
         if let detail = work.detailURL, detail.hasPrefix("xtream://series|") {
@@ -9172,7 +9238,7 @@ enum UpstreamRunner {
         source.activeUpstreams(includeNSFW: includeNSFW).contains { up in
             if !upstreamIDs.isEmpty && !upstreamIDs.contains(up.id) { return false }
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql, .suwayomi, .opds:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .hentaiPark:
                 return true
             case .vbookJS:
                 return up.config["nuvioScript"]?.bool != true
@@ -9317,7 +9383,7 @@ enum UpstreamRunner {
         }
         let browseable = allSelectedUpstreams.filter { up in
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .scraper:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .vbookJS, .hentaiPark, .stremioAddon, .rest, .graphql, .suwayomi, .opds, .scraper:
                 return true
             default:
                 return false
@@ -9625,6 +9691,15 @@ enum UpstreamRunner {
                 genre: genre
             )
 
+        case .hentaiPark:
+            return await HentaiParkUpstreamEngine.fetchCatalogPage(
+                upstreamID: upstream.id,
+                config: upstream.config,
+                sort: sort,
+                page: page,
+                genre: genre
+            )
+
         case .stremioAddon:
             return await StremioAddonEngine.fetchCatalogPage(
                 upstreamID: upstream.id,
@@ -9857,6 +9932,8 @@ enum UpstreamRunner {
                             return await LiveMangaSourceEngine.fetchGenres(kind: upstream.kind, config: upstream.config)
                         case .vbookJS:
                             return await VBookUpstreamEngine.fetchGenres(config: upstream.config)
+                        case .hentaiPark:
+                            return []
                         case .stremioAddon:
                             return StremioAddonEngine.genres(from: upstream.config)
                         case .suwayomi:
@@ -10011,6 +10088,8 @@ enum UpstreamRunner {
                 return URL(string: clean) ?? URL(string: "https://hetcuutruyen.net")
             case .vbookJS:
                 if let raw = up.config["sourceURL"]?.string ?? up.config["baseURL"]?.string, let u = URL(string: raw) { return u }
+            case .hentaiPark:
+                if let u = HentaiParkUpstreamEngine.webURL(forUpstream: up) { return u }
             case .wpManga, .stremioAddon, .suwayomi, .opds, .iptvM3U, .xtreamCodes, .podcastRSS, .directMedia, .torrServer:
                 if let raw = up.config["torrServerURL"]?.string ?? up.config["serverURL"]?.string ?? up.config["baseURL"]?.string ?? up.config["url"]?.string, let u = URL(string: raw) { return u }
             case .rest, .graphql:
@@ -10327,7 +10406,7 @@ enum SourceDiagnosticRunner {
         let searchRes = await UpstreamRunner.search(source: hydrated, query: "a")
         let hasSearchConfig = source.upstreams.contains { up in
             switch up.kind {
-            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .suwayomi, .opds, .vbookJS:
+            case .mangadex, .otruyen, .cuutruyen, .wpManga, .stremioAddon, .suwayomi, .opds, .vbookJS, .hentaiPark:
                 return true
             case .rest, .graphql:
                 return DynamicAPIConfig.parse(from: up.config).searchURL?.isEmpty == false
@@ -15527,6 +15606,10 @@ enum MangaChapterPageResolver {
         // 0) vBook JS Extension chapter (`vbook://chap|<zipURL>|<chapURL>`)
         if detail.hasPrefix("vbook://chap|") {
             return await VBookUpstreamEngine.resolveComicPages(detailSchemeURL: detail)
+        }
+        // 0b) Hentai-Park Plugin chapter (`hentaipark://chap|<key>|<workID>|<chapID>|<scriptURL>`)
+        if detail.hasPrefix("hentaipark://chap|") {
+            return await HentaiParkUpstreamEngine.fetchComicPages(chapSchemeURL: detail)
         }
 
         // 1) MangaDex at-home server (`mangadex://chapter/<id>`) — ALWAYS cookie-free `ephemeralSession` with 429 retry-after support

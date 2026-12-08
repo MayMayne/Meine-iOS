@@ -368,6 +368,7 @@ struct VinylTurntableStageView: View {
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
                     let angle = rotationClock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
                     vinylPlatter
+                        .drawingGroup()
                         .rotationEffect(.degrees(angle))
                 }
                 .onTapGesture {
@@ -930,6 +931,7 @@ struct CDCrystalStageView: View {
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
                     let angle = rotationClock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
                     crystalDisc(size: clampedDisc)
+                        .drawingGroup()
                         .rotationEffect(.degrees(angle))
                 }
                 .onTapGesture {
@@ -1023,9 +1025,20 @@ struct CDCrystalStageView: View {
                     .frame(width: size * ratio, height: size * ratio)
             }
 
-            // Frosted clear-polycarbonate center clamping hub
+            // Frosted clear-polycarbonate center clamping hub (pure Metal gradient so `.drawingGroup()` caches cleanly!)
             Circle()
-                .fill(.ultraThinMaterial)
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color.white.opacity(0.34),
+                            Color(hex: "#E2E8F0").opacity(0.20),
+                            Color.white.opacity(0.28)
+                        ],
+                        center: .topLeading,
+                        startRadius: hubHole * 0.3,
+                        endRadius: hubOuter * 0.65
+                    )
+                )
                 .frame(width: hubOuter, height: hubOuter)
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 1.5))
 

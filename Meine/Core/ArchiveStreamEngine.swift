@@ -2645,6 +2645,9 @@ final class LocalFileAccessBroker: @unchecked Sendable {
 
     func notifyBookmarksReady() {
         DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                LocalBookmarkSignal.shared.bump()
+            }
             NotificationCenter.default.post(name: Self.bookmarksDidChangeNotification, object: nil)
         }
     }

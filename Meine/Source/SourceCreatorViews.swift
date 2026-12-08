@@ -483,6 +483,7 @@ struct SourceImportSheet: View {
         case shareGuide(URL)
         case keiyoushiBrowser(MihonRepoIndex)
         case vbookBrowser(VBookRepoIndex)
+        case hentaiParkBrowser(HentaiParkRepoIndex)
         case installPicker(SourceManifest)
 
         var id: String {
@@ -495,6 +496,7 @@ struct SourceImportSheet: View {
             case .shareGuide: return "shareGuide"
             case .keiyoushiBrowser(let repo): return "keiyoushi:\(repo.repoURL)"
             case .vbookBrowser(let repo): return "vbook:\(repo.repoURL)"
+            case .hentaiParkBrowser(let repo): return "hentaipark:\(repo.repoURL)"
             case .installPicker(let m): return "installPicker:\(m.id.rawValue)"
             }
         }
@@ -763,6 +765,16 @@ struct SourceImportSheet: View {
                 case .vbookBrowser(let repo):
                     VBookRepoBrowserSheet(repo: repo) { manifest, shouldCloseAll in
                         app.importManifest(manifest)
+                        if shouldCloseAll {
+                            activePicker = nil
+                            dismiss()
+                        }
+                    }
+                case .hentaiParkBrowser(let repo):
+                    HentaiParkRepoBrowserSheet(
+                        repo: repo,
+                        targetMergeSourceID: app.defaultHentaiParkMergeTargetID()
+                    ) { shouldCloseAll in
                         if shouldCloseAll {
                             activePicker = nil
                             dismiss()
@@ -2330,6 +2342,37 @@ struct SourceImportSheet: View {
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
 
+                // 1b) Hentai-Park Official Sources Browser (85+ Media Sources · Isolated Bundle · Explicit 18+ Opt-in)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles.rectangle.stack.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(hex: "#EC4899"))
+                        Text("Kho nguồn Hentai-Park (85+ nguồn)")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Text("Tích hợp trọn bộ nguồn Comic, Video, ASMR/Voice và Tiểu thuyết từ Hentai-Park (API v2). Luôn tách riêng vào gói riêng tư với tùy chọn 18+ & khóa FaceID.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        HapticTap.light()
+                        busy = true
+                        Task {
+                            let repo = await HentaiParkRepoParser.fetchIndex()
+                            busy = false
+                            activePicker = .hentaiParkBrowser(repo)
+                        }
+                    } label: {
+                        Label(busy ? "Đang tải kho Hentai-Park…" : "Mở kho Hentai-Park (Comic · Video · Novel · ASMR)", systemImage: "sparkles")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    .disabled(busy)
+                }
+                .padding(14)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+
                 // 2) Keiyoushi / Mihon / Komikku / Anikku / Aidoku Repo Browser (Persistent Saved Repos + 1-Tap Keiyoushi)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
@@ -3344,6 +3387,14 @@ struct SourceImportSheet: View {
             let manifest = VBookRepoParser.makeManifestFromPluginZipURL(directZipURL)
             app.importManifest(manifest)
             dismiss()
+            return
+        }
+        // 0b2) Hentai-Park extension repository (`github.com/twobirdsfly/Hentai-Park` or `assets/sources/index.json`)
+        if HentaiParkRepoParser.isHentaiParkRepoURL(raw) {
+            busy = true
+            defer { busy = false }
+            let repo = await HentaiParkRepoParser.fetchIndex(from: raw)
+            activePicker = .hentaiParkBrowser(repo)
             return
         }
         // 0c) Mihon / Aidoku extension repository
@@ -4938,3 +4989,303 @@ struct FastCodeTextView: UIViewRepresentable {
         }
     }
 }
+
+// MARK: - Hentai-Park Official Sources Browser (85+ Media Plugins · Isolated 18+ Bundle)
+
+struct HentaiParkRepoBrowserSheet: View {
+    let repo: HentaiParkRepoIndex
+    var targetMergeSourceID: SourceID? = nil
+    var onFinished: (Bool) -> Void
+
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    enum CategoryFilter: String, CaseIterable, Identifiable {
+        case all = "Tất cả"
+        case comic = "Truyện tranh"
+        case video = "Video"
+        case voice = "ASMR / Voice"
+        case novel = "Tiểu thuyết"
+
+        var id: String { rawValue }
+
+        func matches(_ entry: HentaiParkSourceEntry) -> Bool {
+            switch self {
+            case .all: return true
+            case .comic: return entry.mediaKind == .manga
+            case .video: return entry.mediaKind == .cinema
+            case .voice: return entry.mediaKind == .music
+            case .novel: return entry.mediaKind == .novel
+            }
+        }
+    }
+
+    @State private var searchText = ""
+    @State private var selectedCategory: CategoryFilter = .all
+    @State private var showNSFW = false
+    @State private var lockWithVaultPassword = false
+    @State private var selectedKeys: Set<String> = []
+    @State private var installedKeys: Set<String> = []
+
+    private var filteredEntries: [HentaiParkSourceEntry] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return repo.sources.filter { entry in
+            if !showNSFW && entry.isNSFW { return false }
+            if !selectedCategory.matches(entry) { return false }
+            if !q.isEmpty {
+                let hay = "\(entry.name) \(entry.key) \(entry.category) \(entry.categoryLabel) \(entry.description)".lowercased()
+                if !hay.contains(q) { return false }
+            }
+            return true
+        }
+        .sorted { lhs, rhs in
+            if lhs.isNSFW != rhs.isNSFW { return !lhs.isNSFW }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private func badgeColor(for kind: MediaKind) -> Color {
+        switch kind {
+        case .manga: return Color(hex: "#E11D48")
+        case .cinema: return Color(hex: "#2563EB")
+        case .music: return Color(hex: "#7C3AED")
+        default: return Color(hex: "#D97706")
+        }
+    }
+
+    private func install(entries: [HentaiParkSourceEntry], closeAfter: Bool) {
+        guard !entries.isEmpty else { return }
+        let upstreams = entries.map { $0.makeUpstreamDescriptor(rawBase: repo.rawBaseURL) }
+        let includesNSFW = entries.contains(where: \.isNSFW)
+        let bundleID = targetMergeSourceID
+            ?? app.defaultHentaiParkMergeTargetID()
+            ?? SourceID(rawValue: "hentaipark.meine.bundle")
+
+        if app.source(byID: bundleID) != nil {
+            app.appendUpstreams(
+                upstreams,
+                to: bundleID,
+                selectAdded: true,
+                showNSFWOverride: includesNSFW ? true : nil
+            )
+            if lockWithVaultPassword, let idx = app.sources.firstIndex(where: { $0.id == bundleID }) {
+                app.sources[idx].passwordProtected = true
+                app.persistSoon()
+            }
+        } else {
+            let manifest = SourceManifest(
+                id: bundleID,
+                name: "Hentai-Park",
+                version: "1.0",
+                design: SourceDesignTheme(
+                    eyebrow: "HENTAI-PARK",
+                    tagline: "\(entries.count) nguồn giải trí từ kho Hentai-Park",
+                    iconSymbol: "sparkles.rectangle.stack.fill",
+                    accentHex: "#EC4899",
+                    fontStyle: "cleanSans",
+                    cardStyle: "glass",
+                    defaultLayout: "grid2"
+                ),
+                passwordProtected: lockWithVaultPassword,
+                upstreams: upstreams,
+                catalog: []
+            )
+            app.importManifest(manifest, showNSFWOverride: includesNSFW ? true : nil)
+        }
+
+        for e in entries {
+            installedKeys.insert(e.key)
+            selectedKeys.remove(e.key)
+        }
+        HapticTap.medium()
+        app.showHUD("Đã thêm \(entries.count) nguồn Hentai-Park")
+        if closeAfter {
+            dismiss()
+            onFinished(true)
+        }
+    }
+
+    var body: some View {
+        let rows = filteredEntries
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("Tìm nguồn (VD: nHentai, Danbooru, Hanime1, JASMR…)", text: $searchText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                        if !searchText.isEmpty {
+                            Button { searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(CategoryFilter.allCases) { cat in
+                                let active = selectedCategory == cat
+                                Button {
+                                    HapticTap.selection()
+                                    selectedCategory = cat
+                                } label: {
+                                    Text(cat.rawValue)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(active ? app.theme.filledAccentInkColor : .primary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule().fill(active ? app.theme.filledAccentColor : app.theme.chipUnselectedFill)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Toggle(isOn: $showNSFW) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Hiển thị nguồn 18+ (NSFW)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Các nguồn 18+ luôn được tách riêng vào gói Hentai-Park, không gộp chung nguồn an toàn.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(Color(hex: "#EC4899"))
+
+                    Toggle(isOn: $lockWithVaultPassword) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Khóa gói nguồn bằng FaceID / Mật khẩu")
+                                .font(.subheadline.weight(.medium))
+                            Text("Ẩn khỏi trang chủ cho đến khi bạn mở khóa trong Kho riêng tư.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(app.theme.filledAccentColor)
+
+                    if !rows.isEmpty {
+                        HStack(spacing: 10) {
+                            Button {
+                                HapticTap.selection()
+                                let visibleKeys = Set(rows.map(\.key))
+                                if selectedKeys.isSuperset(of: visibleKeys) {
+                                    selectedKeys.subtract(visibleKeys)
+                                } else {
+                                    selectedKeys.formUnion(visibleKeys)
+                                }
+                            } label: {
+                                Text(selectedKeys.isSuperset(of: Set(rows.map(\.key))) ? "Bỏ chọn" : "Chọn tất cả (\(rows.count))")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+
+                            Spacer()
+
+                            let picked = rows.filter { selectedKeys.contains($0.key) }
+                            if !picked.isEmpty {
+                                Button {
+                                    install(entries: picked, closeAfter: true)
+                                } label: {
+                                    Text("Cài đã chọn (\(picked.count))")
+                                }
+                                .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
+                            }
+                        }
+                    }
+                } header: {
+                    Text("\(repo.name) · API v\(repo.apiVersion) · \(repo.sources.count) nguồn media")
+                }
+
+                Section("Danh sách nguồn (\(rows.count))") {
+                    if rows.isEmpty {
+                        Text(showNSFW
+                             ? "Không có nguồn khớp bộ lọc."
+                             : "Bật «Hiển thị nguồn 18+ (NSFW)» ở trên để xem trọn bộ \(repo.sources.count) nguồn từ Hentai-Park.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(rows) { entry in
+                            let selected = selectedKeys.contains(entry.key)
+                            let added = installedKeys.contains(entry.key)
+                            let tint = badgeColor(for: entry.mediaKind)
+                            HStack(spacing: 10) {
+                                Button {
+                                    HapticTap.selection()
+                                    if selected { selectedKeys.remove(entry.key) } else { selectedKeys.insert(entry.key) }
+                                } label: {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(selected ? app.theme.filledAccentColor : .secondary)
+                                }
+                                .buttonStyle(.plain)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(entry.badgeText)
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(tint)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(tint.opacity(0.14), in: Capsule())
+                                        if entry.isNSFW {
+                                            Text("18+")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.red)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.red.opacity(0.14), in: Capsule())
+                                        }
+                                    }
+                                    if !entry.description.isEmpty {
+                                        Text(entry.description)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+
+                                Spacer(minLength: 6)
+
+                                Button {
+                                    install(entries: [entry], closeAfter: false)
+                                } label: {
+                                    Text(added ? "Đã thêm" : "Thêm")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(added ? .secondary : app.theme.filledAccentInkColor)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule().fill(added ? app.theme.chipUnselectedFill : app.theme.filledAccentColor)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Kho nguồn Hentai-Park")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Đóng") {
+                        dismiss()
+                        onFinished(false)
+                    }
+                }
+            }
+        }
+        .meineSheetPresentation()
+    }
+}
+

@@ -8161,4 +8161,223 @@ final class MeineLogicTests: XCTestCase {
         let movieDir = URL(fileURLWithPath: "/Videos/Movies")
         XCTAssertNil(LocalFolderScanner.resolvedVideoSeriesName(parent: movieDir, rootName: "Videos", season: nil, episode: nil))
     }
+
+    func testV522DrivePeakTransportAudioReverseSearchAndHentaiPark() throws {
+        // 1. MP4MoovLocator 3-State ISO BMFF Atom Walker (faststart, tail moov, needMoreBytes, notMP4)
+        func makeBox(_ type: String, size: UInt32, payload: [UInt8] = []) -> Data {
+            var d = Data()
+            var be = size.bigEndian
+            d.append(Data(bytes: &be, count: 4))
+            d.append(Data(type.utf8))
+            if !payload.isEmpty { d.append(Data(payload)) }
+            else if size > 8 && size < 4096 { d.append(Data(repeating: 0, count: Int(size) - 8)) }
+            return d
+        }
+        var faststartHead = makeBox("ftyp", size: 24)
+        faststartHead.append(makeBox("moov", size: 64))
+        XCTAssertEqual(MP4MoovLocator.locate(in: faststartHead, totalLength: 50_000_000), .faststartFound)
+
+        var tailMoovHead = makeBox("ftyp", size: 24)
+        var mdatSizeBE = UInt32(49_000_000).bigEndian
+        tailMoovHead.append(Data(bytes: &mdatSizeBE, count: 4))
+        tailMoovHead.append(Data("mdat".utf8))
+        tailMoovHead.append(Data(repeating: 0xAA, count: 32))
+        XCTAssertEqual(MP4MoovLocator.locate(in: tailMoovHead, totalLength: 50_000_000), .tailAt(49_000_024))
+
+        var truncatedFreeHead = makeBox("ftyp", size: 24)
+        var freeSizeBE = UInt32(512).bigEndian
+        truncatedFreeHead.append(Data(bytes: &freeSizeBE, count: 4))
+        truncatedFreeHead.append(Data("free".utf8))
+        truncatedFreeHead.append(Data(repeating: 0, count: 16))
+        XCTAssertEqual(MP4MoovLocator.locate(in: truncatedFreeHead, totalLength: 50_000_000), .needMoreBytes)
+
+        let notMP4 = Data("RIFF\u{00}\u{00}\u{00}\u{00}AVI LIST0000".utf8)
+        XCTAssertEqual(MP4MoovLocator.locate(in: notMP4, totalLength: 50_000_000), .notMP4)
+
+        // 2. MKVSeekHeadLocator EBML Cues Offset Discovery
+        // EBML header (1A 45 DF A3, size 0x81 = 1 byte payload) + Segment (18 53 80 67, unknown size 0x01FFFFFFFFFFFFFF)
+        // + SeekID (53 AB, size 0x84 = 4 bytes: 1C 53 BB 6B [Cues]) + SeekPosition (53 AC, size 0x83 = 3 bytes: 0x100000 = 1_048_576)
+        let mkvHead = Data([
+            0x1A, 0x45, 0xDF, 0xA3, 0x81, 0x00,
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x11, 0x4D, 0x9B, 0x74, 0x92,
+            0x4D, 0xBB, 0x8F,
+            0x53, 0xAB, 0x84, 0x1C, 0x53, 0xBB, 0x6B,
+            0x53, 0xAC, 0x83, 0x10, 0x00, 0x00
+        ])
+        let cuesOffset = MKVSeekHeadLocator.locateCuesOffset(in: mkvHead, totalLength: 20_000_000)
+        // Segment data starts right after 18 53 80 67 + 8-byte VINT = byte 18; Cues = 18 + 0x100000 = 1_048_594
+        XCTAssertEqual(cuesOffset, 18 + 0x100000)
+
+        // 3. Hot CDN Expiry Parser (ignores Google Drive `e=download`, honors real Unix timestamps)
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let driveDownloadURL = try XCTUnwrap(URL(string: "https://doc-00-00-docs.googleusercontent.com/docs/securesc/abc?e=download&uuid=123"))
+        let downloadExpiry = CloudMediaTypeSniffer.parseHotCDNExpiry(for: driveDownloadURL, defaultTTL: 900, now: now)
+        XCTAssertEqual(downloadExpiry.timeIntervalSince(now), 900, accuracy: 0.5, "Non-numeric e=download must use defaultTTL")
+
+        let timedCDNURL = try XCTUnwrap(URL(string: "https://doc-00-00-docs.googleusercontent.com/docs/securesc/abc?expire=1750000600"))
+        let timedExpiry = CloudMediaTypeSniffer.parseHotCDNExpiry(for: timedCDNURL, defaultTTL: 900, now: now)
+        XCTAssertEqual(timedExpiry.timeIntervalSince(now), 570, accuracy: 0.5, "Numeric expire= must clamp with 30s safety margin")
+
+        // 4. Reverse Image Search Pure Parsers (SauceNAO, IQDB, E-Hentai, trace.moe, AnimeTrace, Yandex, Baidu, AVScan)
+        let sauceJSON = """
+        {"results":[{"header":{"similarity":"94.3","thumbnail":"https://img.example/t.jpg","index_name":"Pixiv"},"data":{"title":"Frieren","member_name":"Kanehito","ext_urls":["https://www.pixiv.net/artworks/12345"],"pixiv_id":12345}}]}
+        """
+        let sauceHits = ReverseImageSearchEngine.parseSauceNAOJSON(Data(sauceJSON.utf8))
+        XCTAssertEqual(sauceHits.count, 1)
+        XCTAssertEqual(sauceHits[0].title, "Frieren")
+        XCTAssertEqual(sauceHits[0].similarity ?? 0, 94.3, accuracy: 0.01)
+        XCTAssertEqual(sauceHits[0].pageURL, "https://www.pixiv.net/artworks/12345")
+
+        let iqdbHTML = """
+        <table><tr><th>Best match</th></tr><tr><td><a href="//danbooru.donmai.us/posts/999"><img src="/danbooru/999.jpg" alt="frieren solo" /></a></td></tr><tr><td>1920×1080</td></tr><tr><td>92% similarity</td></tr></table>
+        """
+        let iqdbHits = ReverseImageSearchEngine.parseIQDBHTML(iqdbHTML)
+        XCTAssertEqual(iqdbHits.count, 1)
+        XCTAssertEqual(iqdbHits[0].pageURL, "https://danbooru.donmai.us/posts/999")
+        XCTAssertEqual(iqdbHits[0].similarity ?? 0, 92.0, accuracy: 0.01)
+        XCTAssertEqual(iqdbHits[0].thumbnailURL, "https://iqdb.org/danbooru/999.jpg")
+
+        let ehHTML = """
+        <img src="https://ehgt.org/t/aa/bb/thumb.jpg" /><a href="https://e-hentai.org/g/123456/abcdef0123/"><div class="glink">[Circle] Sample Doujin &amp; Art</div></a>
+        """
+        let ehHits = ReverseImageSearchEngine.parseEHentaiHTML(ehHTML)
+        XCTAssertEqual(ehHits.count, 1)
+        XCTAssertEqual(ehHits[0].title, "[Circle] Sample Doujin & Art")
+        XCTAssertEqual(ehHits[0].searchableQuery, "Sample Doujin & Art")
+        XCTAssertEqual(ehHits[0].thumbnailURL, "https://ehgt.org/t/aa/bb/thumb.jpg")
+
+        let traceMoeJSON = """
+        {"result":[{"anilist":{"id":154587,"title":{"english":"Frieren: Beyond Journey's End","romaji":"Sousou no Frieren","native":"葬送のフリーレン"}},"episode":1,"from":125.0,"to":128.5,"similarity":0.972,"image":"https://api.trace.moe/image/1.jpg","filename":"frieren_01.mp4"}]}
+        """
+        let traceHits = ReverseImageSearchEngine.parseTraceMoeJSON(Data(traceMoeJSON.utf8))
+        XCTAssertEqual(traceHits.count, 1)
+        XCTAssertEqual(traceHits[0].title, "Frieren: Beyond Journey's End")
+        XCTAssertEqual(traceHits[0].similarity ?? 0, 97.2, accuracy: 0.05)
+        XCTAssertEqual(traceHits[0].pageURL, "https://anilist.co/anime/154587")
+
+        let animeTraceJSON = """
+        {"data":[{"character":[{"character":"Frieren","work":"Sousou no Frieren"}]}]}
+        """
+        let animeTraceHits = ReverseImageSearchEngine.parseAnimeTraceJSON(Data(animeTraceJSON.utf8))
+        XCTAssertEqual(animeTraceHits.count, 1)
+        XCTAssertEqual(animeTraceHits[0].title, "Frieren")
+        XCTAssertEqual(animeTraceHits[0].searchableQuery, "Sousou no Frieren")
+
+        XCTAssertTrue(ReverseImageSearchEngine.isYandexCaptchaHTML("<html><div class=\"SmartCaptcha\"></div></html>"))
+        let yandexHTML = #"{"title":"Danbooru Frieren","url":"https:\/\/danbooru.donmai.us\/posts\/123"}"#
+        let yandexHits = ReverseImageSearchEngine.parseYandexHTML(yandexHTML)
+        XCTAssertEqual(yandexHits.count, 1)
+        XCTAssertEqual(yandexHits[0].pageURL, "https://danbooru.donmai.us/posts/123")
+
+        let baiduUpload = #"{"data":{"sign":"abc123def"}}"#
+        let baiduURL = ReverseImageSearchEngine.parseBaiduUploadURL(from: Data(baiduUpload.utf8))
+        XCTAssertTrue(baiduURL?.absoluteString.contains("sign=abc123def") == true)
+        let baiduRes = #"{"fromPageTitle":"<b>Frieren</b> Wallpaper","fromURL":"https:\/\/example.com\/wall\/1"}"#
+        let baiduHits = ReverseImageSearchEngine.parseBaiduResultsHTML(baiduRes, fallbackPageURL: "https://graph.baidu.com")
+        XCTAssertEqual(baiduHits.count, 1)
+        XCTAssertEqual(baiduHits[0].title, "Frieren Wallpaper")
+
+        let avScanJSON = #"{"results":[{"name":"Yua Mikami","code":"SSIS-001","score":0.89,"url":"https://xslist.org/en/model/1.html"}]}"#
+        let avHits = ReverseImageSearchEngine.parseAVScanResponse(Data(avScanJSON.utf8))
+        XCTAssertEqual(avHits.count, 1)
+        XCTAssertEqual(avHits[0].title, "Yua Mikami")
+        XCTAssertEqual(avHits[0].similarity ?? 0, 89.0, accuracy: 0.05)
+
+        // 5. Hentai-Park Bundled Runtime, Repo Parser, Native Crypto Bridge, Scheme Router & Music Detail View Fix
+        XCTAssertFalse(ParkRuntimeBundle.runtimeScript.isEmpty, "Bundled raw-deflate park_runtime.js must decompress cleanly")
+        XCTAssertTrue(ParkRuntimeBundle.runtimeScript.contains("API_VERSION"))
+        XCTAssertGreaterThanOrEqual(ParkRuntimeBundle.bundledSources.count, 80)
+
+        XCTAssertTrue(HentaiParkRepoParser.isHentaiParkRepoURL("https://github.com/twobirdsfly/Hentai-Park"))
+        XCTAssertTrue(HentaiParkRepoParser.isHentaiParkRepoURL(ParkRuntimeBundle.defaultRepoIndexURL))
+        let miniRepoJSON = """
+        {"name":"Hentai-Park Test","apiVersion":2,"sources":[
+          {"key":"danbooru","name":"Danbooru","version":"1.0.0","type":"comic","category":"illustration","file":"danbooru.js","description":"Booru"},
+          {"key":"hanime1","name":"Hanime1","version":"1.0.0","type":"video","category":"anime","file":"hanime1.js","description":"Anime"},
+          {"key":"jasmr","name":"JASMR","version":"1.0.0","type":"voice","category":"asmr","file":"jasmr.js","description":"ASMR"},
+          {"key":"google_lens","name":"Lens","version":"1.0.0","type":"comic","category":"other","file":"google_lens.js","description":"Reverse"}
+        ]}
+        """
+        let parsedRepo = try XCTUnwrap(HentaiParkRepoParser.parse(data: Data(miniRepoJSON.utf8)))
+        XCTAssertEqual(parsedRepo.sources.count, 3, "Reverse-search-only plugin must be filtered out of media repo")
+        XCTAssertEqual(parsedRepo.sources[0].mediaKind, .manga)
+        XCTAssertFalse(parsedRepo.sources[0].isNSFW)
+        XCTAssertEqual(parsedRepo.sources[1].mediaKind, .cinema)
+        XCTAssertTrue(parsedRepo.sources[1].isNSFW)
+        XCTAssertEqual(parsedRepo.sources[2].mediaKind, .music)
+
+        // ParkCryptoNative (MD5 single + batch, SHA256, HMAC-SHA256, AES-GCM roundtrip)
+        XCTAssertEqual(ParkCryptoNative.execute(op: "md5Hex", args: ["text": "hello"]) as? String, "5d41402abc4b2a76b9719d911017c592")
+        XCTAssertEqual((ParkCryptoNative.execute(op: "md5Hex", args: ["text": ["hello", ""]]) as? [String])?.count, 2)
+        XCTAssertEqual(ParkCryptoNative.execute(op: "sha256Hex", args: ["text": "abc"]) as? String, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let gcmKey = "0123456789abcdef"
+        let gcmIV = "abcdef012345"
+        let enc = try XCTUnwrap(ParkCryptoNative.aesGcmEncrypt(plaintext: "meine-v522", key: gcmKey, iv: gcmIV, aad: "hp"))
+        XCTAssertEqual(ParkCryptoNative.aesGcmDecrypt(ciphertext: enc, key: gcmKey, iv: gcmIV, aad: "hp"), "meine-v522")
+
+        // All 5 Hentai-Park scheme roundtrips
+        let detailScheme = HentaiParkUpstreamEngine.makeDetailScheme(sourceKey: "nhentai", workID: "177013", scriptURL: "https://example.com/nhentai.js")
+        let parsedDetail = try XCTUnwrap(HentaiParkUpstreamEngine.parseScheme(detailScheme))
+        XCTAssertEqual(parsedDetail.kind, "detail")
+        XCTAssertEqual(parsedDetail.sourceKey, "nhentai")
+        XCTAssertEqual(parsedDetail.workID, "177013")
+
+        let videoScheme = HentaiParkUpstreamEngine.makeVideoScheme(sourceKey: "hanime1", workID: "42", episodeID: "ep1", scriptURL: "https://example.com/hanime1.js")
+        let parsedVideo = try XCTUnwrap(HentaiParkUpstreamEngine.parseScheme(videoScheme))
+        XCTAssertEqual(parsedVideo.kind, "video")
+        XCTAssertEqual(parsedVideo.subID, "ep1")
+
+        // UpstreamKind.hentaiPark Codable decoding
+        let decodedKind = try JSONDecoder().decode(UpstreamKind.self, from: Data("\"hentai_park\"".utf8))
+        XCTAssertEqual(decodedKind, .hentaiPark)
+        XCTAssertEqual(decodedKind.methodGroup, .web)
+        XCTAssertFalse(decodedKind.isCloudStorage)
+
+        // .music detail-view bypass fix (deferred Hentai-Park voice work opens detail view; direct song plays immediately)
+        let hpVoiceItem = CatalogItem(
+            id: "hp-voice-1",
+            title: "ASMR Whisper Collection",
+            subtitle: "JASMR",
+            kind: .music,
+            symbol: MediaKind.music.symbol,
+            detailURL: HentaiParkUpstreamEngine.makeDetailScheme(sourceKey: "jasmr", workID: "RJ012345", scriptURL: "https://example.com/jasmr.js")
+        )
+        let hpVoiceWork = CatalogWork(
+            id: "hp-voice-1",
+            sourceID: SourceID(rawValue: "hentaipark.meine.bundle"),
+            title: hpVoiceItem.title,
+            subtitle: hpVoiceItem.subtitle,
+            kind: .music,
+            cast: [],
+            genres: [],
+            tags: [],
+            episodes: [hpVoiceItem],
+            detailURL: hpVoiceItem.detailURL
+        )
+        XCTAssertTrue(hpVoiceWork.shouldOpenDetailView, "Deferred hentaipark://detail| voice work must open WorkDetailView")
+
+        let directSong = CatalogItem(
+            id: "song-direct-1",
+            title: "Direct Track",
+            subtitle: "Artist",
+            kind: .music,
+            symbol: MediaKind.music.symbol,
+            streamURL: "https://cdn.example.com/track.mp3"
+        )
+        let directSongWork = CatalogWork(
+            id: "song-direct-1",
+            sourceID: SourceID(rawValue: "music.local"),
+            title: directSong.title,
+            subtitle: directSong.subtitle,
+            kind: .music,
+            cast: [],
+            genres: [],
+            tags: [],
+            episodes: [directSong],
+            detailURL: nil
+        )
+        XCTAssertFalse(directSongWork.shouldOpenDetailView, "Single direct-stream song must still launch AudioPlayerView directly")
+    }
 }
+
