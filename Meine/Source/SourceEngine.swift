@@ -405,8 +405,13 @@ final class GoogleDriveAuthSession: @unchecked Sendable {
     /// Identifies Google Drive quota, 403/401 permission, or rate-limit messages where Sign-In or Drive Preview recovers playback.
     static func isGoogleDriveQuotaOrAuthError(_ message: String?) -> Bool {
         guard let raw = message?.lowercased(), !raw.isEmpty else { return false }
-        let mentionsDrive = raw.contains("google drive") || raw.contains("drive")
-        guard mentionsDrive else { return false }
+        if raw.contains("onedrive") || raw.contains("sharepoint") || raw.contains("icloud") {
+            return false
+        }
+        let mentionsGoogleDrive = raw.contains("google drive")
+            || raw.contains("gdrive")
+            || raw.range(of: #"\bdrive\b"#, options: .regularExpression) != nil
+        guard mentionsGoogleDrive else { return false }
         return raw.contains("24 giờ")
             || raw.contains("quota")
             || raw.contains("giới hạn")
